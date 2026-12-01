@@ -378,6 +378,7 @@ pub(crate) fn enter_root() -> io::Result<()> {
 fn mounted_at(mounts: &[Mount], path: &str) -> bool {
     mounts
         .iter()
+        .filter(|mount| mount.ty != "mqueue")
         .any(|mount| Path::new(&mount.dest) == Path::new(path))
 }
 
@@ -412,6 +413,12 @@ pub(crate) fn prepare_root(spec: &Spec) -> io::Result<()> {
         };
         if !Path::new(&m.dest).is_absolute() {
             return Err(invalid("unsupported guest mount"));
+        }
+        // TODO: Mount mqueue once Asterinas implements POSIX message queues.
+        // The accepted temporary policy skips the request entirely: no mount,
+        // placeholder directory or modification of an existing destination.
+        if ty == "mqueue" {
+            continue;
         }
         if !matches!(
             ty,
