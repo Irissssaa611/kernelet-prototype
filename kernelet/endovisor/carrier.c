@@ -97,6 +97,7 @@
 #include <asm/segment.h>
 #include <asm/trapnr.h>
 
+#include <linux/net.h>
 #include "kernelet.h"
 
 /* ------------------------------------------------------------------ */
@@ -2030,6 +2031,10 @@ void klet_svc_body(struct klet_svc_args *args)
 		klet_do_out_write(c->inst, &c->inst->console,
 				  (const char *)args->a0, args->a1);
 		break;
+	case KLET_SVC_AGENT_XFER:
+		args->ret = klet_agent_xfer(c->inst, args->a0, args->a1,
+					    (void *)args->a2, args->a3);
+		break;
 	case KLET_SVC_CONSOLE_READ_BYTE:
 		args->ret = klet_do_console_read_byte(c->inst);
 		break;
@@ -2215,6 +2220,12 @@ static void klet_svc_console_write(const char *ptr, u64 len)
 	if (!c->inst->stub_cycles)
 		klet_measure_switch(c);
 	klet_svc_enter(KLET_SVC_CONSOLE_WRITE, (u64)ptr, len, 0);
+}
+
+static s64 klet_svc_agent_xfer(u64 channel, u64 send, void *buf, u64 size)
+{
+	return (s64)klet_svc_enter5(KLET_SVC_AGENT_XFER, channel, send,
+				    (u64)buf, size, 0);
 }
 
 static s64 klet_svc_console_read_byte(void)
@@ -2416,4 +2427,5 @@ const struct klet_services klet_services = {
 	.stop = klet_svc_stop,
 	.console_write = klet_svc_console_write,
 	.console_read_byte = klet_svc_console_read_byte,
+	.agent_xfer = klet_svc_agent_xfer,
 };

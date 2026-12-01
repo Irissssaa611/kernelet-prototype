@@ -25,6 +25,7 @@
 extern crate alloc;
 
 pub mod abi;
+pub mod agent_channel;
 pub mod arch;
 pub mod boot;
 pub mod console;
