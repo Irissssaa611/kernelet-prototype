@@ -13,6 +13,12 @@ release:
 crates:
 	$(CARGO) fetch --locked --target "$(TARGET)"
 
+install-profile:
+	$(BUILD_RELEASE) -p runkl --example podman_profile
+	install -Dm755 "$(OUT)/examples/podman_profile" "$(DESTDIR)/opt/runkl/podman_profile"
+	install -Dm644 host/examples/podman/containers.conf "$(DESTDIR)/etc/containers/containers.conf.d/90-runkl.conf"
+	install -Dm644 host/examples/podman/profile-hook.json "$(DESTDIR)/opt/runkl/podman-hooks/90-profile.json"
+
 docs:
 	$(CARGO) doc --locked --workspace --no-deps --document-private-items --target-dir "$(TARGET_DIR)"
 
