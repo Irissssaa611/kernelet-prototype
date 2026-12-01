@@ -191,6 +191,17 @@ test:
 
 # Keep each manager rootfs and its evidence disk separate so rerunning the tests
 # cannot accidentally reuse a previous installation. All guest images are local.
+.PHONY: runkl-test
+runkl-test:
+	$(MAKE) -C runkl check test
+	@mkdir -p $(BUILD)
+	@set -eu; workdir=$$(mktemp -d "$(BUILD)/runkl-test.XXXXXX"); \
+	  export RUNKL_MANAGER_BUILD="$$workdir"; \
+	  echo "runkl test artifacts: $$workdir"; \
+	  runkl/tests/manager/build-kernel.sh; \
+	  runkl/tests/manager/prepare-root.sh; \
+	  runkl/tests/manager/boot.sh
+
 # The measurements. Each one's boots go to .build/bench/<name>.out, and its
 # check, run once, to .build/bench/<name>.table, which is what is printed. The
 # check's verdict is reported and never fails `make bench`: BOOTS_ONLY makes
