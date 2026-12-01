@@ -27,6 +27,10 @@ use runkl_protocol::{
 };
 use sha2::{Digest, Sha256};
 
+#[path = "workload_root/metadata.rs"]
+mod metadata;
+use metadata::record_metadata;
+
 use crate::{
     bootstrap::{self, Archive, Inode, MAX_ARCHIVE_PATH},
     bundle::{handle_path, open_path},
@@ -45,6 +49,14 @@ pub(crate) fn release(state: &Path) -> io::Result<()> {
 }
 
 const MAX_METADATA_BYTES: usize = 32 << 20;
+
+/// The first archived name and pinned inode for a set of hardlink aliases.
+struct Hardlink {
+    remaining: u64,
+    file: File,
+    path: Vec<u8>,
+    metadata: Metadata,
+}
 
 /// Select a manager file that this backend can import into the workload root.
 pub(crate) fn config_file_mount(
@@ -300,6 +312,7 @@ impl SourceFingerprint {
 fn pack_tree<W: Write>(
     archive: &mut Archive<W>,
     directory: &File,
+    metadata: &mut Vec<u8>,
     mut fingerprint: Option<&mut SourceFingerprint>,
     watch: Option<&RootWatch>,
     copies: &[ConfigFile],
@@ -311,6 +324,7 @@ fn pack_tree<W: Write>(
         meta: Metadata,
     }
 
+    let mut links = std::collections::HashMap::<(u64, u64), Hardlink>::new();
     let mut name_budget = MAX_METADATA_BYTES;
     if let Some(watch) = watch {
         watch.add(directory)?;
@@ -329,6 +343,7 @@ fn pack_tree<W: Write>(
         let Some(leaf) = dir.entries.next() else {
             let dir = stack.pop().unwrap();
             unchanged(&dir.inode, &dir.meta)?;
+            record_metadata(metadata, &dir.path, &dir.meta, None)?;
             continue;
         };
         let directory = &dir.inode;
@@ -375,6 +390,35 @@ fn pack_tree<W: Write>(
         } else {
             check_file_xattrs(&child)?;
         }
+        if kind != libc::S_IFDIR && stat.nlink() > 1 {
+            let key = (stat.dev(), stat.ino());
+            if let Some(first) = links.get_mut(&key) {
+                unchanged(&first.file, &first.metadata)?;
+                record_metadata(metadata, &name, &stat, Some(&first.path))?;
+                first.remaining -= 1;
+                if first.remaining == 0 {
+                    links.remove(&key);
+                }
+                continue;
+            }
+            // The descriptor prevents inode reuse while later aliases are packed.
+            // External aliases may never be visited. Bound pinned descriptors
+            // rather than consuming the process's entire file table.
+            if links.len() >= 256 {
+                return Err(invalid(
+                    "too many concurrently unresolved rootfs hardlinks (limit 256)",
+                ));
+            }
+            links.insert(
+                key,
+                Hardlink {
+                    remaining: stat.nlink() - 1,
+                    file: child.try_clone()?,
+                    path: name.clone(),
+                    metadata: stat.clone(),
+                },
+            );
+        }
         let mut write_entry_fn =
             |size, data: &mut dyn Read| archive.entry(&name, Inode::from(&stat), size, data);
         match kind {
@@ -418,6 +462,8 @@ fn pack_tree<W: Write>(
             }
         }
         unchanged(&child, &stat)?;
+        // Restore directory times after all children and hardlinks exist.
+        record_metadata(metadata, &name, &stat, None)?;
     }
     Ok(())
 }
@@ -542,6 +588,7 @@ fn write_archive(
     }
 
     let mut archive = bootstrap::archive(output, spec)?;
+    let mut meta = Vec::new();
     // Never unpack imported files through an /etc symlink supplied by the image.
     let missing_etc = if copies.is_empty() {
         false
@@ -560,6 +607,7 @@ fn write_archive(
     pack_tree(
         &mut archive,
         rootfs,
+        &mut meta,
         fingerprint.as_mut(),
         watch,
         copies,
@@ -574,7 +622,9 @@ fn write_archive(
             copy.data.len() as u64,
             copy.data.as_slice(),
         )?;
+        record_metadata(&mut meta, &copy.path, &copy.metadata, None)?;
     }
+    archive.blob(b"runkl.metadata", libc::S_IFREG | 0o600, &meta)?;
     archive.blob(b"TRAILER!!!", 0, &[])?;
     // During early boot both the archive and unpacked root can be live.
     // Reserve kernel/workload headroom and round to an integral MiB grant.
@@ -591,4 +641,67 @@ fn write_archive(
         memory_bytes,
         fingerprint.map(|digest| digest.0.finalize().into()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::FileTimes,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use super::*;
+
+    fn sample_tree(root: &Path, first: &str, alias: &str) {
+        fs::create_dir(root).unwrap();
+        fs::write(root.join(first), b"linked file").unwrap();
+        fs::write(root.join("other"), b"second file").unwrap();
+        fs::hard_link(root.join(first), root.join(alias)).unwrap();
+        let fixed_time = FileTimes::new().set_modified(UNIX_EPOCH);
+        for path in [root.to_owned(), root.join("other"), root.join(first)] {
+            File::open(path).unwrap().set_times(fixed_time).unwrap();
+        }
+    }
+
+    fn archived_tree(root: &Path) -> (Vec<u8>, Vec<u8>, [u8; 32]) {
+        let mut archive = Archive {
+            out: Vec::new(),
+            pos: 0,
+            inode: 0,
+            unpacked_bytes: 0,
+        };
+        let mut metadata = Vec::new();
+        let mut fingerprint = SourceFingerprint::default();
+        pack_tree(
+            &mut archive,
+            &File::open(root).unwrap(),
+            &mut metadata,
+            Some(&mut fingerprint),
+            None,
+            &[],
+        )
+        .unwrap();
+        (archive.out, metadata, fingerprint.0.finalize().into())
+    }
+
+    #[test]
+    fn archive_order_is_independent_of_file_and_hardlink_creation_order() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let parent =
+            std::env::temp_dir().join(format!("runkl-archive-{}-{unique}", std::process::id()));
+        fs::create_dir(&parent).unwrap();
+        let one = parent.join("one");
+        let two = parent.join("two");
+        sample_tree(&one, "alpha", "zulu");
+        sample_tree(&two, "zulu", "alpha");
+        let (bytes, metadata, source) = archived_tree(&one);
+        let (reordered, aliased, copied_source) = archived_tree(&two);
+        fs::remove_dir_all(parent).unwrap();
+        assert_eq!(bytes, reordered);
+        assert_eq!(metadata, aliased);
+        assert_ne!(source, copied_source);
+    }
 }

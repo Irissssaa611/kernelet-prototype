@@ -215,3 +215,22 @@ pub struct Hook {
     /// Hook environment in `KEY=value` form.
     pub env: Vec<String>,
 }
+
+/// Attributes installed by guest PID 1 after Asterinas unpacks the newc archive.
+#[derive(Deserialize, Serialize)]
+pub struct RootEntry {
+    /// Snapshot path relative to the archive root, starting with `rootfs`.
+    pub path: String,
+    /// Path of the first occurrence of the same inode, if this entry is a hard link.
+    pub hardlink: Option<String>,
+    /// Inode type and Unix permission bits from the host.
+    pub mode: u32,
+    /// Numeric owner to restore.
+    pub uid: u32,
+    /// Numeric group to restore.
+    pub gid: u32,
+    /// Modification time in seconds since the Unix epoch.
+    pub mtime: i64,
+    /// Nanosecond component of the modification time.
+    pub mtime_nsec: i64,
+}
