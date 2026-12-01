@@ -1,0 +1,1 @@
+../../../../test/initramfs/src/conformance/run_conformance_test.sh

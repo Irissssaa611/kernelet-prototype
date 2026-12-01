@@ -1,0 +1,1 @@
+../../../../../test/initramfs/src/regression/scripts/run_regression_test.sh
