@@ -436,6 +436,21 @@ def bind_mount(fixture):
     fixture.report("unsupported live bind mount rejected")
 
 
+def device_rules(fixture):
+    """An OCI deny rule is accepted without restricting the guest's own devices."""
+    cfg = fixture.config("echo usable > /dev/null && test $(wc -c < /dev/null) -eq 0")
+    cfg["linux"] = {"resources": {"devices": [
+        {"allow": False, "access": "rwm"},
+        {"allow": True, "type": "c", "major": 1, "minor": 3, "access": "rwm"},
+        {"allow": False, "type": "c", "major": 1, "minor": 3, "access": "rwm"},
+    ]}}
+    pid = fixture.create(cfg, "device-rules")
+    fixture.cmd("start", fixture.name)
+    assert reaped(pid) == 0
+    fixture.cmd("delete", fixture.name)
+    fixture.report("device rules accepted; guest null device remains usable despite OCI deny")
+
+
 def seccomp_policy(fixture):
     cfg = fixture.config("mkdir /seccomp-test && test -d /seccomp-test")
     cfg["linux"] = {"seccomp": {
@@ -1507,6 +1522,7 @@ SCENARIOS = {
         agent_proc_access,
         network_namespace_noop,
         bind_mount,
+        device_rules,
         seccomp_policy,
         copied_manager_files,
         mqueue_mount_noop,

@@ -597,6 +597,10 @@ fn validate_resources(resources: &Value) -> io::Result<()> {
         "unified",
         "devices",
     ] {
+        if field == "devices" {
+            validate_device_rules(&resources[field])?;
+            continue;
+        }
         if let Some(value) = resources.get(field)
             && !(value.is_null()
                 || value.as_object().is_some_and(|o| o.is_empty())
@@ -607,6 +611,32 @@ fn validate_resources(resources: &Value) -> io::Result<()> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Checks host device rules until the placement backend can enforce them.
+fn validate_device_rules(rules: &Value) -> io::Result<()> {
+    for rule in array(rules)? {
+        object(rule, "linux.resources.devices entry", &[])?;
+        if !rule["allow"].is_boolean() {
+            return Err(invalid("linux.resources.devices.allow must be a boolean"));
+        }
+        if !rule["type"].is_null() && !matches!(text(&rule["type"])?, "a" | "b" | "c") {
+            return Err(invalid("invalid linux.resources.devices.type"));
+        }
+        for field in ["major", "minor"] {
+            if !rule[field].is_null() && !rule[field].as_i64().is_some_and(|n| n >= -1) {
+                return Err(invalid(format!("invalid linux.resources.devices.{field}")));
+            }
+        }
+        if !rule["access"].is_null() && !text(&rule["access"])?.bytes().all(|c| b"rwm".contains(&c))
+        {
+            return Err(invalid("invalid linux.resources.devices.access"));
+        }
+    }
+    // TODO: Apply these rules to the host sandbox's device policy, adding the
+    // access needed by the endovisor. For now they are accepted but not enforced.
+    // Keep host device numbers out of Spec; Asterinas uses its own device policy.
     Ok(())
 }
 
@@ -727,6 +757,33 @@ mod tests {
                 assert_eq!(flags(json!([{"type":kind, "path": path}])), None);
             }
             assert_eq!(flags(json!([{"type":kind},{"type":kind}])), None);
+        }
+    }
+
+    /// Device filters are accepted but never copied into the guest configuration.
+    #[test]
+    fn device_rules_are_accepted_without_guest_filters() {
+        let mut config = base();
+        let original = serde_json::to_value(parse(&config).unwrap()).unwrap();
+        config["linux"] = json!({"resources":{"devices":[
+            {"allow":false,"access":"rwm"},
+            {"allow":true,"type":"c","major":1,"minor":3,"access":"rwm"},
+            {"allow":false,"type":"b","major":-1,"minor":-1,"access":"w"}
+        ]}});
+        assert_eq!(
+            serde_json::to_value(parse(&config).unwrap()).unwrap(),
+            original
+        );
+        for rule in [
+            json!(false),
+            json!({"allow":"false"}),
+            json!({"allow":true,"type":"char"}),
+            json!({"allow":true,"major":-2}),
+            json!({"allow":true,"minor":"3"}),
+            json!({"allow":true,"access":"rwx"}),
+        ] {
+            config["linux"]["resources"]["devices"] = json!([rule]);
+            assert!(parse(&config).is_err(), "{rule}");
         }
     }
 
