@@ -32,6 +32,9 @@
 #include <linux/sched/mm.h>
 #include <linux/module.h>
 #include <linux/poll.h>
+#include <uapi/linux/pidfd.h>
+#include <linux/net.h>
+#include <linux/magic.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -47,6 +50,19 @@
 #include "kernelet.h"
 
 extern atomic_t klet_sweeping;
+
+static void klet_watch_proxy(struct work_struct *work)
+{
+	struct klet_inst *inst = container_of(to_delayed_work(work),
+					      struct klet_inst, proxy_watch);
+
+	if (READ_ONCE(inst->dying))
+		return;
+	if (vfs_poll(inst->proxy_pidfd, NULL) & (EPOLLIN | EPOLLHUP))
+		klet_end(inst, KLET_END_KILLED, 0, KLET_KILLED_PROXY_EXITED);
+	else
+		schedule_delayed_work(&inst->proxy_watch, HZ / 10);
+}
 
 /* ------------------------------------------------------------------ */
 /* References                                                         */
@@ -356,6 +372,7 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	INIT_LIST_HEAD(&inst->carriers);
 	INIT_LIST_HEAD(&inst->kstack_all);
 	INIT_WORK(&inst->out_work, klet_out_work);
+	INIT_DELAYED_WORK(&inst->proxy_watch, klet_watch_proxy);
 	spin_lock_init(&inst->console.lock);
 	spin_lock_init(&inst->log.lock);
 	klet_heap_init(inst);
@@ -515,6 +532,7 @@ static long klet_get_vcpu_exec_fd(struct klet_inst *inst, u32 __user *uarg)
 		err = fd;
 		goto out;
 	}
+	inst->exec_issued = true;
 	fd_install(fd, file);
 	err = fd;
 out:
@@ -793,6 +811,8 @@ void klet_check_exited_locked(struct klet_inst *inst, bool *claim)
 static const char *klet_reason_name(u32 reason)
 {
 	switch (reason) {
+	case KLET_KILLED_PROXY_EXITED:
+		return "PID proxy exited";
 	case KLET_KILLED_REQUESTED:
 		return "its last descriptor closed";
 	case KLET_KILLED_CARRIER_LOST:
@@ -929,6 +949,10 @@ static long klet_sandbox_destroy(struct klet_inst *inst)
 	if (inst->destroyed)
 		goto out;
 
+	cancel_delayed_work_sync(&inst->proxy_watch);
+	if (inst->proxy_pidfd)
+		fput(inst->proxy_pidfd);
+
 	/* The console and the log: what is in the rings goes out first. */
 	flush_work(&inst->out_work);
 	klet_agent_put(inst->agent_sockets);
@@ -1042,6 +1066,121 @@ static long klet_get_stats(struct klet_inst *inst,
 	return 0;
 }
 
+// Called under the table lock. A sandbox can lose its slot only on last close.
+static struct klet_inst *klet_by_key(const struct klet_instance_id *id)
+{
+	unsigned int i;
+
+	for (i = 0; i < KLET_MAX_SANDBOXES; i++) {
+		struct klet_inst *inst = klet_sandboxes[i];
+
+		if (inst && inst->managed_file &&
+		    !memcmp(&inst->instance_id, id, sizeof(*id)))
+			return inst;
+	}
+	return NULL;
+}
+
+long klet_sandbox_reopen(void __user *arg)
+{
+	struct klet_instance_id id;
+	struct klet_inst *inst;
+	struct file *file = NULL;
+	int fd;
+
+	if (!ns_capable(&init_user_ns, CAP_SYS_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&id, arg, sizeof(id)))
+		return -EFAULT;
+	mutex_lock(&klet_table_lock);
+	inst = klet_by_key(&id);
+	if (inst)
+		file = get_file(inst->managed_file);
+	mutex_unlock(&klet_table_lock);
+	if (!file)
+		return -ENOENT;
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		fput(file);
+	else
+		fd_install(fd, file);
+	return fd;
+}
+
+static long klet_manage(struct file *file, void __user *arg)
+{
+	struct klet_inst *inst = file->private_data;
+	struct klet_manage req;
+	struct socket *socks[KLET_AGENT_CHANNELS] = {};
+	struct file *proxy;
+	int err = -EINVAL;
+
+	if (!ns_capable(&init_user_ns, CAP_SYS_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.reserved || !memchr_inv(req.id.bytes, 0, sizeof(req.id.bytes)))
+		return -EINVAL;
+	proxy = fget(req.proxy_pidfd);
+	if (!proxy)
+		return -EBADF;
+	if (file_inode(proxy)->i_sb->s_magic != PID_FS_MAGIC ||
+	    (proxy->f_flags & PIDFD_THREAD))
+		goto out;
+	if (vfs_poll(proxy, NULL) & (EPOLLIN | EPOLLHUP)) {
+		err = -ESRCH;
+		goto out;
+	}
+	err = klet_agent_get(req.control_fd, req.io_fd, socks);
+	if (err)
+		goto out;
+	mutex_lock(&inst->mutex);
+	mutex_lock(&klet_table_lock);
+	// A simultaneous kill must either observe both sockets or prevent their
+	// publication. Its last-carrier exit path shuts them down together.
+	spin_lock(&inst->lock);
+	if (inst->managed_file || inst->exec_issued || inst->dying)
+		err = -EBUSY;
+	else if (klet_by_key(&req.id))
+		err = -EEXIST;
+	else {
+		inst->instance_id = req.id;
+		inst->managed_file = get_file(file);
+		inst->proxy_pidfd = proxy;
+		memcpy(inst->agent_sockets, socks, sizeof(socks));
+		schedule_delayed_work(&inst->proxy_watch, 0);
+		err = 0;
+	}
+	spin_unlock(&inst->lock);
+	mutex_unlock(&klet_table_lock);
+	mutex_unlock(&inst->mutex);
+	if (!err)
+		return 0;
+out:
+	klet_agent_put(socks);
+	fput(proxy);
+	return err;
+}
+
+static long klet_retire(struct file *file)
+{
+	struct klet_inst *inst = file->private_data;
+	struct file *retained;
+
+	if (!ns_capable(&init_user_ns, CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!READ_ONCE(inst->exited))
+		return -EBUSY;
+	mutex_lock(&klet_table_lock);
+	retained = inst->managed_file;
+	inst->managed_file = NULL;
+	mutex_unlock(&klet_table_lock);
+	if (!retained)
+		return -ENOENT;
+	fput(retained);
+	return 0;
+}
+
 static long klet_sandbox_ioctl(struct file *file, unsigned int cmd,
 			       unsigned long arg)
 {
@@ -1049,10 +1188,14 @@ static long klet_sandbox_ioctl(struct file *file, unsigned int cmd,
 	void __user *uarg = (void __user *)arg;
 
 	switch (cmd) {
+	case KLET_MANAGE:
+		return klet_manage(file, uarg);
+	case KLET_RETIRE:
+		return klet_retire(file);
 	case KLET_GET_VCPU_EXEC_FD:
 		return klet_get_vcpu_exec_fd(inst, uarg);
 	case KLET_ATTACH_DEVICE:
-		return -EOPNOTSUPP; // Device attachment is unsupported.
+		return -EOPNOTSUPP;
 	case KLET_SET_INITRAMFS:
 		return klet_set_initramfs(inst, uarg);
 	case KLET_SET_CONSOLE:
@@ -1064,7 +1207,7 @@ static long klet_sandbox_ioctl(struct file *file, unsigned int cmd,
 
 		if (get_user(reason, (u32 __user *)uarg))
 			return -EFAULT;
-		if (reason & 0x80000000u)
+		if (reason & KLET_KILL_REASON_RESERVED)
 			return -EINVAL;
 		klet_end(inst, KLET_END_KILLED, 0, reason);
 		return 0;

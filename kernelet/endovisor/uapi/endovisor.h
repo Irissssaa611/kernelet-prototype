@@ -4,7 +4,8 @@
 //
 // - The system descriptor, from `open("/dev/endovisor")`, registers kinds and creates sandboxes.
 // - A sandbox descriptor, returned by `KLET_CREATE`, controls one sandbox.
-//   Closing its last copy kills the sandbox and destroys it once it has exited.
+//   Closing the last reference kills the sandbox and destroys it once it has exited.
+//   KLET_MANAGE can retain a reference in the endovisor until KLET_RETIRE.
 // - An exec descriptor, returned by `KLET_GET_VCPU_EXEC_FD`, starts one virtual CPU.
 //   Executing it with `execveat` and `AT_EMPTY_PATH` makes the caller that virtual CPU's carrier.
 //
@@ -358,6 +359,10 @@ enum klet_end {
 	KLET_END_PANICKED = 2, // a panic nothing in it caught
 	KLET_END_KILLED = 3, // the host decided
 };
+// The endovisor reserves the high bit for its own termination reasons.
+#define KLET_KILL_REASON_RESERVED 0x80000000u
+#define KLET_KILLED_PROXY_EXITED \
+	0x80000005u // the monitored host PID proxy exited
 #define KLET_KILLED_REQUESTED \
 	0x80000000u // the last copy of the descriptor closed
 #define KLET_KILLED_CARRIER_LOST \
@@ -419,5 +424,57 @@ struct klet_stats {
 	struct klet_exit exit; // out: final exit record, zero before exit
 };
 #define KLET_GET_STATS _IOWR(KLET_IOC, 0x17, struct klet_stats)
+
+// The runtime chooses a fresh opaque 16-byte key with at least one nonzero byte.
+struct klet_instance_id {
+	__u8 bytes[16];
+};
+struct klet_manage {
+	struct klet_instance_id id;
+	__s32 control_fd; // connected Unix stream socket for lifecycle and keepalive
+	__s32 io_fd; // distinct connected Unix stream socket for stdio and terminal changes
+	__s32 proxy_pidfd; // process pidfd for the runtime's host PID proxy
+	__u32 reserved; // must be zero
+};
+
+// Retains a sandbox under a persisted instance key before any vCPU exec descriptor is issued.
+//
+// The runtime provides two connected Unix stream sockets for the temporary guest transport.
+// After success, it may close both descriptors and its proxy pidfd.
+// The endovisor monitors that process and stops the sandbox when it exits.
+// Call this before `KLET_GET_VCPU_EXEC_FD`.
+// The ioctl returns zero on success.
+// It returns `EBUSY` if a vCPU exec descriptor has been issued,
+// the sandbox is already managed, or shutdown has started.
+// It returns `EEXIST` for a key collision and `ESRCH` for an already terminated proxy.
+// A closed descriptor yields `EBADF` and a non-socket stream descriptor yields `ENOTSOCK`.
+// A zero key, nonzero `reserved`, invalid or thread-only pidfd, unsupported socket type or state,
+// or two descriptors referring to the same socket yields `EINVAL`.
+//
+// # Security
+//
+// Requires `CAP_SYS_ADMIN` in the initial user namespace.
+#define KLET_MANAGE _IOW(KLET_IOC, 0x19, struct klet_manage)
+
+// Reopens the managed sandbox identified by `id` on the system descriptor.
+//
+// The ioctl returns a close-on-exec sandbox descriptor, or `ENOENT` after retirement.
+//
+// # Security
+//
+// Requires `CAP_SYS_ADMIN` in the initial user namespace.
+#define KLET_REOPEN _IOW(KLET_IOC, 0x05, struct klet_instance_id)
+
+// Retires an exited sandbox on its descriptor.
+//
+// The ioctl removes the key and releases the endovisor's retained reference.
+// The last open reference releases the remaining resources.
+// The ioctl returns zero on success, `EBUSY` while live, or `ENOENT` when an exited
+// sandbox has no retained reference, including after a previous retirement.
+//
+// # Security
+//
+// Requires `CAP_SYS_ADMIN` in the initial user namespace.
+#define KLET_RETIRE _IO(KLET_IOC, 0x1a)
 
 #endif // `_UAPI_LINUX_KLET_H`
