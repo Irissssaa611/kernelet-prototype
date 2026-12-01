@@ -19,7 +19,11 @@ use crate::{
         Process,
         signal::{PollHandle, Pollable},
     },
+    util::ioctl::RawIoctl,
 };
+
+#[path = "exec_observation.rs"]
+mod exec_observation;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u32)]
@@ -157,6 +161,17 @@ impl FileOps for Channel {
 }
 
 impl PerOpenFileOps for Channel {
+    fn ioctl(&self, _path: &crate::fs::vfs::path::Path, request: RawIoctl) -> Result<i32> {
+        // Private guest control ioctl. The scalar argument is PID 1's unreaped child PID.
+        // Exec completion distinguishes success from a fatal signal closing the start gate.
+        const QUERY_WORKLOAD_EXEC: u32 = 0x5201;
+        if !matches!(self, Self::Control) || request.cmd() != QUERY_WORKLOAD_EXEC {
+            return Err(errno!(ENOTTY));
+        }
+        self.authorize()?;
+        exec_observation::query(request.arg())
+    }
+
     fn check_seekable(&self) -> Result<()> {
         Err(errno!(ESPIPE, "runtime channels are streams"))
     }
