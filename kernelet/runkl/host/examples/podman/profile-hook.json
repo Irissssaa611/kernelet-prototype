@@ -1,0 +1,6 @@
+{
+    "version": "1.0.0",
+    "hook": {"path": "/opt/runkl/podman_profile"},
+    "when": {"annotations": {"^org[.]asterinas[.]runkl[.]profile$": "^isolated-alpine$"}},
+    "stages": ["precreate"]
+}
