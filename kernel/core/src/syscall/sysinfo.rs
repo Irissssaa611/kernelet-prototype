@@ -39,7 +39,7 @@ pub(super) fn sys_sysinfo(sysinfo_addr: Vaddr, ctx: &Context) -> Result<SyscallR
             SysinfoLoadAvg::from(loadavg[2]).raw(),
         ],
         totalram: crate::vm::mem_total() as u64,
-        freeram: osdk_frame_allocator::load_total_free_size() as u64,
+        freeram: crate::vm::mem_free() as u64,
         procs: pid_table::pid_table_mut().process_count() as u16,
         // `mem_unit` will always be 1 byte since Asterinas only supports
         // 64-bit CPU architectures.

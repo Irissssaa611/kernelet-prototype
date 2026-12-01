@@ -37,7 +37,7 @@ impl ProcFileOps for MemInfoFileOps {
         let total = crate::vm::mem_total();
         // An estimation of how much memory is available for starting new
         // applications, without disk operations.
-        let available = osdk_frame_allocator::load_total_free_size();
+        let available = crate::vm::mem_free();
 
         // Convert the values to KiB.
         let total = total / 1024;
@@ -55,6 +55,12 @@ impl ProcFileOps for MemInfoFileOps {
         let slab = crate::vm::mem_slab() / 1024;
         writeln!(printer, "Slab:\t{} kB", slab)?;
 
+        // A sandbox has a fixed frame grant whose peak usage can be read from vOSTD.
+        #[cfg(feature = "kernelet")]
+        {
+            let peak = crate::vm::mem_grant_peak_bytes();
+            writeln!(printer, "KerneletGrantPeak:\t{} kB", peak / 1024)?;
+        }
         Ok(printer.bytes_written())
     }
 }
