@@ -6,7 +6,6 @@ use aster_bigtcp::{
     device::{AnyNetworkDevice, WithDevice},
     iface::{InterfaceFlags, InterfaceName, InterfaceType},
 };
-use aster_softirq::BottomHalfDisabled;
 use spin::Once;
 
 use super::{Iface, poll::poll_ifaces};
@@ -14,18 +13,20 @@ use crate::{net::iface::sched::PollScheduler, prelude::*};
 
 static IFACES: Once<Vec<Arc<Iface>>> = Once::new();
 
-fn virtio_iface() -> Option<&'static Arc<Iface>> {
-    IFACES.get().unwrap().get(1)
-}
-
 pub(in crate::net) fn iter_all_ifaces() -> Iter<'static, Arc<Iface>> {
     IFACES.get().unwrap().iter()
 }
 
+// Kernelets have no VirtIO NIC to look up in the hardware registry.
 // TODO: Support multiple network devices and avoid the hardcoded device name.
+#[cfg(not(feature = "kernelet"))]
 const VIRTIO_DEVICE_NAME: &str = aster_virtio::device::network::DEVICE_NAME;
 
 pub(in crate::net) fn init() {
+    // Keep the probed native NIC until IFACES has published it. Only the
+    // caller that runs the initializer receives a callback to register.
+    #[cfg(not(feature = "kernelet"))]
+    let mut poll_virtio = None;
     IFACES.call_once(|| {
         let mut ifaces = Vec::with_capacity(2);
 
@@ -33,16 +34,20 @@ pub(in crate::net) fn init() {
         // to ensure the loopback interface index is ahead of virtio.
         ifaces.push(new_loopback());
 
+        // Each kernelet has its own in-memory loopback and no external NIC.
+        #[cfg(not(feature = "kernelet"))]
         if let Some(iface_virtio) = new_virtio() {
-            ifaces.push(iface_virtio);
+            ifaces.push(iface_virtio.clone());
+            poll_virtio = Some(move || iface_virtio.poll());
         }
 
         ifaces
     });
 
-    if let Some(iface_virtio) = virtio_iface() {
-        let callback = || iface_virtio.poll();
-        aster_network::register_recv_callback(VIRTIO_DEVICE_NAME, callback);
+    // Only a native VirtIO interface has hardware TX/RX callbacks.
+    #[cfg(not(feature = "kernelet"))]
+    if let Some(callback) = poll_virtio {
+        aster_network::register_recv_callback(VIRTIO_DEVICE_NAME, callback.clone());
         aster_network::register_send_callback(VIRTIO_DEVICE_NAME, callback);
     }
 
@@ -96,11 +101,14 @@ fn new_loopback() -> Arc<Iface> {
     ) as Arc<Iface>
 }
 
+// The sandbox has no VirtIO NIC to discover in the network device registry.
+#[cfg(not(feature = "kernelet"))]
 fn new_virtio() -> Option<Arc<Iface>> {
     use aster_bigtcp::{
         iface::EtherIface,
         wire::{Ipv4Address, Ipv4Cidr},
     };
+    use aster_softirq::BottomHalfDisabled;
 
     const VIRTIO_ADDRESS: Ipv4Address = Ipv4Address::new(10, 0, 2, 15);
     const VIRTIO_ADDRESS_PREFIX_LEN: u8 = 24; // mask: 255.255.255.0

@@ -9,7 +9,7 @@ use ostd::{
     user::{ReturnReason, UserContextApi, UserMode, UserModeHooks},
 };
 
-use super::{Thread, oops};
+use super::Thread;
 use crate::{
     context::current_userspace,
     cpu::LinuxAbi,
@@ -127,7 +127,7 @@ pub(crate) fn create_new_user_task(
     TaskOptions::new(move || {
         // TODO: If a kernel "oops" is caught, we should kill the entire
         // process rather than just ending the thread.
-        let _ = oops::catch_panics_as_oops(user_task_func);
+        let _ = super::oops::catch_panics_as_oops(user_task_func);
     })
     .data(thread_ref)
     .local_data(thread_local)
@@ -136,6 +136,14 @@ pub(crate) fn create_new_user_task(
 }
 
 impl UserModeHooks for Context<'_> {
+    // vOSTD invokes this hook on return from a virtual interrupt that interrupted userspace.
+    #[cfg(feature = "kernelet")]
+    fn on_user_interrupt(&self) {
+        // A guest-user tick may wake a signal worker on this CPU. CpuSync's
+        // schedule hooks preserve the interrupted thread's registers across the switch.
+        ostd::task::scheduler::might_preempt();
+    }
+
     fn has_kernel_event(&self) -> bool {
         self.has_pending()
     }

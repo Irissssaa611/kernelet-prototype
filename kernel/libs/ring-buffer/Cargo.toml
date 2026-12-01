@@ -5,8 +5,14 @@ edition.workspace = true
 
 [dependencies]
 inherit-methods-macro.workspace = true
-ostd.workspace = true
+ostd = { workspace = true, optional = true }
+vostd = { workspace = true, optional = true }
 ostd-pod.workspace = true
+
+[features]
+default = ["native"]
+native = ["dep:ostd"]
+kernelet = ["dep:vostd"]
 
 [lints]
 workspace = true

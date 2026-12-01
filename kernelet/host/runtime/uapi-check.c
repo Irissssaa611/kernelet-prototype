@@ -445,6 +445,76 @@ static _Noreturn void setup_failed(const char *operation)
 	exit(1);
 }
 
+// Start a grant in a dedicated cgroup. With a smaller limit the
+// partial allocation must roll back. With enough room the first carrier
+// waits for the second, and the last close must release the entire grant.
+static void large_grant_cleanup(int sys_fd, int kind, unsigned long grant,
+				unsigned long limit)
+{
+	const char *group = "/sys/fs/cgroup/uapi-grant";
+	int limited = limit < grant;
+	unsigned long used = 0, peak = 0;
+	char path[128];
+	int fd, exec, status, attempts;
+	pid_t carrier;
+	FILE *file;
+
+	join_cgroup(group);
+	snprintf(path, sizeof(path), "%s/memory.max", group);
+	file = fopen(path, "w");
+	if (!file || fprintf(file, "%lu", limit) < 0 || fclose(file))
+		setup_failed("set grant cgroup memory.max");
+
+	fd = create(sys_fd, kind, 2, grant, grant, 0, 0);
+	if (fd < 0 || (exec = get_exec(fd, 0)) < 0)
+		setup_failed("create grant sandbox");
+	join_cgroup(CG_SELF);
+	carrier = exec_child(exec, 1, group);
+	if (carrier < 0)
+		setup_failed("fork grant carrier");
+	close(exec);
+	if (!limited)
+		ok(vcpu_state_becomes(fd, 0, KLET_VCPU_WAITING, 5000),
+		   "large grant allocated while waiting for second carrier",
+		   "carrier never arrived");
+	if (limited) {
+		struct pollfd pfd = { .fd = fd, .events = POLLIN };
+		ok(poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN) &&
+			   stats(fd, NULL, 0).memory_granted == 0,
+		   "grant larger than memory.max fails without publishing partial pages",
+		   "sandbox did not exit cleanly");
+		ok(file_has("/sys/fs/cgroup/uapi-grant/memory.events",
+			    "oom_kill 0\n"),
+		   "the failed grant did not invoke the cgroup OOM killer",
+		   "cgroup reported an OOM kill");
+	}
+	close(fd);
+	if (waitpid(carrier, &status, 0) != carrier)
+		setup_failed("reap grant carrier");
+	snprintf(path, sizeof(path), "%s/memory.peak", group);
+	file = fopen(path, "r");
+	if (!file || fscanf(file, "%lu", &peak) != 1)
+		setup_failed("read grant cgroup memory.peak");
+	fclose(file);
+	snprintf(path, sizeof(path), "%s/memory.current", group);
+	for (attempts = 0; attempts < 100; attempts++) {
+		file = fopen(path, "r");
+		if (!file || fscanf(file, "%lu", &used) != 1)
+			setup_failed("read grant cgroup memory.current");
+		fclose(file);
+		if (used < (1UL << 20))
+			break;
+		msleep(10);
+	}
+	sandbox_say(
+		"large grant cgroup: limit %lu, peak %lu, after teardown %lu",
+		limit, peak, used);
+	ok(peak >= (limited ? limit : grant) && used < (1UL << 20),
+	   limited ? "failed startup releases the partial charge" :
+		     "interrupted startup releases the complete charge",
+	   "incorrect cgroup peak or retained page charges");
+}
+
 // Bound the wait for the child reader and distinguish timeout from syscall failure.
 static void await_reader(struct pollfd *pfd)
 {
@@ -725,6 +795,25 @@ int main(int argc, char **argv)
 		"KLET_CREATE refuses the root control group (EPERM)");
 	join_cgroup(CG_SELF);
 	descriptor_contract(sys_fd, kind);
+	{
+		int control =
+			open("/sys/fs/cgroup/cgroup.subtree_control", O_WRONLY);
+		if (control < 0 || write(control, "+memory", 7) != 7)
+			setup_failed("enable cgroup memory accounting");
+		close(control);
+	}
+	// The 4 GiB grant needs an 8 MiB page table. Exercise rollback
+	// both while building that table and while allocating its pages.
+	large_grant_cleanup(sys_fd, kind, KLET_GRANT_MAX, 4UL << 20);
+	large_grant_cleanup(sys_fd, kind, 128UL << 20, 64UL << 20);
+	large_grant_cleanup(sys_fd, kind, 128UL << 20, 256UL << 20);
+	fd = create(sys_fd, kind, 8, 4 << 20, 4 << 20, 0, 0);
+	ok(fd >= 0, "KLET_CREATE accepts the image vCPU limit",
+	   strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	refused(create(sys_fd, kind, 9, 4 << 20, 4 << 20, 0, 0), EINVAL,
+		"KLET_CREATE refuses more vCPUs than the image supports");
 	refused(create(sys_fd, 99, 1, 4 << 20, 4 << 20, 0, 0), ENOENT,
 		"KLET_CREATE refuses an unknown kind (ENOENT)");
 	refused(create(sys_fd, kind, 0, 4 << 20, 4 << 20, 0, 0), EINVAL,
@@ -733,8 +822,10 @@ int main(int argc, char **argv)
 		       0),
 		EINVAL,
 		"KLET_CREATE refuses KLET_MAX_VCPUS + 1 virtual CPUs (EINVAL)");
-	refused(create(sys_fd, kind, 1, 8 << 20, 8 << 20, 0, 0), EINVAL,
-		"KLET_CREATE refuses memory_initial above the 4 MiB limit (EINVAL)");
+	refused(create(sys_fd, kind, 1, KLET_GRANT_MAX + 1, KLET_GRANT_MAX + 1,
+		       0, 0),
+		EINVAL,
+		"KLET_CREATE refuses memory_initial above the grant limit (EINVAL)");
 	refused(create(sys_fd, kind, 1, 4 << 20, 2 << 20, 0, 0), EINVAL,
 		"KLET_CREATE refuses memory_initial above memory_max (EINVAL)");
 	refused(create(sys_fd, kind, 1, 4 << 20, 4 << 20, KLET_CMDLINE_MAX + 1,
@@ -817,6 +908,24 @@ int main(int argc, char **argv)
 		ok(ioctl(fd, KLET_SET_CONSOLE, &one) == 0,
 		   "KLET_SET_CONSOLE before the start", strerror(errno));
 	}
+	{
+		int archive = memfd_create("uapi boot archive", MFD_CLOEXEC);
+		int dir = open("/", O_RDONLY | O_DIRECTORY);
+		int invalid = -1;
+
+		refused(ioctl(fd, KLET_SET_INITRAMFS, &invalid), EBADF,
+			"boot archive needs an open file descriptor");
+		refused(ioctl(fd, KLET_SET_INITRAMFS, &dir), EINVAL,
+			"boot archive requires a regular file");
+		refused(ioctl(fd, KLET_SET_INITRAMFS, &archive), EINVAL,
+			"boot archive rejects an empty file");
+		if (ftruncate(archive, (off_t)KLET_INITRAMFS_MAX + 1))
+			exit(1);
+		refused(ioctl(fd, KLET_SET_INITRAMFS, &archive), EFBIG,
+			"boot archive rejects files above its size limit");
+		close(dir);
+		close(archive);
+	}
 	carrier = exec_child(e0, 1, NULL);
 	ok(vcpu_state_becomes(fd, 0, KLET_VCPU_WAITING, 3000),
 	   "the exec of vcpu 0 makes a carrier, which waits for vcpu 1",
@@ -854,6 +963,13 @@ int main(int argc, char **argv)
 	{
 		int one = 1;
 
+		int archive = memfd_create("late boot archive", MFD_CLOEXEC);
+
+		if (write(archive, "x", 1) != 1)
+			exit(1);
+		refused(ioctl(fd, KLET_SET_INITRAMFS, &archive), EBUSY,
+			"cannot replace the archive after startup");
+		close(archive);
 		refused(ioctl(fd, KLET_SET_CONSOLE, &one), EBUSY,
 			"KLET_SET_CONSOLE after the start (EBUSY)");
 		refused(ioctl(fd, KLET_SET_LOG, &one), EBUSY,

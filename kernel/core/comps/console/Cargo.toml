@@ -7,8 +7,14 @@ edition.workspace = true
 
 [dependencies]
 component.workspace = true
-ostd.workspace = true
+ostd = { workspace = true, optional = true }
+vostd = { workspace = true, optional = true }
 spin.workspace = true
+
+[features]
+default = ["native"]
+native = ["dep:ostd"]
+kernelet = ["dep:vostd"]
 
 [lints]
 workspace = true

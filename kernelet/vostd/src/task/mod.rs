@@ -20,7 +20,7 @@ use core::{
     cell::{Cell, SyncUnsafeCell},
     ops::Deref,
     ptr::NonNull,
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use kernel_stack::KernelStack;
@@ -34,7 +34,7 @@ pub use self::{
 use crate::{arch::task::TaskContext, irq::DisabledLocalIrqGuard, prelude::*, utils::Once};
 
 static PRE_SCHEDULE_HANDLER: Once<fn(&DisabledLocalIrqGuard)> = Once::new();
-static POST_SCHEDULE_HANDLER: Once<fn()> = Once::new();
+static POST_SCHEDULE_HANDLER: Once<fn(&DisabledLocalIrqGuard)> = Once::new();
 
 /// Injects a handler to be executed before scheduling.
 pub fn inject_pre_schedule_handler(handler: fn(&DisabledLocalIrqGuard)) {
@@ -42,7 +42,7 @@ pub fn inject_pre_schedule_handler(handler: fn(&DisabledLocalIrqGuard)) {
 }
 
 /// Injects a handler to be executed after scheduling.
-pub fn inject_post_schedule_handler(handler: fn()) {
+pub fn inject_post_schedule_handler(handler: fn(&DisabledLocalIrqGuard)) {
     POST_SCHEDULE_HANDLER.call_once(|| handler);
 }
 
@@ -63,6 +63,8 @@ pub struct Task {
     /// This is what enforces the one invariant OSTD does not delegate: a task
     /// must not run on more than one CPU at a time.
     switched_to_cpu: AtomicBool,
+    /// Whether this task has already been made eligible for scheduling.
+    started: AtomicBool,
 
     schedule_info: TaskScheduleInfo,
 }
@@ -93,9 +95,12 @@ impl Task {
         scheduler::yield_now()
     }
 
-    /// Kicks the task scheduler to run the task.
+    /// Makes the task eligible for scheduling. Repeated calls have no effect.
     #[track_caller]
-    pub fn run(self: &Arc<Self>) {
+    pub fn start(self: &Arc<Self>) {
+        if self.started.swap(true, Ordering::Relaxed) {
+            return;
+        }
         scheduler::run_new_task(self.clone());
     }
 
@@ -205,6 +210,7 @@ impl TaskOptions {
             ctx: SyncUnsafeCell::new(ctx),
             kstack,
             switched_to_cpu: AtomicBool::new(false),
+            started: AtomicBool::new(false),
             schedule_info: TaskScheduleInfo {
                 cpu: AtomicCpuId::default(),
             },
@@ -217,7 +223,7 @@ impl TaskOptions {
     #[track_caller]
     pub fn spawn(self) -> Result<Arc<Task>> {
         let task = Arc::new(self.build()?);
-        task.run();
+        task.start();
         Ok(task)
     }
 }

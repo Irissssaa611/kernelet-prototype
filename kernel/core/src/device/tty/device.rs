@@ -9,12 +9,11 @@
 use device_id::{DeviceId, MajorId, MinorId};
 use spin::Once;
 
+// Native /dev/console can select a VT, a UART, or a VirtIO console.
+#[cfg(not(feature = "kernelet"))]
+use super::{hvc::hvc0_device, serial::serial0_device, vt::active_vt};
 use crate::{
-    device::{
-        Device, DeviceType,
-        registry::char,
-        tty::{hvc::hvc0_device, serial::serial0_device, vt::active_vt},
-    },
+    device::{Device, DeviceType, registry::char},
     fs::{
         devtmpfs::DevtmpfsNodeMeta,
         file::{PerOpenFileOps, mkmod},
@@ -24,8 +23,12 @@ use crate::{
 
 /// Corresponds to `/dev/tty0` in the file system. This device represents the active virtual
 /// terminal.
+/// The active VT exists only on the framebuffer-backed console.
+#[cfg(not(feature = "kernelet"))]
 pub(crate) struct Tty0Device;
 
+// Opening tty0 requires a registered VT.
+#[cfg(not(feature = "kernelet"))]
 impl Device for Tty0Device {
     fn type_(&self) -> DeviceType {
         DeviceType::Char
@@ -88,6 +91,21 @@ impl SystemConsole {
     pub(crate) fn singleton() -> &'static Arc<SystemConsole> {
         static INSTANCE: Once<Arc<SystemConsole>> = Once::new();
 
+        // The sandbox exposes its byte console through ttyS0.
+        #[cfg(feature = "kernelet")]
+        {
+            INSTANCE.call_once(|| {
+                let name = CONSOLES
+                    .get()
+                    .and_then(|names| names.first())
+                    .map(String::as_str);
+                Arc::new(Self {
+                    inner: super::kernelet::system_console(name),
+                })
+            })
+        }
+        // Native boot selects among registered devices and falls back to the active VT.
+        #[cfg(not(feature = "kernelet"))]
         INSTANCE.call_once(|| {
             // TODO: Support specifying multiple TTY devices, e.g., "console=hvc0 console=tty0".
             let console_name = CONSOLES
@@ -133,6 +151,8 @@ impl Device for SystemConsole {
 }
 
 pub(super) fn init_in_first_process() -> Result<()> {
+    // Only systems with virtual terminals have an active VT to expose as /dev/tty0.
+    #[cfg(not(feature = "kernelet"))]
     char::register(Arc::new(Tty0Device))?;
     char::register(Arc::new(TtyDevice))?;
     char::register(SystemConsole::singleton().clone())?;

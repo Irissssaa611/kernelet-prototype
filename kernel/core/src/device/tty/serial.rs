@@ -66,14 +66,16 @@ pub(super) fn serial0_device() -> Option<&'static Arc<Tty<SerialDriver>>> {
 }
 
 pub(super) fn init_in_first_process() -> Result<()> {
-    let devices = aster_console::all_devices();
-
-    // Initialize the `ttyS0` device if the serial console is available.
-
-    let serial_console = devices
-        .iter()
+    // vOSTD supplies the sandbox serial endpoint directly.
+    #[cfg(feature = "kernelet")]
+    let serial_console =
+        Some(Arc::new(super::kernelet::SandboxConsole) as Arc<dyn AnyConsoleDevice>);
+    // On a native machine the UART driver publishes its endpoint during device discovery.
+    #[cfg(not(feature = "kernelet"))]
+    let serial_console = aster_console::all_devices()
+        .into_iter()
         .find(|(name, _)| name.as_str() == aster_console::UART_CONSOLE_NAME)
-        .map(|(_, device)| device.clone());
+        .map(|(_, device)| device);
 
     if let Some(serial_console) = serial_console {
         let driver = SerialDriver {

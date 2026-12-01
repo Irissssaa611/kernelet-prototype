@@ -59,6 +59,7 @@ use ostd::{
     },
     timer::{Jiffies, TIMER_FREQ},
     user::{DummyUserHooks, ReturnReason, UserContextApi, UserMode},
+    util::id_set::Id,
 };
 
 // ---------------------------------------------------------------------------
@@ -434,7 +435,7 @@ impl LocalRunQueue<Task> for PrioRunQueue {
  */
 fn pre_schedule(_guard: &DisabledLocalIrqGuard) {}
 
-fn post_schedule() {}
+fn post_schedule(_guard: &DisabledLocalIrqGuard) {}
 
 // ---------------------------------------------------------------------------
 // The command line
@@ -662,7 +663,7 @@ fn run_user_thread() {
     };
 
     loop {
-        user.vm_space.activate();
+        user.vm_space.activate(&ostd::irq::disable_local());
         // This thread's own floating-point state, live for the trip to user mode.
         user.fpu.disable_irq().lock().load();
         let reason = user_mode.execute(&DummyUserHooks);
@@ -791,7 +792,7 @@ fn scenario_policy() {
         event("run", 1, u32::from(CpuId::current_racy()));
         burn_us(1000);
     })
-    .run();
+    .start();
 
     // Level 1: CPU-bound, one per virtual CPU, until half way.
     kernel_task(2, 1, Some(0), move || {
@@ -799,7 +800,7 @@ fn scenario_policy() {
             burn_us(200);
         }
     })
-    .run();
+    .start();
 
     // Level 1 on the other virtual CPU, and the one that wakes the urgent task —
     // from across, so the wake goes through the endovisor's kick.
@@ -820,7 +821,7 @@ fn scenario_policy() {
         SLEEPER_STOP.store(true, Ordering::Release);
         SLEEPER.wake_all();
     })
-    .run();
+    .start();
 
     // Level 2: CPU-bound to the end. They only get a processor once level 1 is
     // gone, which is what the trace has to show.
@@ -829,17 +830,17 @@ fn scenario_policy() {
             burn_us(200);
         }
     })
-    .run();
+    .start();
     kernel_task(5, 2, Some(1), || {
         while !past_deadline() {
             burn_us(200);
         }
     })
-    .run();
+    .start();
 
     // Two tenant threads at two different levels, sharing one address space.
-    user_task(6, 1, Some(0), vm.clone(), 0, half).run();
-    user_task(7, 2, Some(1), vm.clone(), 0, u64::MAX).run();
+    user_task(6, 1, Some(0), vm.clone(), 0, half).start();
+    user_task(7, 2, Some(1), vm.clone(), 0, u64::MAX).start();
 
     reaper(|| {
         trace_dump();
@@ -880,7 +881,7 @@ fn scenario_coop(overstayer: bool) {
                 }
             }
         })
-        .run();
+        .start();
     }
 
     if overstayer {
@@ -895,7 +896,7 @@ fn scenario_coop(overstayer: bool) {
                 OVERSTAY_MAX.fetch_max(read_tsc() - t0, Ordering::Relaxed);
             }
         })
-        .run();
+        .start();
     }
 
     reaper(|| {
@@ -922,7 +923,7 @@ fn scenario_fair(tasks: usize, overstayer: bool) {
                 burn_us(500);
             }
         })
-        .run();
+        .start();
     }
 
     if overstayer {
@@ -932,7 +933,7 @@ fn scenario_fair(tasks: usize, overstayer: bool) {
                 burn_us(10_000);
             }
         })
-        .run();
+        .start();
     }
 
     reaper(move || {
@@ -995,14 +996,14 @@ fn scenario_perf() {
         }
         PERF_PHASE.store(1, Ordering::Release);
     })
-    .run();
+    .start();
     kernel_task(31, 1, Some(0), || {
         while PERF_PHASE.load(Ordering::Acquire) == 0 {
             PING.fetch_add(1, Ordering::Relaxed);
             Task::yield_now();
         }
     })
-    .run();
+    .start();
 
     // (b) wake-up-to-run latency, on the same virtual CPU and across. The wakers
     //     are at the same level as the yield pair, so they wait for it to finish
@@ -1026,7 +1027,7 @@ fn scenario_perf() {
             }
         }
     })
-    .run();
+    .start();
 
     // The waker: first from the same virtual CPU, then from the other one.
     kernel_task(33, 1, Some(0), || {
@@ -1046,7 +1047,7 @@ fn scenario_perf() {
         WAKE_Q.wake_all();
         PHASE2_Q.wake_all();
     })
-    .run();
+    .start();
     // (c), below, runs on vCPU 1 too, at level 0, where it would keep this
     // level-1 waker from ever running; so the waker starts (c) when it is done.
     let program_c = program;
@@ -1069,10 +1070,10 @@ fn scenario_perf() {
         //     on virtual CPU 1 through a yield system call.
         let vm_a = new_vm_space(program_c);
         let vm_b = new_vm_space(program_c);
-        user_task(40, 0, Some(1), vm_a, ROLE_PINGPONG, u64::MAX).run();
-        user_task(41, 0, Some(1), vm_b, ROLE_PINGPONG, u64::MAX).run();
+        user_task(40, 0, Some(1), vm_a, ROLE_PINGPONG, u64::MAX).start();
+        user_task(41, 0, Some(1), vm_b, ROLE_PINGPONG, u64::MAX).start();
     })
-    .run();
+    .start();
 
     reaper(move || {
         percentiles(
@@ -1107,8 +1108,8 @@ fn scenario_fpu() {
     // spaces, each keeping four distinct values in xmm0..xmm3 across every trip
     // through the kernel. The kernel proper swaps their FpuContexts around the
     // task switch; if it did not, one would see the other's values.
-    user_task(50, 1, Some(0), vm_a, 0x1122_3344_5566_7788, u64::MAX).run();
-    user_task(51, 1, Some(0), vm_b, 0x99aa_bbcc_ddee_ff00, u64::MAX).run();
+    user_task(50, 1, Some(0), vm_a, 0x1122_3344_5566_7788, u64::MAX).start();
+    user_task(51, 1, Some(0), vm_b, 0x99aa_bbcc_ddee_ff00, u64::MAX).start();
 
     reaper(|| {
         let checkins = FPU_CHECKINS.load(Ordering::Relaxed);
@@ -1147,7 +1148,7 @@ where
         println!("SCHED-DONE");
         poweroff(ExitCode::Success);
     })
-    .run();
+    .start();
 
     // The bootstrap context has nothing more to do: fall into the task context,
     // exactly as returning from `#[ostd::main]` does on bare metal.

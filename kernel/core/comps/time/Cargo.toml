@@ -6,10 +6,11 @@ edition.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-aster-util.workspace = true
+aster-util = { path = "../../../libs/aster-util", default-features = false }
 bitflags.workspace = true
 component.workspace = true
-ostd.workspace = true
+ostd = { workspace = true, optional = true }
+vostd = { workspace = true, optional = true }
 spin.workspace = true
 
 [target.x86_64-unknown-none.dependencies]
@@ -24,6 +25,11 @@ fdt-util.workspace = true
 
 [target.aarch64-unknown-none-softfloat.dependencies]
 fdt-util.workspace = true
+
+[features]
+default = ["native"]
+native = ["dep:ostd", "aster-util/native"]
+kernelet = ["dep:vostd", "aster-util/kernelet"]
 
 [lints]
 workspace = true

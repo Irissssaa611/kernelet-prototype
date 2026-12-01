@@ -6,11 +6,17 @@ edition.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-aster-util.workspace = true
+aster-util = { path = "../../../libs/aster-util", default-features = false }
 component.workspace = true
 intrusive-collections.workspace = true
-ostd.workspace = true
+ostd = { workspace = true, optional = true }
+vostd = { workspace = true, optional = true }
 spin.workspace = true
+
+[features]
+default = ["native"]
+native = ["dep:ostd", "aster-util/native"]
+kernelet = ["dep:vostd", "aster-util/kernelet"]
 
 [lints]
 workspace = true

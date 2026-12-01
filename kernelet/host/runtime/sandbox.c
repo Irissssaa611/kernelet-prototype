@@ -280,6 +280,23 @@ void start_carrier(int exec_fd, unsigned int vcpu,
 	die_child("execveat");
 }
 
+void start_carriers(int sandbox_fd, unsigned int nr_vcpus, pid_t *pids,
+		    const struct sandbox_opts *opt)
+{
+	for (unsigned int i = 0; i < nr_vcpus; i++) {
+		int exec_fd = ioctl(sandbox_fd, KLET_GET_VCPU_EXEC_FD, &i);
+
+		if (exec_fd < 0)
+			die("KLET_GET_VCPU_EXEC_FD");
+		pids[i] = fork();
+		if (pids[i] < 0)
+			die("fork");
+		if (pids[i] == 0)
+			start_carrier(exec_fd, i, opt); /* does not return */
+		close(exec_fd);
+	}
+}
+
 /*
  * Wait for the sandbox to end. A child that dies before its exec succeeded
  * never became a carrier, so the endovisor does not know it is gone; watch
@@ -536,18 +553,7 @@ int run_sandbox(int sys_fd, const char *name, unsigned int nr_vcpus,
 	sandbox_say("sandbox %d created: kind %s, %u vcpu(s), cmdline \"%s\"",
 		    sb.slot, name, nr_vcpus, cmdline);
 
-	for (i = 0; i < nr_vcpus; i++) {
-		int exec_fd = ioctl(sb.fd, KLET_GET_VCPU_EXEC_FD, &i);
-
-		if (exec_fd < 0)
-			die("KLET_GET_VCPU_EXEC_FD");
-		sb.pids[i] = fork();
-		if (sb.pids[i] < 0)
-			die("fork");
-		if (sb.pids[i] == 0)
-			start_carrier(exec_fd, i, opt); /* does not return */
-		close(exec_fd);
-	}
+	start_carriers(sb.fd, nr_vcpus, sb.pids, opt);
 
 	if (opt->during)
 		opt->during(&sb, opt->arg);

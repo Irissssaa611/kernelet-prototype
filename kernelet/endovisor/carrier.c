@@ -87,7 +87,11 @@
 #include <asm/asm.h>
 #include <asm/cpufeature.h>
 #include <asm/fpu/api.h>
+#include <asm/fpu/xstate.h>
+#include <asm/fsgsbase.h>
+#include <asm/gsseg.h>
 #include <asm/msr.h>
+#include <asm/pkru.h>
 #include <asm/processor.h>
 #include <asm/ptrace.h>
 #include <asm/segment.h>
@@ -260,12 +264,38 @@ int klet_carrier_attach(struct klet_carrier *c)
 	return 0;
 }
 
+// Install a consistent TLS state for both user return and Linux scheduling.
+// The caller pins the carrier while reading or replacing the live registers.
+static void klet_set_tls(u16 fsindex, u16 gsindex, u64 fs, u64 gs)
+{
+	loadsegment(fs, fsindex);
+	load_gs_index(gsindex);
+	x86_fsbase_write_cpu(fs);
+	x86_gsbase_write_cpu_inactive(gs);
+	current->thread.fsindex = fsindex;
+	current->thread.gsindex = gsindex;
+	// Linux's legacy context switch relies on these cached bases.
+	current->thread.fsbase = fs;
+	current->thread.gsbase = gs;
+}
+
+static void klet_exit_user_tls(struct klet_carrier *c)
+{
+	preempt_disable();
+	klet_set_tls(c->host_fsindex, c->host_gsindex, c->host_fs, c->host_gs);
+	write_pkru(c->host_pkru);
+	preempt_enable();
+	c->user_live = false;
+}
+
 /*
  * Unbinds the carrier from its Linux task. The record itself lives until the
  * lifeline is closed.
  */
 static void klet_detach(struct klet_carrier *c)
 {
+	if (c->user_live)
+		klet_exit_user_tls(c);
 	clear_syscall_work(KERNELET);
 	current->carrier_hooks = NULL;
 
@@ -725,18 +755,74 @@ void klet_evict_leave(void)
 /* ------------------------------------------------------------------ */
 
 /*
- * The RFLAGS bits a kernelet may ask for. IOPL, NT, AC, RF, VM, VIF and VIP are
+ * The RFLAGS bits a kernelet may ask for. IOPL, NT, VM, VIF and VIP are
  * dropped; IF is forced on so that the carrier stays interruptible in user mode,
  * and the always-one bit 1 is set.
  */
 #define KLET_RFLAGS_USER                                                 \
 	(X86_EFLAGS_CF | X86_EFLAGS_PF | X86_EFLAGS_AF | X86_EFLAGS_ZF | \
 	 X86_EFLAGS_SF | X86_EFLAGS_TF | X86_EFLAGS_DF | X86_EFLAGS_OF | \
-	 X86_EFLAGS_ID)
+	 X86_EFLAGS_AC | X86_EFLAGS_RF | X86_EFLAGS_ID)
 
-static void klet_ctx_to_regs(struct klet_carrier *c, struct pt_regs *regs)
+// Only guest-accessible, flat GDT descriptors can be loaded by the carrier.
+// Mask only RPL: an LDT index or a host-only GDT selector must fail.
+static bool klet_user_selector(u16 selector)
+{
+	switch (selector & ~SEGMENT_RPL_MASK) {
+	case 0:
+	case __USER_DS & ~SEGMENT_RPL_MASK:
+	case __USER_CS & ~SEGMENT_RPL_MASK:
+	case __USER32_CS & ~SEGMENT_RPL_MASK:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool klet_install_guest_tls(struct klet_carrier *c)
 {
 	struct klet_user_ctx *x = c->ctx;
+	u64 fs = READ_ONCE(x->fs_base), gs = READ_ONCE(x->gs_base);
+	u16 fsindex = READ_ONCE(x->fsindex), gsindex = READ_ONCE(x->gsindex);
+	u8 bits = boot_cpu_has(X86_FEATURE_FSGSBASE) &&
+				  boot_cpu_data.x86_vendor == X86_VENDOR_INTEL ?
+			  boot_cpu_data.x86_virt_bits :
+			  __VIRTUAL_MASK_SHIFT + 1;
+
+	// Segment-base writes require canonical addresses. Without FSGSBASE,
+	// Linux also identifies kernel GS in paranoid_entry() by its sign bit.
+	if (!__is_canonical_address(fs, bits) ||
+	    !__is_canonical_address(gs, bits) || !klet_user_selector(fsindex) ||
+	    !klet_user_selector(gsindex) ||
+	    (!boot_cpu_has(X86_FEATURE_FSGSBASE) &&
+	     ((s64)gs < 0 || (fsindex > 3 && fs) || (gsindex > 3 && gs)))) {
+		c->exc_trap = X86_TRAP_GP;
+		c->exc_error = 0;
+		c->exc_addr = 0;
+		c->exc_pending = true;
+		set_thread_flag(TIF_NOTIFY_RESUME);
+		return false;
+	}
+
+	preempt_disable();
+	savesegment(fs, c->host_fsindex);
+	savesegment(gs, c->host_gsindex);
+	c->host_fs = x86_fsbase_read_cpu();
+	c->host_gs = x86_gsbase_read_cpu_inactive();
+	c->host_pkru = read_pkru();
+	klet_set_tls(fsindex, gsindex, fs, gs);
+	write_pkru(READ_ONCE(x->pkru));
+	preempt_enable();
+	return true;
+}
+
+static void klet_install_user_context(struct klet_carrier *c,
+				      struct pt_regs *regs)
+{
+	struct klet_user_ctx *x = c->ctx;
+
+	if (!klet_install_guest_tls(c))
+		return;
 
 	regs->ax = x->rax;
 	regs->bx = x->rbx;
@@ -761,6 +847,7 @@ static void klet_ctx_to_regs(struct klet_carrier *c, struct pt_regs *regs)
 	regs->ss = __USER_DS;
 	/* Never let Linux's system-call restart logic fire on a carrier. */
 	regs->orig_ax = -1;
+	c->user_live = true;
 }
 
 static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
@@ -768,6 +855,15 @@ static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
 	struct klet_user_ctx *x = c->ctx;
 
 	/* The system call number as issued; ax itself holds -ENOSYS by now. */
+	preempt_disable();
+	savesegment(fs, x->fsindex);
+	savesegment(gs, x->gsindex);
+	x->pkru = read_pkru();
+	x->fs_base = x86_fsbase_read_cpu();
+	x->gs_base = x86_gsbase_read_cpu_inactive();
+	klet_set_tls(c->host_fsindex, c->host_gsindex, c->host_fs, c->host_gs);
+	write_pkru(c->host_pkru);
+	preempt_enable();
 	x->rax = regs->orig_ax;
 	x->rbx = regs->bx;
 	x->rcx = regs->cx;
@@ -1156,8 +1252,7 @@ static bool klet_on_syscall(struct pt_regs *regs)
 			klet_carrier_die(c);
 			return true;
 		}
-		klet_ctx_to_regs(c, regs);
-		c->user_live = true;
+		klet_install_user_context(c, regs);
 	} else
 		klet_carrier_die(c);
 
@@ -1189,6 +1284,8 @@ static void klet_on_resume(struct pt_regs *regs)
 			if (c->forced_fatal_seen)
 				return;
 			c->forced_fatal_seen = true;
+			if (c->user_live)
+				klet_exit_user_tls(c);
 			pr_info("kernelet: sandbox %d: vcpu %d carrier (pid %d) has signal %d pending that Linux made fatal%s; left for Linux to deliver\n",
 				c->inst->slot, c->vcpu, current->pid, fatal,
 				fatal == SIGSYS ? " (seccomp killed it)" : "");
@@ -1204,7 +1301,7 @@ static void klet_on_resume(struct pt_regs *regs)
 				klet_carrier_die(c);
 				return;
 			}
-			klet_enter(c, KLET_RUN_EVENT);
+			klet_enter(c, KLET_RUN_KERNEL_EVENT);
 			continue;
 		}
 
@@ -1241,10 +1338,12 @@ static void klet_on_resume(struct pt_regs *regs)
 		/*
 		 * A virtual interrupt arrived while the carrier was on its way to
 		 * user mode, or the watch timer set one in user mode. Let the
-		 * kernelet take it: user_run returns 2 and vOSTD's execute loop
-		 * runs its own pending-interrupt handler and might_preempt().
+		 * kernelet handle it with the privilege level saved before taking
+		 * the register snapshot.
 		 */
 		if (atomic_read(&c->vrec.pending)) {
+			bool from_user = c->user_live;
+
 			/*
 			 * The tenant was interrupted, so its registers are in pt_regs;
 			 * without this snapshot the kernelet would send it back with the
@@ -1255,7 +1354,8 @@ static void klet_on_resume(struct pt_regs *regs)
 				klet_regs_snapshot(c, regs);
 				c->user_live = false;
 			}
-			klet_enter(c, KLET_RUN_EVENT);
+			klet_enter(c, from_user ? KLET_RUN_USER_EVENT :
+						  KLET_RUN_KERNEL_EVENT);
 			continue;
 		}
 
@@ -1283,8 +1383,7 @@ static void klet_on_resume(struct pt_regs *regs)
 			klet_carrier_die(c);
 			return;
 		}
-		klet_ctx_to_regs(c, regs);
-		c->user_live = true;
+		klet_install_user_context(c, regs);
 		return;
 	}
 }
@@ -1319,11 +1418,13 @@ static void klet_do_out_write(struct klet_inst *inst, struct klet_out *out,
 	if (READ_ONCE(out->file))
 		klet_out_write(inst, out, ptr, len);
 	else
-		printk(KERN_INFO "kernelet: %.*s\n", (int)len, ptr);
+		printk(KERN_INFO "kernelet: %.*s%s",
+		       (int)min_t(u64, len, KLET_OUT_RING), ptr,
+		       out == &inst->log ? "\n" : "");
 }
 
 /*
- * The kernelet's heap is kmalloc, and it is the sandbox's: every block is
+ * The kernelet's heap uses kvmalloc, and it is the sandbox's: every block is
  * recorded in inst->heap from mem_alloc to mem_free, so that whatever the
  * kernelet still holds when the sandbox ends (its tasks, its address spaces,
  * its run queues, everything a Box, Vec or Arc kept alive at the stop or the
@@ -1331,20 +1432,20 @@ static void klet_do_out_write(struct klet_inst *inst, struct klet_out *out,
  * rather than leaked for good.
  *
  * The record is the endovisor's, outside the blocks: a table of the blocks
- * kmalloc returned, indexed by a small number, with a stack of the numbers
+ * kvmalloc returned, indexed by a small number, with a stack of the numbers
  * not in use, so that recording a block and forgetting it are each a few
  * instructions under a spin lock. A block's number is written in the eight
  * bytes below the address the kernelet is given, and mem_free trusts it no
  * further than as a guess: it frees only if the table holds a block under that
  * number and that block's address for the kernelet, computed again, is the
  * pointer being freed. A pointer mem_alloc did not hand out, or one whose
- * number the kernelet overwrote, is refused instead of passed to kfree, and
+ * number the kernelet overwrote, is refused instead of passed to kvfree, and
  * the endovisor never writes through anything it read from a block.
  *
  * The table doubles when it is full, allocated outside the lock; it never
  * shrinks while the sandbox lives, and it stops at KLET_HEAP_MAX blocks live
- * at once, beyond which mem_alloc fails: 2^24 blocks, a 128 MiB table of
- * addresses and a 64 MiB stack of numbers, far more than any kernel proper
+ * at once, beyond which mem_alloc fails: 2^24 blocks, a 256 MiB table of
+ * addresses and sizes and a 64 MiB stack of numbers, far more than any kernel proper
  * here holds, and well short of the sizes at which kvmalloc() itself would
  * refuse with a warning.
  *
@@ -1382,7 +1483,7 @@ static int klet_heap_grow(struct klet_heap *h)
 {
 	while (!h->nr_free) {
 		u32 old = h->size, size = old ? old * 2 : KLET_HEAP_FIRST, n;
-		void **block, **old_block;
+		struct klet_heap_block *block, *old_block;
 		u32 *free, *old_free;
 
 		if (old >= KLET_HEAP_MAX)
@@ -1401,8 +1502,11 @@ static int klet_heap_grow(struct klet_heap *h)
 				return -ENOMEM;
 			continue;
 		}
-		if (old)
+		if (old) {
 			memcpy(block, h->block, old * sizeof(*block));
+			/* Other carriers may have freed slots while we allocated. */
+			memcpy(free, h->free, h->nr_free * sizeof(*free));
+		}
 		/* The new numbers, lowest on top. */
 		for (n = size; n > old; n--)
 			free[h->nr_free++] = n - 1;
@@ -1425,34 +1529,29 @@ static void *klet_do_mem_alloc(struct klet_inst *inst, u64 size, u64 align)
 	void *base, *ptr;
 	u32 n;
 
-	/*
-	 * The block is size + align bytes (klet_heap_ptr), and that is what
-	 * must not exceed what kmalloc can give, or the page allocator warns
-	 * of an order beyond MAX_PAGE_ORDER: size alone up to KMALLOC_MAX_SIZE
-	 * would let a 4 MiB request through. Both are the kernelet's numbers,
-	 * so each is bounded before the sum is formed.
-	 */
+	// kvmalloc accepts at most INT_MAX bytes. Include the header and
+	// alignment padding before passing the caller's request to Linux.
 	align = klet_heap_align(align);
-	if (!is_power_of_2(align) || align > KMALLOC_MAX_SIZE ||
-	    size > KMALLOC_MAX_SIZE - align)
+	if (!is_power_of_2(align) || align > INT_MAX || size > INT_MAX - align)
 		return NULL;
 
 	/*
 	 * Charged to the memory cgroup of the calling carrier, the sandbox's,
 	 * and so is the table.
 	 */
-	base = kmalloc(size + align, KLET_HEAP_GFP);
+	base = kvmalloc(size + align, KLET_HEAP_GFP);
 	if (!base)
 		return NULL;
 
 	spin_lock(&h->lock);
 	if (unlikely(!h->nr_free) && klet_heap_grow(h)) {
 		spin_unlock(&h->lock);
-		kfree(base);
+		kvfree(base);
 		return NULL;
 	}
 	n = h->free[--h->nr_free];
-	h->block[n] = base;
+	h->block[n].base = base;
+	h->block[n].bytes = size + align;
 	spin_unlock(&h->lock);
 
 	ptr = klet_heap_ptr(base, align);
@@ -1488,10 +1587,10 @@ static void klet_do_mem_free(struct klet_inst *inst, void *ptr, u64 align)
 		n = U64_MAX;
 
 	spin_lock(&h->lock);
-	if (n < h->size && h->block[n] &&
-	    klet_heap_ptr(h->block[n], klet_heap_align(align)) == ptr) {
-		base = h->block[n];
-		h->block[n] = NULL;
+	if (n < h->size && h->block[n].base &&
+	    klet_heap_ptr(h->block[n].base, klet_heap_align(align)) == ptr) {
+		base = h->block[n].base;
+		h->block[n].base = NULL;
 		h->free[h->nr_free++] = n;
 	}
 	spin_unlock(&h->lock);
@@ -1503,7 +1602,7 @@ static void klet_do_mem_free(struct klet_inst *inst, void *ptr, u64 align)
 			ptr);
 		return;
 	}
-	kfree(base);
+	kvfree(base);
 	atomic64_inc(&inst->heap_frees);
 }
 
@@ -1518,7 +1617,7 @@ unsigned long klet_heap_destroy(struct klet_inst *inst, unsigned long *bytes)
 {
 	struct klet_heap *h = &inst->heap;
 	unsigned long count = 0, sum = 0;
-	void **block;
+	struct klet_heap_block *block;
 	u32 *free, size, n;
 
 	spin_lock(&h->lock);
@@ -1532,10 +1631,10 @@ unsigned long klet_heap_destroy(struct klet_inst *inst, unsigned long *bytes)
 	spin_unlock(&h->lock);
 
 	for (n = 0; n < size; n++) {
-		if (!block[n])
+		if (!block[n].base)
 			continue;
-		sum += ksize(block[n]);
-		kfree(block[n]);
+		sum += block[n].bytes;
+		kvfree(block[n].base);
 		count++;
 	}
 	kvfree(block);
@@ -1544,6 +1643,20 @@ unsigned long klet_heap_destroy(struct klet_inst *inst, unsigned long *bytes)
 	if (bytes)
 		*bytes = sum;
 	return count;
+}
+
+static s64 klet_do_console_read_byte(struct klet_inst *inst)
+{
+	bool was_full, got_byte;
+	u8 byte;
+
+	spin_lock(&inst->lock);
+	was_full = kfifo_is_full(&inst->console_input);
+	got_byte = kfifo_get(&inst->console_input, &byte);
+	spin_unlock(&inst->lock);
+	if (was_full)
+		wake_up_interruptible(&inst->input_wq);
+	return got_byte ? byte : -EAGAIN;
 }
 
 static void klet_do_vcpu_boot(struct klet_inst *inst, u64 id)
@@ -1702,14 +1815,6 @@ static void klet_do_yield(struct klet_carrier *c)
  *    the endovisor carries its own.
  */
 
-/* The header of the standard (non-compacted) XSAVE area. */
-#define KLET_XSAVE_HDR_OFF 512
-#define KLET_XSTATE_BV_OFF (KLET_XSAVE_HDR_OFF + 0)
-#define KLET_XCOMP_BV_OFF (KLET_XSAVE_HDR_OFF + 8)
-#define KLET_XSAVE_RSVD_OFF (KLET_XSAVE_HDR_OFF + 16)
-#define KLET_XSAVE_RSVD_LEN 48
-#define KLET_MXCSR_OFF 24
-
 /*
  * The features a tenant may restore: the legacy x87 and SSE state, AVX, and
  * AVX-512's opmask and upper halves — and only those of them the processor's XCR0
@@ -1720,74 +1825,76 @@ static void klet_do_yield(struct klet_carrier *c)
  *    XFD bit is armed raises #NM in kernel mode;
  *  - every supervisor state.
  */
-#define KLET_XFEATURE_MASK_USER                                           \
-	(BIT_ULL(0) | BIT_ULL(1) | BIT_ULL(2) | BIT_ULL(5) | BIT_ULL(6) | \
-	 BIT_ULL(7))
+#define KLET_XFEATURE_MASK_USER \
+	(XFEATURE_MASK_FPSSE | XFEATURE_MASK_YMM | XFEATURE_MASK_AVX512)
 
-/* The MXCSR bits that exist. Anything else set makes XRSTOR raise #GP. */
-#define KLET_MXCSR_MASK 0xffbfu
+// Linux exports the common MXCSR mask discovered at boot.
+extern unsigned int mxcsr_feature_mask;
 
-static u64 klet_xcr0(void)
+static u64 klet_fpu_mask __ro_after_init;
+static unsigned int klet_fpu_size __ro_after_init = sizeof(struct fxregs_state);
+
+int __init klet_fpu_init(void)
 {
+	unsigned long extended;
 	u32 lo, hi;
+	int bit;
+
+	if (!boot_cpu_has(X86_FEATURE_XSAVE))
+		return 0;
 
 	asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-	return ((u64)hi << 32) | lo;
+	if (lo & XFEATURE_MASK_XTILE) {
+		pr_err("kernelet: AMX state is outside the one-page guest FPU layout\n");
+		return -EOPNOTSUPP;
+	}
+	klet_fpu_mask = KLET_XFEATURE_MASK_USER & (((u64)hi << 32) | lo);
+	klet_fpu_size = sizeof(struct xregs_state);
+	// CPUID reports standard-format offsets for the components after the header.
+	extended = klet_fpu_mask & ~XFEATURE_MASK_FPSSE;
+	for_each_set_bit(bit, &extended, BITS_PER_LONG)
+	{
+		u32 size, offset, flags, unused;
+
+		cpuid_count(XSTATE_CPUID, bit, &size, &offset, &flags, &unused);
+		if (!size || offset < sizeof(struct xregs_state) ||
+		    offset > PAGE_SIZE || size > PAGE_SIZE - offset) {
+			pr_err("kernelet: xfeature %d does not fit the FPU staging page\n",
+			       bit);
+			return -EOPNOTSUPP;
+		}
+		klet_fpu_size = max(klet_fpu_size, offset + size);
+	}
+	return 0;
 }
 
-static u64 klet_allowed_features(void)
+u64 klet_fpu_area_size(void)
 {
-	return KLET_XFEATURE_MASK_USER & klet_xcr0();
+	return klet_fpu_size;
 }
 
-/* True if the staged area is something XRSTOR may safely be given. */
-static bool klet_fpu_validate(struct klet_carrier *c, void *stage, u64 len)
+static bool klet_fpu_valid(const struct xregs_state *regs)
 {
-	u64 xstate_bv, xcomp_bv, allowed = klet_allowed_features();
-	const u8 *rsvd;
-	u32 *mxcsr;
-	int i;
-
-	if (len < KLET_XSAVE_HDR_OFF + 64)
+	if (regs->i387.mxcsr & ~mxcsr_feature_mask)
 		return false;
-
-	xstate_bv = *(u64 *)((char *)stage + KLET_XSTATE_BV_OFF);
-	xcomp_bv = *(u64 *)((char *)stage + KLET_XCOMP_BV_OFF);
-
-	if (xstate_bv & ~allowed)
-		goto bad;
-	/* The standard format only. The compacted format's bit 63 must be clear. */
-	if (xcomp_bv != 0)
-		goto bad;
-
-	rsvd = (const u8 *)stage + KLET_XSAVE_RSVD_OFF;
-	for (i = 0; i < KLET_XSAVE_RSVD_LEN; i++)
-		if (rsvd[i])
-			goto bad;
-
-	/* Sanitise rather than refuse: a stale MXCSR is a mistake, not an attack. */
-	mxcsr = (u32 *)((char *)stage + KLET_MXCSR_OFF);
-	*mxcsr &= KLET_MXCSR_MASK;
-
-	return true;
-bad:
-	atomic_inc(&c->inst->n.fpu_rejects);
-	pr_warn_once(
-		"kernelet: refusing an fpu_load: xstate_bv %#llx (allowed %#llx), xcomp_bv %#llx\n",
-		xstate_bv, allowed, xcomp_bv);
-	return false;
+	if (!boot_cpu_has(X86_FEATURE_XSAVE))
+		return true;
+	return !(regs->header.xfeatures & ~klet_fpu_mask) &&
+	       !regs->header.xcomp_bv &&
+	       !memchr_inv(regs->header.reserved, 0,
+			   sizeof(regs->header.reserved));
 }
 
 static void klet_do_fpu_save(struct klet_carrier *c, void *area, u64 len)
 {
 	void *stage = c->fpu_stage;
-	u64 mask = klet_allowed_features();
+	u64 mask = klet_fpu_mask;
 
-	if (!stage || !area || len < 512 || len > PAGE_SIZE)
+	if (!area || len < klet_fpu_size || len > PAGE_SIZE)
 		return;
 	atomic_inc(&c->inst->n.fpu_swaps);
 
-	memset(stage, 0, PAGE_SIZE);
+	memset(stage, 0, len);
 	fpregs_lock();
 	/*
 	 * Make the registers live first, exactly as Linux's own
@@ -1812,44 +1919,49 @@ static void klet_do_fpu_save(struct klet_carrier *c, void *area, u64 len)
 
 static void klet_do_fpu_load(struct klet_carrier *c, const void *area, u64 len)
 {
-	void *stage = c->fpu_stage;
-	u64 mask;
+	struct xregs_state *stage = c->fpu_stage;
+	u64 mask = klet_fpu_mask;
 
-	if (!stage || !area || len < 512 || len > PAGE_SIZE)
-		return;
 	atomic_inc(&c->inst->n.fpu_swaps);
-
 	memset(stage, 0, PAGE_SIZE);
-	memcpy(stage, area, len);
-	if (!klet_fpu_validate(c, stage, len))
-		return;
+	if (area && len >= klet_fpu_size && len <= PAGE_SIZE) {
+		memcpy(stage, area, len);
+		if (klet_fpu_valid(stage))
+			goto load;
+	}
+	// A rejected context must also displace the previous tenant's registers.
+	atomic_inc(&c->inst->n.fpu_rejects);
+	memset(stage, 0, PAGE_SIZE);
+	stage->i387.cwd = 0x037f;
+	stage->i387.mxcsr = MXCSR_DEFAULT;
 
-	mask = *(u64 *)((char *)stage + KLET_XSTATE_BV_OFF) &
-	       klet_allowed_features();
+load:
+	// XRSTOR initializes absent components only when its request mask includes them.
 
 	fpregs_lock();
 	if (test_thread_flag(TIF_NEED_FPU_LOAD))
 		switch_fpu_return();
-	if (boot_cpu_has(X86_FEATURE_XSAVE))
-		/*
-		 * The fixup is belt and braces: the area has been validated and lives
-		 * in the endovisor's own page, so XRSTOR should not fault. If it does,
-		 * the tenant's floating-point state is whatever the fault left and the
-		 * machine survives, which is the right trade for a #GP the endovisor
-		 * did not foresee.
-		 */
-		asm volatile("1: xrstor64 %[s]\n"
-			     "2:\n" _ASM_EXTABLE(1b, 2b)
+	// Linux uses the same sequence before restores on affected AMD CPUs:
+	// an x87 operation replaces FIP, FDP and FOP even without an exception.
+	if (unlikely(static_cpu_has_bug(X86_BUG_FXSAVE_LEAK)))
+		asm volatile("fnclex; emms; fildl %0"
 			     :
-			     : [s] "m"(*(const char *)stage), "a"((u32)mask),
+			     : "m"(*(const u32 *)stage));
+	if (boot_cpu_has(X86_FEATURE_XSAVE))
+		asm volatile("1: xrstor64 %[s]\n"
+			     "2:\n" _ASM_EXTABLE_TYPE(1b, 2b,
+						      EX_TYPE_FPU_RESTORE)
+			     :
+			     : [s] "m"(*stage), "a"((u32)mask),
 			       "d"((u32)(mask >> 32))
 			     : "memory");
 	else
-		asm volatile("1: fxrstor64 %[s]\n"
-			     "2:\n" _ASM_EXTABLE(1b, 2b)
-			     :
-			     : [s] "m"(*(const char *)stage)
-			     : "memory");
+		asm volatile(
+			"1: fxrstor64 %[s]\n"
+			"2:\n" _ASM_EXTABLE_TYPE(1b, 2b, EX_TYPE_FPU_RESTORE)
+			:
+			: [s] "m"(*stage)
+			: "memory");
 	fpregs_unlock();
 }
 
@@ -1917,6 +2029,9 @@ void klet_svc_body(struct klet_svc_args *args)
 	case KLET_SVC_CONSOLE_WRITE:
 		klet_do_out_write(c->inst, &c->inst->console,
 				  (const char *)args->a0, args->a1);
+		break;
+	case KLET_SVC_CONSOLE_READ_BYTE:
+		args->ret = klet_do_console_read_byte(c->inst);
 		break;
 	case KLET_SVC_MEM_ALLOC:
 		args->ret = (u64)klet_do_mem_alloc(c->inst, args->a0, args->a1);
@@ -2102,6 +2217,11 @@ static void klet_svc_console_write(const char *ptr, u64 len)
 	klet_svc_enter(KLET_SVC_CONSOLE_WRITE, (u64)ptr, len, 0);
 }
 
+static s64 klet_svc_console_read_byte(void)
+{
+	return (s64)klet_svc_enter(KLET_SVC_CONSOLE_READ_BYTE, 0, 0, 0);
+}
+
 static void *klet_svc_mem_alloc(u64 size, u64 align)
 {
 	return (void *)klet_svc_enter(KLET_SVC_MEM_ALLOC, size, align, 0);
@@ -2243,7 +2363,7 @@ static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
 	smp_mb();
 	if (atomic_read(&c->vrec.pending)) {
 		WRITE_ONCE(c->state, KLET_RUNNING);
-		return KLET_RUN_EVENT;
+		return KLET_RUN_KERNEL_EVENT;
 	}
 
 	klet_mirror_out(c, false);
@@ -2295,4 +2415,5 @@ const struct klet_services klet_services = {
 	.fpu_load = klet_svc_fpu_load,
 	.stop = klet_svc_stop,
 	.console_write = klet_svc_console_write,
+	.console_read_byte = klet_svc_console_read_byte,
 };

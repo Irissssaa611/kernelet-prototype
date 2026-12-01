@@ -2,23 +2,31 @@
 
 //! Abstractions for reading and writing virtual memory (VM) objects.
 //!
-//! The one structural difference from real OSTD: a *fallible* reader or writer
-//! over tenant memory does not hold a user virtual address that the kernel then
-//! dereferences with `stac`/`clac` and an exception table. It holds the page
-//! table's root and a user virtual address, and every copy walks the table in
-//! vOSTD and goes through the linear-map alias of each frame. Tenant memory is
-//! therefore never dereferenced through a user address, and a translation
-//! failure is a plain `None` rather than a trap.
+//! A tenant reader or writer carries a page-table root and a user virtual
+//! address. vOSTD walks the tenant's Linux page table and copies each chunk
+//! through the direct-map alias of its frame.
 //!
-//! The table walked is the tenant process's Linux page table, and each chunk's
-//! walk and copy run inside an RCU read section ([`super::rcu`]): a copy takes
-//! no cursor, so an `unmap` on
-//! another virtual CPU may clear the entry it walked, and the frame is then
-//! released only after the grace period, by which time the copy is done.
+//! The walk and copy share an RCU read section ([`super::rcu`]). A concurrent
+//! unmap waits for readers before releasing the frame. If a mapping is missing
+//! or lacks the requested permissions, vOSTD leaves the section before
+//! invoking the guest fault handler. A successful handler allows the copy to
+//! retry, while an unresolved fault preserves the progress already made.
+
+mod once;
+mod traits;
+pub mod util;
+mod word;
 
 use core::marker::PhantomData;
 
-use super::{paddr_to_vaddr, page_table, Paddr, Vaddr, PAGE_SIZE};
+pub use once::PodOnce;
+use ostd_pod::Pod;
+pub use traits::{FallibleVmRead, FallibleVmWrite, VmIo, VmIoFill, VmIoOnce};
+
+use super::{
+    fault::{Access, Fault},
+    paddr_to_vaddr, page_table, Paddr, Vaddr, PAGE_SIZE,
+};
 use crate::{prelude::Result, Error};
 
 /// A marker type for infallible memory accesses (kernel memory).
@@ -42,6 +50,27 @@ enum Region {
 }
 
 impl Region {
+    fn address(&self) -> usize {
+        match *self {
+            Region::Kernel { cursor, .. } | Region::User { cursor, .. } => cursor,
+        }
+    }
+
+    fn root(&self) -> Option<Paddr> {
+        match *self {
+            Self::Kernel { .. } => None,
+            Self::User { root, .. } => Some(root),
+        }
+    }
+
+    fn limit(&mut self, len: usize) {
+        match self {
+            Region::Kernel { cursor, end } | Region::User { cursor, end, .. } => {
+                *end = (*end).min(cursor.saturating_add(len));
+            }
+        }
+    }
+
     fn remain(&self) -> usize {
         match *self {
             Region::Kernel { cursor, end } => end - cursor,
@@ -51,20 +80,29 @@ impl Region {
 
     /// Resolves the head of the region to a host virtual address and the number
     /// of bytes that are contiguous there.
-    fn resolve(&self, write: bool) -> Option<(*mut u8, usize)> {
+    fn resolve(&self, access: Access) -> core::result::Result<(*mut u8, usize), Fault> {
         match *self {
-            Region::Kernel { cursor, end } => Some((cursor as *mut u8, end - cursor)),
+            Region::Kernel { cursor, end } => Ok((cursor as *mut u8, end - cursor)),
             Region::User { root, cursor, end } => {
-                let leaf = page_table::walk(root, cursor & !(PAGE_SIZE - 1))?;
-                if write && !leaf.flags.contains(super::PageFlags::W) {
-                    return None;
-                }
-                let paddr = leaf.paddr;
+                let leaf = page_table::walk(root, cursor & !(PAGE_SIZE - 1));
+                let flags = match access {
+                    Access::Read => super::PageFlags::R,
+                    Access::Write => super::PageFlags::W,
+                };
+                let fault = Fault {
+                    address: cursor,
+                    root,
+                    access,
+                    present: leaf.is_some(),
+                };
+                let leaf = leaf
+                    .filter(|entry| entry.flags.contains(flags))
+                    .ok_or(fault)?;
                 let offset = cursor % PAGE_SIZE;
-                let len = (PAGE_SIZE - offset).min(end - cursor);
-                // The alias of the byte the cursor is at, not of the frame's
-                // base: a chunk may start in the middle of a page.
-                Some(((paddr_to_vaddr(paddr) + offset) as *mut u8, len))
+                Ok((
+                    (paddr_to_vaddr(leaf.paddr) + offset) as *mut u8,
+                    (PAGE_SIZE - offset).min(end - cursor),
+                ))
             }
         }
     }
@@ -105,76 +143,41 @@ unsafe fn copy_opaque(dst: *mut u8, src: *const u8, n: usize) {
 
 /// Copies from `src` to `dst`, up to the smaller of the two remainders.
 ///
-/// Returns the number of bytes copied and whether a translation failed before
-/// the copy was complete.
-fn copy_regions(dst: &mut Region, src: &mut Region) -> (usize, bool) {
+/// Returns the byte count and whether the full copy completed.
+fn copy_regions(dst: &mut Region, src: &mut Region) -> Result<usize, (Error, usize)> {
     let total = dst.remain().min(src.remain());
     let mut copied = 0;
 
     let user = matches!(dst, Region::User { .. }) || matches!(src, Region::User { .. });
     while copied < total {
         let left = total - copied;
-        let step = |dst: &Region, src: &Region| -> Option<usize> {
-            let (dptr, dlen) = dst.resolve(true)?;
-            let (sptr, slen) = src.resolve(false)?;
+        let copy_chunk_fn = || -> core::result::Result<usize, Fault> {
+            let (dptr, dlen) = dst.resolve(Access::Write)?;
+            let (sptr, slen) = src.resolve(Access::Read)?;
             let n = dlen.min(slen).min(left);
             // SAFETY: both pointers are linear-map aliases of frames that stay
             // allocated for the read section (a frame an unmap removes waits for
-            // the grace period), valid for `n` bytes; the two regions do not
-            // overlap: one of them is always a kernel buffer.
+            // the grace period). Kernel regions remain valid for the lifetime
+            // of the reader or writer. Both regions cover at least `n` bytes.
             unsafe { copy_opaque(dptr, sptr as *const u8, n) };
-            Some(n)
+            Ok(n)
         };
-        let done = if user {
-            super::rcu::read(|| step(dst, src))
+        let copy_result = if user {
+            super::rcu::read(copy_chunk_fn)
         } else {
-            step(dst, src)
+            copy_chunk_fn()
         };
-        let Some(n) = done else {
-            return (copied, false);
+        let n = match copy_result {
+            Ok(n) => n,
+            Err(fault) if fault.handle() => continue,
+            Err(_) => return Err((Error::PageFault, copied)),
         };
         dst.advance(n);
         src.advance(n);
         copied += n;
     }
 
-    (copied, true)
-}
-
-/// Fallible memory read from a `VmReader` to a `VmWriter`.
-pub trait FallibleVmRead<F> {
-    /// Reads all data into the writer.
-    ///
-    /// On success, the number of bytes read is returned; on error, both the
-    /// error and the number of bytes read so far are returned.
-    fn read_fallible(&mut self, writer: &mut VmWriter<'_, F>) -> Result<usize, (Error, usize)>;
-}
-
-/// Fallible memory write from a `VmReader`.
-pub trait FallibleVmWrite<F> {
-    /// Writes all data from the reader.
-    fn write_fallible(&mut self, reader: &mut VmReader<'_, F>) -> Result<usize, (Error, usize)>;
-}
-
-/// A trait that enables reading/writing data from/to a VM object.
-pub trait VmIo {
-    /// Reads requested data at a specified offset into a given `VmWriter`.
-    fn read(&self, offset: usize, writer: &mut VmWriter) -> Result<()>;
-
-    /// Writes data from a given `VmReader` at a specified offset.
-    fn write(&self, offset: usize, reader: &mut VmReader) -> Result<()>;
-
-    /// Reads a specified number of bytes at a specified offset into a buffer.
-    fn read_bytes(&self, offset: usize, buf: &mut [u8]) -> Result<()> {
-        let mut writer = VmWriter::from(buf).to_fallible();
-        self.read(offset, &mut writer)
-    }
-
-    /// Writes a specified number of bytes from a buffer at a specified offset.
-    fn write_bytes(&self, offset: usize, buf: &[u8]) -> Result<()> {
-        let mut reader = VmReader::from(buf).to_fallible();
-        self.write(offset, &mut reader)
-    }
+    Ok(copied)
 }
 
 /// `VmReader` is a reader for reading data from a contiguous range of memory.
@@ -212,6 +215,23 @@ impl<'a, Fallibility> VmReader<'a, Fallibility> {
     pub fn remain(&self) -> usize {
         self.region.remain()
     }
+    /// Returns the current address in the source address space.
+    pub fn cursor(&self) -> *const u8 {
+        self.region.address() as _
+    }
+
+    /// Caps the remaining length at `len` bytes.
+    pub fn limit(&mut self, len: usize) -> &mut Self {
+        self.region.limit(len);
+        self
+    }
+
+    /// Advances over `len` bytes within the remaining range.
+    pub fn skip(&mut self, len: usize) -> &mut Self {
+        assert!(len <= self.region.remain());
+        self.region.advance(len);
+        self
+    }
 
     /// Returns if it has remaining data to read.
     pub fn has_remain(&self) -> bool {
@@ -220,6 +240,11 @@ impl<'a, Fallibility> VmReader<'a, Fallibility> {
 }
 
 impl<'a> VmReader<'a, Infallible> {
+    /// Copies bytes until either kernel buffer is exhausted.
+    pub fn read(&mut self, writer: &mut VmWriter<'_, Infallible>) -> usize {
+        copy_regions(&mut writer.region, &mut self.region).expect("infallible kernel copy")
+    }
+
     /// Constructs a `VmReader` from a pointer and a length in kernel space.
     ///
     /// # Safety
@@ -290,6 +315,23 @@ impl<'a, Fallibility> VmWriter<'a, Fallibility> {
     pub fn avail(&self) -> usize {
         self.region.remain()
     }
+    /// Returns the current address in the destination address space.
+    pub fn cursor(&self) -> *mut u8 {
+        self.region.address() as _
+    }
+
+    /// Caps the remaining length at `len` bytes.
+    pub fn limit(&mut self, len: usize) -> &mut Self {
+        self.region.limit(len);
+        self
+    }
+
+    /// Advances over `len` bytes within the remaining range.
+    pub fn skip(&mut self, len: usize) -> &mut Self {
+        assert!(len <= self.region.remain());
+        self.region.advance(len);
+        self
+    }
 
     /// Returns if it has available space to write.
     pub fn has_avail(&self) -> bool {
@@ -297,7 +339,62 @@ impl<'a, Fallibility> VmWriter<'a, Fallibility> {
     }
 }
 
+impl<F> VmWriter<'_, F> {
+    /// Reborrows the destination while keeping the original position.
+    pub fn clone_exclusive(&mut self) -> VmWriter<'_, F> {
+        VmWriter {
+            region: self.region,
+            phantom: PhantomData,
+        }
+    }
+
+    /// Writes one plain-old-data value, advancing only on success.
+    pub fn write_val<T: Pod>(&mut self, value: &T) -> Result<()> {
+        if self.avail() < size_of::<T>() {
+            return Err(Error::InvalidArgs);
+        }
+        let mut reader = VmReader::from(value.as_bytes());
+        let mut dest = self.region;
+        copy_regions(&mut dest, &mut reader.region).map_err(|(error, _)| error)?;
+        self.region = dest;
+        Ok(())
+    }
+}
+
+impl<F> VmReader<'_, F> {
+    /// Reads one plain-old-data value, advancing only on success.
+    pub fn read_val<T: Pod>(&mut self) -> Result<T> {
+        if self.remain() < size_of::<T>() {
+            return Err(Error::InvalidArgs);
+        }
+        let mut value = T::new_zeroed();
+        let mut writer = VmWriter::from(value.as_mut_bytes());
+        let mut src = self.region;
+        copy_regions(&mut writer.region, &mut src).map_err(|(error, _)| error)?;
+        self.region = src;
+        Ok(value)
+    }
+}
+
 impl<'a> VmWriter<'a, Infallible> {
+    /// Copies bytes until either kernel buffer is exhausted.
+    pub fn write(&mut self, reader: &mut VmReader<'_, Infallible>) -> usize {
+        reader.read(self)
+    }
+
+    /// Clears up to `len` bytes of this kernel buffer.
+    pub fn fill_zeros(&mut self, len: usize) -> usize {
+        let len = len.min(self.avail());
+        // SAFETY: The constructor guarantees this range is writable. Use the
+        // same opaque memory access as the kernel-to-kernel copy.
+        unsafe {
+            core::arch::asm!("rep stosb", inout("rdi") self.cursor() => _,
+                inout("rcx") len => _, in("al") 0u8, options(nostack, preserves_flags));
+        }
+        self.skip(len);
+        len
+    }
+
     /// Constructs a `VmWriter` from a pointer and a length in kernel space.
     ///
     /// # Safety
@@ -317,6 +414,20 @@ impl<'a> VmWriter<'a, Infallible> {
 }
 
 impl VmWriter<'_, Fallible> {
+    /// Clears bytes up to `len`, reporting progress if a page cannot be faulted in.
+    pub fn fill_zeros(&mut self, len: usize) -> Result<usize, (Error, usize)> {
+        static ZEROS: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+        let total = self.avail().min(len);
+        let mut done = 0;
+        while done < total {
+            let mut reader = VmReader::from(&ZEROS[..(total - done).min(PAGE_SIZE)]);
+            done += self
+                .write_fallible(&mut reader)
+                .map_err(|(error, count)| (error, done + count))?;
+        }
+        Ok(done)
+    }
+
     /// Constructs a writer over tenant memory, to be walked through `root`.
     ///
     /// # Safety
@@ -349,25 +460,7 @@ macro_rules! impl_read_fallible {
                 &mut self,
                 writer: &mut VmWriter<'_, $writer_fallibility>,
             ) -> Result<usize, (Error, usize)> {
-                let (copied, complete) = copy_regions(&mut writer.region, &mut self.region);
-                if complete {
-                    Ok(copied)
-                } else {
-                    Err((Error::PageFault, copied))
-                }
-            }
-        }
-    };
-}
-
-macro_rules! impl_write_fallible {
-    ($writer_fallibility:ty, $reader_fallibility:ty) => {
-        impl FallibleVmWrite<$reader_fallibility> for VmWriter<'_, $writer_fallibility> {
-            fn write_fallible(
-                &mut self,
-                reader: &mut VmReader<'_, $reader_fallibility>,
-            ) -> Result<usize, (Error, usize)> {
-                reader.read_fallible(self)
+                copy_regions(&mut writer.region, &mut self.region)
             }
         }
     };
@@ -376,6 +469,107 @@ macro_rules! impl_write_fallible {
 impl_read_fallible!(Fallible, Infallible);
 impl_read_fallible!(Fallible, Fallible);
 impl_read_fallible!(Infallible, Fallible);
-impl_write_fallible!(Fallible, Infallible);
-impl_write_fallible!(Fallible, Fallible);
-impl_write_fallible!(Infallible, Fallible);
+
+/// POD word with guest atomic load and compare-exchange operations.
+pub trait PodAtomic: Pod + sealed::AtomicWord {
+    /// Loads a word in a single operation.
+    ///
+    /// # Safety
+    ///
+    /// The caller must supply an aligned, live, readable mapping.
+    unsafe fn load(ptr: *mut Self) -> Self;
+    /// Compares and conditionally replaces a word in a single operation.
+    ///
+    /// # Safety
+    ///
+    /// The caller must supply an aligned, live, readable and writable mapping.
+    unsafe fn compare_exchange(ptr: *mut Self, old: Self, new: Self) -> Self;
+}
+
+// Atomic access runs inside a read section that retains the translated page.
+// Only the built-in word operation can execute while that reference is held.
+mod sealed {
+    pub trait AtomicWord {}
+    impl AtomicWord for u32 {}
+}
+
+impl PodAtomic for u32 {
+    unsafe fn load(ptr: *mut Self) -> Self {
+        let word;
+        // SAFETY: caller provides an aligned, readable word. Inline assembly
+        // permits racing accesses from guest userspace.
+        unsafe {
+            core::arch::asm!("mov {word:e}, [{ptr}]", word = out(reg) word,
+            ptr = in(reg) ptr, options(nostack, readonly, preserves_flags));
+        }
+        word
+    }
+
+    unsafe fn compare_exchange(ptr: *mut Self, old: Self, new: Self) -> Self {
+        let observed;
+        // SAFETY: caller provides an aligned, writable word.
+        unsafe {
+            core::arch::asm!("lock cmpxchg [{ptr}], {new:e}", ptr = in(reg) ptr,
+            new = in(reg) new, inout("eax") old => observed, options(nostack));
+        }
+        observed
+    }
+}
+
+impl Region {
+    fn atomic<T: PodAtomic, R>(&self, access: Access, op: impl Fn(*mut T) -> R) -> Result<R> {
+        if self.remain() < size_of::<T>() {
+            return Err(Error::InvalidArgs);
+        }
+        assert!(self.address().is_multiple_of(align_of::<T>()));
+        loop {
+            let access_fn = || {
+                self.resolve(access).map(|(ptr, len)| {
+                    assert!(len >= size_of::<T>());
+                    op(ptr.cast())
+                })
+            };
+            let result = match self {
+                Self::Kernel { .. } => access_fn(),
+                Self::User { .. } => super::rcu::read(access_fn),
+            };
+            match result {
+                Ok(value) => return Ok(value),
+                Err(fault) if fault.handle() => continue,
+                Err(_) => return Err(Error::PageFault),
+            }
+        }
+    }
+}
+
+impl VmReader<'_, Fallible> {
+    /// Atomically loads an aligned guest word, resolving a missing page if possible.
+    pub fn atomic_load<T: PodAtomic>(&self) -> Result<T> {
+        // SAFETY: atomic resolves and retains an aligned readable mapping.
+        self.region
+            .atomic(Access::Read, |ptr| unsafe { T::load(ptr) })
+    }
+}
+
+impl VmWriter<'_, Fallible> {
+    /// Atomically updates the aligned word addressed by this reader and writer.
+    pub fn atomic_compare_exchange<T: PodAtomic + Eq>(
+        &self,
+        reader: &VmReader,
+        old: T,
+        new: T,
+    ) -> Result<(T, bool)> {
+        if reader.remain() < size_of::<T>() {
+            return Err(Error::InvalidArgs);
+        }
+        assert_eq!(reader.region.address(), self.region.address());
+        if reader.region.root() != self.region.root() {
+            return Err(Error::InvalidArgs);
+        }
+        // SAFETY: atomic resolves and retains an aligned writable mapping.
+        let observed = self.region.atomic(Access::Write, |ptr| unsafe {
+            T::compare_exchange(ptr, old, new)
+        })?;
+        Ok((observed, observed == old))
+    }
+}

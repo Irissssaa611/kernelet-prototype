@@ -336,6 +336,7 @@ static int klet_image_entry(struct klet_kind *kind)
 		offsetof(struct klet_entry_table, virq_entry),
 	};
 	unsigned int i, j;
+	u32 unsupported;
 
 	seg = klet_image_segment(kind, kind->entry_offset, sizeof(*entry));
 	if (!seg || !(seg->flags & PF_W) ||
@@ -344,8 +345,18 @@ static int klet_image_entry(struct klet_kind *kind)
 	entry = (const void *)(kind->image + kind->entry_offset);
 	if (entry->abi_version != KLET_ABI_VERSION)
 		return -EPROTO;
+	unsupported = entry->boot_requirements &
+		      ~KLET_BOOT_PLATFORM_REQUIREMENTS;
+	if (!entry->max_vcpus || unsupported)
+		return -ENOEXEC;
+	kind->max_vcpus = entry->max_vcpus;
+	kind->boot_requirements = entry->boot_requirements;
 	for (j = 0; j < kind->nr_relocs; j++)
-		if (kind->relocs[j].offset == kind->entry_offset)
+		if (kind->relocs[j].offset == kind->entry_offset ||
+		    kind->relocs[j].offset ==
+			    kind->entry_offset +
+				    offsetof(struct klet_entry_table,
+					     max_vcpus))
 			return -ENOEXEC;
 	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
 		bool found = false;
@@ -494,7 +505,7 @@ int klet_image_start(struct klet_inst *inst)
 
 	mutex_lock(&klet_table_lock);
 	inst->image_pages = kvcalloc(kind->nr_pages, sizeof(*inst->image_pages),
-				     GFP_KERNEL);
+				     GFP_KERNEL_ACCOUNT);
 	if (!inst->image_pages)
 		goto fail;
 	for (i = 0; i < kind->nr_pages; i++) {

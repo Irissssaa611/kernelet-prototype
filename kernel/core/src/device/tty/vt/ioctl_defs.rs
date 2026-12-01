@@ -2,7 +2,7 @@
 
 use crate::{
     device::tty::{
-        CFontOp,
+        termio::CFontOp,
         vt::c_types::{CVtMode, CVtState},
     },
     ioc,

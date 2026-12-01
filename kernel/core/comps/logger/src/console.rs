@@ -20,6 +20,13 @@ pub fn _print(args: fmt::Arguments) {
     // Also, holding the lock will prevent the logs from interleaving.
     let devices = aster_console::all_devices_lock();
 
+    // Preserve the record boundary when writing to the sandbox's line-oriented log.
+    #[cfg(feature = "kernelet")]
+    if devices.is_empty() {
+        ostd::early_print!("{}", args);
+        return;
+    }
+
     struct Printer<'a>(
         SpinLockGuard<'a, BTreeMap<String, Arc<dyn AnyConsoleDevice>>, LocalIrqDisabled>,
     );

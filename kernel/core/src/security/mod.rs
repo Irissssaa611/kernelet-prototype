@@ -13,7 +13,7 @@ cfg_select! {
 pub(super) fn init() {
     lsm::init();
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "cvm_guest"))]
     ostd::if_tdx_enabled!({
         tsm::init();
         tsm_mr::init();

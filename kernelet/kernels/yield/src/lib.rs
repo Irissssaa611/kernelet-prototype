@@ -48,9 +48,9 @@ const ROUNDS: u64 = 800_000_000;
 pub fn main() {
     let program_binary = include_bytes!("../yield");
     let vm_space = Arc::new(create_vm_space(program_binary));
-    vm_space.activate();
+    vm_space.activate(&ostd::irq::disable_local());
     let user_task = create_user_task(vm_space);
-    user_task.run();
+    user_task.start();
 }
 
 fn create_vm_space(program: &[u8]) -> VmSpace {

@@ -44,6 +44,12 @@ of `/tests/10-<name>.arg`.
 The book explains the endovisor UAPI and the holder in chapter 5; the
 runtimes' measurements of native Linux appear in chapter 17.
 
+## Booting an Asterinas initramfs
+
+The launcher stages the Nix-built archive unchanged and attaches it with `KLET_SET_INITRAMFS`. For automated jobs it records the command's exit status before the packaged PID 1 powers off, and checks the sandbox exit and module teardown. To stream long test logs through the outer Linux serial console, the launcher spools the guest output to a memfd and releases pages as it prints them. An interactive boot connects the guest console to the terminal. The outer Linux PID 1 writes the launcher exit code and successful module unload to a second UART. QEMU records these in `host-status.log`, which the host checks independently of the workload's output. [Build and run commands](../../README.md#running-the-native-asterinas-userspace)
+
+`ASTER_COMMAND` selects a guest shell command, `SMP` sets the guest vCPU count, `ASTER_MEMORY_MIB` sets the startup grant, and `ASTER_MAX_TASKS` sets the guest task limit (default 1024). `TIMEOUT` sets the batch time limit in seconds. Each run directory contains the archive hash, resolved build inputs in `run.json`, guest command line in `stage/asterinas.conf`, and serial log.
+
 ## How they are built
 
 `make runtime`, which every `stage-*` target runs: `gcc -static -O2` into

@@ -87,7 +87,7 @@ static struct klet_space *klet_space_get(struct klet_inst *inst, u64 id)
 {
 	struct klet_space *sp;
 
-	if (id == 0 || id > KLET_MAX_SPACES)
+	if (id == 0 || id > inst->nr_spaces)
 		return NULL;
 	sp = &inst->spaces[id - 1];
 	if (sp->inst != inst || !atomic_inc_not_zero(&sp->users))
@@ -367,7 +367,7 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 	int err;
 
 	mutex_lock(&inst->spaces_lock);
-	for (i = 0; i < KLET_MAX_SPACES; i++) {
+	for (i = 0; i < inst->nr_spaces; i++) {
 		if (!inst->spaces[i].live && !inst->spaces[i].mm &&
 		    atomic_read(&inst->spaces[i].users) == 0) {
 			sp = &inst->spaces[i];
@@ -519,7 +519,7 @@ s64 klet_do_vm_destroy(struct klet_carrier *c, u64 id)
 	struct klet_inst *inst = c->inst;
 	struct klet_space *sp;
 
-	if (id == 0 || id > KLET_MAX_SPACES)
+	if (id == 0 || id > inst->nr_spaces)
 		return -KLET_INVALID;
 	mutex_lock(&inst->spaces_lock);
 	sp = &inst->spaces[id - 1];
@@ -563,7 +563,7 @@ void klet_spaces_destroy(struct klet_inst *inst)
 	 */
 	if (inst->owner) {
 #ifdef CONFIG_MEMCG
-		for (i = 0; i < KLET_MAX_SPACES; i++)
+		for (i = 0; i < inst->nr_spaces; i++)
 			if (inst->spaces[i].live && inst->spaces[i].mm)
 				WRITE_ONCE(inst->spaces[i].mm->owner, NULL);
 #endif
@@ -571,7 +571,7 @@ void klet_spaces_destroy(struct klet_inst *inst)
 		put_task_struct(inst->owner);
 		inst->owner = NULL;
 	}
-	for (i = 0; i < KLET_MAX_SPACES; i++)
+	for (i = 0; i < inst->nr_spaces; i++)
 		if (inst->spaces[i].live)
 			klet_space_teardown(inst, &inst->spaces[i]);
 	mutex_unlock(&inst->spaces_lock);
@@ -584,7 +584,7 @@ void klet_spaces_wake_all(struct klet_inst *inst)
 
 	if (!inst->space_recs)
 		return;
-	for (i = 0; i < KLET_MAX_SPACES; i++)
+	for (i = 0; i < inst->nr_spaces; i++)
 		if (READ_ONCE(inst->spaces[i].live))
 			wake_up_all(&inst->spaces[i].wq);
 }
@@ -592,16 +592,21 @@ void klet_spaces_wake_all(struct klet_inst *inst)
 int klet_spaces_init(struct klet_inst *inst)
 {
 	mutex_init(&inst->spaces_lock);
-	inst->space_recs =
-		kcalloc(KLET_MAX_SPACES, sizeof(*inst->space_recs), GFP_KERNEL);
+	/* A fork-heavy workload may keep an address space per guest task. */
+	inst->nr_spaces = clamp_t(u64, inst->max_tasks, 64, KLET_MAX_SPACES);
+	inst->spaces = kvcalloc(inst->nr_spaces, sizeof(*inst->spaces),
+				GFP_KERNEL_ACCOUNT);
+	inst->space_recs = kvcalloc(inst->nr_spaces, sizeof(*inst->space_recs),
+				    GFP_KERNEL_ACCOUNT);
 	inst->mem_stats = kzalloc(sizeof(*inst->mem_stats), GFP_KERNEL);
-	if (!inst->space_recs || !inst->mem_stats) {
-		kfree(inst->space_recs);
+	if (!inst->spaces || !inst->space_recs || !inst->mem_stats) {
+		kvfree(inst->spaces);
+		kvfree(inst->space_recs);
 		kfree(inst->mem_stats);
 		return -ENOMEM;
 	}
 	inst->boot.space_recs = (u64)(unsigned long)inst->space_recs;
-	inst->boot.nr_space_recs = KLET_MAX_SPACES;
+	inst->boot.nr_space_recs = inst->nr_spaces;
 	inst->boot.mem_stats = (u64)(unsigned long)inst->mem_stats;
 	return 0;
 }
@@ -609,7 +614,8 @@ int klet_spaces_init(struct klet_inst *inst)
 void klet_spaces_free(struct klet_inst *inst)
 {
 	klet_spaces_destroy(inst);
-	kfree(inst->space_recs);
+	kvfree(inst->spaces);
+	kvfree(inst->space_recs);
 	inst->space_recs = NULL;
 }
 
@@ -708,7 +714,7 @@ static s64 klet_space_insert(struct klet_space *sp, struct vm_area_struct *vma,
 
 	/* The grant check: the frame must be this kernelet's. */
 	if ((paddr & ~PAGE_MASK) || !pfn_valid(pfn) ||
-	    !klet_in_grant(sp->inst, paddr, PAGE_SIZE))
+	    !klet_owns_frame(sp->inst, paddr))
 		return -KLET_NOT_OWNED;
 	if ((va & ~PAGE_MASK) || va < sp->start || va >= sp->end)
 		return -KLET_INVALID;

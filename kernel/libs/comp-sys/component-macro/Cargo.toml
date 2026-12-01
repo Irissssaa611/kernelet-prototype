@@ -18,5 +18,8 @@ toml = "0.7.2"
 [dependencies.json]
 version = "0.12.4"
 
+[features]
+kernelet = []
+
 [lints]
 workspace = true

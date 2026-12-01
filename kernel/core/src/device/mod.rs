@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
+// The sandbox has no input event devices; terminal input arrives through its console.
+#[cfg(not(feature = "kernelet"))]
 mod evdev;
+// The sandbox supplies no framebuffer memory to map into userspace.
+#[cfg(not(feature = "kernelet"))]
 mod fb;
 mod mem;
 pub(crate) mod misc;
@@ -57,9 +61,13 @@ pub(crate) fn init_in_first_kthread() {
     registry::init_in_first_kthread();
     mem::init_in_first_kthread();
     misc::init_in_first_kthread();
+    // Only native input drivers can supply devices for the evdev registry.
+    #[cfg(not(feature = "kernelet"))]
     evdev::init_in_first_kthread();
     // TODO: Transfer ownership of the boot framebuffer to DRM and skip registering the
     // legacy framebuffer device once DRM has initialized successfully.
+    // Guests receive no boot framebuffer to publish as /dev/fb0.
+    #[cfg(not(feature = "kernelet"))]
     fb::init_in_first_kthread();
 }
 

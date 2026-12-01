@@ -260,6 +260,8 @@ impl Vmar {
 
                     cursor.map(frame, prop);
                 }
+                // Only native mappings can carry device memory across a remap.
+                #[cfg(not(feature = "kernelet"))]
                 VmQueriedItem::MappedIoMem { paddr, prop } => {
                     cursor.unmap(PAGE_SIZE);
                     cursor.jump(new_map_va).unwrap();

@@ -17,6 +17,8 @@
 
 #include <linux/anon_inodes.h>
 #include <linux/binfmts.h>
+#include <linux/bsearch.h>
+#include <linux/sort.h>
 #include <linux/cgroup.h>
 #include <linux/cred.h>
 #include <linux/file.h>
@@ -24,7 +26,10 @@
 #include <linux/gfp.h>
 #include <linux/kernel.h>
 #include <linux/kfifo.h>
+#include <linux/memcontrol.h>
 #include <linux/mm.h>
+#include <linux/random.h>
+#include <linux/sched/mm.h>
 #include <linux/module.h>
 #include <linux/poll.h>
 #include <linux/sched.h>
@@ -36,6 +41,8 @@
 #include <linux/vmalloc.h>
 
 #include <asm/tsc.h>
+
+#include <asm/fpu/xstate.h>
 
 #include "kernelet.h"
 
@@ -73,14 +80,16 @@ void klet_out_write(struct klet_inst *inst, struct klet_out *out,
 		    const char *ptr, u64 len)
 {
 	unsigned long flags;
+	bool append_newline = out == &inst->log;
 	bool ok;
 
 	spin_lock_irqsave(&out->lock, flags);
-	ok = kfifo_initialized(&out->fifo) &&
-	     kfifo_avail(&out->fifo) >= len + 1;
+	ok = len <= KLET_OUT_RING && kfifo_initialized(&out->fifo) &&
+	     kfifo_avail(&out->fifo) >= len + append_newline;
 	if (ok) {
 		kfifo_in(&out->fifo, ptr, len);
-		kfifo_in(&out->fifo, "\n", 1);
+		if (append_newline)
+			kfifo_in(&out->fifo, "\n", 1);
 	}
 	spin_unlock_irqrestore(&out->lock, flags);
 	if (!ok) {
@@ -90,7 +99,7 @@ void klet_out_write(struct klet_inst *inst, struct klet_out *out,
 	queue_work(klet_wq, &inst->out_work);
 }
 
-static void klet_out_drain(struct klet_out *out)
+static void klet_out_drain(struct klet_inst *inst, struct klet_out *out)
 {
 	char buf[256];
 	unsigned int n;
@@ -98,16 +107,29 @@ static void klet_out_drain(struct klet_out *out)
 	if (!out->file || !kfifo_initialized(&out->fifo))
 		return;
 	for (;;) {
-		loff_t pos;
+		struct file *file = out->file;
+		unsigned int written = 0;
+		loff_t *pos = file->f_mode & FMODE_STREAM ? NULL : &file->f_pos;
 
 		n = kfifo_out_spinlocked(&out->fifo, buf, sizeof(buf),
 					 &out->lock);
 		if (!n)
 			break;
-		/* As write(2) would, without its f_pos lock. */
-		pos = out->file->f_pos;
-		kernel_write(out->file, buf, n, &pos);
-		out->file->f_pos = pos;
+		// The holder or another sandbox may share this open file description.
+		if (file->f_mode & FMODE_ATOMIC_POS)
+			mutex_lock(&file->f_pos_lock);
+		while (written < n) {
+			ssize_t ret = kernel_write(file, buf + written,
+						   n - written, pos);
+
+			if (ret <= 0) {
+				atomic64_inc(&inst->log_dropped);
+				break;
+			}
+			written += ret;
+		}
+		if (file->f_mode & FMODE_ATOMIC_POS)
+			mutex_unlock(&file->f_pos_lock);
 	}
 }
 
@@ -115,8 +137,8 @@ static void klet_out_work(struct work_struct *work)
 {
 	struct klet_inst *inst = container_of(work, struct klet_inst, out_work);
 
-	klet_out_drain(&inst->console);
-	klet_out_drain(&inst->log);
+	klet_out_drain(inst, &inst->console);
+	klet_out_drain(inst, &inst->log);
 }
 
 static void klet_out_free(struct klet_out *out)
@@ -132,6 +154,7 @@ static long klet_set_out(struct klet_inst *inst, struct klet_out *out,
 			 s32 __user *uarg)
 {
 	struct file *file;
+	struct kfifo fresh = {};
 	s32 fd;
 	long err = 0;
 
@@ -145,21 +168,125 @@ static long klet_set_out(struct klet_inst *inst, struct klet_out *out,
 		return -EBADF;
 	}
 	mutex_lock(&inst->mutex);
+	if (!kfifo_initialized(&out->fifo))
+		err = kfifo_alloc(&fresh, KLET_OUT_RING, GFP_KERNEL);
 	spin_lock(&inst->lock);
 	if (inst->started || inst->dying)
 		err = -EBUSY;
-	spin_unlock(&inst->lock);
-	if (!err && !kfifo_initialized(&out->fifo))
-		err = kfifo_alloc(&out->fifo, KLET_OUT_RING, GFP_KERNEL);
 	if (!err) {
 		struct file *old = out->file;
 
+		if (kfifo_initialized(&fresh))
+			swap(out->fifo, fresh);
 		WRITE_ONCE(out->file, file);
-		file = old; /* a second KLET_SET_* replaces the first */
+		file = old;
 	}
+	spin_unlock(&inst->lock);
+	kfifo_free(&fresh);
 	mutex_unlock(&inst->mutex);
 	if (file)
 		fput(file);
+	return err;
+}
+
+// Snapshot from offset zero without changing the supplied descriptor position.
+static void *klet_read_archive(struct klet_inst *inst, struct file *file,
+			       size_t size)
+{
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *previous;
+	size_t copied = 0;
+	void *buf;
+
+	css = cgroup_get_e_css(inst->cgrp, &memory_cgrp_subsys);
+	previous = set_active_memcg(mem_cgroup_from_css(css));
+	buf = kvmalloc(size, GFP_KERNEL_ACCOUNT);
+	set_active_memcg(previous);
+	css_put(css);
+	if (!buf)
+		return ERR_PTR(-ENOMEM);
+	while (copied < size) {
+		loff_t pos = copied;
+		ssize_t n =
+			kernel_read(file, buf + copied, size - copied, &pos);
+
+		if (n <= 0) {
+			kvfree(buf);
+			return ERR_PTR(n ? n : -EIO);
+		}
+		copied += n;
+	}
+	return buf;
+}
+
+// Publish only if the first carrier has not started. The caller owns the
+// retired buffer on success and still owns the incoming snapshot on error.
+static void *klet_publish_archive(struct klet_inst *inst, void *snapshot,
+				  size_t size)
+{
+	void *retired;
+
+	spin_lock(&inst->lock);
+	if (inst->started || inst->dying) {
+		retired = ERR_PTR(-EBUSY);
+	} else {
+		retired = (void *)inst->boot.initramfs_ptr;
+		inst->boot.initramfs_ptr = (unsigned long)snapshot;
+		inst->boot.initramfs_len = size;
+	}
+	spin_unlock(&inst->lock);
+	return retired;
+}
+
+static long klet_set_initramfs(struct klet_inst *inst, s32 __user *uarg)
+{
+	struct file *file;
+	loff_t size;
+	void *snapshot, *retired;
+	long err;
+	s32 fd;
+
+	if (get_user(fd, uarg))
+		return -EFAULT;
+	file = fget(fd);
+	if (!file)
+		return -EBADF;
+	err = -EBADF;
+	if (!(file->f_mode & FMODE_READ))
+		goto out;
+	err = -EINVAL;
+	if (!S_ISREG(file_inode(file)->i_mode))
+		goto out;
+	size = i_size_read(file_inode(file));
+	if (size <= 0)
+		goto out;
+	err = -EFBIG;
+	if (size > KLET_INITRAMFS_MAX)
+		goto out;
+
+	// Bound transient storage to one replacement alongside the current archive.
+	err = -EBUSY;
+	if (!mutex_trylock(&inst->archive_mutex))
+		goto out;
+	if (READ_ONCE(inst->started) || READ_ONCE(inst->dying))
+		goto unlock;
+	snapshot = klet_read_archive(inst, file, size);
+	if (IS_ERR(snapshot)) {
+		err = PTR_ERR(snapshot);
+		goto unlock;
+	}
+	retired = klet_publish_archive(inst, snapshot, size);
+	if (IS_ERR(retired)) {
+		err = PTR_ERR(retired);
+		kvfree(snapshot);
+	} else {
+		err = 0;
+		kvfree(retired);
+	}
+unlock:
+	mutex_unlock(&inst->archive_mutex);
+out:
+	fput(file);
 	return err;
 }
 
@@ -191,7 +318,7 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	max = round_up(cr.memory_max, KLET_GRANT_UNIT);
 	if (initial > max)
 		return -EINVAL;
-	/* The sandbox's grant is one contiguous run of at most 4 MiB. */
+	/* The image receives an immutable table of physical frame addresses. */
 	if (initial == 0 || initial > KLET_GRANT_MAX)
 		return -EINVAL;
 
@@ -220,9 +347,12 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	refcount_set(&inst->refs, 1);
 	inst->slot = -1;
 	mutex_init(&inst->mutex);
+	mutex_init(&inst->archive_mutex);
 	spin_lock_init(&inst->lock);
 	init_waitqueue_head(&inst->arrive_wq);
 	init_waitqueue_head(&inst->exit_wq);
+	init_waitqueue_head(&inst->input_wq);
+	INIT_KFIFO(inst->console_input);
 	INIT_LIST_HEAD(&inst->carriers);
 	INIT_LIST_HEAD(&inst->kstack_all);
 	INIT_WORK(&inst->out_work, klet_out_work);
@@ -248,6 +378,8 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	kind = cr.kind < KLET_MAX_KINDS ? &klet_kinds[cr.kind] : NULL;
 	if (!kind || !kind->used)
 		err = -ENOENT;
+	else if (cr.nr_vcpus > kind->max_vcpus)
+		err = -EINVAL;
 	else {
 		err = -ENOSPC;
 		for (slot = 0; slot < KLET_MAX_SANDBOXES; slot++)
@@ -423,7 +555,30 @@ struct klet_inst *klet_exec_lookup(struct linux_binprm *bprm,
 	return inst;
 }
 
-/* The checks of an exec, in the header's order; on success the vCPU is the caller's. */
+// Check static host requirements before begin_new_exec crosses the point of no return.
+static int klet_check_boot_host(struct klet_inst *inst)
+{
+	struct klet_kind *kind = inst->kind;
+
+	if ((kind->boot_requirements & KLET_BOOT_FOUR_LEVEL_PT) &&
+	    pgtable_l5_enabled()) {
+		pr_err("kernelet: sandbox %d needs four-level host paging\n",
+		       inst->slot);
+		return -EOPNOTSUPP;
+	}
+	if (kind->boot_requirements & KLET_BOOT_STABLE_TSC) {
+		if (!boot_cpu_has(X86_FEATURE_CONSTANT_TSC) ||
+		    !boot_cpu_has(X86_FEATURE_NONSTOP_TSC) || !tsc_khz ||
+		    check_tsc_unstable()) {
+			pr_err("kernelet: sandbox %d needs a calibrated, stable host TSC (frequency %u kHz)\n",
+			       inst->slot, tsc_khz);
+			return -EOPNOTSUPP;
+		}
+	}
+	return 0;
+}
+
+/* Claim an exec descriptor after all admission checks have succeeded. */
 int klet_exec_claim(struct klet_inst *inst, unsigned int vcpu)
 {
 	struct cgroup *cgrp;
@@ -439,8 +594,11 @@ int klet_exec_claim(struct klet_inst *inst, unsigned int vcpu)
 		err = -EBUSY;
 	else if (cgrp != inst->cgrp || !task_no_new_privs(current))
 		err = -EPERM;
-	else
-		inst->vslot[vcpu].claimed = true;
+	else {
+		err = klet_check_boot_host(inst);
+		if (!err)
+			inst->vslot[vcpu].claimed = true;
+	}
 	spin_unlock(&inst->lock);
 	if (err)
 		pr_info("kernelet: sandbox %d: an exec of vcpu %u's descriptor by pid %d refused: %d\n",
@@ -460,38 +618,151 @@ void klet_exec_unclaim(struct klet_inst *inst, unsigned int vcpu)
 /* The start                                                          */
 /* ------------------------------------------------------------------ */
 
+// Bound timestamp pairing error even when the host itself is a descheduled VM.
+#define KLET_CLOCK_SAMPLE_MAX_US 100
+#define KLET_CLOCK_SAMPLE_ATTEMPTS 8
+
+static int klet_sample_boot_clock(struct klet_inst *inst)
+{
+	unsigned long flags;
+	u64 before, after, realtime;
+	unsigned int i;
+
+	for (i = 0; i < KLET_CLOCK_SAMPLE_ATTEMPTS; i++) {
+		local_irq_save(flags);
+		before = rdtsc_ordered();
+		realtime = ktime_get_real_ns();
+		after = rdtsc_ordered();
+		local_irq_restore(flags);
+		if (after - before <=
+			    (u64)tsc_khz * KLET_CLOCK_SAMPLE_MAX_US / 1000 ||
+		    !(inst->kind->boot_requirements & KLET_BOOT_STABLE_TSC)) {
+			inst->boot.realtime_ns = realtime;
+			inst->boot.realtime_tsc = before + (after - before) / 2;
+			return 0;
+		}
+	}
+	return -EAGAIN;
+}
+
+static int compare_paddr(const void *a, const void *b)
+{
+	u64 x = *(const u64 *)a, y = *(const u64 *)b;
+
+	return (x > y) - (x < y);
+}
+
+bool klet_owns_frame(struct klet_inst *inst, u64 paddr)
+{
+	return bsearch(&paddr, inst->grant_pages,
+		       inst->memory_initial >> PAGE_SHIFT, sizeof(paddr),
+		       compare_paddr) != NULL;
+}
+
+static void free_grant(u64 *pages, unsigned long count)
+{
+	while (count) {
+		__free_page(pfn_to_page(PHYS_PFN(pages[--count])));
+		cond_resched();
+	}
+	kvfree(pages);
+}
+
+// Prefer contiguous runs so the guest can allocate multi-page segments.
+// Under fragmentation smaller runs still provide individually mappable frames.
+static int alloc_grant(struct klet_inst *inst)
+{
+	unsigned long total = inst->memory_initial >> PAGE_SHIFT, done = 0;
+	// A grant that exceeds the sandbox limit must fail without invoking
+	// the OOM killer on another process in the group.
+	gfp_t gfp = GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_NOWARN |
+		    __GFP_NORETRY;
+	unsigned int max_order = get_order(KLET_GRANT_UNIT);
+	u64 *pages = kvmalloc_array(total, sizeof(*pages),
+				    GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL |
+					    __GFP_NOWARN);
+
+	if (!pages)
+		return -ENOMEM;
+	while (done < total) {
+		unsigned int order =
+			min_t(unsigned int, max_order, ilog2(total - done));
+		struct page *page;
+		unsigned int i;
+
+		if (READ_ONCE(inst->dying) || fatal_signal_pending(current)) {
+			free_grant(pages, done);
+			return -EINTR;
+		}
+		page = alloc_pages(gfp, order);
+		if (!page) {
+			if (!order) {
+				free_grant(pages, done);
+				return -ENOMEM;
+			}
+			max_order = order - 1;
+			continue;
+		}
+		if (order)
+			split_page(page, order);
+		for (i = 0; i < 1U << order; i++)
+			pages[done++] = page_to_phys(page + i);
+		cond_resched();
+	}
+	sort(pages, total, sizeof(*pages), compare_paddr, NULL);
+	spin_lock(&inst->lock);
+	inst->grant_pages = pages;
+	spin_unlock(&inst->lock);
+	return 0;
+}
+
+// Charge the retained pages to the sandbox even if its carrier was moved.
+static int klet_alloc_instance_memory(struct klet_inst *inst)
+{
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *previous;
+	int err;
+
+	css = cgroup_get_e_css(inst->cgrp, &memory_cgrp_subsys);
+	previous = set_active_memcg(mem_cgroup_from_css(css));
+	err = klet_image_start(inst);
+	if (!err)
+		err = alloc_grant(inst);
+	set_active_memcg(previous);
+	css_put(css);
+	return err;
+}
+
 // Prepare the image, initial grant, and boot arguments for the first carrier.
 //
 // Map the kind's immutable pages with private data for this instance.
 // Charge the private image pages and `memory_initial` grant to the sandbox's group:
-// the carrier is in that group, as the exec handler checked.
+// the sandbox retains the group chosen at creation.
 // No kernelet code runs until every carrier has arrived,
 // and only then does vCPU 0 enter the image.
 int klet_sandbox_start(struct klet_inst *inst)
 {
-	struct klet_kind *kind = inst->kind;
-	struct page *pages;
-	unsigned int order = get_order(inst->memory_initial);
 	int err;
 
-	err = klet_image_start(inst);
+	err = klet_sample_boot_clock(inst);
 	if (err)
 		return err;
-	pages = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_NOWARN,
-			    order);
-	if (!pages)
-		return -ENOMEM;
-	inst->grant_pages = pages;
-	inst->grant_order = order;
+	err = wait_for_random_bytes();
+	if (err)
+		return err;
+	err = klet_alloc_instance_memory(inst);
+	if (err)
+		return err;
 
 	inst->boot.abi_version = KLET_ABI_VERSION;
-	inst->boot.grant_paddr = page_to_phys(pages);
-	inst->boot.grant_len = PAGE_SIZE << order;
+	inst->boot.grant_pages_ptr = (unsigned long)inst->grant_pages;
+	inst->boot.grant_len = inst->memory_initial;
 	inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
 	inst->boot.nr_vcpus = inst->nr_vcpus;
 	inst->boot.fpu_area_size = klet_fpu_area_size();
-	inst->boot.fpu_area_align = 64;
+	inst->boot.fpu_area_align = XSAVE_ALIGNMENT;
 	inst->boot.tsc_khz = tsc_khz;
+	get_random_bytes(inst->boot.rng_seed, sizeof(inst->boot.rng_seed));
 	inst->boot.mirror_preempt = klet_mirror ? 1 : 0;
 	inst->boot.image_text_lo = inst->text_lo;
 	inst->boot.image_text_hi = inst->text_hi;
@@ -499,9 +770,9 @@ int klet_sandbox_start(struct klet_inst *inst)
 	err = klet_publish_host_offsets(inst);
 	if (err)
 		return err;
-	pr_info("kernelet: sandbox %d started: kind \"%s\" loaded as its instance (%zu bytes of private data), grant %llu KiB at %#llx, charged to its control group\n",
-		inst->slot, kind->name, kind->data_size,
-		inst->boot.grant_len >> 10, inst->boot.grant_paddr);
+	pr_info("kernelet: sandbox %d prepared: kind \"%s\" loaded as its instance (%zu bytes of private data), grant %llu KiB, charged to its control group\n",
+		inst->slot, inst->kind->name, inst->kind->data_size,
+		inst->boot.grant_len >> 10);
 	return 0;
 }
 
@@ -554,6 +825,7 @@ void klet_end(struct klet_inst *inst, u32 how, s32 code, u32 reason)
 	spin_unlock(&inst->lock);
 
 	if (first_mark) {
+		wake_up_interruptible(&inst->input_wq);
 		if (how == KLET_END_KILLED)
 			pr_info("kernelet: sandbox %d: %s, the sandbox is dying; %d carrier(s) left\n",
 				inst->slot, klet_reason_name(reason), left);
@@ -659,8 +931,10 @@ static long klet_sandbox_destroy(struct klet_inst *inst)
 	klet_out_free(&inst->console);
 	klet_out_free(&inst->log);
 	if (inst->grant_pages)
-		__free_pages(inst->grant_pages, inst->grant_order);
+		free_grant(inst->grant_pages,
+			   inst->memory_initial >> PAGE_SHIFT);
 	inst->grant_pages = NULL;
+	kvfree((void *)inst->boot.initramfs_ptr);
 	klet_image_stop(inst);
 	for (i = 0; i < inst->nr_vcpus; i++)
 		if (inst->vslot[i].exec_file) {
@@ -749,13 +1023,12 @@ static long klet_get_stats(struct klet_inst *inst,
 	}
 	spin_lock(&inst->lock);
 	st.state = klet_sandbox_state(inst);
+	st.memory_granted = inst->grant_pages ? inst->memory_initial : 0;
 	memset(&st.exit, 0, sizeof(st.exit));
 	if (inst->exited)
 		st.exit = inst->exit;
 	spin_unlock(&inst->lock);
 	st.nr_vcpus = inst->nr_vcpus;
-	st.memory_granted = inst->grant_pages ? PAGE_SIZE << inst->grant_order :
-						0;
 	st.service_calls = atomic64_read(&inst->service_calls);
 	st.virqs_raised = atomic_read(&inst->n.virqs);
 	st.log_dropped = atomic64_read(&inst->log_dropped);
@@ -776,6 +1049,8 @@ static long klet_sandbox_ioctl(struct file *file, unsigned int cmd,
 		return klet_get_vcpu_exec_fd(inst, uarg);
 	case KLET_ATTACH_DEVICE:
 		return -EOPNOTSUPP; // Device attachment is unsupported.
+	case KLET_SET_INITRAMFS:
+		return klet_set_initramfs(inst, uarg);
 	case KLET_SET_CONSOLE:
 		return klet_set_out(inst, &inst->console, uarg);
 	case KLET_SET_LOG:
@@ -822,13 +1097,64 @@ static ssize_t klet_sandbox_read(struct file *file, char __user *buf,
 	return sizeof(exit);
 }
 
+static ssize_t klet_sandbox_write(struct file *file, const char __user *buf,
+				  size_t count, loff_t *pos)
+{
+	struct klet_inst *inst = file->private_data;
+	struct klet_carrier *target = NULL;
+	u8 bytes[256];
+	ssize_t ret;
+
+	if (!count)
+		return 0;
+	count = min(count, sizeof(bytes));
+	if (copy_from_user(bytes, buf, count))
+		return -EFAULT;
+
+	spin_lock_irq(&inst->lock);
+	if (file->f_flags & O_NONBLOCK) {
+		ret = -EAGAIN;
+		if (!inst->dying && kfifo_is_full(&inst->console_input))
+			goto unlock;
+	} else {
+		ret = wait_event_interruptible_lock_irq(
+			inst->input_wq,
+			inst->dying || !kfifo_is_full(&inst->console_input),
+			inst->lock);
+		if (ret)
+			goto unlock;
+	}
+	if (inst->dying) {
+		ret = -EPIPE;
+		goto unlock;
+	}
+	ret = kfifo_in(&inst->console_input, bytes, count);
+	if (inst->vcpus[0])
+		target = klet_carrier_get(inst->vcpus[0]);
+unlock:
+	spin_unlock_irq(&inst->lock);
+	if (target) {
+		klet_virq_raise(target, KLET_VIRQ_CONSOLE);
+		klet_carrier_put(target);
+	}
+	return ret;
+}
+
 static __poll_t klet_sandbox_poll(struct file *file,
 				  struct poll_table_struct *pt)
 {
 	struct klet_inst *inst = file->private_data;
+	__poll_t mask = 0;
 
 	poll_wait(file, &inst->exit_wq, pt);
-	return READ_ONCE(inst->exited) ? EPOLLIN | EPOLLRDNORM : 0;
+	poll_wait(file, &inst->input_wq, pt);
+	spin_lock(&inst->lock);
+	if (inst->exited)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (!inst->dying && !kfifo_is_full(&inst->console_input))
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	spin_unlock(&inst->lock);
+	return mask;
 }
 
 /*
@@ -863,6 +1189,7 @@ static int klet_sandbox_release(struct inode *inode, struct file *file)
 static const struct file_operations klet_sandbox_fops = {
 	.owner = THIS_MODULE,
 	.read = klet_sandbox_read,
+	.write = klet_sandbox_write,
 	.unlocked_ioctl = klet_sandbox_ioctl,
 	.poll = klet_sandbox_poll,
 	.release = klet_sandbox_release,

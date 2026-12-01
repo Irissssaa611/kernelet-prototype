@@ -6,10 +6,16 @@ edition.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-aster-softirq.workspace = true
-aster-util.workspace = true
+aster-softirq = { path = "../../core/comps/softirq", default-features = false }
+aster-util = { path = "../aster-util", default-features = false }
 bitvec.workspace = true
-ostd.workspace = true
+ostd = { workspace = true, optional = true }
+vostd = { workspace = true, optional = true }
+
+[features]
+default = ["native"]
+native = ["dep:ostd", "aster-softirq/native", "aster-util/native"]
+kernelet = ["dep:vostd", "aster-softirq/kernelet", "aster-util/kernelet"]
 
 [lints]
 workspace = true

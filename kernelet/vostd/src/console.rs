@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Console output, and the kernel log.
+//! Sandbox console input and output, and the kernel log.
 //!
-//! Real OSTD drives a UART. vOSTD hands whole lines to one of two host
-//! services, so it buffers until a newline instead of writing byte by byte:
+//! Real OSTD drives a UART. vOSTD sends output to two host services:
 //! `console_write`, the sandbox's console, for what the kernel proper prints
 //! (`print!` and `println!` of the prelude), and `log_write`, the sandbox's
 //! kernel log, for vOSTD's own lines (`early_print!` and `early_println!`, and
@@ -12,9 +11,35 @@
 
 use core::fmt::{Arguments, Write};
 
-use crate::abi::svc;
+use crate::{abi::svc, sync::WaitQueue};
 
 const LINE_MAX: usize = 448;
+
+static INPUT_WAITERS: WaitQueue = WaitQueue::new();
+
+pub(crate) fn notify_input() {
+    INPUT_WAITERS.wake_one();
+}
+
+/// Reads available console bytes, waiting in task context for the first byte.
+pub fn read_bytes(buf: &mut [u8]) -> usize {
+    let Some((first, rest)) = buf.split_first_mut() else {
+        return 0;
+    };
+
+    let read_byte = || {
+        // SAFETY: the service takes no arguments and returns a byte or -EAGAIN.
+        u8::try_from(unsafe { (svc().console_read_byte)() }).ok()
+    };
+    *first = INPUT_WAITERS.wait_until(read_byte);
+    let mut len = 1;
+    for slot in rest {
+        let Some(byte) = read_byte() else { break };
+        *slot = byte;
+        len += 1;
+    }
+    len
+}
 
 /// Which host service a line goes to.
 #[derive(Clone, Copy)]
@@ -59,8 +84,8 @@ impl LineWriter {
     }
 
     fn push(&mut self, byte: u8) {
-        if byte == b'\n' {
-            // Emit the line even if it is empty: the kernel proper asked for it.
+        if matches!(self.sink, Sink::Log) && byte == b'\n' {
+            // The host appends the record delimiter for the kernel log.
             self.emit();
             self.len = 0;
             return;
@@ -70,6 +95,9 @@ impl LineWriter {
         }
         self.buf[self.len] = byte;
         self.len += 1;
+        if byte == b'\n' {
+            self.flush();
+        }
     }
 }
 
@@ -87,6 +115,14 @@ pub fn early_print(args: Arguments) {
     let mut writer = LineWriter::new(Sink::Log);
     let _ = writer.write_fmt(args);
     writer.flush();
+}
+
+/// Writes diagnostic bytes from the guest console to the sandbox console.
+pub fn write_bytes(bytes: &[u8]) {
+    for chunk in bytes.chunks(LINE_MAX) {
+        // SAFETY: the service copies these bytes before returning.
+        unsafe { (svc().console_write)(chunk.as_ptr(), chunk.len() as u64) };
+    }
 }
 
 /// Prints formatted arguments to the console.

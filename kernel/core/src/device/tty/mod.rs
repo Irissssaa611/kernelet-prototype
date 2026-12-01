@@ -3,7 +3,7 @@
 use device_id::{DeviceId, MajorId, MinorId};
 use ostd::sync::LocalIrqDisabled;
 
-use self::{line_discipline::LineDiscipline, termio::CFontOp};
+use self::line_discipline::LineDiscipline;
 use crate::{
     device::{Device, DeviceType},
     dispatch_ioctl,
@@ -20,15 +20,24 @@ use crate::{
     util::ioctl::RawIoctl,
 };
 
+// The sandbox serial device exchanges bytes through the vOSTD console services.
+#[cfg(feature = "kernelet")]
+#[path = "../../../../../kernelet/asterinas/console.rs"]
+mod kernelet;
+
 mod device;
 mod driver;
 mod file;
 mod flags;
+// hvc0 obtains its console from a VirtIO device.
+#[cfg(not(feature = "kernelet"))]
 mod hvc;
 pub(super) mod ioctl_defs;
 mod line_discipline;
 mod serial;
 pub(super) mod termio;
+// Virtual terminals require a framebuffer for output and a keyboard for input.
+#[cfg(not(feature = "kernelet"))]
 mod vt;
 
 pub(crate) use device::CONSOLE_DEVICE_ID;
@@ -36,9 +45,13 @@ pub(super) use driver::TtyDriver;
 pub(super) use flags::TtyFlags;
 
 pub(super) fn init_in_first_process() -> Result<()> {
+    // Only a native VirtIO console can register an hvc device.
+    #[cfg(not(feature = "kernelet"))]
     hvc::init_in_first_process()?;
     serial::init_in_first_process()?;
     device::init_in_first_process()?;
+    // A display and keyboard are required to initialize the virtual terminals.
+    #[cfg(not(feature = "kernelet"))]
     vt::init_in_first_process()?;
 
     Ok(())
