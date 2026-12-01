@@ -27,8 +27,17 @@ use core::{
 
 use crate::arch::trap::RawUserContext;
 
-/// The ABI version. Bumped whenever any of the tables changes shape.
-pub const KLET_ABI_VERSION: u64 = 6;
+/// The base image ABI. An image declares required table extensions in its boot requirements.
+pub const KLET_ABI_VERSION: u64 = 9;
+
+const KLET_BOOT_STABLE_TSC: u32 = 1 << 0;
+const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;
+
+// Return values of the user_run service.
+pub(crate) const KLET_RUN_SYSCALL: u64 = 0;
+pub(crate) const KLET_RUN_EXCEPTION: u64 = 1;
+pub(crate) const KLET_RUN_USER_EVENT: u64 = 2;
+pub(crate) const KLET_RUN_KERNEL_EVENT: u64 = 3;
 
 /// What the endovisor tells the kernelet about the machine it was given.
 #[repr(C)]
@@ -36,8 +45,8 @@ pub const KLET_ABI_VERSION: u64 = 6;
 pub struct BootArgs {
     /// Must equal [`KLET_ABI_VERSION`].
     pub abi_version: u64,
-    /// The first physical address of the grant.
-    pub grant_paddr: u64,
+    /// Pointer to the sorted immutable physical address of each granted page.
+    pub grant_pages_ptr: u64,
     /// The length of the grant in bytes.
     pub grant_len: u64,
     /// The base of the host's linear (direct) map: `vaddr = base + paddr`.
@@ -81,6 +90,15 @@ pub struct BootArgs {
     /// 4, or 5 if the host runs five-level paging: the depth vOSTD's lockless
     /// walk must follow.
     pub pgtable_levels: u64,
+    /// Address and byte length of the immutable per-instance cpio snapshot.
+    pub initramfs_ptr: u64,
+    pub initramfs_len: u64,
+    /// Nanoseconds since the Unix epoch at sandbox boot.
+    pub realtime_ns: u64,
+    /// TSC value sampled with the host wall clock.
+    pub realtime_tsc: u64,
+    /// Seed from the host cryptographic RNG, fresh for this instance.
+    pub rng_seed: [u8; 32],
 }
 
 /// The vm_* services' errors, returned negated.
@@ -156,8 +174,8 @@ pub struct Services {
     /// Enters user mode with `ctx`.
     ///
     /// Returns 0 for a system call, 1 for an exception (with `trap_num`,
-    /// `error_code` and `fault_addr` filled in) and 2 for "an event; loop
-    /// again".
+    /// `error_code` and `fault_addr` filled in), 2 for an interrupt of guest
+    /// userspace, or 3 for one pending during guest kernel preparation.
     pub user_run: unsafe extern "C" fn(ctx: *mut RawUserContext) -> u64,
     /// Creates a Linux address space with its one area over the whole user
     /// range. Returns the space id (> 0) or a negated error. Sleeps.
@@ -208,9 +226,11 @@ pub struct Services {
     pub fpu_load: unsafe extern "C" fn(area: *const u8, len: u64),
     /// Stops the instance. Never returns.
     pub stop: unsafe extern "C" fn(code: u64) -> !,
-    /// Writes one console line, what the kernel proper prints. No trailing
-    /// newline. [`Services::log_write`] is the kernel log, vOSTD's own lines.
+    /// Writes console bytes, including any caller-supplied newline.
+    /// [`Services::log_write`] writes newline-delimited kernel log records.
     pub console_write: unsafe extern "C" fn(ptr: *const u8, len: u64),
+    /// Takes one console input byte, or returns `-EAGAIN` if none is queued.
+    pub console_read_byte: unsafe extern "C" fn() -> i64,
 }
 
 /// The kernelet functions the host may call.
@@ -225,6 +245,10 @@ pub struct EntryTable {
     /// The virtual-interrupt stub. The endovisor points an interrupted
     /// instruction pointer here; the stub is never called.
     pub virq_entry: unsafe extern "C" fn(),
+    /// Maximum vCPU count supported by this image.
+    pub max_vcpus: u32,
+    /// Host facilities required by this image. Bit zero requests a stable TSC.
+    pub boot_requirements: u32,
 }
 
 // SAFETY: the table is read-only after link time and contains only function
@@ -281,6 +305,10 @@ pub struct VcpuRec {
     /// How long the host has kept this vCPU off a processor while it was running
     /// kernelet code. Written by the endovisor.
     pub stolen_ns: UnsafeCell<u64>,
+    /// Undelivered hardware timer samples taken outside guest userspace.
+    pub kernel_ticks: AtomicU64,
+    /// Undelivered hardware timer samples that interrupted guest userspace.
+    pub user_ticks: AtomicU64,
 }
 
 // SAFETY: every field the kernelet writes belongs to the one virtual CPU that
@@ -295,6 +323,8 @@ pub const VIRQ_TICK: u32 = 1 << 0;
 pub const VIRQ_KICK: u32 = 1 << 1;
 /// The summary bit for device lines. No device currently raises it.
 pub const VIRQ_LINES: u32 = 1 << 2;
+/// Console input is available to read. Delivered to the boot vCPU.
+pub const VIRQ_CONSOLE: u32 = 1 << 3;
 
 /// The one symbol the endovisor resolves in the kernelet image.
 #[no_mangle]
@@ -303,6 +333,13 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     kernelet_entry: crate::kernelet_entry,
     vcpu_entry: crate::vcpu_entry,
     virq_entry: crate::vcpu::klet_virq_entry,
+    max_vcpus: crate::cpu::MAX_CPUS as u32,
+    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT
+        | if cfg!(feature = "require-stable-tsc") {
+            KLET_BOOT_STABLE_TSC
+        } else {
+            0
+        },
 };
 
 static SERVICES: AtomicUsize = AtomicUsize::new(0);

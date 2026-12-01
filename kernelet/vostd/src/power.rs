@@ -20,10 +20,37 @@ pub enum ExitCode {
 /// exit code and kills every carrier, this one included. The calling coroutine
 /// is abandoned, so this function does not return.
 pub fn poweroff(code: ExitCode) -> ! {
+    if let Some(handler) = POWEROFF.get() {
+        handler(code);
+    }
+    stop(code)
+}
+
+fn stop(code: ExitCode) -> ! {
     let code = match code {
         ExitCode::Success => 0,
         ExitCode::Failure => 1,
     };
     // SAFETY: the service never returns.
     unsafe { (svc().stop)(code) }
+}
+
+/// Ends this instance on a guest restart request. A new instance can be
+/// created by the host.
+pub fn restart(code: ExitCode) -> ! {
+    if let Some(handler) = RESTART.get() {
+        handler(code);
+    }
+    stop(code)
+}
+
+static POWEROFF: spin::Once<fn(ExitCode)> = spin::Once::new();
+static RESTART: spin::Once<fn(ExitCode)> = spin::Once::new();
+
+pub fn inject_poweroff_handler(handler: fn(ExitCode)) {
+    POWEROFF.call_once(|| handler);
+}
+
+pub fn inject_restart_handler(handler: fn(ExitCode)) {
+    RESTART.call_once(|| handler);
 }

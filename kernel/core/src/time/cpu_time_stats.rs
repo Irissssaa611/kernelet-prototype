@@ -98,15 +98,15 @@ impl CpuTimeStatsManager {
     }
 
     fn inc_user_time(&self, cpu: CpuId) {
-        self.user.add_on_cpu(cpu, 1);
+        self.user.add_on_cpu(cpu, super::tick_samples() as isize);
     }
 
     fn inc_system_time(&self, cpu: CpuId) {
-        self.system.add_on_cpu(cpu, 1);
+        self.system.add_on_cpu(cpu, super::tick_samples() as isize);
     }
 
     fn inc_idle_time(&self, cpu: CpuId) {
-        self.idle.add_on_cpu(cpu, 1);
+        self.idle.add_on_cpu(cpu, super::tick_samples() as isize);
     }
 
     fn new() -> Self {

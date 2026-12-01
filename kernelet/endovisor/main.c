@@ -182,21 +182,6 @@ int klet_publish_host_offsets(struct klet_inst *inst)
 	return 0;
 }
 
-/* How big a floating-point save area the enabled features need. */
-u64 klet_fpu_area_size(void)
-{
-	u32 eax, ebx, ecx, edx;
-
-	if (!boot_cpu_has(X86_FEATURE_XSAVE))
-		return 512;
-	cpuid_count(0xd, 0, &eax, &ebx, &ecx, &edx);
-	if (ebx < 512)
-		return 512;
-	if (ebx > 4096)
-		return 4096;
-	return ebx;
-}
-
 /* ------------------------------------------------------------------ */
 /* load_binary                                                        */
 /* ------------------------------------------------------------------ */
@@ -373,6 +358,9 @@ static int klet_load_binary(struct linux_binprm *bprm)
 
 	spin_lock(&inst->lock);
 	inst->vcpus[vcpu] = c;
+	// A holder can queue console input before the boot carrier arrives.
+	if (vcpu == 0 && !kfifo_is_empty(&inst->console_input))
+		atomic_or(KLET_VIRQ_CONSOLE, &c->vrec.pending);
 	inst->vslot[vcpu].pid = current->pid;
 	first = !inst->started;
 	inst->started = true;
@@ -608,6 +596,10 @@ static int __init klet_init(void)
 	pr_err("kernelet: refusing to load: this kernel emulates the vsyscall page (CONFIG_X86_VSYSCALL_EMULATION=y), through which a tenant could have Linux run a system call without passing the syscall hook; build Linux with it off\n");
 	return -EINVAL;
 #endif
+
+	err = klet_fpu_init();
+	if (err)
+		return err;
 
 	/* The console and log drains, and the destroys release leaves behind. */
 	klet_wq = alloc_workqueue("endovisor", WQ_UNBOUND, 0);

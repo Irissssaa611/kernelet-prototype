@@ -39,6 +39,7 @@ use super::{
 use crate::{
     abi,
     arch::mm::current_page_table_paddr,
+    irq::DisabledLocalIrqGuard,
     prelude::Result,
     sync::SpinLock,
     task::{atomic_mode::AsAtomicModeGuard, disable_preempt, DisabledPreemptGuard},
@@ -294,20 +295,36 @@ impl VmSpace {
     /// never sleeps. As on the tree, the vCPU keeps a reference to the space
     /// it has active, and the previous one's is dropped here, which is why a
     /// `VmSpace` may be dropped with interrupts off.
-    pub fn activate(self: &Arc<Self>) {
-        let guard = disable_preempt();
-        let last = ACTIVATED.load();
+    pub fn activate(self: &Arc<Self>, _guard: &DisabledLocalIrqGuard) {
+        let last = core::ptr::with_exposed_provenance::<VmSpace>(ACTIVATED.load());
         if last == Arc::as_ptr(self) {
             return;
         }
-        ACTIVATED.store(Arc::into_raw(Arc::clone(self)));
+        ACTIVATED.store(Arc::into_raw(Arc::clone(self)).expose_provenance());
         self.backend().activate();
-        drop(guard);
         if !last.is_null() {
             // SAFETY: the pointer came from `Arc::into_raw` when that space was
             // activated here, and is restored exactly once.
             drop(unsafe { Arc::from_raw(last) });
         }
+    }
+
+    pub(super) fn flush_active(start: Vaddr, len: usize) {
+        let _guard = disable_preempt();
+        let active = core::ptr::with_exposed_provenance::<VmSpace>(ACTIVATED.load());
+        if !active.is_null() {
+            // SAFETY: the pin keeps the CPU's active space reference live.
+            unsafe {
+                (*active).backend().flush(start, len);
+            }
+        }
+    }
+
+    pub(super) fn root_is_active(root: Paddr) -> bool {
+        let _guard = disable_preempt();
+        let active = core::ptr::with_exposed_provenance::<VmSpace>(ACTIVATED.load());
+        // SAFETY: activation retains a reference while this vCPU is pinned.
+        !active.is_null() && unsafe { (*active).root() == root }
     }
 
     fn check_active(&self, vaddr: Vaddr, len: usize) -> Result<()> {
@@ -369,7 +386,7 @@ impl Drop for VmSpace {
 
 crate::cpu_local_cell! {
     /// The space active on this vCPU, holding one reference, as the tree's.
-    static ACTIVATED: *const VmSpace = core::ptr::null();
+    static ACTIVATED: usize = 0;
 }
 
 fn check_range(va: &Range<Vaddr>) -> Result<()> {
@@ -649,7 +666,9 @@ impl<'a> CursorMut<'a> {
         if n > 0 {
             super::rcu::synchronize();
             for p in frames {
-                drop(UFrame::from_raw(p));
+                // SAFETY: each removed mapping or withheld entry transferred
+                // one UFrame reference while the exclusive range lock was held.
+                drop(unsafe { UFrame::from_raw(p) });
             }
         }
         // As the tree's unmap ends: anything issued before is dispatched too.
@@ -724,14 +743,6 @@ pub enum VmQueriedItem<'a> {
         /// The property of the slot.
         prop: PageProperty,
     },
-    /// The slot is mapped to device memory. Never produced on this host:
-    /// `map_iomem` is refused in the first version.
-    MappedIoMem {
-        /// The physical address.
-        paddr: Paddr,
-        /// The property of the slot.
-        prop: PageProperty,
-    },
 }
 
 impl VmQueriedItem<'_> {
@@ -739,7 +750,6 @@ impl VmQueriedItem<'_> {
     pub fn prop(&self) -> &PageProperty {
         match self {
             Self::MappedRam { prop, .. } => prop,
-            Self::MappedIoMem { prop, .. } => prop,
         }
     }
 }
@@ -843,7 +853,9 @@ pub(crate) mod retire {
         frames.extend(node.withheld.values().map(|&(p, _)| p));
         super::super::rcu::synchronize();
         for p in frames {
-            drop(UFrame::from_raw(p));
+            // SAFETY: the retired space owned one UFrame reference per leaf
+            // or withheld entry; teardown consumes each exactly once.
+            drop(unsafe { UFrame::from_raw(p) });
         }
         backend.destroy();
     }

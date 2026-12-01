@@ -9,6 +9,8 @@ pub(crate) fn init() {
     iface::init();
     route::init();
     socket::netlink::init();
+    // The native vsock transport installs callbacks on a VirtIO device.
+    #[cfg(not(feature = "kernelet"))]
     socket::vsock::init();
 }
 

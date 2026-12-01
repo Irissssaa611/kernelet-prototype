@@ -38,6 +38,11 @@ use crate::{
 /// invoke the callbacks of expired timers which are based on the updated
 /// CPU clock.
 fn update_cpu_time() {
+    let samples = crate::time::tick_samples();
+    if samples == 0 {
+        return;
+    }
+
     // Retrieve some info about the timer interrupt
     let is_kernel_interrupted = {
         let interrupt_level = InterruptLevel::current();
@@ -65,15 +70,18 @@ fn update_cpu_time() {
 
     let timer_manager = process.timer_manager();
     // Based on whether the timer interrupt occurs in kernel mode or user mode,
-    // the function will add the duration of one timer interrupt interval to the
+    // the function will add the duration sampled by the interrupt to the
     // corresponding CPU clocks.
     if is_kernel_interrupted {
-        posix_thread.prof_clock().kernel_clock().add_jiffies(1);
-        process.prof_clock().kernel_clock().add_jiffies(1);
+        posix_thread
+            .prof_clock()
+            .kernel_clock()
+            .add_jiffies(samples);
+        process.prof_clock().kernel_clock().add_jiffies(samples);
         charge_cpu_time(&process, CpuStatKind::System);
     } else {
-        posix_thread.prof_clock().user_clock().add_jiffies(1);
-        process.prof_clock().user_clock().add_jiffies(1);
+        posix_thread.prof_clock().user_clock().add_jiffies(samples);
+        process.prof_clock().user_clock().add_jiffies(samples);
         charge_cpu_time(&process, CpuStatKind::User);
         timer_manager
             .virtual_timer()

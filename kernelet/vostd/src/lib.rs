@@ -20,8 +20,7 @@
 //! what is virtualized is the machine beneath them. See [`vcpu`].
 
 #![no_std]
-#![feature(negative_impls, sync_unsafe_cell)]
-#![allow(non_upper_case_globals)]
+#![feature(allocator_ext, linkage, negative_impls, sync_unsafe_cell)]
 
 extern crate alloc;
 
@@ -29,12 +28,17 @@ pub mod abi;
 pub mod arch;
 pub mod boot;
 pub mod console;
+mod constructors;
 pub mod cpu;
 mod error;
 pub mod irq;
 pub mod klet;
+pub mod log;
 pub mod mm;
+// The shared module also defines PanicGuard::forget for native RCU users.
+#[expect(dead_code)]
 pub mod panic;
+mod panic_dispatch;
 pub mod power;
 pub mod prelude;
 pub mod sync;
@@ -42,10 +46,11 @@ pub mod task;
 pub mod time;
 pub mod timer;
 pub mod user;
+pub mod util;
 pub(crate) mod utils;
 pub(crate) mod vcpu;
 
-pub use ostd_macros::main;
+pub use ostd_macros::{early_cmdline_parser, main, panic_handler};
 
 pub use self::{error::Error, prelude::Result};
 
@@ -75,14 +80,21 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     svc: *const abi::Services,
 ) {
     abi::init_tables(boot, svc);
+    let args = &*boot;
+    cpu::init(args.nr_vcpus as usize);
     // A vCPU starts with its interrupts masked; the record can be found now,
     // so an upcall can be taken.
     task::preempt::cpu_local::set_irq_off(false);
 
-    let args = &*boot;
-    cpu::init(args.nr_vcpus as usize);
     time::init(args.tsc_khz);
-    mm::frame::allocator::init(args.grant_paddr as usize, args.grant_len as usize);
+    // SAFETY: The host retains the immutable page table until all carriers exit.
+    let grant = core::slice::from_raw_parts(
+        args.grant_pages_ptr as *const usize,
+        args.grant_len as usize / mm::PAGE_SIZE,
+    );
+    // SAFETY: the endovisor grants exclusive use of each aligned page and sorts
+    // the physical addresses before starting the guest.
+    unsafe { mm::frame::allocator::init(grant) };
     mm::heap::init();
     arch::cpu::context::init_fpu(args.fpu_area_size as usize);
 
@@ -94,12 +106,23 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     } else {
         ""
     };
-    boot::init(cmdline);
+    let initramfs = if args.initramfs_len == 0 {
+        None
+    } else {
+        // SAFETY: The endovisor owns this bounded, immutable allocation until
+        // all carriers have exited. A nonempty snapshot has a nonnull base.
+        Some(core::slice::from_raw_parts(
+            args.initramfs_ptr as *const u8,
+            args.initramfs_len as usize,
+        ))
+    };
+    boot::init(cmdline, initramfs, args);
+    log::init(&boot::parse_early_cmdline(cmdline));
+    sync::init();
 
     crate::early_println!(
-        "vOSTD up: grant {:#x}..{:#x}, linear map {:#x}, {} vCPU(s), tsc {} kHz, fpu area {} B",
-        args.grant_paddr,
-        args.grant_paddr + args.grant_len,
+        "vOSTD up: grant {} KiB, linear map {:#x}, {} vCPU(s), tsc {} kHz, fpu area {} B",
+        args.grant_len / 1024,
         args.linear_map_base,
         args.nr_vcpus,
         args.tsc_khz,
@@ -110,6 +133,8 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     }
     mm::heap::report();
 
+    // SAFETY: only the bootstrap vCPU enters here, once, after the heap is ready.
+    unsafe { constructors::invoke() };
     __ostd_main()
 }
 

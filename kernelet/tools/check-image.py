@@ -6,6 +6,16 @@ import sys
 from pathlib import Path
 
 
+ENTRY_PREFIX = struct.Struct('<QQQQ')  # ABI version and three callbacks
+ENTRY_METADATA = struct.Struct('<II')
+KLET_BOOT_STABLE_TSC = 1 << 0
+KLET_BOOT_FOUR_LEVEL_PT = 1 << 1
+SUPPORTED_BOOT_REQUIREMENTS = (
+    KLET_BOOT_STABLE_TSC
+    | KLET_BOOT_FOUR_LEVEL_PT
+)
+
+
 def check(path):
     data = Path(path).read_bytes()
     if len(data) < 64:
@@ -42,14 +52,19 @@ def check(path):
             if lo <= va and size <= limit - va and (writable is None or bool(perm & 2) == writable):
                 return off + va - lo
         raise ValueError(f'address range {va:#x}+{size:#x} is not in an allowed load segment')
-    # Entry is an object, not the initial instruction pointer: ABI + three callbacks.
-    entry_offset = segment(entry, 32, writable=True, file_backed=True)
+    # Entry is an object, not the initial instruction pointer: ABI + three callbacks and the CPU limit.
+    entry_offset = segment(entry, ENTRY_PREFIX.size + ENTRY_METADATA.size, writable=True, file_backed=True)
     abi_header = Path(__file__).resolve().parents[1] / 'endovisor/kernelet.h'
     abi_version = re.search(r'^#define\s+KLET_ABI_VERSION\s+([0-9]+)ULL\s*$', abi_header.read_text(), re.MULTILINE)
     if abi_version is None:
         raise ValueError('cannot read KLET_ABI_VERSION from kernelet.h')
     if struct.unpack_from('<Q', data, entry_offset)[0] != int(abi_version[1]):
         raise ValueError('entry table ABI version differs from the endovisor')
+    max_vcpus, requirements = ENTRY_METADATA.unpack_from(data, entry_offset + ENTRY_PREFIX.size)
+    if requirements & ~SUPPORTED_BOOT_REQUIREMENTS:
+        raise ValueError('unsupported boot requirements')
+    if not max_vcpus:
+        raise ValueError('zero vCPU limit')
     if len(dynamic) != 1:
         raise ValueError('expected one dynamic table')
     off, va, size = dynamic[0]
@@ -84,8 +99,8 @@ def check(path):
         segment(addend)
         if target % 8 or target in seen:
             raise ValueError('unaligned or duplicate relocation target')
-        if target == entry:
-            raise ValueError('relocation overwrites the entry table ABI version')
+        if target in (entry, entry + ENTRY_PREFIX.size):
+            raise ValueError('relocation overwrites entry table metadata')
         seen.add(target)
         relocations[target] = addend
     if tags.get(0x6ffffff9, count) != count:
@@ -94,7 +109,7 @@ def check(path):
         target = relocations.get(entry + delta)
         if target is None or not loads[0][0] <= target < loads[0][1]:
             raise ValueError('entry callback is not relocated into executable code')
-    print(f'image: {path}: ET_DYN, {len(loads)} load segments, {count} RELATIVE relocations, {len(data)} bytes')
+    print(f'image: {path}: ET_DYN, {len(loads)} load segments, {count} RELATIVE relocations, {len(data)} file bytes, {loads[-1][1]} bytes virtual span')
 
 
 if __name__ == '__main__':

@@ -20,6 +20,8 @@ pub(super) fn init() {
     crate::fs::vfs::registry::register(&ConfigFsType).unwrap();
 }
 
+// TSM is absent from the guest. The configfs tests register their own subsystem.
+#[cfg(any(not(feature = "kernelet"), ktest))]
 /// Registers a subsystem `SysTree` node under the root node of [`ConfigFs`].
 ///
 /// If a subsystem with the same name has already been registered,

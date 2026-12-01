@@ -3,8 +3,6 @@
 use alloc::borrow::ToOwned;
 
 use aster_block::{BLOCK_SIZE, BlockDevice, SECTOR_SIZE, bio::BioStatus};
-use aster_nvme::NvmeBlockDevice;
-use aster_virtio::device::block::device::BlockDevice as VirtIoBlockDevice;
 use device_id::DeviceId;
 use ostd::mm::VmIo;
 
@@ -20,11 +18,26 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable},
-    thread::kernel_thread::ThreadOptions,
     util::{ReadWithLen, ioctl::RawIoctl},
 };
 
 pub(super) fn init_in_first_kthread() {
+    // A sandbox has no VirtIO or NVMe request queues to service.
+    #[cfg(not(feature = "kernelet"))]
+    start_driver_threads();
+
+    // Partition scanning performs synchronous I/O and requires any driver threads to be ready.
+    aster_block::scan_partitions();
+}
+
+// Only the native kernel discovers VirtIO and NVMe controllers.
+#[cfg(not(feature = "kernelet"))]
+fn start_driver_threads() {
+    use aster_nvme::NvmeBlockDevice;
+    use aster_virtio::device::block::device::BlockDevice as VirtIoBlockDevice;
+
+    use crate::thread::kernel_thread::ThreadOptions;
+
     for device in aster_block::collect_all() {
         if device.is_partition() {
             continue;
@@ -55,10 +68,6 @@ pub(super) fn init_in_first_kthread() {
             ThreadOptions::new(task_fn).spawn();
         }
     }
-
-    // Partition scanning performs synchronous block I/O, so the request
-    // handling threads above must be available first.
-    aster_block::scan_partitions();
 }
 
 pub(super) fn init_in_first_process() -> Result<()> {

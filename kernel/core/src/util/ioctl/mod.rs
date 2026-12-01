@@ -95,7 +95,7 @@
 //!    [`Ioctl::with_reader`]), which allows for the writing (or reading) of variable-length data.
 //!    `EVIOCGNAME` is such an example.
 //!
-//!  - For a group of ioctls that serve similar purposes, the [`IoctlEnum`] type allows to
+//!  - For a group of ioctls that serve similar purposes, the `IoctlEnum` type allows to
 //!    represent them all with a single type (just like an enum). `EVIOCGBIT` is such an example.
 //!
 
@@ -476,6 +476,8 @@ macro_rules! dispatch_ioctl {
     };
 }
 
+// Only evdev and the ioctl tests decode command families with a variable NR byte.
+#[cfg(any(not(feature = "kernelet"), ktest))]
 /// An ioctl enum that represents one of a possible set of almost identical [`Ioctl`]s.
 ///
 /// # Motivation
@@ -542,6 +544,8 @@ pub(crate) struct IoctlEnum<const MAGIC: u8, const BASE_NR: u8, const ENUM_MASK:
     discriminant: u8,
 }
 
+// Only evdev and the ioctl tests parse raw commands as ioctl enum variants.
+#[cfg(any(not(feature = "kernelet"), ktest))]
 impl<const MAGIC: u8, const BASE_NR: u8, const ENUM_MASK: u8, D: DataSpec>
     IoctlEnum<MAGIC, BASE_NR, ENUM_MASK, D>
 {
@@ -575,6 +579,8 @@ impl<const MAGIC: u8, const BASE_NR: u8, const ENUM_MASK: u8, D: DataSpec>
     }
 }
 
+// Only evdev and the ioctl tests inspect the decoded variant and base command.
+#[cfg(any(not(feature = "kernelet"), ktest))]
 impl<const MAGIC: u8, const BASE_NR: u8, const ENUM_MASK: u8, D>
     IoctlEnum<MAGIC, BASE_NR, ENUM_MASK, D>
 {

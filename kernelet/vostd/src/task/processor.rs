@@ -4,9 +4,7 @@
 //!
 //! Three changes:
 //!
-//! 1. `crate::sync::finish_grace_period()` is gone, because vOSTD has no
-//!    general RCU (its one grace period, for tenant memory, is in
-//!    [`crate::mm::rcu`]).
+//! 1. A task switch reports a quiescent state to the shared OSTD RCU monitor.
 //! 2. "Local IRQs" are this virtual CPU's virtual interrupts, so the guard that
 //!    `switch_to_task` forgets and `after_switching_to` releases is the vCPU's
 //!    mask depth. It is also, through the mirror, the host's preemption count,
@@ -30,16 +28,18 @@ use crate::{
 
 cpu_local_cell! {
     /// The `Arc<Task>` (cast by `Arc::into_raw`) that is the current task.
-    static CURRENT_TASK_PTR: *const Task = core::ptr::null();
+    static CURRENT_TASK_PTR: usize = 0;
     /// The previous task on the processor before switching to the current task.
-    static PREVIOUS_TASK_PTR: *const Task = core::ptr::null();
+    static PREVIOUS_TASK_PTR: usize = 0;
 }
 
 /// Returns a pointer to the current task running on the virtual CPU.
 ///
 /// Returns `None` in the bootstrap context.
 pub(super) fn current_task() -> Option<NonNull<Task>> {
-    NonNull::new(CURRENT_TASK_PTR.load().cast_mut())
+    NonNull::new(core::ptr::with_exposed_provenance_mut(
+        CURRENT_TASK_PTR.load(),
+    ))
 }
 
 /// Switches to another task.
@@ -52,7 +52,9 @@ pub(super) fn current_task() -> Option<NonNull<Task>> {
 /// Panics if called while holding a guard.
 #[track_caller]
 pub(super) fn switch_to_task(next_task: Arc<Task>) {
-    super::atomic_mode::might_sleep();
+    super::atomic_mode::assert_quiescent();
+    // SAFETY: No RCU reader can survive a switch. Each reader disables preemption.
+    unsafe { crate::sync::finish_grace_period() };
 
     let irq_guard = crate::irq::disable_local();
 
@@ -61,18 +63,19 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {
     let next_task_ctx_ptr = next_task.ctx().get().cast_const();
 
     let current_task_ptr = CURRENT_TASK_PTR.load();
-    CURRENT_TASK_PTR.store(Arc::into_raw(next_task));
-    debug_assert!(PREVIOUS_TASK_PTR.load().is_null());
+    CURRENT_TASK_PTR.store(Arc::into_raw(next_task).expose_provenance());
+    debug_assert_eq!(PREVIOUS_TASK_PTR.load(), 0);
     PREVIOUS_TASK_PTR.store(current_task_ptr);
 
     // We must keep virtual interrupts masked while switching; see
     // `after_switching_to`.
     core::mem::forget(irq_guard);
 
-    let current_task_ctx_ptr = if !current_task_ptr.is_null() {
+    let current_task_ctx_ptr = if current_task_ptr != 0 {
         // SAFETY: the pointer was built with `Arc::into_raw` and will only be
         // dropped as a previous task, so it is valid until `after_switching_to`.
-        let current_task = unsafe { &*current_task_ptr };
+        let current_task =
+            unsafe { &*core::ptr::with_exposed_provenance::<Task>(current_task_ptr) };
         current_task.ctx.get()
     } else {
         // SAFETY: we have exclusive access to the next context, which is either
@@ -116,13 +119,15 @@ fn before_switching_to(next_task: &Task, irq_guard: &DisabledLocalIrqGuard) {
 ///
 /// Must be called exactly once after switching to a task.
 pub(super) unsafe fn after_switching_to() {
+    // SAFETY: switch_to_task transferred one live guard across the switch.
+    let irq_guard = unsafe { DisabledLocalIrqGuard::from_switch() };
     let prev = PREVIOUS_TASK_PTR.load();
-    let prev = if !prev.is_null() {
-        PREVIOUS_TASK_PTR.store(core::ptr::null());
+    let prev = if prev != 0 {
+        PREVIOUS_TASK_PTR.store(0);
 
         // SAFETY: the pointer was built with `Arc::into_raw`, and is taken only
         // once because it is cleared above.
-        let prev_task = unsafe { Arc::from_raw(prev) };
+        let prev_task = unsafe { Arc::<Task>::from_raw(core::ptr::with_exposed_provenance(prev)) };
 
         prev_task.switched_to_cpu.store(false, Ordering::Release);
 
@@ -139,15 +144,14 @@ pub(super) unsafe fn after_switching_to() {
     }
 
     if let Some(handler) = POST_SCHEDULE_HANDLER.get() {
-        handler();
+        handler(&irq_guard);
     }
 
     // The scheduling decision that brought this task here has been carried
     // out; preemption may decide again.
     super::scheduler::end_resched_window();
 
-    // See `switch_to_task`, where a guard was forgotten.
-    crate::arch::irq::enable_local();
+    drop(irq_guard);
 
     drop(prev);
 

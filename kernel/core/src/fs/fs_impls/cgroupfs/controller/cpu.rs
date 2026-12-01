@@ -36,11 +36,11 @@ pub(crate) struct CpuController {
 struct CpuStats {
     /// A counter accumulates CPU time spent executing user-space code.
     ///
-    /// The counter is in units of one [`Jiffies`] per increment.
+    /// The counter is in units of [`Jiffies`].
     user: PerCpuCounter,
     /// A counter accumulates CPU time spent executing kernel code on behalf of tasks.
     ///
-    /// The counter is in units of one [`Jiffies`] per increment.
+    /// The counter is in units of [`Jiffies`].
     system: PerCpuCounter,
 }
 
@@ -61,12 +61,12 @@ struct CpuMax {
     period_usec: u64,
 }
 
-/// Specifies the cgroup CPU sub-controller receives one [`Jiffies`] of charge.
+/// Specifies the cgroup CPU sub-controller receives sampled jiffies of charge.
 #[derive(Clone, Copy)]
 pub(crate) enum CpuStatKind {
-    /// Charges one [`Jiffies`] to `user_usec`.
+    /// Charges sampled jiffies to `user_usec`.
     User,
-    /// Charges one [`Jiffies`] to `system_usec`.
+    /// Charges sampled jiffies to `system_usec`.
     System,
 }
 
@@ -139,11 +139,12 @@ impl CpuController {
         Ok(printer.bytes_written())
     }
 
-    /// Accounts one [`Jiffies`] of CPU time on `cpu`.
+    /// Accounts the CPU time sampled by the timer interrupt on `cpu`.
     fn account(&self, cpu: CpuId, stat_kind: CpuStatKind) {
+        let samples = crate::time::tick_samples() as isize;
         match stat_kind {
-            CpuStatKind::User => self.stats.user.add_on_cpu(cpu, 1),
-            CpuStatKind::System => self.stats.system.add_on_cpu(cpu, 1),
+            CpuStatKind::User => self.stats.user.add_on_cpu(cpu, samples),
+            CpuStatKind::System => self.stats.system.add_on_cpu(cpu, samples),
         }
     }
 }
@@ -320,7 +321,7 @@ impl super::SubControlStatic for CpuController {
 }
 
 impl super::SubController<CpuController> {
-    /// Accounts one [`Jiffies`] of CPU time for this cgroup and all of its ancestors.
+    /// Accounts sampled jiffies of CPU time for this cgroup and all of its ancestors.
     fn account_hierarchy(&self, stat_kind: CpuStatKind) {
         // This is race-free because `charge_cpu_time` holds `cgroup_guard` when
         // invoking this method.
@@ -335,13 +336,13 @@ impl super::SubController<CpuController> {
 }
 
 impl super::Controller {
-    /// Charges one [`Jiffies`] in the CPU sub-controller hierarchy.
+    /// Charges sampled jiffies in the CPU sub-controller hierarchy.
     fn charge_cpu_time<G: AsAtomicModeGuard + ?Sized>(&self, guard: &G, stat_kind: CpuStatKind) {
         self.cpu.read_with(guard).account_hierarchy(stat_kind);
     }
 }
 
-/// Charges one [`Jiffies`] of CPU time to `process`'s cgroup hierarchy.
+/// Charges sampled jiffies of CPU time to `process`'s cgroup hierarchy.
 ///
 /// If `process` is not attached to a non-root cgroup, the charge is applied to the root cgroup.
 pub(crate) fn charge_cpu_time(process: &Process, stat_kind: CpuStatKind) {

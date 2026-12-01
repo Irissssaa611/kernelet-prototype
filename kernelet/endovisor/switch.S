@@ -81,6 +81,7 @@ SYM_FUNC_END(klet_run_on_linux_stack)
  * the carrier's Linux stack, never to return.
  */
 SYM_FUNC_START(klet_exit_stub)
+	cld	/* An asynchronous exit can interrupt a backward copy. */
 	andq	$-16, %rsp
 	call	klet_evict_leave
 	/* klet_evict_leave never returns. */
@@ -117,6 +118,7 @@ SYM_FUNC_END(klet_exit_stub)
 SYM_FUNC_START(klet_yield_stub)
 	leaq	-8(%rsp), %rsp		/* the return address slot; not subq, see above */
 	pushfq
+	cld	/* The C handler requires DF clear; popfq restores the saved value. */
 	pushq	%rax
 	pushq	%rcx
 	pushq	%rdx
@@ -161,6 +163,7 @@ SYM_FUNC_START(klet_yield_stub)
 	ret
 
 .Lklet_yield_leave:
+	andq	$-16, %rsp
 	/* The kernelet died while we were away. Do not go back. */
 	call	klet_evict_leave
 	ud2

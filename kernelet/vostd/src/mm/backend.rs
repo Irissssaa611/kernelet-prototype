@@ -4,12 +4,9 @@
 //! named by an id. Every change to it is a `vm_*` service; vOSTD only reads
 //! its page table, through the direct map ([`super::page_table`]).
 //!
-//! Every service that may sleep in the host is called behind
-//! [`r2::assert_may_sleep`]: the sleeping contract says not under a kernelet
-//! spin lock and not with interrupts off, because a carrier that sleeps in the
-//! host takes its virtual CPU with it, and a sibling spinning on that lock, or
-//! an interrupt the virtual CPU has masked, would wait for as long as the host
-//! keeps it asleep.
+//! A host memory service can sleep while the caller retains its guest spin
+//! locks and preemption guards. Sleeping memory services require virtual
+//! interrupts to be enabled.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -41,7 +38,7 @@ fn map_failed(va: Vaddr, paddr: Paddr, err: i64) -> ! {
 #[inline]
 #[track_caller]
 fn sleeping(name: &str) {
-    r2::assert_may_sleep(name);
+    r2::assert_irqs_enabled(name);
     crate::mm::vm_space::retire::drain_if_safe();
 }
 

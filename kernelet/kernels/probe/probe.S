@@ -19,16 +19,12 @@ _start:
 	movq	$8, %rdx
 	syscall
 
-	# 1b. A write far bigger than the kernel will buffer: 4 MiB, which is
-	#     as much as kmalloc can give at all, so that the endovisor, which
-	#     puts a few bytes of its own in front of every block, must refuse
-	#     it rather than ask kmalloc for more. The kernel proper's buffer
-	#     allocation fails, it says so and returns -ENOMEM, and this
-	#     program carries on regardless.
-	movq	$1, %rax			# write(1, 0x900000, 4 MiB)
+	# 1b. Request a buffer beyond the host heap's per-allocation limit.
+	# The kernel proper returns -ENOMEM and the tenant can continue.
+	movq	$1, %rax			# write(1, 0x900000, 2 GiB)
 	movq	$1, %rdi
 	movq	%rbx, %rsi
-	movq	$0x400000, %rdx
+	movq	$0x80000000, %rdx
 	syscall
 
 	# 2. A non-page-fault exception: Linux turns #UD into SIGILL, and the

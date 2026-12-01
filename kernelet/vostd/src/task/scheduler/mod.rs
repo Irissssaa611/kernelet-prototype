@@ -230,12 +230,17 @@ pub(super) fn end_resched_window() {
 /// taking what is already pending (`open_resched_window`), so that a request
 /// the decision answers does not count as one made after it.
 #[track_caller]
-pub(crate) fn might_preempt() {
+pub fn might_preempt() {
     if !cpu_local::should_preempt() {
         return;
     }
     if IN_RESCHED.load() {
         RESCHED_DEFERRED.store(true);
+        return;
+    }
+    // The first switch abandons this CPU's bootstrap stack. Let the kernel
+    // initialize its per-CPU state before its explicit first scheduling point.
+    if processor::current_task().is_none() {
         return;
     }
     reschedule(|local_rq| {

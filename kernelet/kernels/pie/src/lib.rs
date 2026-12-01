@@ -45,6 +45,10 @@ fn transform(value: u64) -> u64 {
 pub fn main() {
     let id: u64 = boot_info().kernel_cmdline.parse().expect("instance id");
     assert!(id != 0);
+    assert_eq!(
+        boot_info().initramfs,
+        Some(boot_info().kernel_cmdline.as_bytes())
+    );
     let refs = black_box(&REFERENCES);
     assert!(core::ptr::eq(refs.initialized, &INITIALIZED));
     assert!(core::ptr::eq(refs.zeroed, &ZEROED));

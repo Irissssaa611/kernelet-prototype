@@ -7,19 +7,25 @@ edition.workspace = true
 
 [dependencies]
 align_ext.workspace = true
-aster-softirq.workspace = true
-aster-util.workspace = true
-dma-pool.workspace = true
+aster-softirq = { path = "../softirq", default-features = false }
+aster-util = { path = "../../../libs/aster-util", default-features = false }
+dma-pool = { path = "../../../libs/dma-pool", default-features = false }
 component.workspace = true
-device-id.workspace = true
+device-id = { path = "../../../libs/device-id", default-features = false }
 id-alloc.workspace = true
 int-to-c-enum.workspace = true
 intrusive-collections.workspace = true
 io-util.workspace = true
-ostd.workspace = true
+ostd = { workspace = true, optional = true }
+vostd = { workspace = true, optional = true }
 ostd-pod.workspace = true
 spin.workspace = true
 zerocopy.workspace = true
+
+[features]
+default = ["native"]
+native = ["dep:ostd", "aster-softirq/native", "aster-util/native", "device-id/native", "dma-pool/native"]
+kernelet = ["dep:vostd", "aster-softirq/kernelet", "aster-util/kernelet", "device-id/kernelet", "dma-pool/kernelet"]
 
 [lints]
 workspace = true

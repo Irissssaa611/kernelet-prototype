@@ -18,12 +18,24 @@ PHDRS
 
 SECTIONS
 {
+    /* The unwinder looks up PCs in this image's relocated text interval. */
+    HIDDEN(__executable_start = .);
     . = SIZEOF_HEADERS;
-    .text : { *(.text .text.*) } :text
+    .text : {
+        *(.text .text.*)
+        HIDDEN(__etext = .);
+        /* Keep the end sentinel inside a load segment for relative relocations. */
+        BYTE(0)
+    } :text
 
     . = ALIGN(4096);
     .rodata : { *(.rodata .rodata.*) } :rodata
-    .eh_frame : { *(.eh_frame) } :rodata
+    /* A single freestanding image needs only the static FDE lookup backend. */
+    .eh_frame : {
+        HIDDEN(__eh_frame = .);
+        KEEP(*(.eh_frame))
+        LONG(0)
+    } :rodata
     .eh_frame_hdr : { *(.eh_frame_hdr) } :rodata
     .dynsym : { *(.dynsym) } :rodata
     .dynstr : { *(.dynstr) } :rodata
@@ -35,17 +47,24 @@ SECTIONS
     .data.rel.ro : { *(.data.rel.ro .data.rel.ro.*) } :data
     .dynamic : { *(.dynamic) } :data :dynamic
     .got : { *(.got .got.*) } :data
-    .data : { *(.data .data.*) } :data
+    .data : {
+        *(.data .data.*)
+        . = ALIGN(8);
+        HIDDEN(__sinit_array = .);
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+        KEEP(*(.init_array))
+        HIDDEN(__einit_array = .);
+    } :data
     .bss (NOLOAD) : { *(.bss .bss.*) *(COMMON) } :data
 
     /* Keep unsupported sections so that garbage collection cannot hide them. */
     .unsupported : {
         KEEP(*(.tdata .tdata.* .tbss .tbss.*))
-        KEEP(*(.preinit_array .preinit_array.* .init_array .init_array.*))
+        KEEP(*(.preinit_array .preinit_array.*))
         KEEP(*(.fini_array .fini_array.* .ctors .ctors.* .dtors .dtors.*))
         KEEP(*(.init .fini))
     } :data
-    ASSERT(SIZEOF(.unsupported) == 0, "kernelet images do not support TLS or constructors")
+    ASSERT(SIZEOF(.unsupported) == 0, "kernelet images do not support TLS, preinit, or shutdown sections")
     ASSERT(. <= 0x1000000, "kernelet image exceeds the 16 MiB virtual span limit")
 
     /DISCARD/ : { *(.comment .note.GNU-stack .debug* .zdebug* .llvm*) }

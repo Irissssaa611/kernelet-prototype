@@ -12,7 +12,6 @@ use crate::{
             NetlinkRouteSocket, NetlinkUeventSocket, StandardNetlinkProtocol, is_valid_protocol,
         },
         unix::{UnixDatagramSocket, UnixStreamSocket},
-        vsock::VsockStreamSocket,
     },
     prelude::*,
     util::net::{CSocketAddrFamily, Protocol, SOCK_TYPE_MASK, SockFlags, SockType},
@@ -95,8 +94,10 @@ pub(super) fn sys_socket(
                 }
             }
         }
+        // Kernelets have no vsock transport. The default arm reports EAFNOSUPPORT.
+        #[cfg(not(feature = "kernelet"))]
         (CSocketAddrFamily::AF_VSOCK, SockType::SOCK_STREAM) => {
-            VsockStreamSocket::new(is_nonblocking)? as Arc<dyn FileLike>
+            crate::net::socket::vsock::VsockStreamSocket::new(is_nonblocking)? as Arc<dyn FileLike>
         }
         _ => return Err(errno!(EAFNOSUPPORT, "unsupported domain")),
     };

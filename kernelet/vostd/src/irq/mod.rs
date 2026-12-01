@@ -4,13 +4,13 @@
 //!
 //! A kernelet cannot disable the host processor's interrupts, and must not: the
 //! host's timer, its IPIs and its device interrupts are none of the sandbox's
-//! business. What the kernelet disables is its *own* interrupts, the virtual
-//! ones the endovisor delivers, which is a depth in the vCPU record — the same
-//! depth a preemption guard raises. So on a virtual CPU "interrupts disabled"
-//! and "preemption disabled" really are one state, and this module is a thin
-//! second face on [`crate::task::preempt`].
+//! business. A separate flag in the vCPU record masks virtual interrupt
+//! delivery. Both a virtual IRQ mask and a preemption guard pin the carrier
+//! while the guest uses CPU-local state.
 
-use crate::{sync::GuardTransfer, task::atomic_mode::InAtomicMode};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::{sync::GuardTransfer, task::atomic_mode::InAtomicMode, util::id_set::Id};
 
 /// Disables this virtual CPU's interrupts.
 ///
@@ -27,7 +27,7 @@ pub(crate) static LAST_MASK: [core::sync::atomic::AtomicPtr<core::panic::Locatio
 
 pub(crate) fn last_mask() -> Option<&'static core::panic::Location<'static>> {
     let v = crate::cpu::CpuId::current_racy().as_usize();
-    let p = LAST_MASK[v].load(core::sync::atomic::Ordering::Relaxed);
+    let p = LAST_MASK[v].load(Ordering::Relaxed);
     // SAFETY: only `&'static Location`s are stored.
     if p.is_null() {
         None
@@ -41,68 +41,95 @@ pub(crate) fn last_mask() -> Option<&'static core::panic::Location<'static>> {
 #[must_use]
 #[derive(Debug)]
 pub struct DisabledLocalIrqGuard {
-    was_enabled: bool,
+    _private: (),
 }
 
 impl !Send for DisabledLocalIrqGuard {}
+impl !Sync for DisabledLocalIrqGuard {}
 
-// SAFETY: the guard masks this vCPU's virtual interrupts, which meets the first
-// sufficient condition for atomic mode.
+// The low bit records whether the outermost guard masked an enabled vCPU.
+// The remaining bits count live guards, including guards transferred across a switch.
+const RESTORE_ENABLED: usize = 1;
+const GUARD_HOLD: usize = 1 << 1;
+static MASK_STATE: [AtomicUsize; crate::cpu::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; crate::cpu::MAX_CPUS];
+
+pub(crate) fn has_local_guard() -> bool {
+    MASK_STATE[crate::cpu::CpuId::current_racy().as_usize()].load(Ordering::Relaxed) >= GUARD_HOLD
+}
+
+// SAFETY: every live guard contributes a hold on this vCPU's interrupt mask.
 unsafe impl InAtomicMode for DisabledLocalIrqGuard {}
 
 impl DisabledLocalIrqGuard {
     #[track_caller]
     fn new() -> Self {
-        let was_enabled = crate::arch::irq::is_local_enabled();
-        if was_enabled {
+        let enabled = crate::arch::irq::is_local_enabled();
+        if enabled {
             crate::arch::irq::disable_local();
-            let v = crate::cpu::CpuId::current_racy().as_usize();
+        }
+        let v = crate::cpu::CpuId::current_racy().as_usize();
+        MASK_STATE[v].fetch_add(GUARD_HOLD + usize::from(enabled), Ordering::Relaxed);
+        if enabled {
             LAST_MASK[v].store(
                 core::panic::Location::caller() as *const _ as *mut _,
-                core::sync::atomic::Ordering::Relaxed,
+                Ordering::Relaxed,
             );
         }
-        Self { was_enabled }
+        Self { _private: () }
+    }
+
+    /// Takes ownership of the guard forgotten by the scheduler on this vCPU.
+    ///
+    /// # Safety
+    ///
+    /// Exactly one live guard must have been transferred through the context switch.
+    pub(crate) unsafe fn from_switch() -> Self {
+        Self { _private: () }
     }
 }
 
 impl GuardTransfer for DisabledLocalIrqGuard {
     fn transfer_to(&mut self) -> Self {
-        let was_enabled = self.was_enabled;
-        self.was_enabled = false;
-        Self { was_enabled }
+        Self::new()
     }
 }
 
 impl Drop for DisabledLocalIrqGuard {
     fn drop(&mut self) {
-        if self.was_enabled {
+        let state = &MASK_STATE[crate::cpu::CpuId::current_racy().as_usize()];
+        if state.fetch_sub(GUARD_HOLD, Ordering::Relaxed) == GUARD_HOLD | RESTORE_ENABLED {
+            state.store(0, Ordering::Relaxed);
             crate::arch::irq::enable_local();
         }
     }
 }
 
-/// Where in the machine the current code is running.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InterruptLevel {
-    /// Ordinary task (or bootstrap) context.
-    Task,
-    /// Inside a virtual-interrupt upcall.
-    Interrupt,
+mod level;
+pub use level::InterruptLevel;
+
+pub(crate) fn enter(f: impl FnOnce(), privilege: crate::cpu::PrivilegeLevel) {
+    level::enter(f, privilege);
 }
 
-impl InterruptLevel {
-    /// The level of the code calling this.
-    pub fn current() -> Self {
-        if crate::vcpu::in_upcall() {
-            Self::Interrupt
-        } else {
-            Self::Task
-        }
-    }
+type BottomHalf = fn(DisabledLocalIrqGuard, u8) -> DisabledLocalIrqGuard;
+static BOTTOM_HALF: spin::Once<BottomHalf> = spin::Once::new();
 
-    /// Whether this is ordinary task context.
-    pub fn is_task_context(&self) -> bool {
-        *self == Self::Task
+// The guest software interrupt dispatcher uses the x86 timer vector for ticks.
+const TIMER_VECTOR: u8 = 0x20;
+
+/// Installs the instance-wide timer bottom half for every vCPU.
+/// The first registration supplies the handler for the lifetime of the instance.
+pub fn register_bottom_half_handler_l1(handler_fn: BottomHalf) {
+    BOTTOM_HALF.call_once(|| handler_fn);
+}
+
+/// Ignores the second-level bottom-half callback.
+/// The endovisor serializes virtual interrupts on each vCPU.
+pub fn register_bottom_half_handler_l2(_handler_fn: fn(u8)) {}
+
+pub(crate) fn finish_tick() {
+    if let Some(handler_fn) = BOTTOM_HALF.get() {
+        drop(handler_fn(disable_local(), TIMER_VECTOR));
     }
 }

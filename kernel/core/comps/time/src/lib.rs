@@ -11,7 +11,6 @@ use alloc::sync::Arc;
 use core::time::Duration;
 
 use component::{ComponentInitError, init_component};
-use rtc::Driver;
 use spin::Once;
 
 // Set this crate's log prefix for `ostd::log`.
@@ -22,6 +21,8 @@ macro_rules! __log_prefix {
 }
 
 mod clocksource;
+// The endovisor supplies wall time in the boot snapshot, so the guest needs no RTC probe.
+#[cfg(not(feature = "kernelet"))]
 mod rtc;
 mod system_time;
 mod tsc;
@@ -31,12 +32,11 @@ pub use system_time::SystemTime;
 
 pub static VDSO_DATA_HIGH_RES_UPDATE_FN: Once<fn(Instant, u64)> = Once::new();
 
-static RTC_DRIVER: Once<Arc<dyn Driver + Send + Sync>> = Once::new();
-
 #[init_component]
 fn time_init() -> Result<(), ComponentInitError> {
-    let rtc = rtc::init_rtc_driver();
-    RTC_DRIVER.call_once(|| rtc);
+    // The native clock samples an RTC; the guest gets a timestamp in its boot arguments.
+    #[cfg(not(feature = "kernelet"))]
+    rtc::RTC_DRIVER.call_once(rtc::init_rtc_driver);
     tsc::init();
     Ok(())
 }
