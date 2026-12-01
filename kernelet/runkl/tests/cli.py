@@ -382,6 +382,27 @@ def agent_proc_access(fixture):
     fixture.report("guest ptrace capability permits agent procfs access")
 
 
+def network_namespace_noop(fixture):
+    """The temporary network request preserves the caller's host namespace."""
+    cfg = fixture.config()
+    cfg["linux"] = {"namespaces": [{"type": "network"}]}
+    pid = fixture.create(cfg, "network-namespace")
+    inherited = os.stat("/proc/self/ns/net").st_ino
+    target = (fixture.root / fixture.name / "instance.placement").read_text()
+    group = Path("/sys/fs/cgroup") / target.lstrip("/")
+    carriers = (group / "cgroup.procs").read_text().split()
+    assert carriers
+    for carrier in carriers:
+        status = Path(f"/proc/{carrier}/status").read_text().splitlines()
+        helper = next(line.split()[1] for line in status if line.startswith("PPid:"))
+        for host_pid in [pid, carrier, helper]:
+            assert os.stat(f"/proc/{host_pid}/ns/net").st_ino == inherited
+    fixture.cmd("start", fixture.name)
+    assert reaped(pid) == 7
+    fixture.cmd("delete", fixture.name)
+    fixture.report("network namespace request accepted without changing proxy, helper or carrier host namespace")
+
+
 def bind_mount(fixture):
     cfg = fixture.config()
     cfg["mounts"] = [
@@ -1432,6 +1453,7 @@ SCENARIOS = {
         missing_process,
         killed_before_exec,
         agent_proc_access,
+        network_namespace_noop,
         bind_mount,
         seccomp_policy,
         copied_manager_files,

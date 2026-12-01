@@ -557,6 +557,12 @@ fn namespace_flags(namespaces: &Value) -> io::Result<u32> {
         {
             return Err(invalid(format!("unsupported namespace {ns}")));
         }
+        if ty == "network" {
+            // TODO: Create the sandbox's host network namespace before launching
+            // the proxy's workers and helper. Acceptance currently adds no host
+            // isolation. Never forward this request as a guest CLONE_NEWNET.
+            continue;
+        }
         if let Some((_, flag, _)) = NAMESPACE_TYPES.iter().find(|(name, _, _)| *name == ty) {
             flags |= *flag as u32;
             continue;
@@ -666,6 +672,19 @@ mod tests {
         ] {
             config["linux"] = json!({"cgroupsPath": path});
             assert!(parse(&config).is_err(), "{path}");
+        }
+    }
+
+    /// A new network namespace currently supplies no guest clone flag.
+    #[test]
+    fn new_network_namespace() {
+        let mut config = base();
+        for request in [
+            json!({"type":"network"}),
+            json!({"type":"network","path":""}),
+        ] {
+            config["linux"] = json!({"namespaces":[request]});
+            assert_eq!(parse(&config).unwrap().namespace_flags, 0);
         }
     }
 
