@@ -55,6 +55,12 @@ impl Ptmx {
         })
     }
 
+    // Each kernelet's OCI devpts mount can specify its own ptmx mode.
+    #[cfg(feature = "kernelet")]
+    pub(super) fn set_mount_mode(&self, mode: InodeMode) {
+        self.metadata.write().mode = mode;
+    }
+
     pub(crate) fn devpts(&self) -> Option<Arc<DevPts>> {
         self.inner.0.upgrade()
     }

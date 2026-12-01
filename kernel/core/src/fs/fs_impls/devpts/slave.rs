@@ -41,6 +41,9 @@ impl PtySlaveInode {
             device.as_ref(),
             devpts.sb().container_dev_id,
         );
+        // New guest slaves inherit the group and mode requested for their devpts mount.
+        #[cfg(feature = "kernelet")]
+        let metadata = devpts.options.slave_metadata(metadata);
         Arc::new(Self {
             device,
             metadata: RwLock::new(metadata),
