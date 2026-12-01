@@ -1156,6 +1156,8 @@ $(BZIMAGE): $(PATCH_STAMP) $(CONFIG)
 # missing from the log. Any other status fails the boot: 124 is the timeout,
 # a guest still running after TIMEOUT seconds; anything else, with no serial
 # log, is a QEMU that did not start.
+# The current one-page FPU layout cannot preserve AMX tile state.
+KLET_QEMU_CPU_EXCLUSIONS = ,-amx-tile,-amx-int8,-amx-bf16
 QEMU_CPU ?= host
 KLET_QEMU_CPU = $(QEMU_CPU)$(KLET_QEMU_CPU_EXCLUSIONS)
 
