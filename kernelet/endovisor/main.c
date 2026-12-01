@@ -555,6 +555,8 @@ static long klet_dev_ioctl(struct file *file, unsigned int cmd,
 		return klet_kind_list(uarg);
 	case KLET_KIND_UNREGISTER:
 		return klet_kind_unregister(uarg);
+	case KLET_REOPEN:
+		return klet_sandbox_reopen(uarg);
 	case KLET_CREATE:
 		return klet_sandbox_create(uarg);
 	default:

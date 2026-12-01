@@ -685,6 +685,13 @@ struct klet_inst {
 	struct klet_exit exit;
 	wait_queue_head_t exit_wq;
 	struct work_struct destroy_work;
+	// The table mutex protects the retained descriptor and instance key.
+	// Set under the instance mutex when the first exec descriptor is installed.
+	bool exec_issued;
+	struct file *managed_file;
+	struct klet_instance_id instance_id;
+	struct file *proxy_pidfd;
+	struct delayed_work proxy_watch;
 
 	/* the sandbox's command line, from KLET_CREATE */
 	char *cmdline;
@@ -885,6 +892,7 @@ int klet_image_start(struct klet_inst *inst);
 void klet_image_stop(struct klet_inst *inst);
 
 /* sandbox.c: KLET_CREATE, the sandbox descriptor, the exec descriptors, the end */
+long klet_sandbox_reopen(void __user *arg);
 long klet_sandbox_create(struct klet_create __user *uarg);
 struct linux_binprm;
 struct klet_inst *klet_exec_lookup(struct linux_binprm *bprm,
