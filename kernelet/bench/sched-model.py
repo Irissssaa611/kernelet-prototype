@@ -19,7 +19,7 @@ The policy, in the five rules this checks:
                     virtual CPU the host has descheduled receives none and five
                     ticks of slice can be seven milliseconds of wall clock;
   5. wake-up        a task woken into a level more urgent than the one running gets
-                    the processor within one tick plus slack.
+                    the processor within one tick of the target virtual CPU.
 
 Usage: sched-model.py <serial.log>
 """
@@ -36,6 +36,7 @@ re_task = re.compile(
 re_sw = re.compile(
     r"SCHED: sw (\d+) v(\d+) (\d+)->(\d+) p(\d+) r(\w+) @(\d+) c(\d+) k(\d+)")
 re_ev = re.compile(r"SCHED-EV (\w+) t(\d+) v(\d+) @(\d+)")
+re_wake = re.compile(r"SCHED: wake (\d+) t(\d+) v(\d+) k(\d+)")
 re_conf = re.compile(r"SCHED-CONF mode=(\S+) dur=(\d+) vcpus=(\d+)")
 
 
@@ -43,6 +44,7 @@ def main(path):
     tasks = {}
     switches = []
     events = []
+    wakes = []
     conf = None
 
     with open(path, "rb") as f:
@@ -69,6 +71,9 @@ def main(path):
                 "ms": int(m.group(7)), "tsc": int(m.group(8)),
                 "ticks": int(m.group(9)),
             })
+        m = re_wake.search(line)
+        if m:
+            wakes.append(tuple(map(int, m.groups())))
         m = re_ev.search(line)
         if m:
             events.append({"kind": m.group(1), "task": int(m.group(2)),
@@ -161,24 +166,37 @@ def main(path):
         current[v] = (nxt, s["ms"], s["ticks"])
 
     # --- 5. a wake into a more urgent level preempts within a tick --------
-    woken_late = 0
-    for e in events:
-        if e["kind"] != "wake":
-            continue
-        tid = e["task"]
-        t = tasks.get(tid)
-        if t is None:
-            continue
-        v = t["pin"] if t["pin"] >= 0 else e["vcpu"]
-        ran = [s for s in switches
-               if s["next"] == tid and s["vcpu"] == v and s["ms"] >= e["ms"]]
-        if not ran:
-            continue     # the run may be past the end of the trace
-        if ran[0]["ms"] - e["ms"] > TICK_MS + WAKE_SLACK_MS:
-            woken_late += 1
-    if woken_late:
-        fail("wake-up", "%d wake-up(s) of a more urgent task took longer than "
-                        "one tick plus %d ms" % (woken_late, WAKE_SLACK_MS))
+    if "wake_ticks=1" in text:
+        if not wakes:
+            fail("wake-up", "no urgent wake was recorded")
+        for seq, tid, vcpu, ticks in wakes:
+            ran = next((s for s in switches if s["seq"] > seq
+                        and s["next"] == tid and s["vcpu"] == vcpu), None)
+            if ran is None:
+                fail("wake-up", "t%d never ran on v%d after wake %d" % (tid, vcpu, seq))
+            elif ran["ticks"] - ticks > 1:
+                fail("wake-up", "t%d waited %d target ticks on v%d after wake %d"
+                     % (tid, ran["ticks"] - ticks, vcpu, seq))
+    else:
+        # Older saved traces only have the waker's wall-clock timestamp.
+        woken_late = 0
+        for e in events:
+            if e["kind"] != "wake":
+                continue
+            tid = e["task"]
+            t = tasks.get(tid)
+            if t is None:
+                continue
+            v = t["pin"] if t["pin"] >= 0 else e["vcpu"]
+            ran = [s for s in switches
+                   if s["next"] == tid and s["vcpu"] == v and s["ms"] >= e["ms"]]
+            if not ran:
+                continue     # the run may be past the end of the trace
+            if ran[0]["ms"] - e["ms"] > TICK_MS + WAKE_SLACK_MS:
+                woken_late += 1
+        if woken_late:
+            fail("wake-up", "%d wake-up(s) of a more urgent task took longer than "
+                            "one tick plus %d ms" % (woken_late, WAKE_SLACK_MS))
 
     levels = sorted({s["level"] for s in switches})
     print("  info    levels exercised: %s; reasons: %s"
