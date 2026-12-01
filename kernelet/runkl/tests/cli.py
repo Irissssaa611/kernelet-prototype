@@ -526,6 +526,42 @@ def copied_manager_files(fixture):
     fixture.report("manager configuration copies replace image entries without host synchronization or mutation")
 
 
+def mqueue_mount_noop(fixture):
+    """Skipped mqueue requests neither mount a filesystem nor cover existing data."""
+    cfg = fixture.config("""
+        set -eu
+        test ! -e /dev/mqueue
+        test ! -e /missing-mqueue
+        test -c /dev/null
+        awk '$5 == "/dev/pts" && / - devpts / {found=1} END {exit !found}' /proc/self/mountinfo
+        test -s /etc/alpine-release
+        test -s /etc/apk/repositories
+        test -d /after-mqueue
+        ! grep -q ' - mqueue ' /proc/self/mountinfo
+        echo available > /after-mqueue/probe
+    """)
+    cfg["mounts"] = [
+        {"type": "proc", "destination": "/proc"},
+        {"type": "mqueue", "source": "mqueue", "destination": "/dev/mqueue",
+         "options": ["nosuid", "noexec", "nodev"]},
+        {"type": "mqueue", "destination": "/missing-mqueue"},
+        # Skipped entries must not suppress the runtime's default device setup.
+        {"type": "mqueue", "destination": "/dev"},
+        {"type": "mqueue", "destination": "/dev/pts"},
+        {"type": "mqueue", "destination": "/etc/alpine-release"},
+        {"type": "mqueue", "destination": "/etc/apk", "options": ["ro"]},
+        {"type": "tmpfs", "destination": "/after-mqueue"},
+    ]
+    pid = fixture.create(cfg, "mqueue")
+    warnings = (fixture.work / "mqueue.err").read_text()
+    for destination in ("/dev/mqueue", "/missing-mqueue", "/etc/alpine-release", "/etc/apk"):
+        assert f"warning: skipping mqueue mount at {destination}:" in warnings
+    fixture.cmd("start", fixture.name)
+    assert reaped(pid) == 0, (fixture.work / "mqueue.err").read_text()
+    fixture.cmd("delete", fixture.name)
+    fixture.report("mqueue requests warn and skip; existing paths and later mounts remain usable")
+
+
 def masked_paths(fixture):
     release = fixture.rootfs / "etc/alpine-release"
     apk = fixture.rootfs / "etc/apk"
@@ -1473,6 +1509,7 @@ SCENARIOS = {
         bind_mount,
         seccomp_policy,
         copied_manager_files,
+        mqueue_mount_noop,
         masked_paths,
         sysctl_policy,
         readonly_paths,

@@ -268,6 +268,15 @@ pub(crate) fn create(
                 ),
             );
         }
+        if mount.ty == "mqueue" {
+            flags.log(
+                "warning",
+                &format!(
+                    "skipping mqueue mount at {}: Asterinas does not support POSIX message queues",
+                    mount.dest
+                ),
+            );
+        }
     }
     let configured_root = Path::new(crate::config::text(&cfg["root"]["path"])?);
     let rootfs = bundle::open_root(&bundle_dir, configured_root)?;

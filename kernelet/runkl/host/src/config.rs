@@ -213,6 +213,8 @@ fn fs_mount(mount: &Value) -> io::Result<Mount> {
     }
     match kind {
         "tmpfs" | "devpts" | "proc" | "sysfs" | "cgroup" | "cgroup2" | "devtmpfs" => (),
+        // This request is accepted and reported to the caller; the guest skips the mount.
+        "mqueue" => (),
         _ => {
             return Err(invalid(format!(
                 "mount {destination}: '{kind}' requires an unsupported filesystem backend"
@@ -784,6 +786,27 @@ mod tests {
         assert!(fs_mount(&mount).is_err());
         mount["source"] = json!("/host/config");
         mount["options"] = json!(["rshared"]);
+        assert!(fs_mount(&mount).is_err());
+    }
+
+    /// Accepts skipped mqueue requests without bypassing ordinary mount validation.
+    #[test]
+    fn deferred_mqueue_mount() {
+        let mut mount = json!({
+            "type": "mqueue", "source": "mqueue", "destination": "/dev/mqueue",
+            "options": ["nosuid", "noexec", "nodev"]
+        });
+        let parsed = fs_mount(&mount).unwrap();
+        assert_eq!(parsed.ty, "mqueue");
+        assert_eq!(parsed.dest, "/dev/mqueue");
+        assert_eq!(
+            parsed.flags,
+            libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV
+        );
+        mount["destination"] = json!("relative");
+        assert!(fs_mount(&mount).is_err());
+        mount["destination"] = json!("/dev/mqueue");
+        mount["options"] = json!(["unknown"]);
         assert!(fs_mount(&mount).is_err());
     }
 
