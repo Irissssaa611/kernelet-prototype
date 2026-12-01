@@ -71,6 +71,28 @@ FN_TEST(rearm_restores_readiness)
 }
 END_TEST()
 
+FN_TEST(periodic_read_counts_elapsed_intervals)
+{
+	const struct itimerspec every_ms = {
+		.it_value = { .tv_nsec = 1000000 },
+		.it_interval = { .tv_nsec = 1000000 },
+	};
+	struct timespec before;
+	uint64_t ticks;
+
+	// Start at the first millisecond of CLOCK_MONOTONIC. Every whole
+	// millisecond preceding settime is already due at the first read.
+	TEST_SUCC(clock_gettime(CLOCK_MONOTONIC, &before));
+	uint64_t elapsed_ms =
+		(uint64_t)before.tv_sec * 1000 + before.tv_nsec / 1000000;
+	TEST_SUCC(timerfd_settime(tfd, TFD_TIMER_ABSTIME, &every_ms, NULL));
+	TEST_RES(epoll_wait(epfd, &ev, 1, 1000), _ret == 1);
+	TEST_RES(read(tfd, &ticks, sizeof(ticks)),
+		 _ret == sizeof(ticks) && ticks >= elapsed_ms);
+	TEST_SUCC(timerfd_settime(tfd, 0, &disarmed, NULL));
+}
+END_TEST()
+
 FN_TEST(cleanup)
 {
 	TEST_SUCC(close(epfd));
