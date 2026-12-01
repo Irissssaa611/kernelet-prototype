@@ -19,3 +19,47 @@ Makefile's check targets run them.
 `make bench` runs all three and prints their tables, and never fails, because
 their assertions depend on the host being quiet. The book discusses the
 numbers in chapter 17 (what it costs).
+
+## Comparing Asterinas kernelets, standalone Asterinas and Linux
+
+Run the three-system comparison from the repository root on a quiet x86-64 KVM
+host in the project development container. The collection tool needs Python
+3.11 or later, PyYAML, the project build dependencies, and the native benchmark
+runner's `jq`, Python `yq` and TAP networking. The reporting tool also uses
+Matplotlib. Use a dedicated checkout because the upstream paired runner
+reformats its test disk between systems. Set `source_tree` to that checkout and
+`results` to an absolute output path.
+
+```bash
+source_tree=/path/to/benchmark-checkout
+results=/path/to/comparison-results
+export CARGO_INSTALL_ROOT="$source_tree/.local"
+export PATH="$CARGO_INSTALL_ROOT/bin:$PATH"
+export MAKEFLAGS="CARGO_OSDK=$CARGO_INSTALL_ROOT/bin/cargo-osdk"
+make -C "$source_tree" install_osdk
+# Populate the pinned benchmark Linux kernel if the container cache is empty.
+(
+    cd "$source_tree"
+    source test/initramfs/src/benchmark/common/prepare_host.sh
+    WGET_SCRIPT="$PWD/tools/atomic_wget.sh"
+    prepare_libs
+)
+python3 kernelet/tools/measure-asterinas-comparison.py "$results" --source "$source_tree"
+python3 kernelet/tools/report-asterinas-comparison.py "$results" --tree "$source_tree"
+```
+
+The collector freezes the eligible workload list and Git revision, then runs
+three passes serially. If a runner exits unsuccessfully, the collector saves
+its output under `failed-attempts/` and retries it after the other workloads.
+Repeating the collection command resumes from successful runs. A separate build or test can run between complete workloads by wrapping
+the entire command in `flock "$results/.workload.lock" ...`.
+
+After the first workload, `environment.json` records the host CPU topology,
+KVM guest configurations and kernel/module SHA-256 hashes. Each system's
+`pass-N/<system>/<suite>/<job>/result.json` records the actual guest memory and
+vCPU count. The adjacent `serial.log` contains the workload output. The
+`pass-N/baselines` tree retains the upstream paired logs and result files.
+After all passes, open `summary.md` for the medians, ratios, speedup figures
+and links to individual samples. To inspect a collection in progress, pass
+`--partial` to the reporting tool. Its `partial-summary.md` lists completed
+and pending samples and displays a median once all three samples are available.
