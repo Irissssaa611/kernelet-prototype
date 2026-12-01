@@ -179,6 +179,19 @@ fn process_pending(irq_guard: DisabledLocalIrqGuard, irq_num: u8) -> DisabledLoc
     process_all_pending(irq_guard)
 }
 
+/// The kernelet keeps virtual interrupts masked through the first-level handler.
+/// Wake the CPU-bound daemon so callbacks can run after the interrupt returns.
+#[cfg(feature = "kernelet")]
+fn process_all_pending(irq_guard: DisabledLocalIrqGuard) -> DisabledLocalIrqGuard {
+    if PENDING_MASK.load() & ENABLED_MASK.load(Ordering::Acquire) != 0 {
+        // Pending work is also checked when the daemon starts.
+        if let Some(waker) = DAEMON_WAKER.get_with(&irq_guard).get() {
+            waker.wake_up();
+        }
+    }
+    irq_guard
+}
+
 /// Processes all pending softirqs regardless of whether softirqs are disabled.
 ///
 /// This is called from the context of arbitrary tasks, meaning that we're processing softirqs using
@@ -187,6 +200,8 @@ fn process_pending(irq_guard: DisabledLocalIrqGuard, irq_num: u8) -> DisabledLoc
 ///
 /// To address this, we defer the work to a background daemon as soon as the maximum number of
 /// iterations is reached, or when the scheduler wants to preempt us.
+/// Native interrupts can be re-enabled while callbacks run in interrupt context.
+#[cfg(not(feature = "kernelet"))]
 fn process_all_pending(mut irq_guard: DisabledLocalIrqGuard) -> DisabledLocalIrqGuard {
     const SOFTIRQ_RUN_TIMES: u8 = 5;
 
