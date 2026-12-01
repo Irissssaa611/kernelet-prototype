@@ -8,6 +8,13 @@ use runkl_protocol::spec::Mount;
 
 use crate::spec::invalid;
 
+#[path = "root_metadata.rs"]
+mod root_metadata;
+
+pub(crate) fn prepare() -> io::Result<()> {
+    root_metadata::restore()
+}
+
 pub(crate) fn imported(m: &Mount) -> io::Result<bool> {
     if m.ty != "bind" {
         return Ok(false);

@@ -385,6 +385,7 @@ fn mounted_at(mounts: &[Mount], path: &str) -> bool {
 /// Any error aborts startup of this sandbox, whose filesystem may already be partially
 /// initialized.
 pub(crate) fn prepare_root(spec: &Spec) -> io::Result<()> {
+    crate::workload_root::prepare()?;
     if spec.readonly || !spec.readonly_paths.is_empty() {
         mount("/rootfs", "/rootfs", "", libc::MS_BIND | libc::MS_REC, "")?;
     }
