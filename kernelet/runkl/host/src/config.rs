@@ -567,6 +567,12 @@ fn namespace_flags(namespaces: &Value) -> io::Result<u32> {
             flags |= *flag as u32;
             continue;
         }
+        if ty == "pid" {
+            // TODO: Create a child guest PID namespace once Asterinas supports
+            // it. Until then the workload shares the agent's PID space and is
+            // not PID 1. Moving the host proxy cannot supply guest PID semantics.
+            continue;
+        }
         return Err(invalid(format!("unsupported namespace type {ty}")));
     }
     Ok(flags)
@@ -816,6 +822,16 @@ mod tests {
         config["ociVersion"] = json!("1.4.0");
         let error = parse(&config).err().unwrap().to_string();
         assert!(error.contains("1.4.0") && error.contains("1.0 through 1.3"));
+    }
+
+    /// A new PID namespace currently supplies no guest clone flag.
+    #[test]
+    fn new_pid_namespace() {
+        let mut config = base();
+        for request in [json!({"type":"pid"}), json!({"type":"pid","path":""})] {
+            config["linux"] = json!({"namespaces":[request]});
+            assert_eq!(parse(&config).unwrap().namespace_flags, 0);
+        }
     }
 
     /// Only a terminal interprets OCI dimensions and inherits default rows and columns.

@@ -279,6 +279,21 @@ def id_reuse(fixture):
     fixture.report("ID reuse, stale instance request rejection and immediate exit")
 
 
+def pid_namespace_noop(fixture):
+    """An accepted PID namespace request still leaves the workload below guest PID 1."""
+    cfg = fixture.config('printf "%s %s\\n" "$$" "$PPID"; test -d /proc/1 || exit 1; exit 7')
+    cfg["linux"] = {"namespaces": [{"type": "pid"}]}
+    cfg["mounts"] = [{"destination": "/proc", "type": "proc", "source": "proc"}]
+    pid = fixture.create(cfg, "pid-namespace")
+    assert os.stat(f"/proc/{pid}/ns/pid").st_ino == os.stat("/proc/self/ns/pid").st_ino
+    fixture.cmd("start", fixture.name)
+    assert reaped(pid) == 7
+    workload_pid, parent_pid = map(int, (fixture.work / "pid-namespace.out").read_text().split())
+    assert workload_pid > 1 and parent_pid == 1
+    fixture.cmd("delete", fixture.name)
+    fixture.report("PID namespace request accepted; workload remains a child of guest PID 1")
+
+
 def before_start(fixture):
     pid = fixture.create(fixture.config(), "signal-before-start")
     os.kill(pid, signal.SIGTERM)
@@ -1448,6 +1463,7 @@ SCENARIOS = {
         create_mount_boundary,
         lifecycle,
         id_reuse,
+        pid_namespace_noop,
         before_start,
         hook_rollback,
         missing_process,
