@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="866" height="764" viewBox="0 0 866 764" role="img" aria-labelledby="title desc">
+  <title id="title">OCI container state transitions and hooks</title>
+  <desc id="desc">Blue brackets pair each create, start or delete call with its return. Read down the main path through creating, created, running and stopped. During create the runtime sets up the environment and runs prestart, createRuntime and createContainer in order. Start runs startContainer and executes the program. After exec, poststart runs before start returns. A process can exit before start or while running, including after a fatal signal. Delete releases resources, runs poststop and frees the ID. Prestart, createRuntime, poststart and poststop run in the runtime namespace. CreateContainer and startContainer run in the container namespace. The createContainer executable path resolves in the runtime namespace. State queries do not change the state.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#465e6d"/>
+    </marker>
+    <g id="hook-mark"><path d="M0 -6L6 0L0 6L-6 0Z" fill="#e6a438" stroke="#9c640f"/></g>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #253e50; }
+      .state { fill: #195c5a; }
+      .state-name { fill: white; font-size: 21px; font-weight: 700; text-anchor: middle; }
+      .prefix { fill: #bde2dd; font-weight: 400; }
+      .command { fill: #235b96; font-size: 17px; font-weight: 700; }
+      .span { fill: none; stroke: #4882b5; stroke-width: 2; stroke-linecap: round; }
+      .return { fill: #235b96; font-size: 16px; }
+      .hook { fill: #8c5207; font-size: 16px; font-weight: 600; }
+      .where { font-size: 14px; }
+      .runtime-ns { fill: #305987; }
+      .container-ns { fill: #116756; }
+      .internal { fill: #6b538b; font-size: 16px; }
+      .note { fill: #506370; font-size: 14px; }
+      .edge, .line, .guide { fill: none; stroke: #465e6d; stroke-width: 2; stroke-linejoin: round; }
+      .edge { marker-end: url(#arrow); }
+      .guide { stroke: #9aaab3; stroke-width: 1.3; stroke-dasharray: 3 5; }
+    </style>
+  </defs>
+  <path fill="#fff" d="M0 0h866v764H0z"/>
+
+  <!-- Each bracket spans one successful caller invocation. Endpoints align with runtime milestones. -->
+  <g>
+    <path class="span" d="M29 51H18V296H29"/>
+    <text class="command" x="37" y="57">CLI command: create</text>
+    <text class="return" x="37" y="301">return: create</text>
+    <path class="span" d="M29 339H18V474H29"/>
+    <text class="command" x="37" y="345">CLI command: start</text>
+    <text class="return" x="37" y="479">return: start</text>
+    <path class="span" d="M29 633H18V737H29"/>
+    <text class="command" x="37" y="639">CLI command: delete</text>
+    <text class="return" x="37" y="742">return: delete</text>
+  </g>
+
+  <g transform="translate(138 0)">
+  <!-- The main path preserves the OCI lifecycle order. Only states have boxes. -->
+  <circle cx="232" cy="22" r="5" fill="#465e6d"/>
+  <text class="note" x="255" y="27">Caller supplies a unique container ID and bundle</text>
+  <path class="edge" d="M232 27V72"/>
+
+  <rect class="state" x="118" y="75" width="228" height="46" rx="23"/>
+  <text class="state-name" x="232" y="105"><tspan class="prefix">state:&#160;</tspan>creating</text>
+  <path class="edge" d="M232 121V270"/>
+  <text class="internal" x="255" y="150">internal: set up the container environment</text>
+  <use href="#hook-mark" x="232" y="173"/>
+  <text class="hook" x="255" y="179">hook: prestart <tspan class="note">(deprecated)</tspan></text>
+  <text class="where runtime-ns" x="500" y="179">in runtime namespace</text>
+  <use href="#hook-mark" x="232" y="200"/>
+  <text class="hook" x="255" y="206">hook: createRuntime</text>
+  <text class="where runtime-ns" x="500" y="206">in runtime namespace</text>
+  <use href="#hook-mark" x="232" y="227"/>
+  <text class="hook" x="255" y="233">hook: createContainer</text>
+  <text class="where container-ns" x="500" y="233">in container namespace</text>
+  <text class="note" x="255" y="254">Executable lookup: runtime namespace</text>
+
+  <rect class="state" x="118" y="273" width="228" height="46" rx="23"/>
+  <text class="state-name" x="232" y="303"><tspan class="prefix">state:&#160;</tspan>created</text>
+  <path class="edge" d="M232 319V420"/>
+  <use href="#hook-mark" x="232" y="367"/>
+  <text class="hook" x="255" y="373">hook: startContainer</text>
+  <text class="where container-ns" x="500" y="373">in container namespace</text>
+  <text class="internal" x="255" y="402">internal: execute the configured program</text>
+
+  <!-- A query is a read. The dotted line deliberately has no transition arrow. -->
+  <path class="guide" d="M348 296H397"/>
+  <text class="command" x="410" y="293">CLI command: state</text>
+  <text class="note" x="410" y="314">Read any state from creating to stopped.</text>
+
+  <rect class="state" x="118" y="423" width="228" height="46" rx="23"/>
+  <text class="state-name" x="232" y="453"><tspan class="prefix">state:&#160;</tspan>running</text>
+  <path class="edge" d="M346 446H370Q380 446 380 456V474H554"/>
+  <use href="#hook-mark" x="405" y="474"/>
+  <text class="hook" x="418" y="442">hook: poststart</text>
+  <text class="where runtime-ns" x="418" y="462">in runtime namespace</text>
+  <text class="note" x="564" y="479">start completes</text>
+
+  <!-- Exit while running, or before start. Kill can leave the state unchanged. -->
+  <path class="edge" d="M232 469V559"/>
+  <text class="internal" x="255" y="498">internal: process exits on its own</text>
+  <text class="note" x="255" y="528">or</text>
+  <text class="command" x="281" y="528">CLI command: kill</text>
+  <text class="note" x="455" y="528">if the signal causes exit</text>
+  <path class="edge" d="M118 296H103Q93 296 93 306V575Q93 585 103 585H115"/>
+  <text class="note" x="103" y="390">Process exits</text>
+  <text class="note" x="103" y="411">before start</text>
+
+  <rect class="state" x="118" y="562" width="228" height="46" rx="23"/>
+  <text class="state-name" x="232" y="592"><tspan class="prefix">state:&#160;</tspan>stopped</text>
+  <path class="edge" d="M232 608V727"/>
+  <text class="internal" x="255" y="668">internal: release runtime-created resources</text>
+  <use href="#hook-mark" x="232" y="691"/>
+  <text class="hook" x="255" y="697">hook: poststop</text>
+  <text class="where runtime-ns" x="500" y="697">in runtime namespace</text>
+  <circle cx="232" cy="737" r="7.5" fill="white" stroke="#465e6d" stroke-width="2"/>
+  <circle cx="232" cy="737" r="3.5" fill="#465e6d"/>
+  <text class="note" x="255" y="742">The ID can be reused</text>
+  </g>
+</svg>

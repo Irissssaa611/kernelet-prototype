@@ -48,13 +48,13 @@ The kernel places the program in memory rather than loading it. A real kernel re
 #[ostd::main]
 pub fn main() {
     let vm_space = Arc::new(create_vm_space(PROGRAM_BINARY));
-    vm_space.activate();
+    vm_space.activate(&ostd::irq::disable_local());
     let user_task = create_user_task(vm_space);
-    user_task.run();
+    user_task.start();
 }
 ```
 
-`main` builds an address space holding the program, makes it current on this processor with `activate`, creates a task to run the program, and puts the task on the scheduler's queue with `run()`. `#[ostd::main]` marks it as the function the framework calls once it has booted, and generates the entry, `__ostd_main`, that calls it.
+`main` builds an address space holding the program, makes it current on this processor with `activate`, creates a task to run the program, and puts the task on the scheduler's queue with `start()`. `#[ostd::main]` marks it as the function the framework calls once it has booted, and generates the entry, `__ostd_main`, that calls it.
 
 The address space `main` activates is still active when the task runs. `main` runs before any task exists; the task first runs when `main` returns, on the same processor, and nothing in between switches address spaces.
 

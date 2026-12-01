@@ -60,46 +60,35 @@ Inside Linux, vOSTD may not dereference a tenant address as OSTD does on a machi
 
 Instead, a copy walks the page table from the tenant address to the frame, and copies through the frame's direct-map alias, an ordinary kernel address.
 
-On a bad address, vOSTD returns the page-fault error at once, where OSTD would first call the kernel proper's own page-fault handler and retry. An unmapped or read-only address is a *result* of the walk, not a fault.
+If the walk finds a missing page or insufficient permissions, vOSTD leaves the read section before calling the kernel proper's registered fault handler.
+For the active address space, Asterinas can fault in a page or make a private copy for writing.
+If the handler succeeds, vOSTD retries the same address.
+If the caller holds an atomic guard, the address space is inactive, the handler is absent, or the handler rejects the access, the caller receives a page-fault error and the number of bytes copied before the failure.
 
-Returning the error is enough for kernels that map eagerly, not for one that maps on demand. Asterinas's full kernel proper maps on demand, so before it can run as a kernelet vOSTD must call its handler outside the read section described below and walk again. vOSTD does not do that.
-
-*Simplified from `vostd/src/mm/io.rs`: `Region`, `resolve`, `copy_regions`, `copy_opaque`.*
+*Simplified from `vostd/src/mm/io.rs`: `copy_regions`, `copy_opaque`.*
 
 ```rust
-enum Region {
-    Kernel { cursor: usize, end: usize },                  // a kernel buffer
-    User { root: Paddr, cursor: Vaddr, end: Vaddr },       // tenant memory, to be walked through `root`
-}
-
-impl Region {
-    fn resolve(&self, write: bool) -> Option<(*mut u8, usize)> {   // the head of the region, as a kernel pointer
-        match *self {
-            Region::Kernel { cursor, end } => Some((cursor as *mut u8, end - cursor)),
-            Region::User { root, cursor, end } => {
-                let leaf = page_table::walk(root, cursor & !(PAGE_SIZE - 1))?;    // None: a page fault
-                if write && !leaf.flags.contains(PageFlags::W) { return None; }
-                let offset = cursor % PAGE_SIZE;
-                let len = (PAGE_SIZE - offset).min(end - cursor);               // up to the end of this page
-                Some(((paddr_to_vaddr(leaf.paddr) + offset) as *mut u8, len))
-            }
-        }
-    }
-}
-
-fn copy_regions(dst: &mut Region, src: &mut Region) -> (usize, bool) {
+fn copy_regions(dst: &mut Region, src: &mut Region) -> Result<usize, (Error, usize)> {
+    let total = dst.remain().min(src.remain());
+    let mut copied = 0;
     while copied < total {
-        let done = rcu::read(|| {                                      // run inside a read section (below)
-            let (dptr, dlen) = dst.resolve(true)?;
-            let (sptr, slen) = src.resolve(false)?;
+        let step = rcu::read(|| {
+            let (dptr, dlen) = dst.resolve(Access::Write)?;
+            let (sptr, slen) = src.resolve(Access::Read)?;
             let n = dlen.min(slen).min(total - copied);
             unsafe { copy_opaque(dptr, sptr, n) };
-            Some(n)
+            Ok(n)
         });
-        let Some(n) = done else { return (copied, false) };            // a fault: how far we got
-        dst.advance(n); src.advance(n); copied += n;
+        let n = match step {
+            Ok(n) => n,
+            Err(fault) if fault.handle() => continue,
+            Err(_) => return Err((Error::PageFault, copied)),
+        };
+        dst.advance(n);
+        src.advance(n);
+        copied += n;
     }
-    (copied, true)
+    Ok(copied)
 }
 
 unsafe fn copy_opaque(dst: *mut u8, src: *const u8, n: usize) {
@@ -135,14 +124,16 @@ pub fn unmap(&mut self, len: usize) -> usize {
     /* ... plus the withheld set's pages in the range ... */
     rcu::synchronize();                                          // every copy in progress is done
     let n = frames.len();
-    for p in frames { drop(UFrame::from_raw(p)); }               // now the frames may go back
+    // Each removed entry hands back its one reference.
+    for p in frames { drop(unsafe { UFrame::from_raw(p) }); }
     self.flusher.dispatch_tlb_flush();                           // issue flushes the kernel proper queued earlier on this cursor; this range was flushed by the zap
     n
 }
 
 pub(crate) fn into_raw(self) -> Paddr { let p = self.paddr; core::mem::forget(self); p }
 
-pub(crate) fn from_raw(paddr: Paddr) -> Self {
+// The caller must own the reference returned by into_raw.
+pub(crate) unsafe fn from_raw(paddr: Paddr) -> Self {
     assert!(allocator::refcount(paddr).unwrap() > 0);          // the frame is the grant's and in use
     Self::from_raw_unchecked(paddr)
 }
@@ -156,7 +147,11 @@ Memory pressure leaves the area's entries alone: `make mem-pressure` tries to dr
 
 `unmap` waits for every copy in progress before it frees a frame. A copy takes no cursor, since that would serialize every copy against every cursor, so it may still be reading the frame whose entry the `unmap` just cleared. The wait is a minimal RCU (*read-copy-update*: readers take no lock, and a writer waits until every reader in progress has finished before it frees anything): the `rcu::read` around each page of a copy, and the `rcu::synchronize()` in `unmap` before the frames are freed, which waits a *grace period*, until every reader in progress has finished.
 
-`synchronize` waits for every virtual CPU that was inside a read section when it was called. Each virtual CPU has a sequence word, odd while it is inside one. `synchronize` skips its own virtual CPU: its caller is not in a read section, and since a read section holds a preemption guard, no other task on this virtual CPU can have been switched out partway through one.
+Each virtual CPU publishes an odd sequence number while it copies a page with local virtual interrupts masked.
+After clearing an entry or restricting its permissions, the writer calls `synchronize` outside a read section.
+It scans every virtual CPU, including its own.
+If it finds an odd sequence number, it waits for the number to change before moving on.
+Scanning every slot also covers a caller that migrates during the scan.
 
 The wait is short, one page's walk and copy, unless Linux has descheduled the reader's carrier; then the waiter spins, telling the host through `vcpu_on_spin`, until that carrier runs again.
 
@@ -249,7 +244,7 @@ A helper task to do the work later is not available. A task spawned before the k
 
 The list is drained at the next point where sleeping is allowed: every sleeping memory service's wrapper (`vm_create`, `vm_map`, `vm_unmap`, `vm_protect`, `vm_wait`, `vm_destroy`) and `vcpu_idle`, whenever the caller holds no guard and no spin lock, has virtual interrupts on and is not in an upcall. A guard is excluded although a memory service may sleep under one (rule 1, below), because the drain may take long and the caller did not ask for it.
 
-The drain is not prompt, but it is bounded. A sandbox that never idles keeps its retired spaces, but `vm_create` is a drain point, so a new space never waits behind retired ones, and the backlog is at most the 64 spaces a kernelet may hold, all charged to the sandbox's own grant and to page tables Linux already counts.
+The drain is not prompt, but it is bounded. A sandbox that never idles keeps its retired spaces, but `vm_create` is a drain point, so a new space never waits behind retired ones, and the backlog is bounded by the sandbox’s address-space pool (its task limit clamped to 64–4,096 spaces), all charged to the sandbox's own grant and to page tables Linux already counts.
 
 The drain unmaps the whole space, which flushes and releases every frame, the withheld set's included, and then calls `vm_destroy`.
 
@@ -276,53 +271,24 @@ fn destroy(mut node: Node) {
     backend.unmap(0, MAX_USERSPACE_VADDR);
     frames.extend(node.withheld.values().map(|&(p, _)| p));
     rcu::synchronize();
-    for p in frames { drop(UFrame::from_raw(p)); }
+    // The retired space owns one reference per remaining entry.
+    for p in frames { drop(unsafe { UFrame::from_raw(p) }); }
     backend.destroy();                                     // vm_destroy
 }
 ```
 
 ## The rule about sleeping
 
-Inside Linux, a memory service may sleep even when the kernel proper calls it under a preemption guard, which OSTD forbids on a machine. The kernel proper calls `map` holding a preemption guard, because every cursor takes one. Every memory service except `vm_flush`, `vm_activate` and `vm_wake` may sleep in Linux: `vm_map`, `vm_unmap` and `vm_protect` wait for the address-space lock; `vm_map` may wait for a page-table page; `vm_unmap`'s zap may be preempted between page-table pages; and `vm_wait` sleeps by design. The design states the rule in four parts:
+Linux may put a carrier to sleep in a memory service while the caller holds a guest spin lock or preemption guard. For example, a TCP copy can touch a cold user page while holding its socket locks. vOSTD leaves the page-table read section, checks that the address space is active and calls the guest fault handler. The handler can install the page through `vm_map`, and the ordinary TCP copy resumes. Asterinas still honors an explicit request to disable fault handling.
 
-1. A service may sleep whenever its work needs it. Its prologue lifts the mirror of chapter 13, so Linux sees nothing wrong, and its epilogue restores it.
-2. A service that may sleep must not be called while the caller holds a kernelet **spin lock** or has virtual interrupts off; under a plain preemption guard it may. The reason for the spin lock is lock-holder preemption: a spin lock held across a Linux sleep makes every other virtual CPU that wants it spin for the sleep's length. The reason for the interrupts is a promise: with interrupts off the kernel proper is promised that no handler runs before it unmasks, so a kick sent during the sleep would be delayed past the carrier's return until the unmask, where rule 3's delay ends with the return.
-3. A sleep delays this virtual CPU's pending virtual interrupts until the carrier returns, exactly as a Linux preemption does; the design accepts that.
-4. The mirror remains a latency optimization and is load-bearing for correctness nowhere.
+The service prologue lifts the carrier's mirrored Linux preemption count and restores it on return. Throughout a host sleep the guest keeps its guards and resumes the same task on the same virtual CPU. Other virtual CPUs can wait longer for a lock, and pending virtual interrupts can be delayed while the carrier sleeps. The guest scheduler's atomic-mode checks still apply to attempts to block or switch guest tasks.
 
-Rule 1 is sound because a kernelet's critical section promises only that no kernelet task switch happens on this virtual CPU until the guard drops, as Problem 2 of chapter 13 argued. A sleep in Linux is the same event as a Linux preemption, which the kernelet already survives at any instruction. On a machine a guard has a second job: OSTD frees page-table pages only after every processor has switched tasks, so a guard keeps them alive. Here no table is freed, and vOSTD's grace period watches each virtual CPU's sequence word rather than task switches, so a guard held across a Linux sleep changes nothing.
+Sleeping memory services require virtual interrupts to be enabled. This condition also applies when the caller chose a spin lock that masks interrupts. The guest enters idle or user mode only after releasing its spin locks. Deferred address-space destruction waits until the caller has released its guards and enabled interrupts.
 
-Rule 2 is the one place where vOSTD asks more of the kernel proper than OSTD does: a kernel proper that maps under a spin lock or with virtual interrupts off runs on a machine and is stopped here.
-
-vOSTD asserts the rule before every sleeping memory service, with a count of spin locks held that is separate from the guard count, and stops the kernelet rather than counting violations, so a kernel proper under the tenant's control cannot break the rule through the memory services; only the sandbox's own virtual CPUs would spin, within its own share. Whether Asterinas's full kernel proper keeps the rule everywhere has not been checked.
-
-The heap services break rule 2, a known gap that costs latency, not soundness. They may sleep inside `kmalloc`, carry no assertion, and are called under spin locks, the withheld set's insert among them. By rule 4 that costs latency only: a virtual CPU that wants the lock spins, and hands its turn on through `vcpu_on_spin`, for as long as `kmalloc` sleeps.
-
-*Simplified from `vostd/src/mm/backend.rs` and `vostd/src/sync/spin.rs`: `sleeping`, `Backend::map`, `assert_may_sleep`.*
-
-```rust
-fn sleeping(name: &str) {                                  // every sleeping memory service's stub begins here
-    r2::assert_may_sleep(name);                            // rule 2
-    retire::drain_if_safe();                               // and a drain point for the retire list
-}
-
-pub(crate) fn map(&self, va: Vaddr, paddr: Paddr, prot: u32) {
-    sleeping("vm_map");
-    let r = unsafe { (svc().vm_map)(self.id, va as u64, paddr as u64, prot) };
-    if r < 0 { map_failed(va, paddr, r); }                 // as on a machine: a page-table node it cannot get is a panic
-}
-
-pub(crate) fn assert_may_sleep(service: &str) {
-    if held() != 0 || irq_is_off() {
-        panic!("R2 violated: the sleeping service {} was called holding {} kernelet spin lock(s)", service, held());   // R2 is the code's name for rule 2
-    }
-}
-```
-
-Two tests exercise the rule. `make mem-func` runs on a Linux built with `CONFIG_DEBUG_ATOMIC_SLEEP`, which complains whenever Linux code might sleep with Linux's preemption count raised. Inside a preemption guard it maps a page into a fresh 2 MiB region, which makes Linux allocate a page-table page, and Linux reports nothing. `make mem-r2` does the same under a spin lock, and vOSTD stops the kernelet before the call crosses.
+`make mem-func` checks a map under a preemption guard. `make mem-r2` requests a real host sleep during a map under a guest spin lock, checks that the mapping succeeded and that the guest did not switch tasks, and checks the host log for atomic-sleep warnings.
 
 <div class="recap">
 
-**Recap.** vOSTD reads Linux's page table through the direct map with a four-level walk that needs no lock, because the endovisor's reference keeps the table alive and Linux writes entries with single stores. Copies walk to the frame and go through its direct-map alias with an opaque `rep movsb`, inside an RCU read section, and `unmap` waits a grace period before it frees a frame. vOSTD counts the Linux entry as holding the frame's reference. A cursor takes a striped range lock whose waiters sleep in Linux through `vm_wait` and `vm_wake`. Pages without read permission live in a withheld set, not in the table. A dropped space goes on a retire list and is destroyed at the next point where sleeping is allowed. A memory service may sleep under a preemption guard, never under a spin lock or with virtual interrupts off; the heap services break that rule, a known gap that costs latency.
+**Recap.** vOSTD reads Linux's page table through the direct map with a four-level walk that needs no lock, because the endovisor's reference keeps the table alive and Linux writes entries with single stores. Copies walk to the frame and go through its direct-map alias with an opaque `rep movsb`, inside an RCU read section, and `unmap` waits a grace period before it frees a frame. vOSTD counts the Linux entry as holding the frame's reference. A cursor takes a striped range lock whose waiters sleep in Linux through `vm_wait` and `vm_wake`. Pages without read permission live in a withheld set, not in the table. A dropped space goes on a retire list and is destroyed at the next point where sleeping is allowed. With virtual interrupts enabled, the host may sleep in a memory service while the guest retains a spin lock or preemption guard.
 
 </div>

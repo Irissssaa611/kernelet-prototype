@@ -44,7 +44,7 @@ Every change to an address space is made under its lock, `mmap_lock`. An address
 ```c
 s64 klet_do_vm_create(struct klet_carrier *c)
 {
-	sp = a free slot in inst->spaces[];                       /* at most 64 spaces per kernelet */
+	sp = a free slot in inst->spaces[];                       /* pool sized for the sandbox task limit */
 	sp->mm = kernelet_mm_alloc(inst->owner);                  /* an empty address space; owner: the holder's main thread */
 	sp->file = anon_inode_create_getfile("[kernelet-space]", &klet_space_fops, sp, O_RDWR, NULL);
 	klet_space_make_area(sp);
@@ -175,7 +175,7 @@ static int klet_prot_to_pgprot(u32 prot, pgprot_t *out)
 
 static s64 klet_space_insert(struct klet_space *sp, struct vm_area_struct *vma, u64 va, u64 paddr, pgprot_t pgprot)
 {
-	if (!klet_in_grant(sp->inst, paddr, PAGE_SIZE))            /* THE check: the frame must be the kernelet's */
+	if (!klet_owns_frame(sp->inst, paddr))            /* THE check: the frame must be the kernelet's */
 		return -KLET_NOT_OWNED;
 	if (va < sp->start || va >= sp->end)
 		return -KLET_INVALID;

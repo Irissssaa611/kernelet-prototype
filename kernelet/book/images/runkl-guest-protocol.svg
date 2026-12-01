@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="978" viewBox="0 0 840 978" role="img" aria-labelledby="title desc">
+  <title id="title">Proposed host–guest protocol for the initial process</title>
+  <desc id="desc">On the Linux host, runkl create launches a PID proxy. The proxy asks the guest agent to prepare the container's initial process. That child waits until a later CLI invocation sends start through the proxy. The agent lets the child call execve and reports the result through the proxy. The proxy forwards caller stdin to the workload through the agent. Stdout and stderr return through the agent and proxy to their respective host endpoints. The proxy also forwards signals and receives an asynchronous exit report.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#526579"/>
+    </marker>
+    <marker id="event-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#796497"/>
+    </marker>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #1b3041; }
+      .heading { font-size: 19px; font-weight: 700; }
+      .label { font-size: 16px; font-weight: 600; }
+      .note { font-size: 14px; fill: #40576a; }
+      .message { font-size: 15px; }
+      .edge { fill: none; stroke: #526579; stroke-width: 1.8; stroke-linejoin: round; marker-end: url(#arrow); }
+      .reply { stroke-dasharray: 6 4; }
+      .event { stroke: #796497; stroke-width: 2.6; marker-end: url(#event-arrow); }
+      .lifeline { stroke: #9aabba; stroke-width: 1.3; stroke-dasharray: 3 4; }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="838" height="976" rx="14" fill="#fff" stroke="#a8b5c1"/>
+  <rect x="12" y="12" width="372" height="86" rx="8" fill="#f2f6fb"/>
+  <rect x="394" y="12" width="434" height="86" rx="8" fill="#f1f6f4"/>
+  <text class="heading" x="28" y="38">Linux host</text>
+  <text class="heading" x="410" y="38">Asterinas sandbox</text>
+  <g text-anchor="middle" class="label">
+    <rect x="26" y="49" width="130" height="36" rx="18" fill="#d5efeb" stroke="#69a49c"/>
+    <text x="91" y="73">runkl CLI</text>
+    <rect x="207" y="49" width="151" height="36" rx="7" fill="#e0edff" stroke="#739bd0"/>
+    <text x="282" y="73">PID proxy</text>
+    <rect x="423" y="49" width="157" height="36" rx="7" fill="#eee7fa" stroke="#a591c5"/>
+    <text x="501" y="73">Guest agent</text>
+    <rect x="637" y="49" width="178" height="36" rx="7" fill="#e3edfc" stroke="#8ba9d1"/>
+    <text x="726" y="73">Workload (init)</text>
+  </g>
+
+  <text class="note" x="26" y="116">Each CLI command runs separately.</text>
+  <text class="note" x="408" y="116">Proxy ↔ agent: TypedIO vsock or VirtIO vsock</text>
+  <g transform="translate(0 25)">
+  <rect x="12" y="108" width="816" height="170" rx="8" fill="#f2f6fb"/>
+  <rect x="12" y="286" width="816" height="165" rx="8" fill="#f1f6f4"/>
+  <rect x="12" y="631" width="816" height="115" rx="8" fill="#f2f6fb"/>
+  <rect x="12" y="754" width="816" height="122" rx="8" fill="#f7f3ec"/>
+  <rect x="12" y="459" width="816" height="164" rx="8" fill="#f1f6f4"/>
+  <g class="label">
+    <text x="24" y="133">Create</text>
+    <text x="24" y="311">Start</text>
+    <text x="24" y="484">I/O</text>
+    <text x="24" y="656">Signal</text>
+    <text x="24" y="779">Exit</text>
+  </g>
+  <g class="lifeline">
+    <path d="M91 110V272 M91 289V442 M91 634V742 M282 146V828 M501 110V822 M726 196V785"/>
+  </g>
+
+  <!-- create starts the proxy. Each later CLI invocation reaches the same proxy. -->
+  <g class="message" text-anchor="middle">
+    <text x="186" y="140">launch proxy</text>
+    <path class="edge" d="M92 147H280"/>
+    <text x="391" y="164">prepare(process, …)</text>
+    <path class="edge" d="M283 171H499"/>
+    <text x="613" y="189">set up child and its streams</text>
+    <path class="edge" d="M502 196H724"/>
+    <text class="note" x="717" y="218">Child waits for start.</text>
+    <text x="391" y="229">prepared(init handle)</text>
+    <path class="edge reply" d="M500 236H284"/>
+    <text class="note" x="612" y="140">CLI registers proxy pidfd with the</text>
+    <text class="note" x="612" y="159">endovisor before sandbox boot.</text>
+    <text x="186" y="254">ready</text>
+    <path class="edge reply" d="M281 261H93"/>
+  </g>
+
+  <!-- The child itself calls execve. The agent reports whether that call succeeded. -->
+  <g class="message" text-anchor="middle">
+    <text x="186" y="309">start via Unix socket</text>
+    <path class="edge" d="M92 316H280"/>
+    <text x="391" y="330">start(init)</text>
+    <path class="edge" d="M283 337H499"/>
+    <text x="613" y="352">let child call execve</text>
+    <path class="edge" d="M502 359H724"/>
+    <text x="613" y="378">execve succeeds or fails</text>
+    <path class="edge reply" d="M725 385H503"/>
+    <text x="391" y="403">started or start_failed</text>
+    <path class="edge reply" d="M500 410H284"/>
+    <text x="186" y="428">start result</text>
+    <path class="edge reply" d="M281 435H93"/>
+  </g>
+
+  <!-- These host endpoints remain open after the CLI returns. -->
+  <g text-anchor="middle">
+    <rect x="59" y="467" width="119" height="27" rx="13" fill="#fff" stroke="#92aea6"/>
+    <text class="note" x="118" y="486">Caller’s stdio</text>
+    <path class="lifeline" d="M118 494V616"/>
+  </g>
+  <g class="message" text-anchor="middle">
+    <text x="200" y="502">read stdin</text>
+    <path class="edge" d="M119 509H280"/>
+    <text x="391" y="518">forward stdin bytes</text>
+    <path class="edge" d="M283 525H499"/>
+    <text x="613" y="534">write to child’s stdin</text>
+    <path class="edge" d="M502 541H724"/>
+
+    <text x="613" y="566">write to stdout or stderr</text>
+    <path class="edge" d="M725 573H503"/>
+    <text x="391" y="583">forward bytes with stream ID</text>
+    <path class="edge" d="M500 590H284"/>
+    <text x="200" y="601">write to matching fd</text>
+    <path class="edge" d="M281 608H120"/>
+  </g>
+
+  <g class="message" text-anchor="middle" transform="translate(0 172)">
+    <text x="186" y="482">kill request</text>
+    <path class="edge" d="M92 489H280"/>
+    <text x="391" y="504">signal(init, signo)</text>
+    <path class="edge" d="M283 511H499"/>
+    <text x="613" y="526">deliver via guest kernel</text>
+    <path class="edge" d="M502 533H724"/>
+    <text x="391" y="547">delivery result</text>
+    <path class="edge reply" d="M500 554H284"/>
+    <text x="186" y="557">delivery result</text>
+    <path class="edge reply" d="M281 564H93"/>
+  </g>
+
+  <!-- Exit originates in the guest, independently of any active CLI invocation. -->
+  <g class="message" text-anchor="middle" transform="translate(0 172)">
+    <text x="613" y="606">agent observes exit via wait4</text>
+    <path class="edge" d="M725 613H503"/>
+    <text x="391" y="635">exited(init, code or signal)</text>
+    <path class="edge event" d="M500 642H284"/>
+    <text class="note" x="395" y="667">Shared runtime records the guest exit result and wakes waiters.</text>
+    <text class="note" x="395" y="689">CLI path: the proxy drains output and exits with the child’s normal exit code.</text>
+  </g>
+  </g>
+  <rect x="12" y="912" width="816" height="55" rx="8" fill="#eef1f5"/>
+  <text class="label" x="26" y="935">Linux kernel</text>
+  <text class="note" x="144" y="935">The endovisor requests sandbox termination when the registered proxy exits.</text>
+  <text class="note" x="144" y="956">A later runkl delete reopens the saved instance, waits for teardown and destroys it.</text>
+</svg>
