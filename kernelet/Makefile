@@ -646,6 +646,70 @@ asterinas-shell-test: stage-asterinas-shell
 
 # Boot the archive produced by the top-level initramfs target inside Asterinas.
 # ASTER_INITRAMFS selects an existing archive (plain or gzip) for a repeated run.
+ASTER_NATIVE_RUN ?= $(BUILD)/aster-native
+ASTER_NATIVE_STAGE := $(ASTER_NATIVE_RUN)/stage
+ASTER_NATIVE_SERIAL ?= $(ASTER_NATIVE_RUN)/serial.log
+ASTER_NATIVE_IMAGE_DIR := $(abspath $(ASTER_NATIVE_RUN)/image-build)
+ASTER_NATIVE_IMAGE := $(ASTER_NATIVE_IMAGE_DIR)/initramfs.cpio$(if $(filter 1,$(INITRAMFS_SKIP_GZIP)),,.gz)
+ASTER_NATIVE_ARCHIVE := $(or $(ASTER_INITRAMFS),$(ASTER_NATIVE_IMAGE))
+ifeq ($(AUTO_TEST),conformance)
+# The eligible gVisor PipeFdCount variants peak at roughly 2.5 GiB.
+ifeq ($(CONFORMANCE_TEST_SUITE),gvisor)
+ASTER_MEMORY_MIB ?= 3072
+ASTER_HOST_MEMORY ?= 6G
+else ifeq ($(CONFORMANCE_TEST_SUITE),xfstests)
+# The tmpfs short run peaks at 1.37 GiB.
+ASTER_MEMORY_MIB ?= 2048
+ASTER_HOST_MEMORY ?= 4G
+else
+ASTER_MEMORY_MIB ?= 1024
+ASTER_HOST_MEMORY ?= 3G
+endif
+endif
+ASTER_MEMORY_MIB ?= 256
+ASTER_HOST_MEMORY ?= 2G
+ASTER_NATIVE_CONFIG := $(ASTER_NATIVE_STAGE)/asterinas.conf
+
+.PHONY: asterinas-initramfs stage-asterinas-native asterinas-native run-asterinas-native
+asterinas-initramfs:
+	mkdir -p "$(ASTER_NATIVE_IMAGE_DIR)"
+	+test/build-initramfs.sh $(MAKE) BUILD_DIR="$(ASTER_NATIVE_IMAGE_DIR)" BENCHMARK="$(or $(BENCHMARK),none)" \
+	  $(if $(filter regression,$(AUTO_TEST)),ENABLE_REGRESSION_TEST=true) \
+	  $(if $(filter conformance,$(AUTO_TEST)),ENABLE_CONFORMANCE_TEST=true) "$(ASTER_NATIVE_IMAGE)"
+
+# A supplied archive is used verbatim. Otherwise build the kernelet test tree.
+ifeq ($(strip $(ASTER_INITRAMFS)),)
+stage-asterinas-native: asterinas-initramfs
+endif
+# Pass workload values through the environment to preserve shell metacharacters in filters.
+stage-asterinas-native: export ASTER_MEMORY_MIB := $(ASTER_MEMORY_MIB)
+stage-asterinas-native:
+	@mkdir -p "$(BUILD)"
+	+@flock "$(BUILD)/.native-components.lock" $(MAKE) KLET_KERNEL=asterinas endovisor-module $(BUILD)/asterinas-shell image
+	mkdir -p "$(ASTER_NATIVE_STAGE)/modules" "$(ASTER_NATIVE_STAGE)/tests"
+	cp $(ENDOVISOR_KO) "$(ASTER_NATIVE_STAGE)/modules/"
+	echo endovisor.ko > "$(ASTER_NATIVE_STAGE)/modules/order"
+	cp $(BUILD)/asterinas.image "$(ASTER_NATIVE_STAGE)/"
+	cp $(BUILD)/asterinas-shell "$(ASTER_NATIVE_STAGE)/tests/10-native"
+	@if ! test "$(ASTER_NATIVE_ARCHIVE)" -ef "$(ASTER_NATIVE_STAGE)/native.cpio"; then \
+	  cp --remove-destination --reflink=auto "$(ASTER_NATIVE_ARCHIVE)" "$(ASTER_NATIVE_STAGE)/native.cpio"; \
+	fi
+	sha256sum "$(ASTER_NATIVE_STAGE)/native.cpio" > "$(ASTER_NATIVE_RUN)/archive.sha256"
+	python3 tools/run-asterinas-native.py configure "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_ARCHIVE)"
+	$(MAKE) initramfs STAGE="$(ASTER_NATIVE_STAGE)" INIT="$(ASTER_NATIVE_RUN)/init" INITRAMFS="$(ASTER_NATIVE_RUN)/host.cpio.gz" \
+	  INITRAMFS_LIST="$(ASTER_NATIVE_RUN)/host.list" \
+	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image native.cpio asterinas.conf tests/10-native'
+
+asterinas-native:
+	@mkdir -p "$(ASTER_NATIVE_RUN)"
+	+@flock "$(ASTER_NATIVE_RUN)/.lock" $(MAKE) run-asterinas-native
+
+run-asterinas-native: stage-asterinas-native
+	python3 tools/run-asterinas-native.py run "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_SERIAL)" \
+	  $(call boot_timeout,1800) $(QEMU) -enable-kvm -cpu $(KLET_QEMU_CPU),+invtsc -smp $(if $(filter-out 1,$(SMP)),$(SMP),2) -m $(ASTER_HOST_MEMORY) \
+	  -display none -no-reboot -monitor none -kernel $(BZIMAGE) -initrd "$(ASTER_NATIVE_RUN)/host.cpio.gz" \
+	  -append "$(KERNEL_CMDLINE)" $(QEMU_EXTRA)
+
 # WATCH=0 loads the module with the per-processor watch timer turned off, which
 # is the control for the yield test. The carrier of the sandbox's one virtual
 # CPU is pinned to CPU 0 (-p), with the competitor; the prodder and run-test

@@ -1,0 +1,1 @@
+../../../../../test/initramfs/src/conformance/ltp/build_ltp_package.sh

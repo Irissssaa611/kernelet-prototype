@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MPL-2.0
+# Kirk regexps for programs whose LTP setup acquires a block device.
+# The runner applies these only when the kernelet lacks both disk and loop devices.
+^chdir01$
+^fsconfig01$
+^fsconfig02$
+^fsmount01$
+^fsmount02$
+^fsopen01$
+^fsopen02$
+^rename01$
+^rename03$
+^rename04$
+^rename05$
+^rename06$
+^rename07$
+^rename08$
+^rename10$
+^rename12$
+^rename13$
+^rename15$
+^statfs01$
+^statfs01_64$
