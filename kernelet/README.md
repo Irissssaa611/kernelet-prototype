@@ -2,6 +2,8 @@
 
 Kernelet runs kernels written in safe Rust inside Linux. A kernel uses the Rust APIs in [vOSTD](vostd/README.md). The [endovisor](endovisor/README.md) loads the kernel image, and a [host program](host/runtime/README.md) creates and runs each sandbox.
 
+The guest kernel adaptations for running Asterinas as a kernelet are in [asterinas/](asterinas/README.md).
+
 [Read the book online](https://asterinas.github.io/kernelet-prototype/) for the design and a walkthrough of the Hello World kernel.
 
 ## Building and running
@@ -14,15 +16,52 @@ docker run --rm --device /dev/kvm --network none \
     "asterinas/kernelet:$(cat DOCKER_IMAGE_VERSION)" make hello
 ```
 
-Use `make test` in place of `make hello` to run the full teaching kernel suite. The image includes the Rust toolchain, Cargo dependencies, QEMU, guest build tools, and Linux 6.12 sources. Build artifacts and serial logs appear in the mounted checkout under `kernelet/.build/`.
+To open a shell inside an Asterinas kernelet, give Docker a terminal and run the Asterinas target:
+
+```sh
+docker run --rm -it --device /dev/kvm --network none \
+    -v "$PWD:/workspace" \
+    "asterinas/kernelet:$(cat DOCKER_IMAGE_VERSION)" make asterinas
+```
+
+At the `asterinas#` prompt, try `ls /` or `cat /proc/version`. Ctrl-C interrupts the foreground job. Type `exit` to shut down the sandbox and return to your terminal.
+
+Use `make test` to run the teaching kernels and the Asterinas workload suite.
+Asterinas requires KVM to expose an invariant TSC with synchronized counters across CPUs, including when the build host is itself a VM.
+The image includes the Rust toolchain, Cargo dependencies, QEMU, guest build tools, and Linux 6.12 sources. Build artifacts and serial logs appear in the mounted checkout under `kernelet/.build/`.
 
 The [image workflow](../.github/workflows/kernelet-image.yml) runs when a push to `main` changes the image inputs or the workflow itself. It can also be started manually. On `main` it publishes to Docker Hub using `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` with write access to `asterinas/kernelet`. The base image and published image both use the tag in `DOCKER_IMAGE_VERSION`.
 
+### Running the native Asterinas userspace
+
+From the repository root in the Asterinas development environment, build the [kernelet test tree](test/README.md) with the Asterinas Nix recipes and boot the resulting initramfs inside a kernelet. With no selection the packaged `/init` starts a shell. Supply `ASTER_INITRAMFS=/absolute/path/to/initramfs.cpio.gz` to reuse an existing archive.
+
+```sh
+make -C kernelet asterinas-native
+make -C kernelet asterinas-native AUTO_TEST=regression
+make -C kernelet asterinas-native AUTO_TEST=conformance CONFORMANCE_TEST_SUITE=ltp
+make -C kernelet asterinas-native AUTO_TEST=conformance CONFORMANCE_TEST_SUITE=gvisor
+make -C kernelet asterinas-native BENCHMARK=lmbench/process_exec_lat
+```
+
+Use `ASTER_NATIVE_RUN` to keep each run’s archive hash, configuration and serial log in a separate directory. An automated command returns failure when its guest result or sandbox teardown fails. The conformance runner accepts the upstream suite and case selectors. For filesystem coverage on the in-memory guest, select `PJDFSTEST_FS_TYPE=ramfs` or `XFSTESTS_FS_TYPE=tmpfs` with the corresponding suite.
+
+With Python 3 and PyYAML, run the benchmark inventory once and save each workload’s metrics, units, logs and skip reason. Repeat the command with the same output directory to resume. Append an individual workload name to rerun it.
+
+```sh
+python3 kernelet/tools/run-asterinas-benchmarks.py kernelet/.build/native-benchmarks
+```
+
 ### Running directly on the host
+
+From the repository root, `make -C kernelet asterinas` builds and opens the interactive shell. The build-only target `make kernelet` builds the Asterinas guest image at `kernelet/.build/asterinas.image`. Run `make -C kernelet asterinas-test` to exercise that image with one and two vCPUs.
 
 Run these commands from `kernelet/` on an x86-64 Linux host with QEMU and access to `/dev/kvm`. The first build needs network access and at least 6 GiB free on the filesystem containing `.build/`.
 
 Install rustup, GCC with static libc and pthread support, GNU Make, binutils, flex, bison, bc, Perl, libelf headers, Python 3, curl, patch, tar, xz, gzip, and `qemu-system-x86_64`. Rustup selects the toolchain in the repository root’s `rust-toolchain.toml`.
+The Asterinas workload also needs a static x86-64 ELF64 BusyBox with job-control-enabled `ash` and the `script` utility from util-linux to probe it under a controlling PTY.
+The interactive shell requires the `ash`, `sh`, `ls`, and `cat` applets and installs the selected BusyBox applets under `/bin`. The build searches `PATH`, its local cache, and the Nix store. On Debian or Ubuntu, if only a minimal shell is available, the first build downloads `busybox-static` into `.build/busybox-static/` using APT. Subsequent runs can reuse that copy offline. Set `ASTER_BUSYBOX=/path/to/busybox` to supply your own static binary.
+The fixture prefers `musl-gcc` for the static test programs.
 
 ```sh
 make hello    # Build and boot the Hello World kernel, then check its serial log
