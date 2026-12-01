@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Run or resume one pass through the native Asterinas benchmark inventory."""
+
+import argparse
+import fcntl
+import json
+import math
+import re
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+import yaml
+
+
+KERNELET = Path(__file__).resolve().parents[1]
+BENCHMARKS = KERNELET.parent / "test/initramfs/src/benchmark"
+BLOCKLIST = KERNELET / "host/asterinas/benchmark-blocklist.yaml"
+# The copy workloads allocate source and destination buffers together.
+DEFAULT_GRANT_MIB = 1024
+COPY_GRANT_MIB = {"lmbench/ramfs_copy_files_bw": 2048, "lmbench/mem_copy_bw": 2048}
+NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
+
+
+def measurements(specs, log):
+    serial = log.read_text(errors="replace")
+    # lmdd and its shell label write separately. The enclosing Linux kernel
+    # can print shutdown messages between the label and the guest's result.
+    serial = re.sub(r"(?m)^(lmdd result: )(?:kernelet:[^\n]*\n)+"
+                    r"(?=\d+(?:\.\d+)? MB in )", r"\1", serial)
+    lines = serial.splitlines()
+    metrics = {}
+    for name, spec in specs.items():
+        rule = spec["result_extraction"]
+        pattern = re.compile(rule["search_pattern"])
+        matches = [line for line in lines if pattern.search(line)]
+        fields = matches[rule.get("nth_occurrence", 1) - 1].split()
+        column = rule["result_index"]
+        field = fields[-1 if column == "NF" else int(column) - 1]
+        unit = spec["chart"]["unit"]
+        # SQLite prints durations as e.g. "1.23s".
+        number = field.removesuffix("s") if unit == "second" else field
+        if not NUMBER.fullmatch(number) or not math.isfinite(float(number)):
+            raise ValueError(f"invalid measurement for {name}: {field}")
+        metrics[name] = {"value": float(number), "unit": unit}
+    return metrics
+
+
+def run_benchmark(name, directory, run):
+    files = sorted(directory.glob("bench_result.yaml")) or sorted(
+        (directory / "bench_results").glob("*.yaml")
+    )
+    if not files:
+        raise ValueError(f"missing metric definitions for {name}")
+    specs = {file.stem: yaml.safe_load(file.read_text()) for file in files}
+    cpus = max(spec.get("runtime_config", {}).get("smp", 1) for spec in specs.values())
+    grant = COPY_GRANT_MIB.get(name, DEFAULT_GRANT_MIB)
+    serial = run / "serial.log"
+    digest = run / "archive.sha256"
+    digest.unlink(missing_ok=True)
+    serial.unlink(missing_ok=True)
+    command = [
+        "make", "-s", "-C", str(KERNELET), "asterinas-native",
+        "AUTO_TEST=none", "ASTER_COMMAND=", f"BENCHMARK={name}",
+        f"SMP={cpus}", f"ASTER_MEMORY_MIB={grant}", "ASTER_HOST_MEMORY=4G",
+        f"ASTER_NATIVE_RUN={run}", f"ASTER_NATIVE_SERIAL={serial}",
+    ]
+    with (run / "run.log").open("w") as log:
+        rc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
+    record = {"status": "failed", "vcpus": cpus, "memory_mib": grant}
+    if digest.exists():
+        words = digest.read_text().split()
+        if words and re.fullmatch("[a-f0-9]{64}", words[0]):
+            record["archive_sha256"] = words[0]
+    if rc:
+        record["exit_code"] = rc
+    else:
+        try:
+            record["metrics"] = measurements(specs, serial)
+            record["status"] = "passed"
+        except (IndexError, ValueError, OSError) as error:
+            record["error"] = str(error)
+    return record
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path, help="results directory for this pass")
+    parser.add_argument("case", nargs="*", help="specific group/case names to (re)run")
+    parser.add_argument("--list", action="store_true", help="show eligible and skipped workloads")
+    args = parser.parse_args()
+    cases = {
+        str(file.parent.relative_to(BENCHMARKS)): file.parent
+        for file in sorted(BENCHMARKS.glob("*/*/run.sh"))
+    }
+    skipped = {
+        name: reason
+        for reason, names in yaml.safe_load(BLOCKLIST.read_text()).items()
+        for name in names
+    }
+    unknown = (set(args.case) | set(skipped)) - cases.keys()
+    if unknown:
+        parser.error(f"unknown benchmarks: {sorted(unknown)}")
+    if len(set(args.case)) != len(args.case):
+        parser.error("a workload may appear only once per invocation")
+    selection = args.case or cases
+    if args.list:
+        for name in selection:
+            print(name, skipped.get(name, "eligible"), sep="\t")
+        return 0
+
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=KERNELET, text=True
+    ).strip()
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    counts = Counter()
+    with (output / ".inventory.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for prior in output.glob("*/*/result.json"):
+            if json.loads(prior.read_text())["revision"] != revision:
+                parser.error(f"{prior} comes from another revision; use a fresh output directory")
+        for name in selection:
+            run = output / name
+            run.mkdir(parents=True, exist_ok=True)
+            result = run / "result.json"
+            if result.exists() and not args.case:
+                counts[json.loads(result.read_text())["status"]] += 1
+                continue
+            # An interrupted retry must resume with this workload still outstanding.
+            result.unlink(missing_ok=True)
+            record = {"workload": name, "revision": revision}
+            if name in skipped:
+                record.update(status="skipped", reason=skipped[name])
+            else:
+                record.update(run_benchmark(name, cases[name], run))
+            temp = result.with_suffix(".tmp")
+            temp.write_text(json.dumps(record, indent=2) + "\n")
+            temp.replace(result)
+            print(name, record["status"], flush=True)
+            counts[record["status"]] += 1
+    print(f"{counts['passed']} passed, {counts['failed']} failed, {counts['skipped']} skipped")
+    return int(bool(counts["failed"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
