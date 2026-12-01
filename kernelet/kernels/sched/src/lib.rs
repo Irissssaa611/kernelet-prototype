@@ -143,8 +143,18 @@ struct Switch {
     ticks: u64,
 }
 
+enum TraceEntry {
+    Switch(Switch),
+    UrgentWake {
+        seq: u32,
+        task: u32,
+        vcpu: u32,
+        ticks: u64,
+    },
+}
+
 const TRACE_CAP: usize = 16384;
-static TRACE: SpinLock<Vec<Switch>> = SpinLock::new(Vec::new());
+static TRACE: SpinLock<Vec<TraceEntry>> = SpinLock::new(Vec::new());
 static TRACE_SEQ: AtomicU32 = AtomicU32::new(0);
 static TRACE_LOST: AtomicU32 = AtomicU32::new(0);
 
@@ -158,12 +168,12 @@ fn reason_name(r: u8) -> &'static str {
     }
 }
 
-fn trace_push(s: Switch) {
+fn trace_push(entry: TraceEntry) {
     // With interrupts masked: the upcall's tick handler reaches the scheduler,
     // and the scheduler reaches this.
     let mut t = TRACE.disable_irq().lock();
     if t.len() < TRACE_CAP {
-        t.push(s);
+        t.push(entry);
     } else {
         TRACE_LOST.fetch_add(1, Ordering::Relaxed);
     }
@@ -172,11 +182,23 @@ fn trace_push(s: Switch) {
 fn trace_dump() {
     let t = TRACE.disable_irq().lock();
     println!(
-        "SCHED-TRACE begin {} switch(es), {} lost",
+        "SCHED-TRACE begin {} entries, {} lost, wake_ticks=1",
         t.len(),
         TRACE_LOST.load(Ordering::Relaxed)
     );
-    for s in t.iter() {
+    for entry in t.iter() {
+        let s = match entry {
+            TraceEntry::Switch(s) => s,
+            TraceEntry::UrgentWake {
+                seq,
+                task,
+                vcpu,
+                ticks,
+            } => {
+                println!("SCHED: wake {} t{} v{} k{}", seq, task, vcpu, ticks);
+                continue;
+            }
+        };
         println!(
             "SCHED: sw {} v{} {}->{} p{} r{} @{} c{} k{}",
             s.seq,
@@ -297,6 +319,15 @@ impl Scheduler<Task> for PrioScheduler {
             None => target != CpuId::current_racy(),
             Some(cur) => (prio as u8) < prio_of(cur),
         };
+        if preempt && flags == EnqueueFlags::Wake {
+            // The target queue lock orders this sample with its ticks and task picks.
+            trace_push(TraceEntry::UrgentWake {
+                seq: TRACE_SEQ.fetch_add(1, Ordering::Relaxed),
+                task: id_of(&runnable),
+                vcpu: rq.vcpu,
+                ticks: rq.ticks,
+            });
+        }
         rq.levels[prio].push(runnable);
         drop(rq);
 
@@ -386,7 +417,7 @@ impl LocalRunQueue<Task> for PrioRunQueue {
         }
         self.slice_left = SLICE_TICKS;
 
-        trace_push(Switch {
+        trace_push(TraceEntry::Switch(Switch {
             seq: TRACE_SEQ.fetch_add(1, Ordering::Relaxed),
             vcpu: self.vcpu as u8,
             prev: prev_id,
@@ -396,7 +427,7 @@ impl LocalRunQueue<Task> for PrioRunQueue {
             ms: now_ms(),
             tsc: read_tsc(),
             ticks: self.ticks,
-        });
+        }));
         self.reason = 4;
 
         self.current.as_ref()

@@ -1,0 +1,11 @@
+{
+    "bridge": "none",
+    "iptables": false,
+    "ip-forward": false,
+    "ip-masq": false,
+    "storage-driver": "vfs",
+    "exec-opts": ["native.cgroupdriver=cgroupfs"],
+    "runtimes": {
+        "runkl": {"path": "/usr/bin/runkl"}
+    }
+}
