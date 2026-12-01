@@ -738,6 +738,56 @@ def readonly_root(fixture):
     fixture.report("guest read-only root enforced")
 
 
+def cgroup_mounts(fixture):
+    """OCI cgroup mounts expose the guest hierarchy with per-mount access restrictions."""
+    cfg = fixture.config('''
+        set -eux
+        cat /proc/self/mountinfo
+        cat /sys/fs/cgroup/cgroup.procs
+        awk '$5 == "/sys/fs/cgroup" && / - cgroup2 / {
+            n=split($6, flags, ","); for (i=1; i<=n; i++) present[flags[i]]=1
+            found=present["ro"] && present["nosuid"] && present["nodev"] && present["noexec"]
+        } END {exit !found}' /proc/self/mountinfo
+        grep -qx "$$" /sys/fs/cgroup/cgroup.procs
+        test -f /sys/fs/cgroup/cgroup.controllers
+        if msg=$(mkdir /sys/fs/cgroup/forbidden 2>&1); then exit 1; fi
+        case "$msg" in *"Read-only file system"*) ;; *) echo "$msg"; exit 1 ;; esac
+        if msg=$( { echo "$$" > /sys/fs/cgroup/cgroup.procs; } 2>&1); then exit 1; fi
+        case "$msg" in *"Read-only file system"*) ;; *) echo "$msg"; exit 1 ;; esac
+        mkdir /cg-writable/guest-only
+        test -d /sys/fs/cgroup/guest-only
+        rmdir /cg-writable/guest-only
+        test ! -e /cg-writable/guest-only
+        # TODO: Restore once Asterinas invalidates cached cgroup directories
+        # across separate mounts after rmdir. The runtime must not compensate.
+        # test ! -e /sys/fs/cgroup/guest-only
+    ''')
+    cfg["mounts"] = [
+        {"type": "proc", "destination": "/proc"},
+        {"type": "sysfs", "destination": "/sys"},
+        {"type": "cgroup", "source": "cgroup", "destination": "/sys/fs/cgroup",
+         "options": ["ro", "nosuid", "noexec", "nodev"]},
+        {"type": "cgroup2", "destination": "/cg-writable"},
+    ]
+    pid = fixture.create(cfg, "cgroup-mounts")
+    fixture.cmd("start", fixture.name)
+    assert reaped(pid) == 0, ((fixture.work / "cgroup-mounts.err").read_text()
+                              + (fixture.work / "cgroup-mounts.out").read_text())
+    fixture.cmd("delete", fixture.name)
+
+    # An earlier mount can succeed before a later destination fails. Creation
+    # must roll back without executing the workload or retaining instance state.
+    cfg["mounts"].append({"type": "cgroup", "destination": "/etc/alpine-release"})
+    cfg["process"]["args"] = ["/bin/sh", "-c", "echo unexpected-workload"]
+    fixture.put(cfg)
+    result = fixture.cmd("create", "-b", str(fixture.bundle), fixture.name,
+                         ok=False, capture_output=True, text=True)
+    assert result.returncode and "/etc/alpine-release" in result.stderr, result.stderr
+    assert "unexpected-workload" not in result.stdout
+    assert not (fixture.root / fixture.name).exists()
+    fixture.report("guest cgroup v2 membership, readonly mount restrictions, writable view and rollback")
+
+
 def cgroup_exit_wait(fixture):
     # Endovisor can report sandbox exit before Linux removes the last carrier
     # from its cgroup. A controlled host process makes that interval reproducible.
@@ -1530,6 +1580,7 @@ SCENARIOS = {
         sysctl_policy,
         readonly_paths,
         readonly_root,
+        cgroup_mounts,
         cgroup_exit_wait,
         stream_eof,
         delegated_cgroup,
