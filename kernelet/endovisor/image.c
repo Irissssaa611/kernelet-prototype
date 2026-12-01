@@ -347,6 +347,7 @@ static int klet_image_entry(struct klet_kind *kind)
 		return -EPROTO;
 	unsupported = entry->boot_requirements &
 		      ~KLET_BOOT_PLATFORM_REQUIREMENTS;
+	unsupported &= ~KLET_BOOT_AGENT_XFER;
 	if (!entry->max_vcpus || unsupported)
 		return -ENOEXEC;
 	kind->max_vcpus = entry->max_vcpus;

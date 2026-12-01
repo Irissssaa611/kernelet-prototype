@@ -39,6 +39,7 @@
 #define KLET_ABI_VERSION 9ULL
 #define KLET_BOOT_STABLE_TSC BIT(0)
 #define KLET_BOOT_FOUR_LEVEL_PT BIT(1)
+#define KLET_BOOT_AGENT_XFER BIT(2)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT)
 
@@ -268,6 +269,7 @@ struct klet_services {
 	void (*console_write)(const char *ptr, u64 len);
 	// Returns the next input byte, or `-EAGAIN` if the queue is empty.
 	s64 (*console_read_byte)(void);
+	s64 (*agent_xfer)(u64 channel, u64 send, void *buf, u64 size);
 };
 
 struct klet_entry_table {
@@ -582,6 +584,12 @@ struct klet_out {
 	spinlock_t lock;
 };
 
+enum klet_agent_channel {
+	KLET_AGENT_CONTROL,
+	KLET_AGENT_IO,
+	KLET_AGENT_CHANNELS,
+};
+
 struct klet_inst {
 	refcount_t refs; /* the sandbox file's, and each carrier record's */
 	struct klet_kind *kind;
@@ -683,6 +691,7 @@ struct klet_inst {
 
 	/* the console and the log, drained by out_work */
 	struct klet_out console, log;
+	struct socket *agent_sockets[KLET_AGENT_CHANNELS];
 	// Console input from the sandbox descriptor, protected by `lock`.
 	DECLARE_KFIFO(console_input, u8, 4096);
 	wait_queue_head_t input_wq;
@@ -701,6 +710,12 @@ struct klet_inst {
 	u64 body_cycles;
 	bool stub_reported;
 };
+
+int klet_agent_get(int control_fd, int io_fd, struct socket **socks);
+void klet_agent_put(struct socket **socks);
+void klet_agent_shutdown(struct klet_inst *inst);
+s64 klet_agent_xfer(struct klet_inst *inst, u64 channel, u64 send, void *buf,
+		    u64 size);
 
 /* The module's totals, of every sandbox destroyed (main.c). */
 struct klet_totals {
@@ -811,6 +826,7 @@ enum klet_svc_op {
 	KLET_SVC_VM_WAIT,
 	KLET_SVC_VM_WAKE,
 	KLET_SVC_CONSOLE_WRITE,
+	KLET_SVC_AGENT_XFER,
 };
 
 /*

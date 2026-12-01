@@ -32,6 +32,7 @@ pub const KLET_ABI_VERSION: u64 = 9;
 
 const KLET_BOOT_STABLE_TSC: u32 = 1 << 0;
 const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;
+const KLET_BOOT_AGENT_XFER: u32 = 1 << 2;
 
 // Return values of the user_run service.
 pub(crate) const KLET_RUN_SYSCALL: u64 = 0;
@@ -231,6 +232,8 @@ pub struct Services {
     pub console_write: unsafe extern "C" fn(ptr: *const u8, len: u64),
     /// Takes one console input byte, or returns `-EAGAIN` if none is queued.
     pub console_read_byte: unsafe extern "C" fn() -> i64,
+    /// Transfers bytes on one of the managed sandbox's nonblocking agent sockets.
+    pub agent_xfer: unsafe extern "C" fn(u64, u64, *mut u8, u64) -> i64,
 }
 
 /// The kernelet functions the host may call.
@@ -335,6 +338,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     virq_entry: crate::vcpu::klet_virq_entry,
     max_vcpus: crate::cpu::MAX_CPUS as u32,
     boot_requirements: KLET_BOOT_FOUR_LEVEL_PT
+        | KLET_BOOT_AGENT_XFER
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

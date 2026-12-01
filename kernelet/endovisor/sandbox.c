@@ -844,6 +844,9 @@ void klet_sandbox_exited(struct klet_inst *inst)
 	bool armed, released;
 
 	klet_sandbox_gone(inst);
+	// All guest writers have stopped. Wake both host readers even when the
+	// runtime retains the exit record until a later delete operation.
+	klet_agent_shutdown(inst);
 
 	spin_lock(&inst->lock);
 	armed = inst->sweep_armed;
@@ -928,6 +931,7 @@ static long klet_sandbox_destroy(struct klet_inst *inst)
 
 	/* The console and the log: what is in the rings goes out first. */
 	flush_work(&inst->out_work);
+	klet_agent_put(inst->agent_sockets);
 	klet_out_free(&inst->console);
 	klet_out_free(&inst->log);
 	if (inst->grant_pages)
