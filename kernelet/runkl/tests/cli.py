@@ -736,6 +736,129 @@ def signals(fixture):
     )
 
 
+def terminal(fixture):
+    # Emulate the SCM_RIGHTS hand-off that conmon performs and use the real
+    # host slave, proxy transport, and Asterinas guest line discipline.
+    cfg = fixture.config()
+    check_pty = """
+        set -eu
+        printf 'initial-size='; stty size
+        stat -c 'ptmx-mode=%a' /dev/pts/ptmx
+        stat -c 'slave-mode=%a gid=%g' /dev/pts/[0-9]*
+        exec 0<&- 1>&- 2>&-
+        sleep 1
+        exec 0</dev/console 1>/dev/console 2>/dev/console
+        echo reopened-console
+        exec /bin/sh -i
+    """
+    cfg["process"].update(
+        terminal=True,
+        args=["/bin/sh", "-c", check_pty],
+        consoleSize={"height": 29, "width": 101},
+        env=["PATH=/bin:/usr/bin", "PS1=RUNKL# "],
+    )
+    cfg["mounts"] = [
+        {"destination": "/dev", "type": "devtmpfs", "source": "devtmpfs"},
+        {
+            "destination": "/dev/pts",
+            "type": "devpts",
+            "source": "devpts",
+            "options": ["newinstance", "mode=0640", "ptmxmode=0600", "gid=5"],
+        },
+    ]
+    fixture.put(cfg)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.settimeout(15)
+        path = str(fixture.work / "terminal.sock")
+        server.bind(path)
+        server.listen(1)
+        with (fixture.work / "terminal.create").open("wb") as log:
+            creator = subprocess.Popen(
+                fixture.cli
+                + [
+                    "create",
+                    "-b",
+                    str(fixture.bundle),
+                    "--pid-file",
+                    str(fixture.pidfile),
+                    "--console-socket",
+                    path,
+                    fixture.name,
+                ],
+                stdout=log,
+                stderr=log,
+            )
+            conn, _ = server.accept()
+            with conn:
+                _, anc, _, _ = conn.recvmsg(
+                    256, socket.CMSG_SPACE(struct.calcsize("i"))
+                )
+            assert creator.wait(timeout=90) == 0, (
+                fixture.work / "terminal.create"
+            ).read_text()
+    rights = [
+        b
+        for level, kind, b in anc
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+    ]
+    assert len(rights) == 1
+    handles = array.array("i")
+    handles.frombytes(rights[0])
+    assert len(handles) == 1
+    master = handles[0]
+    transcript = fixture.work / "terminal.transcript"
+
+    def until(marker):
+        seen = b""
+        deadline = time.monotonic() + 12
+        while marker not in seen:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                raise AssertionError(
+                    f"missing {marker!r} in terminal transcript {seen[-512:]!r}"
+                )
+            part = os.read(master, 4096)
+            assert part
+            seen = seen[-4096:] + part
+            with transcript.open("ab") as record:
+                record.write(part)
+        return seen
+
+    try:
+        fixture.cmd("start", fixture.name)
+        startup = until(b"RUNKL# ")
+        for expected in (
+            b"initial-size=29 101",
+            b"ptmx-mode=600",
+            b"slave-mode=640 gid=5",
+            b"reopened-console",
+        ):
+            assert expected in startup, startup
+        for rows, cols in [(31, 92), (40, 104)]:
+            fcntl.ioctl(
+                master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0)
+            )
+            time.sleep(0.4)
+            os.write(master, b"stty size\n")
+            until(f"{rows} {cols}".encode())
+        os.write(master, b"sleep 120\n")
+        time.sleep(0.3)
+        os.write(master, b"\x03")
+        until(b"RUNKL# ")
+        # Match a result that does not appear in the echoed command text.
+        os.write(master, b"echo $((42+100))\n")
+        until(b"142\r\n")
+        os.write(master, b"exit 7\n")
+        assert reaped(int(fixture.pidfile.read_text())) == 7
+    finally:
+        os.close(master)
+    fixture.capture("terminal")
+    fixture.cmd("delete", fixture.name)
+    fixture.report(
+        "SCM_RIGHTS, initial guest PTY size, devpts permissions, /dev/console, resize and Ctrl-C"
+    )
+
+
 def interrupted_create(fixture):
     hanging = fixture.work / "hook-entered"
     cfg = fixture.config(
@@ -1323,6 +1446,7 @@ SCENARIOS = {
         guest_closes_stdin,
         blocked_output,
         signals,
+        terminal,
         interrupted_create,
         poststart_cancel,
         foreground,

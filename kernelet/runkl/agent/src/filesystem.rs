@@ -95,6 +95,7 @@ fn populate_dev(dir: &Path, terminal: bool) -> io::Result<()> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(err),
         };
+        let metadata = crate::console_mount::detach(&console, metadata)?;
         match metadata {
             Some(meta)
                 if meta.is_file()
