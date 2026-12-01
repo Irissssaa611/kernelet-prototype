@@ -7,6 +7,7 @@
 //! drained independently of a signal or shutdown request.
 
 mod agent_transport;
+mod console_mount;
 mod exec_observation;
 mod filesystem;
 mod namespaces;
