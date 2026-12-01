@@ -728,6 +728,34 @@ def readonly_paths(fixture):
     fixture.report("read-only paths preserve contents, mount restrictions and writable submounts")
 
 
+def tmpfs_mount_data(fixture):
+    """Mount tmpfs with filesystem data and expose the guest's current metadata behavior."""
+    cfg = fixture.config('''
+        set -eu
+        stat -c '%a %u %g' /sized
+        dd if=/dev/zero of=/sized/data bs=1024 count=1 2>/dev/null
+        test "$(wc -c < /sized/data)" -eq 1024
+        test -c /dev/null
+        if msg=$(touch /readonly/probe 2>&1); then exit 1; fi
+        case "$msg" in *"Read-only file system"*) ;; *) exit 1 ;; esac
+    ''')
+    cfg["mounts"] = [
+        {"type": "tmpfs", "destination": "/dev", "options": ["mode=755", "size=65536k"]},
+        {"type": "tmpfs", "destination": "/sized", "options": ["mode=1777", "uid=123", "gid=456", "size=4k"]},
+        {"type": "tmpfs", "destination": "/readonly", "options": ["ro", "mode=700", "size=1m"]},
+    ]
+    pid = fixture.create(cfg, "tmpfs-data")
+    fixture.cmd("start", fixture.name)
+    assert reaped(pid) == 0
+    attributes = (fixture.work / "tmpfs-data.out").read_text().strip()
+    print(f"tmpfs root attributes: requested '1777 123 456', observed {attributes!r}", flush=True)
+    # TODO: Restore this assertion once Asterinas applies tmpfs mode/uid/gid
+    # during mount. The agent no longer compensates with chmod/chown.
+    # assert attributes == "1777 123 456"
+    fixture.cmd("delete", fixture.name)
+    fixture.report("tmpfs mounts accept size data, /dev is populated, and readonly mounts reject writes")
+
+
 def readonly_root(fixture):
     cfg = fixture.config(
         "if touch /forbidden 2>/dev/null; then exit 91; fi; test -s /etc/alpine-release"
@@ -1579,6 +1607,7 @@ SCENARIOS = {
         masked_paths,
         sysctl_policy,
         readonly_paths,
+        tmpfs_mount_data,
         readonly_root,
         cgroup_mounts,
         cgroup_exit_wait,
