@@ -11,6 +11,10 @@ platform=${RUNSC_PLATFORM:-systrap}
 runtime=(runsc --root="$bundle/state" --platform="$platform" --network=none)
 cleanup() {
     "${runtime[@]}" delete --force "$id" >/dev/null 2>&1 || true
+    # runsc retains its shared loopback network namespace under the runtime root.
+    if mountpoint -q "$bundle/state/null-netns"; then
+        umount "$bundle/state/null-netns"
+    fi
     rm -rf -- "$bundle"
 }
 trap cleanup EXIT
