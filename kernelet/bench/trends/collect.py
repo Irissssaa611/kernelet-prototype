@@ -128,6 +128,10 @@ def measure(system, name, definitions, scratch, logs):
                f"BENCHMARK={name}", f"SMP={cpus}", f"ASTER_MEMORY_MIB={grant}", "ASTER_HOST_MEMORY=4G",
                f"ASTER_NATIVE_RUN={scratch}", f"ASTER_NATIVE_SERIAL={serial}"]
     elif system == "gvisor":
+        settings["working_directory"] = "/tmp"
+        if cpus > len(os.sched_getaffinity(0)):
+            return {"status": "unsupported", "settings": settings,
+                    "reason": f"Requires {cpus} CPUs, more than the runner permits."}
         cmd = [HERE / "run-gvisor.sh", name, str(cpus), str(mib)]
     else:
         cmd = ["bash", BENCH / "bench_linux_and_aster.sh", name, "x86-64", system]
@@ -138,6 +142,11 @@ def measure(system, name, definitions, scratch, logs):
         if rc:
             if rc in (124, 137):
                 raise ValueError("Measurement timed out after 30 minutes")
+            transcript = log.read_text(errors="replace")
+            if "ComponentSystemInitError" in transcript:
+                raise ValueError("Standalone Asterinas could not initialize its kernel components.")
+            if "The kernel seems panicked" in transcript:
+                raise ValueError("Standalone Asterinas panicked during the benchmark.")
             raise ValueError(f"Runner exited with status {rc}. See the run log artifact.")
         if system in ("linux", "asterinas") and f"Benchmark finished: {name} on {system}" not in log.read_text(errors="replace"):
             raise ValueError("Guest did not report benchmark completion")

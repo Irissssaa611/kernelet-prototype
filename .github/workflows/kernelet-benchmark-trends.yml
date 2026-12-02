@@ -46,8 +46,8 @@ jobs:
         run: |
           docker run --rm --privileged --cgroupns=host --device /dev/kvm \
             -e RUNNER_PROFILE -e BENCH_IMAGE_ID \
-            -v "$GITHUB_WORKSPACE:/src" -w /src "kernelet-bench:$GITHUB_RUN_ID" bash -ec '
-              git config --global --add safe.directory /src
+            -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas "kernelet-bench:$GITHUB_RUN_ID" bash -ec '
+              git config --global --add safe.directory /root/asterinas
               export CARGO_INSTALL_ROOT=/tmp/benchmark-osdk
               export PATH="$CARGO_INSTALL_ROOT/bin:$PATH"
               export MAKEFLAGS="CARGO_OSDK=$CARGO_INSTALL_ROOT/bin/cargo-osdk"
