@@ -148,6 +148,8 @@ The flag is set *after* the increment and cleared *before* the decrement, so tha
 
 **The mirror exists only while kernelet code runs.** A service may sleep. Linux forbids sleeping with the preemption count raised. OSTD holds a preemption guard while it edits a page table, and the service that maps a page under it may have Linux allocate memory. So the service body, on the Linux stack, takes out of Linux's count what the kernelet's guards added, and puts it back on return.
 
+The guest keeps ownership of its spin locks while Linux schedules the carrier. On return it continues the same guest task. This permits a host sleep while a TCP user copy populates a cold page under the socket locks. Sleeping memory services still require virtual interrupts enabled. [Memory-service contract](what-vostd-adds-on-top.md#the-rule-about-sleeping)
+
 The endovisor measures the amount itself: it recorded Linux's count when the carrier entered kernelet code, and the excess over that is the kernelet's. It does not ask the kernelet.
 
 *Simplified from `endovisor/carrier.c`: `klet_mirror_in`, `klet_mirror_out`, `klet_svc_body`.*

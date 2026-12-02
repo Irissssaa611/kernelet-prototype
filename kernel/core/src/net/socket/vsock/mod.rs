@@ -16,12 +16,20 @@
 //!
 
 mod addr;
-mod stream;
-mod transport;
-
 pub(crate) use addr::VsockSocketAddr;
-pub(crate) use stream::VsockStreamSocket;
 
-pub(in crate::net) fn init() {
-    transport::init();
+// The stream transport exchanges VirtIO packets. Kernelets can decode a
+// sockaddr_vm, but the endovisor has no device for this socket family.
+cfg_select! {
+    not(feature = "kernelet") => {
+        mod stream;
+        mod transport;
+
+        pub(crate) use stream::VsockStreamSocket;
+
+        pub(in crate::net) fn init() {
+            transport::init();
+        }
+    }
+    _ => {}
 }

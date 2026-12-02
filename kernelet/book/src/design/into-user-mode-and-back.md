@@ -12,24 +12,40 @@ Everything is now in place for the hundred-line kernel to run its program. The k
 fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
     self.user_context.general.rflags |= RFLAGS_IF | RFLAGS_ID;
     loop {
-        match self.user_context.run() {         // the user_run service
-            0 => return ReturnReason::UserSyscall,
-            1 => {
+        let guard = crate::irq::disable_local();
+        hooks.pre_user_run(&guard);
+        // Copy the active FS and GS selectors and bases into the context before user_run,
+        // then capture any changes the guest made before returning.
+        let reason = self.user_context.run();
+        match reason {
+            KLET_RUN_USER_EVENT => crate::vcpu::deliver_no_switch(PrivilegeLevel::User),
+            KLET_RUN_KERNEL_EVENT => crate::vcpu::deliver_no_switch(PrivilegeLevel::Kernel),
+            _ => {}
+        }
+        drop(guard);
+        match reason {
+            KLET_RUN_SYSCALL => return ReturnReason::UserSyscall,
+            KLET_RUN_EXCEPTION => {
                 self.exception = CpuException::new(trap_num, error_code, fault_addr);
                 return ReturnReason::UserException;
             }
-            _ => {                              // 2: something to look at, then try again
-                crate::vcpu::deliver_no_switch();
+            KLET_RUN_USER_EVENT | KLET_RUN_KERNEL_EVENT => {
+                hooks.on_user_interrupt();
                 if hooks.has_kernel_event() { return ReturnReason::KernelEvent; }
             }
+            _ => unreachable!(),
         }
     }
 }
 ```
 
-So `user_run` returns `0` for a system call, `1` for an exception and `2` for "an event happened; the kernel may want to know, then call me again". The third case is how a virtual interrupt reaches the kernel while its program runs.
+`user_run` returns `0` for a system call and `1` for an exception.
+A virtual interrupt that interrupted guest user execution returns `2`.
+An event pending before guest execution begins returns `3`.
+vOSTD uses this distinction to charge timer ticks to the appropriate privilege level.
 
-The context it is given is a `RawUserContext`: the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), in a fixed order, followed by three fields for exceptions.
+The endovisor reads and writes one `RawUserContext`.
+It contains the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), followed by the trap number, error code, fault address, FS and GS bases and selectors, and the user protection-key register (PKRU).
 
 On the endovisor's side, `user_run` is the one service that does not use the stub of the last chapter. It records the context, switches to the Linux stack, and does not come back until a hook brings the carrier into the kernelet again:
 
@@ -45,7 +61,7 @@ static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
 	smp_mb();                                   /* the state is published before the pending word is read: see virtual interrupts */
 	if (atomic_read(&c->vrec.pending)) {        /* a virtual interrupt arrived meanwhile */
 		WRITE_ONCE(c->state, KLET_RUNNING);
-		return KLET_RUN_EVENT;
+		return KLET_RUN_KERNEL_EVENT;
 	}
 	klet_mirror_out(c, false);                  /* give Linux its preemption count back: the mirror, built later */
 	klet_switch(&c->coro_sp, c->linux_sp);      /* to the Linux stack, inside whichever hook entered us */
@@ -59,13 +75,15 @@ The switch lands inside the `klet_enter` that last entered the kernelet on this 
 
 Whoever `klet_enter` returns into now has one job: copy the context into the carrier's `pt_regs`, so that when Linux returns to user mode, it returns to the tenant's program.
 
-*Simplified from `endovisor/carrier.c`: `klet_ctx_to_regs`.*
+*Simplified from `endovisor/carrier.c`: `klet_install_user_context`.*
 
 ```c
-static void klet_ctx_to_regs(struct klet_carrier *c, struct pt_regs *regs)
+static void klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs)
 {
 	struct klet_user_ctx *x = c->ctx;
 
+	if (!klet_install_guest_tls(c))
+		return;        /* invalid TLS becomes a guest exception */
 	regs->ax = x->rax; regs->bx = x->rbx; regs->cx = x->rcx; regs->dx = x->rdx;
 	regs->si = x->rsi; regs->di = x->rdi; regs->bp = x->rbp; regs->sp = x->rsp;
 	regs->r8 = x->r8;  /* ... through r15 ... */
@@ -109,7 +127,7 @@ static bool klet_on_syscall(struct pt_regs *regs)
 	/* ... the kernelet handled the call and called user_run again ... */
 	if (c->state == KLET_USER) {
 		klet_space_adopt(c, c->vrec.space);     /* the right address space: built with tenant memory */
-		klet_ctx_to_regs(c, regs);              /* its new registers */
+		klet_install_user_context(c, regs);              /* its new registers */
 		c->user_live = true;                    /* from here on pt_regs is the authority, until the next hook */
 	} else {
 		klet_carrier_die(c);                    /* the kernelet stopped instead */
@@ -149,7 +167,11 @@ sequenceDiagram
 
 Note what the sequence does *not* say: that the task which comes back is the one that left. Between the two switches the kernelet's own scheduler may have run another task, and then it is that task's `execute` that leaves, with another thread's registers. Nothing in Linux's exit path minds, because everything Linux will restore from the stack is in `pt_regs`, and the hook overwrites all of it.
 
-The thread-pointer base is not in `pt_regs`, so every tenant thread on a carrier shares the carrier's. A program keeps a pointer to its thread's private variables in a segment register (`%fs` on x86-64), and Linux saves that register's base per task, in its own record, not on the stack. The saved context carries no such base; a full vOSTD would carry one per thread and have the endovisor set it on each trip.
+A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
+The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.
+On guest entry the endovisor validates the selectors and bases, saves the carrier's own TLS and PKRU, and installs the guest values.
+On a syscall, fault, or interrupt from guest userspace, it records the guest selectors, bases and PKRU before restoring the carrier's state.
+Linux's inactive user GS helper keeps the host kernel's per-CPU GS available throughout the exchange.
 
 ## Coming back by an exception
 
@@ -223,7 +245,7 @@ static void klet_on_resume(struct pt_regs *regs)
 		}
 		if (c->state == KLET_NEW) {                              /* the first time, out of the exec: wait for the sandbox's start, then enter (chapter 8) */
 			if (!klet_vcpu_await(c)) { klet_carrier_die(c); return; }
-			klet_enter(c, KLET_RUN_EVENT);
+			klet_enter(c, KLET_RUN_KERNEL_EVENT);
 			continue;
 		}
 		if (c->state == KLET_USER && !c->exc_pending && klet_drain_signals(c) && c->user_live) {
@@ -241,19 +263,19 @@ static void klet_on_resume(struct pt_regs *regs)
 			continue;
 		}
 		if (atomic_read(&c->vrec.pending)) {                     /* a virtual interrupt: the next chapter but one */
-			if (c->state == KLET_USER && c->user_live) {
+			bool from_user = c->state == KLET_USER && c->user_live;
+			if (from_user) {
 				klet_regs_snapshot(c, regs);                     /* the interrupted registers, into ctx */
 				c->user_live = false;
 			}
-			klet_enter(c, KLET_RUN_EVENT);                       /* user_run returns 2 */
+			klet_enter(c, from_user ? KLET_RUN_USER_EVENT : KLET_RUN_KERNEL_EVENT);
 			continue;
 		}
 		if (c->state == KLET_USER && c->user_live)               /* nothing for the kernelet, and the tenant's registers */
 			return;                                              /* are live in pt_regs: work of Linux's own brought us here */
 		/* KLET_USER with a context the kernelet has just handed over: it wants user mode */
 		klet_space_adopt(c, c->vrec.space);
-		klet_ctx_to_regs(c, regs);
-		c->user_live = true;
+		klet_install_user_context(c, regs);
 		return;
 	}
 }

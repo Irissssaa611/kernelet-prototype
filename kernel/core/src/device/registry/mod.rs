@@ -15,9 +15,7 @@ pub(super) fn init_in_first_kthread() {
 }
 
 pub(super) fn init_in_first_process() -> Result<()> {
-    block::init_in_first_process()?;
-
-    Ok(())
+    block::init_in_first_process()
 }
 
 pub(crate) fn lookup(device_type: DeviceType, device_id: DeviceId) -> Option<Arc<dyn Device>> {

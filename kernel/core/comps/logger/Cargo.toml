@@ -6,13 +6,16 @@ edition.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-aster-console.workspace = true
+aster-console = { path = "../console", default-features = false }
 component.workspace = true
-ostd.workspace = true
+ostd = { workspace = true, optional = true }
+vostd = { workspace = true, optional = true }
 owo-colors = { workspace = true, optional = true }
 
 [features]
-default = ["log_color"]
+default = ["log_color", "native"]
+native = ["dep:ostd", "aster-console/native"]
+kernelet = ["dep:vostd", "aster-console/kernelet"]
 log_color = ["dep:owo-colors"]
 
 [lints]

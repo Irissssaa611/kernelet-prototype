@@ -10,7 +10,7 @@
 //!    the faulting address, maps a fresh frame there with a cursor, and returns to
 //!    user mode, where the store is retried. The program then reads back what it
 //!    wrote and reports it with a `write` system call. A second `write`, of
-//!    4 MiB, asks for a buffer larger than the heap gives: the allocation
+//!    2 GiB, asks for a buffer larger than the heap gives: the allocation
 //!    fails, and the kernel refuses the call with `-ENOMEM` and carries on.
 //! 2. **Exceptions other than page faults.** The program executes `ud2`, twice
 //!    in a row. Each time the kernel gets [`CpuException::InvalidOpcode`], logs
@@ -52,9 +52,9 @@ const ENTRY_POINT: Vaddr = 0x0040_1000;
 pub fn main() {
     let program_binary = include_bytes!("../probe");
     let vm_space = Arc::new(create_vm_space(program_binary));
-    vm_space.activate();
+    vm_space.activate(&ostd::irq::disable_local());
     let user_task = create_user_task(vm_space);
-    user_task.run();
+    user_task.start();
 }
 
 /// Maps the program's text, and nothing else: no data page, no stack.

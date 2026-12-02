@@ -1,0 +1,18 @@
+# OSTD checks the linked source files with its own Rust edition.
+imports_granularity = "Crate"
+group_imports = "StdExternalCrate"
+ignore = [
+    "src/arch/cpu/cpuid.rs",
+    "src/irq/level.rs",
+    "src/log",
+    "src/mm/io/util.rs",
+    "src/mm/mem_obj.rs",
+    "src/sync/mutex.rs",
+    "src/sync/rcu",
+    "src/sync/rwarc.rs",
+    "src/sync/rwlock.rs",
+    "src/sync/rwmutex.rs",
+    "src/util/either.rs",
+    "src/util/id_set.rs",
+    "src/util/macros.rs",
+]

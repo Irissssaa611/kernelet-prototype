@@ -46,13 +46,13 @@ endovisor's pool hands out.
 
 | file | what it is | chapter |
 |---|---|---|
-| `Cargo.toml` | the crate; its one dependency is `ostd-macros` from `ostd/libs/` in this checkout | 5 |
+| `Cargo.toml` | the crate and its OSTD-compatible dependencies, including the panic unwinder | 5 |
 | `src/lib.rs` | the crate root; `kernelet_entry` (vCPU 0) and `vcpu_entry` (the others) | 6, 11 |
 | `src/abi.rs` | the image ABI: `BootArgs`, `Services`, `EntryTable`, `VcpuRec`, `SpaceRec`, `MemStats`, `kernelet_entry_table` | 6 |
 | `src/vcpu.rs` | finding the vCPU record without a call (`vrec`), the mirror of the guard depth into Linux's preemption count, the upcall stub `klet_virq_entry` and `klet_virq_body`, idle, kick, yield, `vcpu_on_spin`; `publish_stack_limit`, which tells the endovisor the bound of the current kernelet stack | 9, 11, 12, 13 |
 | `src/klet.rs` | not OSTD API: the counters the tests read, and the test hook that makes `vm_map` sleep | 16, 17 |
 | `src/console.rs` | `println!`, line-buffered onto the `log_write` service | 6 |
-| `src/panic.rs` | a kernelet panic stops the sandbox, not the machine | 14 |
+| `src/panic.rs`, `src/panic_dispatch.rs` | OSTD's shared panic API and the dispatcher to the kernel's handler; abort stops the sandbox | 14 |
 | `src/power.rs` | `poweroff`: the `stop` service | 14 |
 | `src/time.rs` | the clock, read from the cycle counter directly | 12 |
 | `src/error.rs`, `src/prelude.rs` | real OSTD's error type and prelude | 5 |
@@ -69,7 +69,7 @@ endovisor's pool hands out.
 | `src/boot/smp.rs` | starting the other virtual CPUs with `vcpu_boot` | 11 |
 | `src/cpu/mod.rs`, `src/cpu/local.rs` | `CpuId`, CPU-local storage indexed by vCPU, `cpu_local_cell!` | 11 |
 | `src/irq/mod.rs` | `disable_local` and `DisabledLocalIrqGuard`; interrupt or task level | 12 |
-| `src/sync/spin.rs` | OSTD's spin lock, telling the host after a long spin; `r2`, the sleeping contract's spin-lock count | 13, 16 |
+| `src/sync/spin.rs` | OSTD's spin lock, telling the host after a long spin; `r2`, guest spin-lock tracking for idle, user entry and deferred teardown | 13, 16 |
 | `src/sync/wait.rs`, `src/sync/guard.rs`, `src/sync/mod.rs` | wait queues and lock guard behaviors, ported | 11 |
 | `src/task/mod.rs`, `src/task/processor.rs` | OSTD's task layer: `Task`, `switch_to_task`, `after_switching_to` | 11 |
 | `src/task/kernel_stack.rs` | `KernelStack`: kernelet stacks from the endovisor's pool | 9 |

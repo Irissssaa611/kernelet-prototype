@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -116,6 +117,22 @@ static struct instance start_instance(int sys_fd, int kind, unsigned int id)
 	check(output >= 0 && ioctl(inst.fd, KLET_SET_CONSOLE, &output) == 0,
 	      "attach instance console");
 	close(output);
+
+	// Each guest must see the bytes at setup even after the source changes.
+	int archive = memfd_create("boot snapshot", MFD_CLOEXEC);
+	check(archive >= 0 &&
+		      write(archive, command, cr.cmdline_len) == cr.cmdline_len,
+	      "write instance boot snapshot");
+	check(ioctl(inst.fd, KLET_SET_INITRAMFS, &archive) == 0,
+	      "install private boot snapshot");
+	check(lseek(archive, 0, SEEK_CUR) == cr.cmdline_len,
+	      "snapshot leaves the source file position unchanged");
+	check(ftruncate(archive, 0) == 0,
+	      "truncate snapshot source before boot");
+	check(ioctl(inst.fd, KLET_SET_INITRAMFS, &archive) < 0 &&
+		      errno == EINVAL,
+	      "an empty replacement preserves the installed snapshot");
+	close(archive);
 	exec_fd = ioctl(inst.fd, KLET_GET_VCPU_EXEC_FD, &vcpu);
 	check(exec_fd >= 0, "obtain instance exec descriptor");
 	sandbox_opts_init(&opt);

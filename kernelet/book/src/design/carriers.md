@@ -103,7 +103,7 @@ The resume hook is where a new carrier enters the kernelet, once its virtual CPU
 				klet_carrier_die(c);                /* the sandbox ended, or the carrier was killed, while it waited */
 				return;
 			}
-			klet_enter(c, KLET_RUN_EVENT);          /* switch to a kernelet stack and run kernelet code */
+			klet_enter(c, KLET_RUN_KERNEL_EVENT);          /* switch to a kernelet stack and run kernelet code */
 			continue;
 		}
 

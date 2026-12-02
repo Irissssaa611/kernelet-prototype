@@ -9,3 +9,8 @@ pub mod task;
 pub mod trap;
 
 pub use crate::time::read_tsc;
+
+/// Frequency of the host-calibrated counter in Hz.
+pub fn tsc_freq() -> u64 {
+    crate::time::tsc_khz() * 1000
+}

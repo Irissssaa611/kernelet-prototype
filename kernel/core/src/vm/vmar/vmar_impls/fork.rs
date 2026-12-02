@@ -10,7 +10,7 @@ use ostd::{
 };
 
 use super::{RssDelta, Vmar};
-use crate::{prelude::*, process::ProcessVm, vm::vmar::VmarHandle};
+use crate::{process::ProcessVm, vm::vmar::VmarHandle};
 
 impl Vmar {
     /// Creates a new VMAR whose content is inherited from another
@@ -107,7 +107,11 @@ fn cow_copy_pt(src: &mut CursorMut<'_>, dst: &mut CursorMut<'_>, size: usize) ->
 
                 num_copied += 1;
             }
+            // Only native page tables can contain a device mapping to duplicate into the child.
+            #[cfg(not(feature = "kernelet"))]
             VmQueriedItem::MappedIoMem { paddr, prop } => {
+                use ostd::mm::PAGE_SIZE;
+
                 // For MMIO pages, find the corresponding `IoMem` and map it
                 let (iomem, offset) = src.find_iomem_by_paddr(paddr).unwrap();
                 dst.jump(mapped_va).unwrap();
@@ -134,7 +138,7 @@ fn cow_copy_pt(src: &mut CursorMut<'_>, dst: &mut CursorMut<'_>, size: usize) ->
 mod test {
     use ostd::{
         io::IoMem,
-        mm::{FrameAllocOptions, PageProperty, VmSpace},
+        mm::{FrameAllocOptions, PAGE_SIZE, PageProperty, VmSpace},
         prelude::*,
     };
 

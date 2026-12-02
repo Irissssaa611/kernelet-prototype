@@ -38,6 +38,8 @@ impl IoctlCmd {
         Self(cmd)
     }
 
+    // Only the ioctl enum decoder used by evdev and its tests rebuilds a raw command.
+    #[cfg(any(not(feature = "kernelet"), ktest))]
     pub(super) const fn as_u32(self) -> u32 {
         self.0
     }
@@ -47,6 +49,8 @@ impl IoctlCmd {
         self.0 as u8
     }
 
+    // Only the ioctl enum decoder used by evdev and its tests masks the variant bits.
+    #[cfg(any(not(feature = "kernelet"), ktest))]
     pub(super) const fn set_nr(&mut self, nr: u8) {
         // Bits 0..=7
         self.0 = (self.0 & !0xFF) | (nr as u32);

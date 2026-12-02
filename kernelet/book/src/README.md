@@ -9,7 +9,7 @@ The book is organized around an introduction, system design, and the interfaces 
 | [Introduction](introduction/README.md) | Motivation, terminology, and the Hello World kernel |
 | [Design](design/README.md) | The accepted design and implementation, including mechanisms that require several components to cooperate |
 | [Endovisor](endovisor/README.md) | The UAPI exposed to host programs and the host services exposed to vOSTD |
-| [Host Tools](host/README.md) | The command-line interface exposed to users |
+| [runkl](runkl/README.md) | The command-line interface exposed to users |
 | [vOSTD](vostd/README.md) | The Rust API exposed to kernelet kernel code |
 
 [Design proposals](design/proposals/README.md) live within Design. They develop and review optimizations, alternatives, and new material. A proposal is not a promise about the accepted design or the implementation's behavior. Accepted proposals are incorporated into the relevant chapters and, where applicable, the implementation. Declined or withdrawn proposals remain available with the reasons for the decision.
@@ -22,7 +22,7 @@ To build and boot the example kernel, follow [Building and running](https://gith
 
 **Design explains how and why the system works:** principles, tradeoffs, implementation mechanisms, and cooperation between components. Its UAPI and ABI chapters explain interface design through selected details and simplified examples; they are not complete specifications.
 
-**Endovisor, Host Tools, and vOSTD define the interfaces each component exposes.** Their API references and specifications state the contract: operations, types, behavior, errors, caller requirements, and compatibility limits, including binary layouts and calling conventions for ABIs. These specifications stand on their own; design chapters provide supporting rationale.
+**Endovisor, runkl, and vOSTD define the interfaces each component exposes.** Their API references and specifications state the contract: operations, types, behavior, errors, caller requirements, and compatibility limits, including binary layouts and calling conventions for ABIs. These specifications stand on their own; design chapters provide supporting rationale.
 
 ## Who this is for
 
@@ -73,8 +73,9 @@ Chapters 15 and 16, where the tenant's memory moves onto Linux's page tables wit
 
 ## Conventions
 
-The book keeps three conventions.
+The book uses the following conventions.
 
 - A few words are used in exactly one sense throughout; the [introductory word table](introduction/why-a-kernel-of-your-own.md#the-words) collects the first of them, and the chapter named beside a word there defines it in full.
 - Linux functions are linked to the version 6.12 source on `elixir.bootlin.com` the first time they are named, so that you can read the real code.
 - Most figures are diagrams written as text in the page source; a few are drawings.
+- Comparison sections, such as **Kata comparison**, focus on differences. When behavior is the same, state that briefly instead of repeating the shared behavior. Explain only the differences and their consequences, with source links where needed.

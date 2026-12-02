@@ -193,14 +193,8 @@ impl<T: ?Sized, G: SpinGuardian> !Send for SpinLockGuard<'_, T, G> {}
 // SAFETY: `SpinLockGuard` can be shared between tasks on the same virtual CPU.
 unsafe impl<T: ?Sized + Sync, G: SpinGuardian> Sync for SpinLockGuard<'_, T, G> {}
 
-/// The sleeping contract, called R2 in the messages it panics with: a service
-/// that may sleep in the host must not be called while this virtual CPU holds
-/// a kernelet spin lock or has its interrupts off, because the carrier takes
-/// the virtual CPU to sleep with it, and a sibling spinning on that lock would
-/// spin for as long as the host keeps it asleep. The count is of spin-lock
-/// guards only, private to vOSTD and
-/// separate from the guard count the shared record publishes: a plain
-/// preemption guard, an RCU read section or the range lock does not count.
+/// Counts guest spin locks for guest execution boundaries and deferred cleanup.
+/// The carrier can sleep in a host memory service while a lock remains held.
 pub(crate) mod r2 {
     crate::cpu_local_cell! {
         static SPIN_HELD: u32 = 0;
@@ -231,9 +225,7 @@ pub(crate) mod r2 {
         }
     }
 
-    /// `user_run`'s check: it counts as a sleeping service, but real OSTD's
-    /// `execute` enters user mode with interrupts disabled and a kernel proper
-    /// may do the same, so only the spin-lock count is checked.
+    /// Idle and user entry require all guest spin locks to have been released.
     #[inline]
     #[track_caller]
     pub(crate) fn assert_no_spin_lock(service: &str) {
@@ -246,19 +238,14 @@ pub(crate) mod r2 {
         }
     }
 
-    /// The stub-side check of every sleeping service: panics the kernelet
-    /// (which stops it with the panic code) if R2 is broken.
+    /// Sleeping memory services and idle require virtual interrupts enabled.
     #[inline]
     #[track_caller]
-    pub(crate) fn assert_may_sleep(service: &str) {
-        let held = held();
-        let irq_off = crate::vcpu::is_up() && crate::task::preempt::cpu_local::irq_is_off();
-        if held != 0 || irq_off {
+    pub(crate) fn assert_irqs_enabled(service: &str) {
+        if crate::vcpu::is_up() && crate::task::preempt::cpu_local::irq_is_off() {
             panic!(
-                "R2 violated: the sleeping service {} was called holding {} kernelet spin lock(s){}",
-                service,
-                held,
-                if irq_off { " with interrupts off" } else { "" }
+                "the sleeping service {} was called with interrupts off",
+                service
             );
         }
     }

@@ -42,7 +42,7 @@ use core::{
     sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
-use crate::abi::{svc, BootArgs, VcpuRec, VIRQ_KICK, VIRQ_LINES, VIRQ_TICK};
+use crate::abi::{svc, BootArgs, VcpuRec, VIRQ_CONSOLE, VIRQ_KICK, VIRQ_LINES, VIRQ_TICK};
 
 static GS_CURRENT_TASK: AtomicUsize = AtomicUsize::new(0);
 static GS_PREEMPT_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -259,6 +259,8 @@ global_asm!(
     "klet_virq_entry:",
     "  lea rsp, [rsp - 8]",
     "  pushfq",
+    // The interrupted instruction may be a backward string copy. Rust requires DF clear.
+    "  cld",
     "  push rax",
     "  push rcx",
     "  push rdx",
@@ -335,7 +337,7 @@ extern "C" fn klet_virq_body() -> u64 {
         host_preempt_inc();
     }
 
-    run_handlers(rec);
+    run_handlers(rec, crate::cpu::PrivilegeLevel::Kernel);
 
     // The `iret`: hand the mirror back and unmask, in that order.
     let host_wants_cpu = if owns_mirror {
@@ -360,14 +362,38 @@ extern "C" fn klet_virq_body() -> u64 {
 }
 
 /// Takes every pending virtual interrupt of `rec` and runs what it means.
-fn run_handlers(rec: &VcpuRec) {
+fn run_handlers(rec: &VcpuRec, interrupted: crate::cpu::PrivilegeLevel) {
+    use crate::cpu::PrivilegeLevel;
     loop {
         let pending = rec.pending.swap(0, Ordering::AcqRel);
         if pending == 0 {
             break;
         }
         if pending & VIRQ_TICK != 0 {
-            crate::timer::call_timer_callback_functions();
+            let user = rec.user_ticks.swap(0, Ordering::AcqRel);
+            let kernel = rec.kernel_ticks.swap(0, Ordering::AcqRel);
+            let deliver_fn = |samples, privilege| {
+                crate::irq::enter(
+                    || {
+                        crate::timer::call_timer_callback_functions(samples);
+                        crate::irq::finish_tick();
+                    },
+                    privilege,
+                );
+            };
+            if user != 0 {
+                deliver_fn(user, PrivilegeLevel::User);
+            }
+            if kernel != 0 {
+                deliver_fn(kernel, PrivilegeLevel::Kernel);
+            }
+            if user == 0 && kernel == 0 {
+                // An idle wake services timer deadlines without charging CPU time.
+                deliver_fn(0, interrupted);
+            }
+        }
+        if pending & VIRQ_CONSOLE != 0 {
+            crate::irq::enter(crate::console::notify_input, interrupted);
         }
         if pending & (VIRQ_KICK | VIRQ_LINES) != 0 {
             // What a reschedule IPI means: look again at who should run.
@@ -395,7 +421,7 @@ pub(crate) fn handle_virq() {
         // endovisor; here vOSTD does it itself, and dropping the guard hands the
         // mirror back and asks the host to reschedule if it wanted to.
         let _guard = crate::irq::disable_local();
-        run_handlers(vrec());
+        run_handlers(vrec(), crate::cpu::PrivilegeLevel::Kernel);
     }
 
     // Cleared before the switch below, because the switch may not come back on
@@ -404,21 +430,17 @@ pub(crate) fn handle_virq() {
     crate::task::scheduler::might_preempt();
 }
 
-/// Runs the pending virtual interrupts but does *not* switch tasks.
-///
-/// This is what `UserMode::execute` uses when the host says "an event; loop
-/// again". It must not switch: the tenant's floating-point registers are live on
-/// this processor at that point, and another task's kernelet code would clobber
-/// them. The `need_preempt` the handlers set is acted on at the next guard drop in
-/// kernel code, which is never far away.
-pub(crate) fn deliver_no_switch() {
+/// Drains pending interrupts within the caller's scheduling or user-context
+/// update. On return from guest userspace, the kernel's user-interrupt hook
+/// can schedule after vOSTD has published the saved registers and unmasked.
+pub(crate) fn deliver_no_switch(privilege: crate::cpu::PrivilegeLevel) {
     if !is_up() || IN_VIRQ.load() {
         return;
     }
     IN_VIRQ.store(true);
     {
         let _guard = crate::irq::disable_local();
-        run_handlers(vrec());
+        run_handlers(vrec(), privilege);
     }
     IN_VIRQ.store(false);
 }
@@ -428,7 +450,7 @@ pub(crate) fn deliver_no_switch() {
 #[inline]
 pub(crate) fn deliver_pending_no_switch() {
     if has_pending() {
-        deliver_no_switch();
+        deliver_no_switch(crate::cpu::PrivilegeLevel::Kernel);
     }
 }
 
@@ -481,7 +503,8 @@ pub(crate) fn idle(deadline_ns: u64) {
     }
     // vcpu_idle counts as a sleeping service, and is a drain point for
     // dropped address spaces when the caller holds no guard.
-    crate::sync::r2::assert_may_sleep("vcpu_idle");
+    crate::sync::r2::assert_no_spin_lock("vcpu_idle");
+    crate::sync::r2::assert_irqs_enabled("vcpu_idle");
     crate::mm::vm_space::retire::drain_if_safe();
     // SAFETY: the service sleeps on the current kernelet stack and returns.
     unsafe { (svc().vcpu_idle)(deadline_ns) }

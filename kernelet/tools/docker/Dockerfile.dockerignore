@@ -1,10 +1,17 @@
 **
-!Cargo.toml
+# Cargo resolves both workspaces and discovers implicit library/binary targets.
+!**/Cargo.toml
+!**/src/lib.rs
+!**/src/main.rs
+!Cargo.lock
 !rust-toolchain.toml
-!ostd/libs/align_ext/**
-!ostd/libs/ostd-macros/**
+!kernelet/tools/docker/manager-daemon.json
 !kernelet/Makefile
-!kernelet/Cargo.toml
+!kernelet/linux/**
 !kernelet/Cargo.lock
-!kernelet/vostd/Cargo.toml
-!kernelet/kernels/*/Cargo.toml
+!kernelet/runkl/Makefile
+!kernelet/runkl/Cargo.lock
+!kernelet/host/asterinas/find-busybox.sh
+**/.build
+**/target
+**/__pycache__

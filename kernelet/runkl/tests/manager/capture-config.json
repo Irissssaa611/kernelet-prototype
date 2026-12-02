@@ -1,0 +1,9 @@
+{
+    "version": "1.0.0",
+    "hook": {
+        "path": "/usr/bin/tee",
+        "args": ["tee", "/var/log/runkl/podman-config.json"]
+    },
+    "when": {"always": true},
+    "stages": ["precreate"]
+}

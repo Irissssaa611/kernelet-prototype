@@ -1,6 +1,8 @@
 /book/build/
 /book/.cache/
 /book/tools/__pycache__/
+__pycache__/
+*.pyc
 /book/tmp.md
 
 # Everything the build makes: the Linux tree, the Rust build, the initramfs

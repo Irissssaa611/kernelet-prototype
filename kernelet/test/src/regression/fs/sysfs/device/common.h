@@ -1,0 +1,1 @@
+../../../../../../../test/initramfs/src/regression/fs/sysfs/device/common.h

@@ -86,13 +86,15 @@ pub(super) fn init_on_each_cpu() {
 pub struct Process {
     // Immutable Part
     pid: Pid,
-
     vmar: Mutex<Option<Arc<Vmar>>>,
     /// Wait for child status changed
     children_wait_queue: WaitQueue,
     pub(super) pidfile_pollee: Pollee,
 
     // Mutable Part
+    /// Whether this process has committed an exec since its creation.
+    #[cfg(feature = "kernelet")]
+    has_execed: AtomicBool,
     /// The threads
     tasks: Mutex<TaskSet>,
     /// Process status
@@ -248,6 +250,8 @@ impl Process {
                 vmar: Mutex::new(Some(vmar)),
                 children_wait_queue,
                 pidfile_pollee: Pollee::new(),
+                #[cfg(feature = "kernelet")]
+                has_execed: AtomicBool::new(false),
                 tasks: Mutex::new(TaskSet::new()),
                 status: ProcessStatus::default(),
                 parent: ParentProcess::new(Weak::new()),
@@ -294,6 +298,20 @@ impl Process {
     /// Gets the profiling clock of the process.
     pub(crate) fn prof_clock(&self) -> &Arc<ProfClock> {
         &self.prof_clock
+    }
+
+    /// Returns whether this process has committed an exec since its creation.
+    ///
+    /// This state is not inherited across fork and does not affect access permissions.
+    #[cfg(feature = "kernelet")]
+    pub(crate) fn has_execed(&self) -> bool {
+        self.has_execed.load(Ordering::Acquire)
+    }
+
+    /// Records a successful exec after the new process image has been installed.
+    #[cfg(feature = "kernelet")]
+    pub(crate) fn mark_exec_committed(&self) {
+        self.has_execed.store(true, Ordering::Release);
     }
 
     /// Gets the timer resources and utilities of the process.

@@ -80,7 +80,7 @@ use ostd::irq::DisabledLocalIrqGuard;
 ///
 /// All methods assume kernel preemption cannot occur
 /// for the duration of the call.
-/// In the current architecture, this is always true
+/// On the native kernel, this is always true
 /// because kernel preemption was never implemented.
 ///
 /// More importantly, we cannot implement kernel preemption
@@ -90,7 +90,8 @@ use ostd::irq::DisabledLocalIrqGuard;
 /// But such access is necessary for the preempted schedule.
 ///
 /// Therefore, we omit the preemption guards for better performance and
-/// defer preemption considerations to future work.
+/// defer preemption considerations to future work on the native kernel.
+/// The kernelet guards the accessors because a virtual interrupt can preempt them.
 ///
 /// [`before_schedule`]: Self::before_schedule
 /// [`before_user_exec`]: Self::before_user_exec
@@ -124,6 +125,9 @@ impl<R: UserReg> CpuSync<R> {
     where
         R: Clone,
     {
+        // Prevent a guest scheduling interrupt from switching the CPU register owner while reading it.
+        #[cfg(feature = "kernelet")]
+        let _guard = ostd::task::disable_preempt();
         if self.location.get() == CanonicalValueLocation::OnCpu {
             self.reg.borrow_mut().save_from_cpu();
             self.location.set(CanonicalValueLocation::Both);
@@ -147,6 +151,9 @@ impl<R: UserReg> CpuSync<R> {
     ///
     /// [`before_user_exec`]: Self::before_user_exec
     pub(crate) fn set(&self, new_reg: R) {
+        // Keep the guest scheduler from saving the old register value over the replacement.
+        #[cfg(feature = "kernelet")]
+        let _guard = ostd::task::disable_preempt();
         *self.reg.borrow_mut() = new_reg;
         if self.location.get() != CanonicalValueLocation::InMemory {
             self.location.set(CanonicalValueLocation::InMemory);

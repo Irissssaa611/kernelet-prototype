@@ -2,7 +2,11 @@
 
 use alloc::sync::Arc;
 
+use spin::Once;
+
 use crate::SystemTime;
+
+pub(super) static RTC_DRIVER: Once<Arc<dyn Driver + Send + Sync>> = Once::new();
 
 /// Generic interface for RTC drivers.
 pub(crate) trait Driver {

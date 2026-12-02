@@ -12,19 +12,23 @@ macro_rules! __log_prefix {
     };
 }
 
+// Kernelets read the host snapshot through their validated archive reader.
+#[cfg(not(feature = "kernelet"))]
+use alloc::io::Cursor;
 use alloc::{
     borrow::ToOwned,
-    io::{self, Cursor, Read},
+    io::{self, Read},
 };
 
 use cpio_decoder::{CpioDecoder, CpioEntry, FileMetadata, FileType};
 use device_id::{DeviceId, MajorId, MinorId};
 use lending_iterator::LendingIterator;
+// The native boot image uses the gzip reader below.
+#[cfg(not(feature = "kernelet"))]
 use miniz_oxide::{
     DataFormat, MZFlush, MZStatus,
     inflate::stream::{InflateState, inflate},
 };
-use ostd::boot::boot_info;
 use spin::once::Once;
 
 use super::{
@@ -40,11 +44,21 @@ use crate::{
     prelude::*,
 };
 
+// A caller supplies each sandbox archive independently of the kernel image.
+#[cfg(feature = "kernelet")]
+#[path = "../../../../kernelet/asterinas/initramfs.rs"]
+mod kernelet;
+// Boot the sandbox only after its complete snapshot passes validation.
+#[cfg(feature = "kernelet")]
+pub(crate) use kernelet::init_in_first_kthread;
+
 /// Unpacks the boot initramfs into the bootstrap root filesystem.
 ///
 /// Returns successfully without changing the filesystem when no initramfs was supplied.
+// OSDK supplies the native archive at boot.
+#[cfg(not(feature = "kernelet"))]
 pub(crate) fn init_in_first_kthread(path_resolver: &PathResolver) -> Result<()> {
-    let Some(initramfs_buf) = boot_info().initramfs else {
+    let Some(initramfs_buf) = ostd::boot::boot_info().initramfs else {
         return Ok(());
     };
 
@@ -76,6 +90,11 @@ fn unpack_to_rootfs<R: Read>(
 ) -> Result<()> {
     while let Some(entry_result) = decoder.next() {
         let mut entry = entry_result?;
+        // Reject a partial sandbox root when a caller's archive cannot be installed.
+        #[cfg(feature = "kernelet")]
+        try_append_entry_to_rootfs(&mut entry, path_resolver)?;
+        // Native boot has historically continued with the remaining archive entries.
+        #[cfg(not(feature = "kernelet"))]
         if let Err(e) = try_append_entry_to_rootfs(&mut entry, path_resolver) {
             warn!("failed to add entry {} to rootfs: {:?}", entry.name(), e);
         }
@@ -179,18 +198,16 @@ fn try_append_entry_to_rootfs<R: Read>(
         FileType::FiFo => {
             parent.mknod(name, mode, MknodType::NamedPipe)?;
         }
-        FileType::Socket => {
-            return Err(errno!(
-                EINVAL,
-                "socket files are not supported in initramfs"
-            ));
-        }
+        // A socket endpoint needs a live process to bind it after boot.
+        FileType::Socket => warn!("skipping socket entry {}", entry_name),
     }
 
     Ok(())
 }
 
 /// A streaming gzip decompressor over an in-memory compressed buffer.
+// Sandbox archives require the separate reader that validates the complete gzip member.
+#[cfg(not(feature = "kernelet"))]
 struct GzipReader<'a> {
     // The DEFLATE body not yet consumed, shrinking as it is read.
     deflate_body: &'a [u8],
@@ -198,6 +215,8 @@ struct GzipReader<'a> {
     done: bool,
 }
 
+// The native boot reader consumes the kernel's trusted gzip header.
+#[cfg(not(feature = "kernelet"))]
 impl<'a> GzipReader<'a> {
     /// Creates a decompressor, parsing and skipping the gzip header of `buf`.
     fn new(buf: &'a [u8]) -> Self {
@@ -209,6 +228,8 @@ impl<'a> GzipReader<'a> {
     }
 }
 
+// Sandbox reads use the checked implementation in the guest boot adapter.
+#[cfg(not(feature = "kernelet"))]
 impl Read for GzipReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
@@ -247,6 +268,8 @@ impl Read for GzipReader<'_> {
 /// # Panics
 ///
 /// Panics if `buf` contains an invalid or incomplete gzip header.
+// The sandbox reader checks header lengths before indexing user-supplied data.
+#[cfg(not(feature = "kernelet"))]
 fn strip_gzip_header(buf: &[u8]) -> &[u8] {
     // The gzip header flag bits.
     // Reference: <https://datatracker.ietf.org/doc/html/rfc1952>.

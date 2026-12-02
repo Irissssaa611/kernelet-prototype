@@ -237,6 +237,10 @@ fn do_execve_no_return(
     // Restore the process exit signal to SIGCHLD.
     process.set_exit_signal(SIGCHLD);
 
+    // Gate EOF also occurs on a fatal signal; publish successful exec independently.
+    #[cfg(feature = "kernelet")]
+    process.mark_exec_committed();
+
     Ok(())
 }
 

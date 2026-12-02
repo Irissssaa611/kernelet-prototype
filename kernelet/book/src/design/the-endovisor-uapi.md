@@ -144,6 +144,12 @@ In summary, the whole life of a sandbox is, in order:
 5. The sandbox runs. Linux schedules each carrier with the processors and the class its creator gave it; the kernelet schedules its own tasks on them.
 6. The kernel proper powers off, or the holder calls `KLET_KILL`, or a carrier is killed. The endovisor records why, marks the kernelet dying and stops every carrier; when the last of them is gone, the sandbox has exited. The sandbox descriptor becomes readable. The holder reads the exit record, reaps the carriers, closes the sandbox descriptor to release its remaining resources, and exits; the runtime removes the group.
 
+### Reopening a managed sandbox
+
+A runtime can give the endovisor a reference to a sandbox so that later CLI invocations can reopen it. Before requesting any vCPU exec descriptor, the runtime persists a random 16-byte instance key and calls `KLET_MANAGE` on the sandbox descriptor. The request contains the key, a pidfd for the host PID proxy, and two connected Unix stream sockets for the guest agent. The endovisor takes its own references. A duplicate key returns `EEXIST`. A runtime that reuses a container name generates a fresh key for the new instance.
+
+The endovisor watches the pidfd and stops the sandbox if the proxy exits. The exit record remains readable through a descriptor returned by `KLET_REOPEN` on `/dev/endovisor`. To delete an instance, the runtime reads the final exit record, calls `KLET_RETIRE` on the sandbox descriptor, and closes it. Retirement removes the key immediately and releases the endovisor's retained reference. Other open descriptors keep their references until close. Managing, reopening, and retiring an instance require `CAP_SYS_ADMIN` in the initial user namespace.
+
 ## Why it is shaped so
 
 The endovisor UAPI is designed with four requirements in mind:
@@ -197,7 +203,11 @@ The image contract has four requirements:
 - **Only relative runtime relocations.** Each relocation is an x86-64 `R_X86_64_RELATIVE` record with an explicit addend. It writes the sandbox's load base plus the addend into a private 64-bit field. Its symbol index must be zero, its destination must lie wholly within writable image data, and its resulting pointer must refer to the image. There is no external symbol lookup.
 - **An explicit entry table.** By this image ABI's convention, ELF's `e_entry` identifies `kernelet_entry_table`, a data object rather than an instruction to execute. After relocation, its function pointers must point into that sandbox's executable segment, and its ABI version must match the endovisor's. The table is described in [the kernelet ABI](the-kernelet-abi.md#the-three-tables).
 
-The endovisor rejects images requiring an ELF interpreter, external libraries, TLS, or automatic constructor and destructor execution. It also rejects unsupported dynamic relocation formats and relocations into shared pages. Common symbols must have been assigned storage by the final linker. TLS and automatic initialization are implementation restrictions rather than requirements of kernelet isolation: initialization currently runs explicitly during sandbox boot, and registration runs no image code.
+The endovisor rejects images requiring an ELF interpreter, external libraries, unsupported dynamic relocations or relocations into shared pages.
+The final linker assigns storage to common symbols and rejects image TLS, `.preinit_array`, `.fini_array`, legacy constructor/destructor sections and `.init` or `.fini` routines.
+It collects `.init_array.*` in priority order followed by `.init_array` in writable instance data.
+After relocation and heap setup, the bootstrap vCPU invokes those registrations once per sandbox before entering the kernel proper.
+Image registration executes no guest code.
 
 At registration, the loader in `endovisor/image.c` validates the image and retains its shared pages and pristine data template. When a sandbox starts, it creates a mapping at the segment offsets specified by the linker, using the kind's physical pages for code and read-only data and fresh physical pages for writable data. It copies the data template, zeroes uninitialized storage, applies the private relocations and sets the mapping's permissions. The kind's shared pages stay alive until every sandbox of that kind has been destroyed and the kind is unregistered.
 
@@ -397,7 +407,8 @@ struct klet_kind_list {
 // The ioctl for creating a sandbox of a registered kind.
 //
 // `kind` identifies the registered image (`ENOENT` for an unknown kind).
-// `nr_vcpus` must be between one and `KLET_MAX_VCPUS`.
+// `nr_vcpus` must be in the inclusive range from one through
+// `min(image_max_vcpus, KLET_MAX_VCPUS)`.
 // `memory_initial` is what the kernelet is given before it boots;
 // `memory_max` is the ceiling for memory granted in response to the kernelet's own requests.
 // Both are in bytes, rounded up to whole 2 MiB units.
@@ -432,11 +443,12 @@ struct klet_kind_list {
 //
 // # Implementation limits
 //
-// `memory_initial` must round to 2 or 4 MiB,
-// the grant being one physically contiguous run (`EINVAL` otherwise).
+// The initial grant rounds up to a multiple of 2 MiB and must fit in
+// `KLET_GRANT_MAX` (`EINVAL` otherwise).
+#define KLET_GRANT_MAX (4ULL << 30)
 struct klet_create {
 	__u32 kind;
-	__u32 nr_vcpus; // 1 to `KLET_MAX_VCPUS`
+	__u32 nr_vcpus; // 1 through the smaller of the image and UAPI limits
 	__u64 memory_initial;
 	__u64 memory_max;
 	__u64 max_tasks;
@@ -448,7 +460,44 @@ struct klet_create {
 #define KLET_CREATE _IOW(KLET_IOC, 0x04, struct klet_create)
 ```
 
+##### Per-image vCPU limit
+
+The image declares its vCPU limit and boot requirements in the entry table.
+Registration rejects a zero CPU limit or unknown requirement bits.
+For an image declaring eight vCPUs, `KLET_CREATE` accepts eight and rejects nine with `EINVAL`.
+vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT`; the endovisor checks the host paging mode before entering the image.
+Images using the extended service table set `KLET_BOOT_AGENT_XFER`. Asterinas also sets `KLET_BOOT_STABLE_TSC`.
+The first carrier's exec requires a calibrated, constant-rate, nonstop TSC that Linux considers stable, and reports `EOPNOTSUPP` if any check fails.
+
 ### On the sandbox descriptor
+
+#### `KLET_SET_INITRAMFS`
+
+The driver supplies a regular file containing one byte through 1 GiB of boot archive data.
+The endovisor charges the allocation to the sandbox memory cgroup.
+
+*Unchanged from `endovisor/uapi/endovisor.h`: `KLET_INITRAMFS_MAX`, `KLET_SET_INITRAMFS`.*
+
+```c
+// The ioctl for supplying the sandbox's immutable boot archive.
+//
+// Pass a pointer to a signed 32-bit fd for a readable regular file.
+// The endovisor copies from offset zero and preserves the file offset.
+// Keep the source stable during the copy.
+// On success the caller may close or modify the source.
+// The sandbox retains the copied bytes until replacement or teardown.
+//
+// Returns zero on success.
+// An invalid or unreadable fd yields `EBADF`.
+// An empty or nonregular file yields `EINVAL`.
+// A file larger than `KLET_INITRAMFS_MAX` yields `EFBIG`.
+// An early end of file yields `EIO`.
+// A concurrent replacement, the first carrier's arrival, or teardown yields `EBUSY`.
+// Allocation, read, and user-pointer errors propagate to the caller.
+// A failed replacement preserves the previous archive.
+#define KLET_INITRAMFS_MAX (1U << 30)
+#define KLET_SET_INITRAMFS _IOW(KLET_IOC, 0x18, __s32)
+```
 
 #### `KLET_GET_VCPU_EXEC_FD`
 
@@ -541,28 +590,24 @@ struct klet_device {
 *Unchanged from `endovisor/uapi/endovisor.h`: `KLET_SET_CONSOLE`, `KLET_SET_LOG`.*
 
 ```c
-// The ioctls for setting the sandbox's console and kernel log files.
+// The ioctls for selecting the sandbox's console and kernel log outputs.
 //
-// The argument points to a file descriptor.
-// The endovisor takes its own reference to the file.
-// `KLET_SET_CONSOLE` sets the file serving the sandbox's console;
-// `KLET_SET_LOG` sets the file receiving its kernel log.
-// Both operations are legal until the sandbox starts (`EBUSY` after)
-// and return zero on success.
+// Pass a pointer to a writable file descriptor (a read-only or invalid fd yields `EBADF`).
+// The endovisor takes its own reference, so the caller may close the fd on success.
+// These calls return zero on success and allow replacement until the first carrier starts.
+// A sandbox that has started or is being torn down yields `EBUSY`.
 //
-// The console carries both directions, what the tenant writes and what it reads,
-// so its file must be one that does: a terminal or a socket.
-// A pipe carries output only.
-// Without a log file, the log is kept only in a bounded ring;
-// `KLET_GET_STATS` counts drops from that ring.
-//
-// # Implementation limits
-//
-// The console carries output only.
-// A console or log not given goes to the host's kernel log, prefixed `kernelet:`.
+// `KLET_SET_CONSOLE` sends guest console bytes to the file as output.
+// It adds no delimiters between writes.
+// `KLET_SET_LOG` appends a newline to each guest kernel log record.
+// The endovisor queues both outputs for a host worker.
+// `KLET_GET_STATS` counts writes dropped when either output ring is full.
+// A stream without a configured file goes to the host kernel log, prefixed `kernelet:`.
 #define KLET_SET_CONSOLE _IOW(KLET_IOC, 0x12, __s32)
 #define KLET_SET_LOG _IOW(KLET_IOC, 0x13, __s32)
 ```
+
+A host process supplies console input with `write(sandbox_fd, bytes, len)`. Each sandbox has a 4 KiB queue. Writes may accept a prefix, including before the first carrier starts. A full queue blocks the writer or returns `EAGAIN` with `O_NONBLOCK`. Poll the descriptor for `POLLOUT` to wait for space. Writes during teardown return `EPIPE`. The guest's console file configured above receives output.
 
 #### `KLET_KILL`
 
@@ -643,6 +688,10 @@ enum klet_end {
 	KLET_END_PANICKED = 2, // a panic nothing in it caught
 	KLET_END_KILLED = 3, // the host decided
 };
+// The endovisor reserves the high bit for its own termination reasons.
+#define KLET_KILL_REASON_RESERVED 0x80000000u
+#define KLET_KILLED_PROXY_EXITED \
+	0x80000005u // the monitored host PID proxy exited
 #define KLET_KILLED_REQUESTED \
 	0x80000000u // the last copy of the descriptor closed
 #define KLET_KILLED_CARRIER_LOST \
@@ -726,7 +775,7 @@ The exec changes two aspects of how those task interfaces work. First, the carri
 
 Second, signals control the carrier's execution but do not deliver events to the tenant. `SIGSTOP` stops the virtual CPU until `SIGCONT`; `SIGKILL` to any carrier ends the whole sandbox. Other signals are discarded. The runtime can therefore stop the sandbox through `kill -KILL` on a carrier or `cgroup.kill` on its group, as well as through `KLET_KILL` on the sandbox descriptor.
 
-**Current limitations.** The endovisor has no devices, so `KLET_ATTACH_DEVICE` fails with `EOPNOTSUPP`. Its console carries output only, so the input half of `KLET_SET_CONSOLE` does not exist, and a sandbox given no console or log file has both printed to the host's kernel log. Its memory is one fixed grant of 2 or 4 MiB, selected by `memory_initial` at creation; `memory_max` is recorded, but there is no mechanism to grow the grant. A panic ends the kernelet as a power-off does, with no message in the exit record, and of the endovisor's own kill reasons it detects only a lost carrier. Each of those is named where the book reaches the place it would go.
+**Current limitations.** The endovisor has no devices, so `KLET_ATTACH_DEVICE` fails with `EOPNOTSUPP`. The endovisor sends unconfigured output to the host kernel log. Its memory is one fixed grant rounded to 2 MiB units up to 4 GiB, selected by `memory_initial` at creation; `memory_max` is recorded, but there is no mechanism to grow the grant. A panic ends the kernelet as a power-off does, with no message in the exit record, and of the endovisor's own kill reasons it detects only a lost carrier. Each of those is named where the book reaches the place it would go.
 
 <div class="recap">
 

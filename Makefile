@@ -333,6 +333,11 @@ initramfs: check_vdso
 rootfs: check_vdso
 	@$(MAKE) --no-print-directory -C test/initramfs rootfs-boot-images
 
+# Build the x86-64 Asterinas kernelet image
+.PHONY: kernelet
+kernelet:
+	$(MAKE) -C kernelet KLET_KERNEL=asterinas image
+
 # Build the kernel with an initramfs
 .PHONY: kernel
 kernel: $(CARGO_OSDK)

@@ -13,10 +13,9 @@
 //! The operation encoding and the coalescing (at 32 pages or more, flush
 //! everything) are the tree's `ostd/src/mm/tlb.rs` at `ab9a4cfdc`.
 
-use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::{Paddr, Vaddr, PAGE_SIZE};
+use super::{Vaddr, PAGE_SIZE};
 use crate::cpu::PinCurrentCpu;
 
 const FLUSH_ALL_PAGES_THRESHOLD: usize = 32;
@@ -58,6 +57,16 @@ impl TlbFlushOp {
         TlbFlushOp(range.start | num_pages)
     }
 
+    /// Invalidates the active space via the host, including any remote aliases.
+    pub fn perform_on_current(&self) {
+        let (start, len) = if self.is_all() {
+            (0, usize::MAX)
+        } else {
+            (self.start(), self.num_pages() * PAGE_SIZE)
+        };
+        super::VmSpace::flush_active(start, len);
+    }
+
     fn is_all(&self) -> bool {
         self.0 == Self::FLUSH_ALL_VAL
     }
@@ -87,8 +96,6 @@ pub struct TlbFlusher<'a, G: PinCurrentCpu> {
     num_ops: usize,
     num_pages: usize,
     all: bool,
-    /// References to release after the dispatch, as raw frames.
-    frames: Vec<Paddr>,
     _pin_current: G,
 }
 
@@ -100,7 +107,6 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
             num_ops: 0,
             num_pages: 0,
             all: false,
-            frames: Vec::new(),
             _pin_current: pin_current_guard,
         }
     }
@@ -122,11 +128,11 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
     }
 
     fn is_empty(&self) -> bool {
-        !self.all && self.num_ops == 0 && self.frames.is_empty()
+        !self.all && self.num_ops == 0
     }
 
     /// Performs every issued operation on every processor that may cache the
-    /// space, then releases the queued frames after a grace period.
+    /// space, then waits for direct-map user copies to finish.
     pub fn dispatch_tlb_flush(&mut self) {
         if self.is_empty() {
             return;
@@ -142,12 +148,10 @@ impl<'a, G: PinCurrentCpu> TlbFlusher<'a, G> {
         self.all = false;
         self.num_ops = 0;
         self.num_pages = 0;
-        if !self.frames.is_empty() {
-            super::rcu::synchronize();
-            for p in self.frames.drain(..) {
-                drop(super::UFrame::from_raw(p));
-            }
-        }
+        // Kernel copies use the direct map and bypass the hardware TLB. Wait
+        // for any copy that observed the old permissions before exposing the
+        // protected page to a forked child.
+        super::rcu::synchronize();
     }
 
     /// Waits for the dispatched flushes to complete. They already have: the

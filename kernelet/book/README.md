@@ -15,7 +15,7 @@ read the [proposal guide](src/design/proposals/README.md) and copy the
 | `src/design/` | The accepted design and implementation chapters |
 | `src/design/proposals/` | Proposal guide, template, and dated proposals |
 | `src/endovisor/` | Endovisor UAPI and host-service specifications |
-| `src/host/` | Host command reference and specification |
+| `src/runkl/` | Host command reference and specification |
 | `src/vostd/` | vOSTD Rust API reference and specifications |
 | `assets/` | Styles and diagram rendering scripts |
 | `tools/` | Source checker and browser renderer |

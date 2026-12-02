@@ -64,6 +64,38 @@ pingpong:
 	# r12..r15, not r8..r11: the `syscall` instruction itself puts the return
 	# address in rcx and RFLAGS in r11, so r11 cannot hold anything across it.
 fpu_start:
+	# Kernel return must preserve the flat user TLS selectors chosen by this thread.
+	movw	%ss, %ax
+	movw	%ax, %fs
+	movw	%ax, %gs
+
+	# A new context must initialize XMM state even if its XSAVE header is empty.
+	por	%xmm1, %xmm0
+	por	%xmm2, %xmm0
+	por	%xmm3, %xmm0
+	pxor	%xmm4, %xmm4
+	pcmpeqb	%xmm4, %xmm0
+	pmovmskb %xmm0, %eax
+	cmpl	$0xffff, %eax
+	jne	fpu_bad
+
+	# If the host enables protection keys, keep a per-thread value for key 15.
+	# The test's code and data use key 0.
+	xorl	%r9d, %r9d
+	movl	$7, %eax
+	xorl	%ecx, %ecx
+	cpuid
+	testl	$0x10, %ecx		# CPUID.7.0:ECX.OSPKE
+	jz	.Lfpu_seed
+	incl	%r9d
+	movl	%edi, %r8d
+	andl	$0x80, %r8d
+	shll	$23, %r8d		# key 15 access-disable bit
+	movl	%r8d, %eax
+	xorl	%ecx, %ecx
+	xorl	%edx, %edx
+	wrpkru
+.Lfpu_seed:
 	movq	%rdi, %r12		# r12 = seed
 	movabsq	$0x1111111111111111, %rax
 	movq	%rdi, %r13
@@ -84,6 +116,20 @@ fpu_loop:
 	movq	$3001, %rax		# check in: the kernel switches threads
 	syscall
 
+	testl	%r9d, %r9d
+	jz	.Lfpu_check_segments
+	xorl	%ecx, %ecx
+	rdpkru
+	cmpl	%r8d, %eax
+	jne	fpu_bad
+.Lfpu_check_segments:
+	movw	%ss, %dx
+	movw	%fs, %ax
+	cmpw	%dx, %ax
+	jne	fpu_bad
+	movw	%gs, %ax
+	cmpw	%dx, %ax
+	jne	fpu_bad
 	movq	%xmm0, %rax
 	cmpq	%r12, %rax
 	jne	fpu_bad

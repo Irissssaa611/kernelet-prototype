@@ -1,21 +1,33 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Synchronization primitives.
-//!
-//! The pieces the task layer and the injected scheduler need, ported from real
-//! OSTD. RCU, mutexes and the reader-writer locks are not here: the example
-//! kernels do not use them. What is here is what the kernels proper compiled
-//! against vOSTD call, plus two members of the same interface that none of them
-//! calls but a kernel written against OSTD would reasonably reach for, kept for
-//! completeness: `SpinLock::try_lock` and `WaitQueue::wake_one`.
 
 mod guard;
+mod mutex;
+// The native frame allocator uses the crate-private RcuDrop::into_inner.
+// vOSTD retains that shared RCU source and uses its own allocator.
+#[allow(dead_code)]
+mod rcu;
+mod rwarc;
+mod rwlock;
+mod rwmutex;
 mod spin;
 pub(crate) use self::spin::r2;
 mod wait;
 
+pub(crate) use rcu::finish_grace_period;
+
 pub use self::{
     guard::{GuardTransfer, LocalIrqDisabled, PreemptDisabled, SpinGuardian, WriteIrqDisabled},
+    mutex::{Mutex, MutexGuard},
+    rcu::{non_null, Rcu, RcuDrop, RcuOption, RcuOptionReadGuard, RcuReadGuard},
+    rwarc::{RoArc, RwArc},
+    rwlock::{RwLock, RwLockReadGuard, RwLockUpgradeableGuard, RwLockWriteGuard},
+    rwmutex::{RwMutex, RwMutexReadGuard, RwMutexUpgradeableGuard, RwMutexWriteGuard},
     spin::{SpinLock, SpinLockGuard},
     wait::{WaitQueue, Waiter, Waker},
 };
+
+pub(crate) fn init() {
+    rcu::init();
+}

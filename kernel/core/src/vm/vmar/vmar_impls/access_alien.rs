@@ -156,6 +156,8 @@ impl Vmar {
                 Some(vm_item) if vm_item.prop().flags.contains(required_page_flags) => {
                     match vm_item {
                         VmQueriedItem::MappedRam { frame, .. } => return Ok((*frame).clone()),
+                        // Access to another native address space must distinguish MMIO from ordinary frames.
+                        #[cfg(not(feature = "kernelet"))]
                         VmQueriedItem::MappedIoMem { .. } => {
                             return Err(errno!(
                                 EOPNOTSUPP,

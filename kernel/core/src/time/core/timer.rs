@@ -38,6 +38,8 @@ struct TimerInner {
     expired_time: Option<Duration>,
     // A `Duration::ZERO` denotes that the timer won't repeat.
     interval: Duration,
+    // Timerfd counts elapsed intervals from the scheduled deadline.
+    rearm_from_deadline: bool,
 }
 
 impl<F: TimerFn> Timer<F> {
@@ -69,6 +71,7 @@ impl<F: ?Sized + TimerFn> Timer<F> {
         TimerGuard {
             inner: self.inner.disable_irq().lock(),
             timer: self,
+            overruns: 0,
         }
     }
 
@@ -83,6 +86,7 @@ impl<F: ?Sized + TimerFn> Timer<F> {
 pub(crate) struct TimerGuard<'a, F: ?Sized = dyn TimerFn> {
     inner: SpinLockGuard<'a, TimerInner, LocalIrqDisabled>,
     timer: &'a Arc<Timer<F>>,
+    overruns: u64,
 }
 
 impl<F: TimerFn> TimerGuard<'_, F> {
@@ -133,6 +137,14 @@ impl<F: ?Sized + TimerFn> TimerGuard<'_, F> {
     /// The timer will be reset with the interval time upon expiration.
     pub(crate) fn set_interval(&mut self, interval: Duration) {
         self.inner.interval = interval;
+        self.inner.rearm_from_deadline = false;
+    }
+
+    /// Sets a fixed-rate interval. The callback receives the number of missed
+    /// expirations through [`Self::overruns`].
+    pub(crate) fn set_fixed_rate_interval(&mut self, interval: Duration) {
+        self.inner.interval = interval;
+        self.inner.rearm_from_deadline = true;
     }
 
     /// Cancels the timer.
@@ -163,6 +175,11 @@ impl<F: ?Sized + TimerFn> TimerGuard<'_, F> {
     /// Returns the interval time of the current timer.
     pub(crate) fn interval(&self) -> Duration {
         self.inner.interval
+    }
+
+    /// Additional periods that elapsed before the current callback ran.
+    pub(crate) fn overruns(&self) -> u64 {
+        self.overruns
     }
 }
 
@@ -277,10 +294,23 @@ impl TimerCallback {
         }
 
         let interval = timer_guard.interval();
-        if interval != Duration::ZERO {
-            timer_guard.set_timeout(Timeout::After(interval));
-        } else {
+        if interval == Duration::ZERO {
             timer_guard.cancel();
+        } else if timer_guard.inner.rearm_from_deadline {
+            // Keep the phase of the original deadline even when dispatch was late.
+            let now = timer.timer_manager.clock.read_time();
+            let delay = now.saturating_sub(self.expired_time);
+            let next = if delay < interval {
+                self.expired_time.saturating_add(interval)
+            } else {
+                let missed = delay.as_nanos() / interval.as_nanos();
+                timer_guard.overruns = u64::try_from(missed).unwrap_or(u64::MAX);
+                let offset = Duration::from_nanos_u128(delay.as_nanos() % interval.as_nanos());
+                now.saturating_add(interval - offset)
+            };
+            timer_guard.set_timeout(Timeout::When(next));
+        } else {
+            timer_guard.set_timeout(Timeout::After(interval));
         }
 
         // Pass the `timer_guard` guard to the callback, allowing it to prevent race conditions.
@@ -309,5 +339,45 @@ impl Ord for TimerCallback {
         // and the in-order management of `TimerCallback`s currently relies on a maximum heap,
         // so we need the reverse instruction here.
         self.expired_time.cmp(&other.expired_time).reverse()
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use ostd::prelude::ktest;
+
+    use super::*;
+
+    struct TestClock(Duration);
+
+    impl Clock for TestClock {
+        fn read_time(&self) -> Duration {
+            self.0
+        }
+    }
+
+    #[ktest]
+    fn periodic_dispatch() {
+        let ms = Duration::from_millis;
+        // Compare the next deadlines for the same late dispatch. At an exact
+        // boundary the elapsed interval counts and the next deadline is future.
+        for (dispatch, overruns, fixed_deadline) in [(14, 0, 15), (15, 1, 20), (22, 2, 25)] {
+            let manager = TimerManager::new(Arc::new(TestClock(ms(dispatch))));
+            let fixed = manager.create_timer(move |guard: TimerGuard| {
+                assert_eq!(guard.overruns(), overruns);
+            });
+            fixed.lock().set_fixed_rate_interval(ms(5));
+            fixed.lock().set_timeout(Timeout::When(ms(10)));
+
+            let relative = manager.create_timer(|guard: TimerGuard| {
+                assert_eq!(guard.overruns(), 0);
+            });
+            relative.lock().set_interval(ms(5));
+            relative.lock().set_timeout(Timeout::When(ms(10)));
+
+            manager.process_expired_timers();
+            assert_eq!(fixed.lock().expired_time(), ms(fixed_deadline));
+            assert_eq!(relative.lock().expired_time(), ms(dispatch + 5));
+        }
     }
 }

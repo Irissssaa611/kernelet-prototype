@@ -11,9 +11,8 @@ use core::{
 use align_ext::AlignExt;
 use aster_util::printer::VmPrinter;
 use ostd::{
-    io::IoMem,
     mm::{
-        CachePolicy, Frame, FrameAllocOptions, HasSize, PageFlags, PageProperty, UFrame, VmSpace,
+        CachePolicy, Frame, FrameAllocOptions, PageFlags, PageProperty, UFrame, VmSpace,
         io::util::HasVmReaderWriter, tlb::TlbFlushOp, vm_space::VmQueriedItem,
     },
     task::disable_preempt,
@@ -525,6 +524,8 @@ impl VmMapping {
                     }
                     cursor.flusher().sync_tlb_flush();
                 }
+                // The endovisor supplies guest RAM mappings and exposes no device MMIO pages.
+                #[cfg(not(feature = "kernelet"))]
                 Some(VmQueriedItem::MappedIoMem { .. }) => {
                     // The page of I/O memory is populated when the memory
                     // mapping is created.
@@ -1157,10 +1158,14 @@ impl MapHandle<'_, '_, '_> {
         self.rss_delta.add(Self::DEVICE_RSS_TYPE, 1);
     }
 
-    /// Maps an [`IoMem`].
+    /// Maps an [`ostd::io::IoMem`].
     ///
     /// `offset` specifies the virtual address offset (from the start of the memory region).
-    pub fn map_iomem(&mut self, offset: usize, io_mem: IoMem) {
+    /// Only a native device can supply an MMIO region to map into userspace.
+    #[cfg(not(feature = "kernelet"))]
+    pub fn map_iomem(&mut self, offset: usize, io_mem: ostd::io::IoMem) {
+        use ostd::mm::HasSize;
+
         let map_size = self.size();
         if offset >= map_size {
             return;

@@ -4,6 +4,8 @@ pub mod file;
 mod fs_impls;
 pub(crate) mod initramfs;
 pub(crate) mod pipe;
+// The sandbox starts its init from the supplied archive; only native boot can select a root disk.
+#[cfg(not(feature = "kernelet"))]
 pub(crate) mod rootfs;
 pub(crate) mod thread_info;
 pub mod utils;

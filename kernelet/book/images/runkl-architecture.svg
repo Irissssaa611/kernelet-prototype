@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="672" viewBox="0 0 840 672" role="img" aria-labelledby="title desc">
+  <title id="title">Two Asterinas kernelets on one Linux host</title>
+  <desc id="desc">In host user space, Podman uses conmon and Docker or ctr uses containerd's runc shim to invoke runkl. An alternative Kernelet shim can call the same host backend. The backend calls the endovisor in the host kernel. Each sandbox has its own Linux carrier tasks, Asterinas kernel, guest agent and workload. Both sets of carriers share the host Linux scheduler.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L8 4L0 8Z" fill="#526579"/>
+    </marker>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #1b3041; }
+      .heading { font-size: 20px; font-weight: 700; }
+      .name { font-size: 16px; font-weight: 600; text-anchor: middle; }
+      .note { font-size: 14px; fill: #40576a; }
+      .middle { text-anchor: middle; }
+      .manager { fill: #e0edff; stroke: #739bd0; }
+      .shim { fill: #eee7fa; stroke: #a591c5; }
+      .runtime { fill: #d5efeb; stroke: #69a49c; }
+      .carrier { fill: #ffedce; stroke: #cb9e57; }
+      .kernel { fill: #dff2ec; stroke: #80b4a2; }
+      .guest { fill: #e3edfc; stroke: #8ba9d1; }
+      .agent { fill: #ede8f7; stroke: #a89ac2; }
+      .edge { fill: none; stroke: #526579; stroke-width: 1.8; stroke-linejoin: round; marker-end: url(#arrow); }
+      .alt { stroke-dasharray: 5 4; }
+    </style>
+  </defs>
+
+  <!-- Host user space. The two rows converge on the same runkl executable. -->
+  <rect x="1" y="1" width="838" height="670" rx="14" fill="#fff" stroke="#a8b5c1"/>
+  <rect x="12" y="12" width="816" height="223" rx="10" fill="#f2f6fb"/>
+  <text class="heading" x="30" y="42">Linux host user space</text>
+  <g class="edge">
+    <path d="M177 77H210"/><path d="M353 77H716V106"/>
+    <path d="M177 130H210"/><path d="M353 130H393"/><path d="M594 130H630"/>
+    <path d="M717 151V178"/>
+  </g>
+  <g class="edge alt"><path d="M283 151V201H393"/><path d="M594 201H630"/></g>
+  <g>
+    <rect class="manager" x="30" y="57" width="147" height="40" rx="6"/>
+    <text class="name" x="103.5" y="83">Podman</text>
+    <rect class="shim" x="212" y="57" width="141" height="40" rx="6"/>
+    <text class="name" x="282.5" y="83">conmon</text>
+    <rect class="manager" x="30" y="110" width="147" height="40" rx="6"/>
+    <text class="name" x="103.5" y="136">Docker / ctr</text>
+    <rect class="manager" x="212" y="110" width="141" height="40" rx="6"/>
+    <text class="name" x="282.5" y="136">containerd</text>
+    <rect class="shim" x="395" y="107" width="199" height="46" rx="6"/>
+    <text class="name" x="494.5" y="136" style="font-size:14px">containerd-shim-runc-v2</text>
+    <rect class="shim alt" x="395" y="177" width="199" height="47" rx="6"/>
+    <text class="name" x="494.5" y="198">Kernelet shim</text>
+    <text class="note middle" x="494.5" y="215">alternative Task API path</text>
+    <rect class="runtime" x="632" y="108" width="169" height="43" rx="6"/>
+    <text class="name" x="716.5" y="135">runkl CLI</text>
+    <rect class="runtime" x="632" y="180" width="169" height="42" rx="6"/>
+    <text class="name" x="716.5" y="206">Runtime backend</text>
+  </g>
+
+  <!-- One endovisor owns the sandboxes. Linux schedules their separate carriers. -->
+  <rect x="12" y="248" width="816" height="172" rx="10" fill="#f7f3ec"/>
+  <text class="heading" x="30" y="278">Linux host kernel</text>
+  <path class="edge" d="M717 222V298"/>
+  <text class="note" x="449" y="269">/dev/endovisor and sandbox fds</text>
+  <rect x="40" y="300" width="760" height="44" rx="6" fill="#364e66"/>
+  <text x="420" y="328" class="name" style="fill:white">Endovisor · one kernel module manages both sandboxes</text>
+  <path class="edge" d="M223 344V367"/><path class="edge" d="M617 344V367"/>
+  <rect class="carrier" x="40" y="369" width="367" height="39" rx="6"/>
+  <rect class="carrier" x="433" y="369" width="367" height="39" rx="6"/>
+  <text class="name" x="223.5" y="394">Sandbox A · Linux carrier tasks</text>
+  <text class="name" x="616.5" y="394">Sandbox B · Linux carrier tasks</text>
+
+  <!-- Each column is one execution context on this same host. -->
+  <rect x="12" y="434" width="816" height="225" rx="10" fill="#f1f6f4"/>
+  <text class="note middle" x="420" y="455">Linux schedules one carrier per vCPU</text>
+  <path class="edge" d="M223 408V475"/><path class="edge" d="M617 408V475"/>
+  <g fill="white" stroke="#93aa9f">
+    <rect x="40" y="477" width="367" height="166" rx="8"/>
+    <rect x="433" y="477" width="367" height="166" rx="8"/>
+  </g>
+  <g class="heading">
+    <text x="56" y="506">Kernelet sandbox A</text>
+    <text x="449" y="506">Kernelet sandbox B</text>
+  </g>
+  <g>
+    <rect class="kernel" x="56" y="518" width="335" height="40" rx="5"/>
+    <rect class="kernel" x="449" y="518" width="335" height="40" rx="5"/>
+    <text class="name" x="223.5" y="544">Asterinas kernel + vOSTD</text>
+    <text class="name" x="616.5" y="544">Asterinas kernel + vOSTD</text>
+    <text class="note" x="56" y="582">Asterinas user space</text>
+    <text class="note" x="449" y="582">Asterinas user space</text>
+    <rect class="agent" x="56" y="591" width="153" height="38" rx="5"/>
+    <rect class="guest" x="219" y="591" width="172" height="38" rx="5"/>
+    <rect class="agent" x="449" y="591" width="153" height="38" rx="5"/>
+    <rect class="guest" x="612" y="591" width="172" height="38" rx="5"/>
+    <text class="name" x="132.5" y="616">Guest agent</text>
+    <text class="name" x="305" y="616">Workload A</text>
+    <text class="name" x="525.5" y="616">Guest agent</text>
+    <text class="name" x="698" y="616">Workload B</text>
+  </g>
+</svg>

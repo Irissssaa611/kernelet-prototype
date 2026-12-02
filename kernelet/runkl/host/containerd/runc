@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+
+# go-runc passes --root first, with containerd's namespace as the final component.
+# Preserve that namespace under runkl's own state directory.
+if [ "$1" = --root ]; then
+    namespace=${2##*/}
+    case "$namespace" in
+        ''|.|..) echo 'runkl: missing containerd namespace in runtime root' >&2; exit 1 ;;
+    esac
+    shift 2
+    exec /usr/bin/runkl --root "/run/runkl-ctr/$namespace" "$@"
+fi
+exec /usr/bin/runkl "$@"

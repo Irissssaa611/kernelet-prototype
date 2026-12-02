@@ -73,6 +73,13 @@ pub enum ReturnReason {
 
 /// Hooks that will be called during [`UserMode::execute`].
 pub trait UserModeHooks {
+    /// Installs thread-local CPU state immediately before entering userspace.
+    fn pre_user_run(&self, _guard: &crate::irq::DisabledLocalIrqGuard) {}
+
+    /// Runs after a user interrupt has been accounted and interrupts are unmasked.
+    /// A kernel that saves per-thread registers on switch can schedule here.
+    fn on_user_interrupt(&self) {}
+
     /// Checks whether a kernel event is pending.
     fn has_kernel_event(&self) -> bool {
         false

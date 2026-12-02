@@ -7,31 +7,32 @@ edition.workspace = true
 
 [dependencies]
 align_ext.workspace = true
-aster-bigtcp.workspace = true
-aster-block.workspace = true
-aster-cmdline.workspace = true
-aster-console.workspace = true
-aster-device.workspace = true
-aster-framebuffer.workspace = true
-aster-fuse.workspace = true
-aster-input.workspace = true
-aster-logger.workspace = true
-aster-network.workspace = true
-aster-nvme.workspace = true
+aster-bigtcp = { path = "../libs/aster-bigtcp", default-features = false }
+aster-block = { path = "comps/block", default-features = false }
+aster-cmdline = { path = "comps/cmdline", default-features = false }
+aster-console = { path = "comps/console", default-features = false }
+aster-device = { path = "comps/device", default-features = false }
+aster-framebuffer = { workspace = true, optional = true }
+aster-fuse = { workspace = true, optional = true }
+aster-input = { workspace = true, optional = true }
+aster-logger = { workspace = true, features = ["log_color"] }
+aster-network = { workspace = true, optional = true }
+aster-nvme = { workspace = true, optional = true }
 aster-rights.workspace = true
 aster-rights-proc.workspace = true
-aster-softirq.workspace = true
+aster-softirq = { path = "comps/softirq", default-features = false }
 aster-systree.workspace = true
 aster-time.workspace = true
-aster-util.workspace = true
-aster-virtio.workspace = true
+aster-util = { path = "../libs/aster-util", default-features = false }
+aster-virtio = { workspace = true, optional = true }
 atomic-integer-wrapper.workspace = true
 bitflags.workspace = true
 bitvec.workspace = true
 component.workspace = true
 const_format.workspace = true
 cpio-decoder.workspace = true
-device-id.workspace = true
+crc32fast = { version = "1.4", default-features = false, optional = true }
+device-id = { path = "../libs/device-id", default-features = false }
 getset.workspace = true
 hashbrown.workspace = true
 id-alloc.workspace = true
@@ -46,9 +47,10 @@ lending-iterator.workspace = true
 logo-ascii-art.workspace = true
 lru.workspace = true
 miniz_oxide.workspace = true
-osdk-frame-allocator.workspace = true
+osdk-frame-allocator = { workspace = true, optional = true }
 osdk-heap-allocator.workspace = true
-ostd.workspace = true
+ostd = { workspace = true, optional = true }
+vostd = { workspace = true, optional = true }
 ostd-pod.workspace = true
 paste.workspace = true
 rand = { workspace = true, features = ["small_rng", "std_rng"] }
@@ -76,9 +78,53 @@ riscv.workspace = true
 loongArch64.workspace = true
 
 [features]
-default = ["cvm_guest"]
+default = ["native", "cvm_guest"]
+kernelet = [
+    "aster-bigtcp/kernelet",
+    "aster-block/kernelet",
+    "aster-cmdline/kernelet",
+    "aster-console/kernelet",
+    "aster-device/kernelet",
+    "aster-logger/kernelet",
+    "aster-softirq/kernelet",
+    "aster-systree/kernelet",
+    "aster-time/kernelet",
+    "aster-util/kernelet",
+    "component/kernelet",
+    "dep:crc32fast",
+    "dep:vostd",
+    "device-id/kernelet",
+    "osdk-heap-allocator/kernelet",
+    "ring-buffer/kernelet",
+    "vostd/require-stable-tsc",
+    "xarray/kernelet",
+]
+native = [
+    "aster-bigtcp/native",
+    "aster-block/native",
+    "aster-cmdline/native",
+    "aster-console/native",
+    "aster-device/native",
+    "aster-logger/native",
+    "aster-softirq/native",
+    "aster-systree/native",
+    "aster-time/native",
+    "aster-util/native",
+    "dep:aster-framebuffer",
+    "dep:aster-fuse",
+    "dep:aster-input",
+    "dep:aster-network",
+    "dep:aster-nvme",
+    "dep:aster-virtio",
+    "dep:osdk-frame-allocator",
+    "dep:ostd",
+    "device-id/native",
+    "osdk-heap-allocator/native",
+    "ring-buffer/native",
+    "xarray/native",
+]
 coverage = ["ostd/coverage"]
-cvm_guest = ["dep:tdx-guest", "ostd/cvm_guest", "aster-virtio/cvm_guest"]
+cvm_guest = ["dep:tdx-guest", "ostd/cvm_guest", "aster-virtio?/cvm_guest"]
 pvh_boot = ["ostd/pvh_boot"]
 # By default we use the Sv48 address translation mode.
 riscv_sv39_mode = ["ostd/riscv_sv39_mode"]

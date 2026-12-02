@@ -3,6 +3,7 @@
 //! CPU execution context control.
 
 use crate::{
+    abi::{KLET_RUN_EXCEPTION, KLET_RUN_KERNEL_EVENT, KLET_RUN_SYSCALL, KLET_RUN_USER_EVENT},
     arch::trap::RawUserContext,
     mm::Vaddr,
     user::{ReturnReason, UserContextApi, UserContextApiInternal, UserModeHooks},
@@ -13,6 +14,74 @@ use crate::{
 /// user program may use `cpuid`.
 const RFLAGS_IF: usize = 1 << 9;
 const RFLAGS_ID: usize = 1 << 21;
+
+/// Status flags the host can restore for an x86 user thread.
+pub const USER_MODIFIABLE_RFLAGS: usize = (1 << 0)
+    | (1 << 2)
+    | (1 << 4)
+    | (1 << 6)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 10)
+    | (1 << 11)
+    | (1 << 16) // RF
+    | (1 << 18); // AC
+
+crate::cpu_local_cell! {
+    static USER_FS: FsBase = FsBase::new(0);
+    static USER_GS: GsBase = GsBase::new(0);
+}
+
+/// User FS base of a guest thread.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FsBase {
+    base: usize,
+    selector: u16,
+}
+
+impl FsBase {
+    pub const fn new(addr: usize) -> Self {
+        Self {
+            base: addr,
+            selector: 0,
+        }
+    }
+    pub fn addr(&self) -> usize {
+        self.base
+    }
+    pub fn save(&mut self) {
+        *self = USER_FS.load();
+    }
+    pub fn load(&self) {
+        USER_FS.store(*self);
+    }
+}
+
+/// User GS base of a guest thread.
+/// The host manages its own kernel GS.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GsBase {
+    base: usize,
+    selector: u16,
+}
+
+impl GsBase {
+    pub const fn new(addr: usize) -> Self {
+        Self {
+            base: addr,
+            selector: 0,
+        }
+    }
+    pub fn addr(&self) -> usize {
+        self.base
+    }
+    pub fn save(&mut self, _: &crate::irq::DisabledLocalIrqGuard) {
+        *self = USER_GS.load();
+    }
+    pub fn load(&self, _: &crate::irq::DisabledLocalIrqGuard) {
+        USER_GS.store(*self);
+    }
+}
 
 /// Userspace CPU context, including general-purpose registers and exception
 /// information.
@@ -75,6 +144,8 @@ pub enum CpuException {
     InvalidOpcode,
     ///  7 - #NM  Device not available (FPU/MMX/SSE disabled).
     DeviceNotAvailable,
+    /// 12 - #SS stack segment fault.
+    StackSegmentFault(Option<SelectorErrorCode>),
     /// 13 - #GP  General protection fault.
     GeneralProtectionFault(Option<SelectorErrorCode>),
     /// 14 - #PF  Page fault.
@@ -99,6 +170,9 @@ impl CpuException {
             5 => Self::BoundRangeExceeded,
             6 => Self::InvalidOpcode,
             7 => Self::DeviceNotAvailable,
+            12 => {
+                Self::StackSegmentFault((error_code != 0).then_some(SelectorErrorCode(error_code)))
+            }
             13 => {
                 let error_code = if error_code == 0 {
                     None
@@ -114,7 +188,7 @@ impl CpuException {
             16 => Self::X87FloatingPointException,
             17 => Self::AlignmentCheck,
             19 => Self::SIMDFloatingPointException,
-            2 | 8..=12 | 15 | 18 | 20..=31 => Self::Reserved,
+            2 | 8..=11 | 15 | 18 | 20..=31 => Self::Reserved,
             _ => return None,
         };
 
@@ -180,6 +254,17 @@ impl core::ops::BitOr for PageFaultErrorCode {
 }
 
 impl UserContext {
+    /// Returns the saved user RFLAGS register.
+    pub fn rflags(&self) -> usize {
+        self.user_context.general.rflags
+    }
+
+    /// Replaces the user-modifiable RFLAGS bits in the saved context.
+    pub fn set_rflags(&mut self, value: usize) {
+        self.user_context.general.rflags =
+            (self.rflags() & !USER_MODIFIABLE_RFLAGS) | (value & USER_MODIFIABLE_RFLAGS);
+    }
+
     /// Returns a reference to the general registers.
     pub fn general_regs(&self) -> &GeneralRegs {
         &self.user_context.general
@@ -201,9 +286,36 @@ impl UserContextApiInternal for UserContext {
         self.user_context.general.rflags |= RFLAGS_IF | RFLAGS_ID;
 
         loop {
-            match self.user_context.run() {
-                0 => return ReturnReason::UserSyscall,
-                1 => {
+            let guard = crate::irq::disable_local();
+            hooks.pre_user_run(&guard);
+            let fs = USER_FS.load();
+            let gs = USER_GS.load();
+            self.user_context.fs_base = fs.base;
+            self.user_context.fsindex = fs.selector;
+            self.user_context.gs_base = gs.base;
+            self.user_context.gsindex = gs.selector;
+            let reason = self.user_context.run();
+            USER_FS.store(FsBase {
+                base: self.user_context.fs_base,
+                selector: self.user_context.fsindex,
+            });
+            USER_GS.store(GsBase {
+                base: self.user_context.gs_base,
+                selector: self.user_context.gsindex,
+            });
+            if reason == KLET_RUN_USER_EVENT || reason == KLET_RUN_KERNEL_EVENT {
+                // Attribute pending ticks before unmasking can drain them in kernel mode.
+                let level = if reason == KLET_RUN_USER_EVENT {
+                    crate::cpu::PrivilegeLevel::User
+                } else {
+                    crate::cpu::PrivilegeLevel::Kernel
+                };
+                crate::vcpu::deliver_no_switch(level);
+            }
+            drop(guard);
+            match reason {
+                KLET_RUN_SYSCALL => return ReturnReason::UserSyscall,
+                KLET_RUN_EXCEPTION => {
                     self.exception = CpuException::new(
                         self.user_context.trap_num,
                         self.user_context.error_code,
@@ -211,15 +323,13 @@ impl UserContextApiInternal for UserContext {
                     );
                     return ReturnReason::UserException;
                 }
-                _ => {
-                    // The host says there is work for the kernelet. Take the
-                    // pending virtual interrupts — but without switching tasks:
-                    // the tenant's floating-point registers are live here.
-                    crate::vcpu::deliver_no_switch();
+                KLET_RUN_USER_EVENT | KLET_RUN_KERNEL_EVENT => {
+                    hooks.on_user_interrupt();
                     if hooks.has_kernel_event() {
                         return ReturnReason::KernelEvent;
                     }
                 }
+                _ => panic!("unexpected user_run return value {reason}"),
             }
         }
     }
@@ -247,13 +357,13 @@ macro_rules! cpu_context_impl_getter_setter {
     ( $( [ $field: ident, $setter_name: ident] ),*) => {
         impl UserContext {
             $(
-                #[doc = concat!("Gets the value of ", stringify!($field))]
+                #[doc = concat!("Gets the value of `", stringify!($field), "`.")]
                 #[inline(always)]
                 pub fn $field(&self) -> usize {
                     self.user_context.general.$field
                 }
 
-                #[doc = concat!("Sets the value of ", stringify!(field))]
+                #[doc = concat!("Sets the value of `", stringify!($field), "`.")]
                 #[inline(always)]
                 pub fn $setter_name(&mut self, $field: usize) {
                     self.user_context.general.$field = $field;
@@ -280,8 +390,7 @@ cpu_context_impl_getter_setter!(
     [r13, set_r13],
     [r14, set_r14],
     [r15, set_r15],
-    [rip, set_rip],
-    [rflags, set_rflags]
+    [rip, set_rip]
 );
 
 // ---------------------------------------------------------------------------
@@ -304,6 +413,31 @@ pub(crate) fn init_fpu(size: usize) {
 #[repr(align(64))]
 #[derive(Clone, Copy)]
 struct XSaveArea([u8; MAX_FPU_AREA_SIZE]);
+
+/// XSAVE state-component flags (`XSTATE_BV`).
+///
+/// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/arch/x86/include/asm/fpu/types.h#L133-L134>.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub struct XStateFeatures(u64);
+
+bitflags::bitflags! {
+    impl XStateFeatures: u64 {
+        /// x87 floating-point state.
+        const X87 = 1 << 0;
+        /// SSE state.
+        const SSE = 1 << 1;
+
+        // Preserve extended state-component bits when updating the legacy state.
+        const _   = !0;
+    }
+}
+
+/// The initial x87 FPU control word.
+///
+/// Refer to Intel SDM, Table 10-1:
+/// "IA-32 and Intel® 64 Processor States Following Power-up, Reset, or INIT (Contd.)".
+pub const X87_INITIAL_CONTROL_WORD: u16 = 0x037f;
 
 /// The FPU context of a user task.
 ///
@@ -331,8 +465,12 @@ impl FpuContext {
     /// Creates a new FPU context.
     pub fn new() -> Self {
         let area_size = FPU_AREA_SIZE.load(core::sync::atomic::Ordering::Relaxed);
+        let mut xsave_area = alloc::boxed::Box::new(XSaveArea([0; MAX_FPU_AREA_SIZE]));
+        // FXSAVE-format contexts have no XSAVE header to request initial state.
+        xsave_area.0[..2].copy_from_slice(&X87_INITIAL_CONTROL_WORD.to_le_bytes());
+        xsave_area.0[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
         Self {
-            xsave_area: alloc::boxed::Box::new(XSaveArea([0; MAX_FPU_AREA_SIZE])),
+            xsave_area,
             area_size,
         }
     }
@@ -352,6 +490,31 @@ impl FpuContext {
         let ptr = self.xsave_area.0.as_ptr();
         // SAFETY: as above, read-only.
         unsafe { (crate::abi::svc().fpu_load)(ptr, len) };
+    }
+
+    pub fn fxsave_area(&self) -> &[u8; 512] {
+        self.xsave_area.0[..512].try_into().unwrap()
+    }
+
+    pub fn fxsave_area_mut(&mut self) -> &mut [u8; 512] {
+        (&mut self.xsave_area.0[..512]).try_into().unwrap()
+    }
+
+    pub fn features(&self) -> Option<XStateFeatures> {
+        (self.area_size >= 576).then(|| {
+            XStateFeatures::from_bits_retain(u64::from_ne_bytes(
+                self.xsave_area.0[512..520].try_into().unwrap(),
+            ))
+        })
+    }
+
+    pub fn features_mut(&mut self) -> Option<&mut XStateFeatures> {
+        if self.area_size < 576 {
+            return None;
+        }
+        // SAFETY: XSAVE offset 512 is naturally aligned. All bit patterns are
+        // valid for the transparent flags, and this borrow is exclusive.
+        Some(unsafe { &mut *self.xsave_area.0.as_mut_ptr().add(512).cast() })
     }
 
     /// Returns the FPU context as a byte slice.

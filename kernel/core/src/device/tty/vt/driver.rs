@@ -13,8 +13,8 @@ use crate::{
     device::{
         Device,
         tty::{
-            CFontOp, Tty, TtyDriver,
-            termio::CTermios,
+            Tty, TtyDriver,
+            termio::{CFontOp, CTermios},
             vt::{
                 VtIndex,
                 c_types::{CVtMode, ReleaseDisplayType},

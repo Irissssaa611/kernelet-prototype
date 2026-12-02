@@ -4,6 +4,7 @@
 //! record and, through the mirror, in the host's preemption count (see
 //! [`super::cpu_local`]).
 
+use super::cpu_local::IrqDelivery;
 use crate::{sync::GuardTransfer, task::atomic_mode::InAtomicMode};
 
 /// A guard for disabled preemption.
@@ -11,21 +12,20 @@ use crate::{sync::GuardTransfer, task::atomic_mode::InAtomicMode};
 #[must_use]
 #[derive(Debug)]
 pub struct DisabledPreemptGuard {
-    // This private field prevents users from constructing values of this type
-    // directly.
-    _private: (),
+    delivery: IrqDelivery,
 }
 
 impl !Send for DisabledPreemptGuard {}
+impl !Sync for DisabledPreemptGuard {}
 
 // SAFETY: the guard masks this vCPU's virtual interrupts and raises the host's
 // preemption count, which meets the second sufficient condition for atomic mode.
 unsafe impl InAtomicMode for DisabledPreemptGuard {}
 
 impl DisabledPreemptGuard {
-    fn new() -> Self {
+    pub(crate) fn new(delivery: IrqDelivery) -> Self {
         super::cpu_local::inc_guard_count();
-        Self { _private: () }
+        Self { delivery }
     }
 }
 
@@ -37,11 +37,11 @@ impl GuardTransfer for DisabledPreemptGuard {
 
 impl Drop for DisabledPreemptGuard {
     fn drop(&mut self) {
-        super::cpu_local::dec_guard_count();
+        super::cpu_local::dec_guard_count(self.delivery);
     }
 }
 
 /// Disables preemption.
 pub fn disable_preempt() -> DisabledPreemptGuard {
-    DisabledPreemptGuard::new()
+    DisabledPreemptGuard::new(IrqDelivery::Deliver)
 }
