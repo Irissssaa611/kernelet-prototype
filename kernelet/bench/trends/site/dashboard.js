@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-const $ = (id) => document.getElementById(id);
-const systems = [
-  ["kernelet", "Kernelet", "#008566"],
-  ["asterinas", "Standalone Asterinas", "#4166b2"],
-  ["linux", "Linux", "#9a6126"],
-  ["gvisor", "gVisor", "#945b9f"],
-];
+import { $, systems, fmt, symbol, read } from "./shared.js";
 const query = new URLSearchParams(location.search);
 const visible = new Set(
   systems
@@ -19,6 +13,7 @@ let history,
   catalog,
   series,
   selectedRun,
+  windowEnd,
   selectedSystem =
     systems.find(([key]) => key === query.get("system"))?.[0] || "kernelet",
   points = [];
@@ -26,8 +21,6 @@ let windowSize = [7, 14, 21, 28].includes(+query.get("window"))
   ? +query.get("window")
   : 14;
 let generation = 0;
-const fmt = (n) =>
-  new Intl.NumberFormat("en-US", { maximumSignificantDigits: 5 }).format(n);
 const date = (r) =>
   new Date(r.time).toLocaleDateString("en-US", {
     month: "short",
@@ -36,20 +29,13 @@ const date = (r) =>
   });
 const current = () => history[selectedRun];
 const definition = () => catalog[$("work").value].metrics[$("metric").value];
-const start = () => Math.max(0, history.length - windowSize);
+const start = () => Math.max(0, windowEnd - windowSize + 1);
 function record(i, key) {
   const result = series?.[$("metric").value]?.[history[i].id]?.[key];
   if (!result) return { reason: "Metric was outside this run’s inventory." };
   if (result.unit !== definition().unit)
     return { reason: "Metric unit changed." };
   return result;
-}
-function symbol(index) {
-  const icon = document.createElement("i");
-  icon.setAttribute("aria-hidden", "true");
-  icon.className = "swatch shape" + index;
-  icon.style.setProperty("--tone", systems[index][2]);
-  return icon;
 }
 function keepSelection() {
   const params = new URLSearchParams({
@@ -60,12 +46,9 @@ function keepSelection() {
     systems: [...visible].join(","),
     system: selectedSystem,
   });
+  $("summaryLink").href =
+    "summary.html?run=" + encodeURIComponent(current().id);
   window.history.replaceState(null, "", "?" + params);
-}
-async function read(url) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error("Could not load " + url);
-  return response.json();
 }
 function notice(message) {
   $("notice").textContent = message;
@@ -229,7 +212,7 @@ function draw() {
     top = 28,
     bottom = h - 29,
     offset = start(),
-    last = history.length - 1;
+    last = windowEnd;
   const x = (i) =>
     last === offset
       ? (left + right) / 2
@@ -327,7 +310,13 @@ systems.forEach(([key, name], i) => {
 document.querySelectorAll("[data-days]").forEach(
   (b) =>
     (b.onclick = () => {
+      const oldStart = start();
       windowSize = +b.dataset.days;
+      if (windowEnd < history.length - 1)
+        windowEnd = Math.min(
+          history.length - 1,
+          Math.max(selectedRun, oldStart + windowSize - 1),
+        );
       selectedRun = Math.max(start(), selectedRun);
       render();
     }),
@@ -337,16 +326,13 @@ $("chart").onkeydown = (e) => {
   e.preventDefault();
   selectedRun = Math.max(
     start(),
-    Math.min(
-      history.length - 1,
-      selectedRun + (e.key === "ArrowRight" ? 1 : -1),
-    ),
+    Math.min(windowEnd, selectedRun + (e.key === "ArrowRight" ? 1 : -1)),
   );
   render();
 };
 $("chart").onclick = (e) => {
   const first = start(),
-    last = history.length - 1;
+    last = windowEnd;
   selectedRun = Math.max(
     first,
     Math.min(
@@ -378,7 +364,10 @@ try {
     const preferred = query.get("workload") || "lmbench/process_getppid_lat";
     if (names.includes(preferred)) $("work").value = preferred;
     selectedRun = history.findIndex((r) => r.id === query.get("run"));
-    if (selectedRun < start()) selectedRun = history.length - 1;
+    windowEnd = history.length - 1;
+    if (selectedRun < 0) selectedRun = windowEnd;
+    if (selectedRun < start())
+      windowEnd = Math.min(windowEnd, selectedRun + windowSize - 1);
     $("notice").hidden = true;
     $("dashboard").hidden = false;
     await loadWorkload(query.get("metric"));

@@ -72,6 +72,14 @@ metric and run to inspect the output, source revision and hardware. Click a
 system in the legend to toggle its curve. The comparison table retains all four
 systems, including missing measurements and their reasons.
 
+The [run summary](https://asterinas.github.io/kernelet-prototype/benchmarks/summary.html)
+shows every metric from one run, grouped by benchmark suite. A score above 1×
+means faster than the Linux VM in that run. Throughput uses system / Linux,
+and latency uses Linux / system. The overall and suite scores use the metrics
+with positive, finite results on all four systems. Each workload contributes
+one geometric mean, giving each workload equal weight. Select the coverage
+count to see which metrics count toward the scores.
+
 The `Kernelet benchmark trends` workflow runs nightly at 02:17 UTC on the
 default branch and supports manual dispatch. Both use the inventory from the
 tested revision. Workloads run serially on one x86-64 KVM runner.
