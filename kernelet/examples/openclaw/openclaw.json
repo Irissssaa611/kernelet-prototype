@@ -1,0 +1,52 @@
+{
+  "models": {
+    "providers": {
+      "local": {
+        "baseUrl": "http://127.0.0.1:8176/v1",
+        "api": "openai-completions",
+        "apiKey": "local",
+        "models": [
+          {
+            "id": "qwen2.5",
+            "name": "Qwen2.5-0.5B-Instruct",
+            "contextWindow": 16384,
+            "maxTokens": 128
+          }
+        ]
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": {
+        "primary": "local/qwen2.5"
+      },
+      "skipBootstrap": true,
+      "memorySearch": {
+        "enabled": false
+      },
+      "compaction": {
+        "reserveTokensFloor": 512,
+        "reserveTokens": 1024
+      },
+      "workspace": "/work"
+    },
+    "list": [
+      {
+        "id": "main",
+        "skills": []
+      }
+    ]
+  },
+  "tools": {
+    "allow": [
+      "read"
+    ]
+  },
+  "plugins": {
+    "enabled": false
+  },
+  "logging": {
+    "consoleLevel": "error"
+  }
+}

@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+# Embedded mode handles one message per invocation. A shared session ID lets
+# OpenClaw keep the conversation locally without starting a gateway or channel.
+set -eu
+chat=$(mktemp -d)
+trap 'rm -rf "$chat"' EXIT
+session=${chat##*/}
+printf '%s\n' 'Chat with OpenClaw. Type /exit to return to the shell.'
+while printf 'You> ' && IFS= read -r message; do
+    printf '\r'
+    case "$message" in
+        /exit) break ;;
+        '') continue ;;
+    esac
+    if openclaw agent --local --session-id "$session" --thinking off \
+        --timeout 300 --json -m "$message" >"$chat/reply.json"; then
+        node -e 'const { payloads } = require(process.argv[1]);
+            const text = payloads.map(part => part.text).filter(Boolean).join("\n");
+            if (!text) throw new Error("OpenClaw returned an empty reply");
+            console.log(text);' "$chat/reply.json" || continue
+    fi
+done

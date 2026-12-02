@@ -1,0 +1,11 @@
+{
+  "name": "kernelet-openclaw-runtime",
+  "private": true,
+  "dependencies": {
+    "openclaw": "2026.3.2",
+    "@snazzah/davey-linux-x64-gnu": "0.1.12"
+  },
+  "overrides": {
+    "libsignal": "https://codeload.github.com/whiskeysockets/libsignal-node/tar.gz/bcea72df9ec34d9d9140ab30619cf479c7c144c7"
+  }
+}

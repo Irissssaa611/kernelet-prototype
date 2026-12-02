@@ -63,6 +63,22 @@ def guide_and_demos(env):
     print("PASS offline developer guide and all four Dockerfile demos", flush=True)
 
 
+def database_examples(env):
+    redis = make(env, "run-runkl", "DOCKERFILE=./examples/redis/Dockerfile",
+                 stdin="set -e\nredis-start\n"
+                       "redis-cli -s /tmp/redis.sock ZADD race 12 Pip 18 Waddle\n"
+                       "redis-cli -s /tmp/redis.sock ZINCRBY race 10 Pip\n"
+                       "redis-cli -s /tmp/redis.sock --raw ZREVRANGE race 0 0 WITHSCORES\n")
+    assert redis.stdout.splitlines()[-2:] == ["Pip", "22"], redis
+    make(env, "rm-runkl", "NAME=redis")
+    sqlite = make(env, "run-runkl", "DOCKERFILE=./examples/sqlite/Dockerfile",
+                  stdin="set -e\nsqlite3 cafe.db \"INSERT INTO menu VALUES ('Mocha', 375);\"\n"
+                        "sqlite3 cafe.db 'SELECT drink FROM menu WHERE price_cents < 400 ORDER BY price_cents;'\n")
+    assert sqlite.stdout.splitlines() == ["Espresso", "Mocha"], sqlite
+    make(env, "rm-runkl", "NAME=sqlite")
+    print("PASS offline Redis and SQLite examples", flush=True)
+
+
 def walkthrough(work):
     env = dict(os.environ, RUNKL_WORK_DIR=str(work))
     for variable in ("IMAGE", "DOCKERFILE", "NAME", "RUN_ID", "MANAGER", "MANAGER_DAEMON", "MAKEFLAGS"):
@@ -73,6 +89,7 @@ def walkthrough(work):
         make(env, *args, expected=2)
     assert not (work / "manager.json").exists()
     guide_and_demos(env)
+    database_examples(env)
 
     source = work / "hello"
     source.mkdir()
