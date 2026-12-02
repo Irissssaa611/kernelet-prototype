@@ -202,6 +202,11 @@ runkl-test:
 	  runkl/tests/manager/prepare-root.sh; \
 	  runkl/tests/manager/boot.sh
 
+TESTS += test-runkl-workflow
+.PHONY: test-runkl-workflow
+test-runkl-workflow:
+	@python3 runkl/tests/workflow.py
+
 # The measurements. Each one's boots go to .build/bench/<name>.out, and its
 # check, run once, to .build/bench/<name>.table, which is what is printed. The
 # check's verdict is reported and never fails `make bench`: BOOTS_ONLY makes
