@@ -32,7 +32,7 @@ def build(history, site):
         measured = sum("value" in metric for job in run["workloads"].values()
                        for result in job["systems"].values() for metric in result.get("metrics", {}).values())
         runs[-1].update(measured=measured, expected=sum(len(job["metrics"])*4 for job in run["workloads"].values()),
-                        arch=run["environment"].get("arch"))
+                        arch=run["environment"].get("arch"), cpu=run["environment"].get("cpu"))
         write(site / "runs" / path.name, run)
         env = run["environment"]
         for name, job in run["workloads"].items():
@@ -50,6 +50,9 @@ def build(history, site):
                     row[system] = {**point, "unit": definition["unit"],
                                    "cohort": fingerprint(profile, definition["definition"], job["input"], result.get("settings")),
                                    "status": result.get("status", "unavailable")}
+                    if "settings" in result:
+                        row[system]["settings"] = result["settings"]
+                        row[system]["runtime"] = (env.get("platform") if system == "gvisor" else "QEMU/KVM")
                     if point.get("value") is None:
                         row[system]["reason"] = point.get("reason") or result.get("reason") or run.get("interruption") or "Measurement did not complete"
                 timelines[file].setdefault(metric, {})[run_id] = row
