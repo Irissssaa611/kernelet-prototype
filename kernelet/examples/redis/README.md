@@ -11,7 +11,7 @@ make run-runkl DOCKERFILE=./examples/redis/Dockerfile
 At `redis#`, start the server and open its client.
 
 ```sh
-redis-server /etc/redis/leaderboard.conf
+redis-start
 redis-cli -s /tmp/redis.sock
 ```
 
