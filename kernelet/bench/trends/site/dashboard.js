@@ -19,7 +19,8 @@ let history,
   catalog,
   series,
   selectedRun,
-  selectedSystem = "kernelet",
+  selectedSystem =
+    systems.find(([key]) => key === query.get("system"))?.[0] || "kernelet",
   points = [];
 let windowSize = [7, 14, 21, 28].includes(+query.get("window"))
   ? +query.get("window")
@@ -57,6 +58,7 @@ function keepSelection() {
     window: windowSize,
     run: current().id,
     systems: [...visible].join(","),
+    system: selectedSystem,
   });
   window.history.replaceState(null, "", "?" + params);
 }
@@ -103,7 +105,7 @@ function render() {
   $("commit").textContent = r.sha.slice(0, 7) + " ↗";
   $("commit").href = repo + "/commit/" + r.sha;
   $("action").textContent = "#" + r.id + " ↗";
-  $("action").href = repo + "/actions/runs/" + r.id;
+  $("action").href = repo + "/actions/runs/" + r.id + "/attempts/" + r.attempt;
   $("coverage").textContent =
     r.measured + " / " + r.expected + " metric values";
   $("trigger").textContent =
@@ -120,6 +122,23 @@ function render() {
       $("rawTitle").textContent = label + " measurement";
       $("samples").textContent =
         point.value == null ? "N/A" : fmt(point.value) + " " + point.unit;
+      const config = point.settings;
+      $("profile").textContent = config
+        ? [
+            r.cpu,
+            point.runtime,
+            config.vcpus + " vCPU",
+            config.memory_mib + " MiB",
+            config.outer_vcpus &&
+              "outer VM: " +
+                config.outer_vcpus +
+                " vCPU / " +
+                config.outer_memory_mib +
+                " MiB",
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : "";
       $("reason").textContent = series
         ? point.reason || point.output || ""
         : "Loading…";
@@ -143,8 +162,8 @@ function render() {
     if (point.value != null) {
       for (let j = selectedRun - 1; j >= 0; j--) {
         const previous = record(j, key);
-        if (previous.cohort && previous.cohort !== point.cohort) break;
-        if (previous.value == null) continue;
+        if (previous.value == null || previous.cohort !== point.cohort)
+          continue;
         if (previous.value !== 0) {
           const delta = 100 * (point.value / previous.value - 1);
           change.textContent = (delta > 0 ? "+" : "") + delta.toFixed(1) + "%";
