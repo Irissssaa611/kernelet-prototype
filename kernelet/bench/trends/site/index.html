@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width, initial-scale=1"
+  />
+  <title>Kernelet · Performance trends</title>
+  <link rel="stylesheet" href="style.css" />
+
+  <header>
+    <div class="shell bar">
+      <span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span
+      ><strong class="brand">Kernelet</strong><span class="divider">/</span
+      ><span class="section">Benchmarks</span>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="intro">
+      <div>
+        <h1>Performance trends</h1>
+        <p class="sub">
+          Kernelet, standalone Asterinas, Linux and gVisor across revisions.
+        </p>
+      </div>
+      <div class="meta"><span id="branch"></span> · UTC</div>
+    </div>
+    <p id="notice" class="empty" role="status">Loading benchmark history…</p>
+    <div id="dashboard" hidden>
+      <div class="settings">
+        <label>Workload<select id="work"></select></label
+        ><label>Metric<select id="metric"></select></label>
+        <div class="window" role="group" aria-label="Recent runs">
+          <button data-days="7">7 runs</button
+          ><button data-days="14" aria-pressed="true">14 runs</button
+          ><button data-days="21">21 runs</button
+          ><button data-days="28">28 runs</button>
+        </div>
+      </div>
+      <div class="layout">
+        <section class="card">
+          <div class="panel">
+            <div class="titleRow">
+              <h2 id="chartTitle"></h2>
+              <span class="direction" id="direction"></span>
+            </div>
+            <div
+              class="legend"
+              id="legend"
+              role="group"
+              aria-label="Visible systems"
+            ></div>
+            <canvas
+              id="chart"
+              tabindex="0"
+              role="img"
+              aria-label="Measured value by CI run. Left and right arrow keys select a run."
+            ></canvas>
+          </div>
+          <div class="chartfoot">
+            Each point is one CI measurement. Select a point to inspect its run.
+          </div>
+        </section>
+        <aside class="card detail" aria-live="polite">
+          <h3 style="border: 0; padding: 0">Selected run</h3>
+          <div class="head-date" id="runDate"></div>
+          <dl>
+            <dt>Commit</dt>
+            <dd><a id="commit" class="link meta"></a></dd>
+            <dt>Actions run</dt>
+            <dd><a id="action" class="link meta"></a></dd>
+            <dt>Sample record</dt>
+            <dd><a class="link" id="record">View JSON</a></dd>
+            <dt>Coverage</dt>
+            <dd id="coverage"></dd>
+            <dt>Trigger</dt>
+            <dd id="trigger"></dd>
+          </dl>
+          <h3 id="rawTitle"></h3>
+          <div class="raw" id="samples"></div>
+          <p class="note" id="reason"></p>
+          <p class="note" id="profile"></p>
+        </aside>
+      </div>
+      <section class="card tablecard">
+        <div class="titleRow">
+          <h2>System comparison</h2>
+          <span id="tableDate" class="meta"></span>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>System</th>
+                <th class="num">Measured value</th>
+                <th class="num">vs. previous run¹</th>
+                <th class="num">Status</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </section>
+      <p class="footer">
+        ¹ Previous successful measurement with comparable settings. Percentages
+        show the change in the measured value.
+      </p>
+    </div>
+  </main>
+  <script type="module" src="dashboard.js"></script>
+</html>
