@@ -75,6 +75,7 @@ main() {
     BENCHMARK_SCRIPT=${BENCHMARK_ROOT}/${BENCHMARK_NAME}/run.sh
     chmod +x ${BENCHMARK_SCRIPT}
     ${BENCHMARK_SCRIPT}
+    echo "Benchmark finished: ${BENCHMARK_NAME} on ${SYSTEM}"
 
     # Shutdown explicitly if running on Linux
     if [ "$SYSTEM" = "linux" ]; then
