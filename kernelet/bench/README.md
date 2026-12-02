@@ -63,3 +63,29 @@ After all passes, open `summary.md` for the medians, ratios, speedup figures
 and links to individual samples. To inspect a collection in progress, pass
 `--partial` to the reporting tool. Its `partial-summary.md` lists completed
 and pending samples and displays a median once all three samples are available.
+
+## CI performance trends
+
+The [dashboard](https://asterinas.github.io/kernelet-prototype/benchmarks/) plots
+one observation per workload and system per Actions run. Select a workload,
+metric and run to inspect the output, source revision and hardware. Click a
+system in the legend to toggle its curve. The comparison table retains all four
+systems, including missing measurements and their reasons.
+
+The `Kernelet benchmark trends` workflow runs nightly at 02:17 UTC on the
+default branch and supports manual dispatch. Both use the inventory from the
+tested revision. Workloads run serially on one x86-64 KVM runner.
+The repository variable `KERNELET_BENCHMARK_RUNNER` can select a dedicated
+runner label. The default is GitHub-hosted `ubuntu-24.04`. gVisor uses systrap.
+Guest-uptime boot metrics have no comparable start event on gVisor.
+
+The workflow appends `runs/<run_id>.json` and the dashboard to the
+`benchmark-data` branch. Open **View JSON** for settings, metric definitions,
+the inventory and individual samples. Raw logs are Actions artifacts for 14 days.
+To rebuild the dashboard from the data branch using a source checkout:
+
+```bash
+git worktree add --detach /tmp/kernelet-history origin/benchmark-data
+python3 kernelet/bench/trends/build.py /tmp/kernelet-history /tmp/kernelet-site
+python3 -m http.server --directory /tmp/kernelet-site 8000
+```
