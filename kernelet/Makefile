@@ -1569,3 +1569,15 @@ clean-runtime:
 # Also throws away the configured and built kernel.
 distclean: clean-runtime
 	-$(KBUILD) mrproper
+
+# Pass workload inputs as data. IMAGE also names a kernel build artifact above.
+RUNKL_COMMANDS := create-manager stop-manager create-runkl start-runkl run-runkl inspect-runkl rm-runkl
+.PHONY: $(RUNKL_COMMANDS)
+$(RUNKL_COMMANDS): private export RUNKL_SOURCE_IMAGE := $(if $(filter command line environment,$(origin IMAGE)),$(value IMAGE))
+$(RUNKL_COMMANDS): private export DOCKERFILE := $(value DOCKERFILE)
+$(RUNKL_COMMANDS): private export NAME := $(value NAME)
+$(RUNKL_COMMANDS): private export RUN_ID := $(value RUN_ID)
+$(RUNKL_COMMANDS): private export MANAGER := $(value MANAGER)
+$(RUNKL_COMMANDS): private export MANAGER_DAEMON := $(value MANAGER_DAEMON)
+$(RUNKL_COMMANDS):
+	@python3 runkl/workflow/main.py $@
