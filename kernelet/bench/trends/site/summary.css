@@ -1,0 +1,277 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+.intro {
+  align-items: center;
+}
+h1 {
+  font-size: clamp(30px, 3.4vw, 46px);
+}
+.overview {
+  display: grid;
+  grid-template-columns: minmax(0, 0.75fr) minmax(0, 1.25fr);
+  gap: 16px;
+}
+.overview .card {
+  padding: 20px 24px;
+}
+.score {
+  background: #183a35;
+  color: white;
+  border-color: transparent;
+}
+.score p {
+  color: #c9dfd8;
+  font-size: 14px;
+}
+.score button {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  padding: 0;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-size: 13px;
+}
+#scores {
+  display: grid;
+  gap: 8px;
+  margin: 18px 0;
+}
+.score-row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(75px, 1fr) 2.3fr minmax(52px, auto);
+  gap: 12px;
+}
+.score-row b {
+  text-align: right;
+  font: 600 16px var(--mono);
+}
+.bar-track {
+  height: 7px;
+  background: #ffffff24;
+  border-radius: 2px;
+}
+.bar-track i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+}
+#coverage {
+  border-top: 1px solid #ffffff38;
+  width: 100%;
+  padding-top: 10px;
+  color: #d6ebe3;
+}
+.suites small,
+.results small {
+  color: var(--muted);
+}
+.legend button,
+.suite-name,
+.metric {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+}
+.legend {
+  margin: 6px 0 12px;
+}
+.legend button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.legend button[aria-pressed="false"] {
+  text-decoration: line-through;
+  opacity: 0.6;
+}
+#plot {
+  display: grid;
+  grid-template-columns: max-content minmax(60px, 1fr) max-content;
+  align-items: center;
+  column-gap: 14px;
+  padding: 0 2px 14px;
+}
+.suite-name {
+  font-weight: 600;
+  font-size: 13px;
+}
+.suite-name:hover,
+.metric:hover {
+  text-decoration: underline;
+}
+.track,
+.axis {
+  position: relative;
+  height: 25px;
+}
+.tick,
+.point {
+  position: absolute;
+}
+.tick {
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid #dce7df;
+}
+.tick.baseline {
+  border-color: #88a59a;
+}
+.point {
+  margin-left: -4px;
+}
+.track .no-overlap {
+  position: relative;
+  background: white;
+  color: var(--muted);
+  font-size: 11px;
+}
+.axis {
+  height: 14px;
+  font: 10px var(--mono);
+  color: var(--muted);
+}
+.axis span {
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.shared-count {
+  font: 11px var(--mono);
+  color: var(--muted);
+  text-align: right;
+}
+.results {
+  margin-top: 22px;
+}
+.results h2 {
+  font-size: 26px;
+}
+#search {
+  font: inherit;
+  border: 1px solid #b6c9bf;
+  background: white;
+  border-radius: 5px;
+  padding: 7px 10px;
+  width: min(320px, 100%);
+}
+#jumps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0;
+}
+#jumps a {
+  padding: 3px 10px;
+  font-size: 12px;
+  border: 1px solid var(--edge);
+  border-radius: 20px;
+  color: var(--ink);
+  background: white;
+  text-decoration: none;
+}
+#jumps a:hover {
+  border-color: var(--green);
+}
+details {
+  margin: 12px 0;
+  scroll-margin-top: 10px;
+}
+details summary {
+  cursor: pointer;
+  background: #eaf1ed;
+  padding: 10px 15px;
+  font-weight: 700;
+}
+details summary small {
+  float: right;
+  font-weight: 400;
+}
+.metric small {
+  display: block;
+  font: 11px var(--mono);
+}
+th:not(:first-child),
+td:not(:first-child) {
+  text-align: right;
+}
+.badge {
+  display: inline-block;
+  min-width: 61px;
+  text-align: right;
+  border-radius: 4px;
+  background: #f0f3f1;
+  padding: 2px 6px;
+  font: 600 13px var(--mono);
+}
+.above {
+  background: #e8f4ed;
+  color: #195b42;
+}
+.below {
+  background: #f7ede3;
+  color: #704219;
+}
+.missing {
+  color: var(--muted);
+  background: transparent;
+}
+#detail {
+  max-height: 85vh;
+  overflow: auto;
+}
+#detail table {
+  white-space: normal;
+}
+#detail p,
+#detail table,
+#detail ul {
+  margin: 14px 0;
+}
+#detail th,
+#detail td {
+  padding: 6px 5px;
+}
+.footer a,
+#content a {
+  color: var(--green);
+}
+@media (max-width: 850px) {
+  .overview {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 680px) {
+  .overview .card {
+    padding: 16px;
+  }
+  .intro label {
+    margin-top: 10px;
+  }
+  #search {
+    width: 100%;
+  }
+  .results > .titleRow {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .suites .titleRow {
+    flex-wrap: wrap;
+  }
+  .suite-name {
+    font-size: 12px;
+  }
+  #plot {
+    column-gap: 9px;
+  }
+  .score-row {
+    gap: 7px;
+  }
+  .score-row b {
+    font-size: 14px;
+  }
+}
