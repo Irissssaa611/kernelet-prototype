@@ -212,8 +212,14 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 	}
 
 	/* 1. The tick: this sandbox's timer interrupt. */
-	if (tick)
+	if (tick) {
+		/* The bit wakes the guest; the counters retain coalesced samples. */
+		if (regs && user_mode(regs) && READ_ONCE(c->user_live))
+			atomic64_inc(&c->vrec.user_ticks);
+		else
+			atomic64_inc(&c->vrec.kernel_ticks);
 		klet_virq_raise(c, KLET_VIRQ_TICK);
+	}
 
 	if (!regs)
 		goto again;

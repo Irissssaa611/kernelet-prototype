@@ -85,6 +85,8 @@ CONFIG_MEMBARRIER=y
 # SECCOMP_FILTER is `def_bool y` but depends on NET, so the network stack
 # has to be on for BPF-filtered seccomp to exist at all.
 CONFIG_NET=y
+# The runtime proxy exchanges frames with the endovisor over local sockets.
+CONFIG_UNIX=y
 CONFIG_SECCOMP_FILTER=y
 
 # --- preemption model: full preemption, selectable at boot ---------------

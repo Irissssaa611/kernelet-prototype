@@ -78,6 +78,8 @@ struct klet_vcpu_rec {
 	u64 space;              /* the tenant address space this vCPU has activated: see tenant memory */
 	u64 stack_limit;        /* the bottom of the current task's kernelet stack */
 	u64 stolen_ns;          /* how long Linux kept this vCPU off a processor */
+	atomic64_t kernel_ticks; /* watch samples in kernel mode awaiting delivery */
+	atomic64_t user_ticks;   /* watch samples in guest userspace awaiting delivery */
 };
 ```
 
@@ -113,6 +115,8 @@ A machine's processors are started at boot, halted when idle, and interrupted wh
 ### Starting
 
 Virtual CPU 0 starts with the sandbox, and the others start when the kernel proper asks for them, as secondary processors do on a machine. The carrier of virtual CPU 0 enters the image at `kernelet_entry`. The others wait in the resume hook's first trip (chapter 8) until the kernel proper, as it would on a machine, registers an entry function for the secondary processors with `register_ap_entry`. vOSTD then calls `vcpu_boot(i)` for each, the endovisor wakes the waiting carrier, and it enters the image at `vcpu_entry`, runs the registered function, and falls into the idle loop below.
+
+A sibling can queue a task on an application processor while its bootstrap callback is still registering per-CPU timer and scheduler state. vOSTD records the request and lets the callback finish. The idle loop makes the first task switch explicitly. Switching earlier would discard the bootstrap stack and skip the remaining initialization.
 
 ### Idling
 

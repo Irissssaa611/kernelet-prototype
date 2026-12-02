@@ -10,5 +10,8 @@ inventory.workspace = true
 log.workspace = true
 component-macro = { path = "../component-macro" }
 
+[features]
+kernelet = ["component-macro/kernelet"]
+
 [lints]
 workspace = true

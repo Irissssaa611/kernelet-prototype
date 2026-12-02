@@ -31,6 +31,8 @@ command = "mdbook-mermaid"
 
 # Keep published chapter URLs working after the book reorganization.
 [output.html.redirect]
+"/host/README.html" = "../runkl/README.html"
+"/host/runkl-design.html" = "../runkl/runkl-design.html"
 "/accepted-design/carrier-hooks.html" = "../design/carrier-hooks.html"
 "/accepted-design/carriers.html" = "../design/carriers.html"
 "/accepted-design/into-user-mode-and-back.html" = "../design/into-user-mode-and-back.html"

@@ -6,18 +6,25 @@ edition.workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-aster-softirq.workspace = true
-aster-util.workspace = true
+aster-softirq = { path = "../../core/comps/softirq", default-features = false }
+aster-util = { path = "../aster-util", default-features = false }
 bitflags.workspace = true
-dma-pool.workspace = true
+dma-pool = { path = "../dma-pool", default-features = false }
 int-to-c-enum.workspace = true
 jhash.workspace = true
-ostd.workspace = true
+ostd = { workspace = true, optional = true }
+vostd = { workspace = true, optional = true }
 ostd-pod.workspace = true
 smoltcp.workspace = true
 spin.workspace = true
 takeable.workspace = true
 zerocopy.workspace = true
+
+[features]
+default = ["native"]
+native = ["dep:ostd", "aster-softirq/native", "aster-util/native", "dma-pool/native"]
+# Loopback packets use guest memory. The shared packet types must use the guest's OSTD backend.
+kernelet = ["dep:vostd", "aster-softirq/kernelet", "aster-util/kernelet", "dma-pool/kernelet"]
 
 [lints]
 workspace = true

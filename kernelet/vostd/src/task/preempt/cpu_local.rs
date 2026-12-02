@@ -157,9 +157,17 @@ pub(crate) fn inc_guard_count() {
     }
 }
 
+/// Pending IRQ delivery at the end of a pin. Slot lookup also serves the
+/// dispatcher, so releasing an internal lookup pin must not re-enter it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IrqDelivery {
+    Deliver,
+    Defer,
+}
+
 /// Drops a preemption guard.
 #[inline(always)]
-pub(crate) fn dec_guard_count() {
+pub(crate) fn dec_guard_count(delivery: IrqDelivery) {
     debug_assert!(get_guard_count() > 0);
     let leaving = get_guard_count() == 1 && !irq_is_off();
 
@@ -173,7 +181,7 @@ pub(crate) fn dec_guard_count() {
     if host_wants_cpu {
         vcpu::host_yield();
     }
-    if leaving {
+    if leaving && delivery == IrqDelivery::Deliver {
         vcpu::deliver_if_pending();
     }
 }
@@ -188,7 +196,8 @@ pub(crate) fn irq_mask() {
     }
 }
 
-/// Unmasks this vCPU's interrupts and delivers anything that arrived.
+/// Unmasks this vCPU's interrupts. A remaining preemption guard defers
+/// delivery until the final guard is released.
 #[inline(always)]
 pub(crate) fn irq_unmask() {
     let leaving = get_guard_count() == 0;

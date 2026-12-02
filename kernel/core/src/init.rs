@@ -9,9 +9,12 @@ use component::InitStage;
 use ostd::{cpu::CpuId, util::id_set::Id};
 use spin::once::Once;
 
+// Only native boot can switch from the initramfs to a disk root.
+#[cfg(not(feature = "kernelet"))]
+use crate::fs::rootfs;
 use crate::{
     fs::{
-        initramfs, rootfs,
+        initramfs,
         vfs::path::{FsPath, MountNamespace, Path, PathResolver},
     },
     prelude::*,
@@ -50,6 +53,8 @@ fn init() {
     crate::arch::init();
     crate::thread::init();
     crate::util::random::init();
+    // Physical-device discovery belongs to the host of a kernelet.
+    #[cfg(not(feature = "kernelet"))]
     crate::driver::init();
     crate::time::init();
     crate::net::init();
@@ -197,7 +202,7 @@ impl BootInit {
     }
 }
 
-fn prepare_boot_init(mut path_resolver: PathResolver) -> BootInit {
+fn prepare_boot_init(path_resolver: PathResolver) -> BootInit {
     if let Ok(init_path) = initramfs::find_init(&path_resolver) {
         BOOT_SOURCE.store(BootSource::Initramfs as u8, Ordering::Relaxed);
         return BootInit {
@@ -206,13 +211,22 @@ fn prepare_boot_init(mut path_resolver: PathResolver) -> BootInit {
         };
     }
 
-    rootfs::switch_to_rootfs(&mut path_resolver)
-        .expect("neither an initramfs init nor a usable root filesystem was available");
-    let init_path = rootfs::find_init(&path_resolver).expect("failed to resolve rootfs init path");
-    BOOT_SOURCE.store(BootSource::Rootfs as u8, Ordering::Relaxed);
-    BootInit {
-        path_resolver,
-        init_path,
+    // The supplied archive is the sandbox's only boot filesystem.
+    #[cfg(feature = "kernelet")]
+    panic!("could not resolve rdinit or /init in the sandbox initramfs");
+
+    // Native boot can still find init on a block device.
+    #[cfg(not(feature = "kernelet"))]
+    {
+        let mut resolver = path_resolver;
+        rootfs::switch_to_rootfs(&mut resolver)
+            .expect("neither an initramfs init nor a usable root filesystem was available");
+        let init_path = rootfs::find_init(&resolver).expect("failed to resolve rootfs init path");
+        BOOT_SOURCE.store(BootSource::Rootfs as u8, Ordering::Relaxed);
+        BootInit {
+            path_resolver: resolver,
+            init_path,
+        }
     }
 }
 

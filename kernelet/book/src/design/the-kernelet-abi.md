@@ -31,13 +31,18 @@ The image ABI has three structures. Here they are, trimmed to what this chapter 
 #[repr(C)]
 pub struct BootArgs {
     pub abi_version: u64,
-    pub grant_paddr: u64,        // the physical address of its memory
-    pub grant_len: u64,          // and how much: 2 or 4 MiB here
+    pub grant_pages_ptr: u64,    // pointer to sorted host physical page addresses
+    pub grant_len: u64,          // total bytes in the grant
     pub linear_map_base: u64,    // where Linux maps all of physical memory
     pub nr_vcpus: u64,           // how many virtual CPUs the sandbox has
     // ... how to find the virtual CPU record, and the floating-point area's size
     pub tsc_khz: u64,            // the cycle counter's frequency
-    // ... the command line, and more
+    // ... command line and other host information
+    pub initramfs_ptr: u64,      // immutable snapshot in this instance
+    pub initramfs_len: u64,
+    pub realtime_ns: u64,        // Unix time at the paired TSC sample
+    pub realtime_tsc: u64,
+    pub rng_seed: [u8; 32],
 }
 
 /// The host functions the kernelet may call. Its only way out.
@@ -70,6 +75,8 @@ pub struct EntryTable {
     pub kernelet_entry: unsafe extern "C" fn(boot: *const BootArgs, svc: *const Services),
     pub vcpu_entry: unsafe extern "C" fn(id: u64),
     pub virq_entry: unsafe extern "C" fn(),
+    pub max_vcpus: u32,
+    pub boot_requirements: u32,
 }
 ```
 
@@ -88,36 +95,38 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     kernelet_entry: crate::kernelet_entry,
     vcpu_entry: crate::vcpu_entry,
     virq_entry: crate::vcpu::klet_virq_entry,
+    max_vcpus: crate::cpu::MAX_CPUS as u32,
+    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
 
-The endovisor checks the entry table's `abi_version` against its own when an image is registered, and refuses the image if the two halves were built from different ABIs.
+The endovisor checks `abi_version` at registration and reports `EPROTO` on a mismatch.
+Registration fails with `ENOEXEC` if `max_vcpus` is zero or `boot_requirements` contains unknown bits.
+All vOSTD images set bit 1, `KLET_BOOT_FOUR_LEVEL_PT`, because their guest page walker uses four levels.
+The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
+The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.
+If any check fails, exec reports `EOPNOTSUPP`.
 
 ## The grant and the direct map
 
-The endovisor gives a kernelet a **grant**: one physically contiguous block of RAM, the `memory_initial` of the holder's create request (4 MiB from the holder; a request is rounded up to 2 MiB and may not exceed 4 MiB), taken from Linux's page allocator when the sandbox starts, charged to the sandbox's control group, and described in the boot arguments by its physical address and length.
+The holder requests a **grant** of RAM with `memory_initial`. The endovisor rounds the request up to a multiple of 2 MiB and accepts grants through 4 GiB. On the first carrier's arrival it charges the sandbox's control group and obtains zeroed pages from Linux. It prefers adjacent pages and accepts smaller runs when the host is fragmented. Image ABI 9 supplies a pointer to a sorted array containing the physical address of every granted page. The endovisor retains the array for the lifetime of the instance and checks membership before inserting a frame into a tenant's address space.
 
 *Simplified from `endovisor/sandbox.c`: `klet_sandbox_start`.*
 
 ```c
 int klet_sandbox_start(struct klet_inst *inst)
 {
-	unsigned int order = get_order(inst->memory_initial);       /* 2^10 pages for 4 MiB */
+    /* Sample the clock and prepare private image memory and grant pages. */
+    int err = klet_alloc_instance_memory(inst);
+    if (err)
+        return err;
 
-	int err = klet_image_start(inst);                          // Shared code, private data and relocated pointers.
-	if (err)
-		return err;
-	pages = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_NOWARN, order);
-	if (!pages)
-		return -ENOMEM;
-	inst->grant_pages = pages;
-	inst->boot.abi_version = KLET_ABI_VERSION;
-	inst->boot.grant_paddr = page_to_phys(pages);
-	inst->boot.grant_len = PAGE_SIZE << order;
-	inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
-	inst->boot.nr_vcpus = inst->nr_vcpus;
-	/* ... the FPU area's size, the cycle counter's rate, the image's text range, and more in later chapters */
-	return 0;
+    inst->boot.abi_version = KLET_ABI_VERSION;
+    inst->boot.grant_pages_ptr = (unsigned long)inst->grant_pages;
+    inst->boot.grant_len = inst->memory_initial;
+    inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
+    /* Publish the remaining boot fields before entering the image. */
+    return 0;
 }
 ```
 
@@ -127,28 +136,8 @@ int klet_sandbox_start(struct klet_inst *inst)
 
 </div>
 
-vOSTD's frame allocator plays over the grant the part OSTD's plays over a machine's RAM, more simply: where the allocator shipped with OSTD is a buddy system, vOSTD's is a bitmap with one bit per 4 KiB frame, a first-fit search for `n` contiguous free frames, and a reference count per frame (the count matters once tenant pages sit on Linux's page tables). When the kernel proper's `FrameAllocOptions` asks for a segment, this is what answers.
-
-*Simplified from `vostd/src/mm/frame.rs`: `alloc`, `FrameAllocOptions`.*
-
-```rust
-pub(crate) fn alloc(nframes: usize) -> Option<Paddr> {
-    let guard = Guard::lock();                 // a spin lock over the bitmap
-    let bits = guard.bits();
-    let mut start = 0;
-    'outer: while start + nframes <= total {
-        for i in start..start + nframes {
-            if test(bits, i) { start = i + 1; continue 'outer; }   // in use: look further
-        }
-        for i in start..start + nframes {
-            bits[i / 64] |= 1u64 << (i % 64);
-            REFS[i].store(1, Ordering::Relaxed);                     // one reference: the handle
-        }
-        return Some(BASE + start * PAGE_SIZE);
-    }
-    None
-}
-```
+vOSTD tracks references and allocation for each 4 KiB frame in the grant.
+A bitmap tracks free pages and records the first nonempty word. To allocate a segment, the allocator also verifies that the candidate pages are adjacent in host physical memory. The peak count records how many grant frames were simultaneously in use.
 
 And the translation from a frame's physical address to something the kernelet can read and write is the same one addition Linux uses, with the base the boot arguments supplied:
 
@@ -166,7 +155,7 @@ This is how the hundred-line kernel's `segment.write_bytes(0, program)` lands in
 
 Three of the services need no more than a sentence each, and the hundred-line kernel uses all three.
 
-**The heap.** Rust's `Vec`, `Box` and `Arc` need a heap. vOSTD's is the host's: a global allocator that forwards each allocation to the services `mem_alloc` and `mem_free`, which the endovisor implements with Linux's `kmalloc` and `kfree`.
+**The heap.** Rust's `Vec`, `Box` and `Arc` need a heap. vOSTD's is the host's: a global allocator that forwards each allocation to the services `mem_alloc` and `mem_free`, which the endovisor implements with Linux's `kvmalloc` and `kvfree`.
 
 *Simplified from `vostd/src/mm/heap.rs`: `HostHeap`.*
 
@@ -186,7 +175,14 @@ unsafe impl GlobalAlloc for HostHeap {
 static HEAP: HostHeap = HostHeap;
 ```
 
-**The console and the log.** `println!` collects a line and hands it to `console_write`, the sandbox's console; vOSTD's own lines, among them a panic's message, go to `log_write`, the sandbox's kernel log. Each arrives at the file the holder set for it, through a ring that a work item drains, because a service may not block on a terminal or a pipe while the kernel proper may hold one of its spin locks. A sandbox given no file for one of the two has its lines printed with `printk`, prefixed `kernelet:`, which is why they then appear in the serial log beside Linux's own messages.
+**The console and the log.** `console_write` sends the bytes supplied by the kernel's `println!` and the guest TTY to the configured console file.
+Consecutive writes can form a single line.
+For input, a host write to the sandbox descriptor queues bytes and raises `KLET_VIRQ_CONSOLE` (bit 3) on vCPU 0. Image ABI 9 supplies `console_read_byte()`, which returns the next byte or `-EAGAIN` when the queue is empty. Asterinas drains the queue in a guest thread and feeds its serial TTY line discipline.
+vOSTD sends diagnostic records, including panic messages, to `log_write`, which adds a newline to each log record.
+The endovisor queues both streams for a host worker so that a call made under a guest spin lock can return without blocking on the destination.
+When the holder omits an output file, the endovisor uses Linux's kernel log for that stream.
+
+**Temporary guest agent channels.** Image ABI 9 images built against the extended service table set bit 2 in their boot requirements. Older hosts reject the image before invoking it. The extension supplies `agent_xfer(channel, send, buf, size)`. The endovisor connects channel 0 to the runtime's control stream and channel 1 to its stdio stream. The call transfers up to 4096 bytes and returns the number transferred. A receive returns zero at EOF. Either direction can return `-EAGAIN`, and an unconfigured channel returns `-ENODEV`. Asterinas checks that the caller is PID 1 each time it opens, reads, or writes its guest device. The separate control stream lets PID 1 service keepalive and signal requests while workload output is blocked. The temporary guest devices support nonblocking transfers and report `POLLERR` for polling. A guest-local control ioctl lets PID 1 distinguish a child that committed exec from a child that died before exec. Asterinas answers that query without a new endovisor service.
 
 **Power-off.** `poweroff` is the service `stop`, which never returns. The endovisor ends the sandbox with it, never the host.
 
@@ -202,9 +198,14 @@ pub(crate) unsafe extern "C" fn kernelet_entry(boot: *const BootArgs, svc: *cons
     let args = &*boot;
     cpu::init(args.nr_vcpus as usize);
     time::init(args.tsc_khz);
-    mm::frame::allocator::init(args.grant_paddr as usize, args.grant_len as usize);
+    let pages = core::slice::from_raw_parts(args.grant_pages_ptr as *const usize,
+                                            args.grant_len as usize / mm::PAGE_SIZE);
+    mm::frame::allocator::init(pages);
     mm::heap::init();
-    boot::init(cmdline);                   // the command line, copied out of the boot arguments
+    // Decode the command line and archive slice from the boot arguments.
+    boot::init(cmdline, initramfs, args);
+    // Initialize logging and synchronization, then call each function in
+    // the relocated .init_array once on the bootstrap vCPU.
     __ostd_main()                          // generated by #[ostd::main]: calls main(), then yields
 }
 ```
@@ -215,6 +216,6 @@ What remains unexplained is where `kernelet_entry` is *called from*: on which Li
 
 <div class="recap">
 
-**Recap.** A kernelet talks to the host through three C-layout tables: boot arguments in, a service table of function pointers out, and an entry table the host calls. Its memory is a grant of a few MiB whose frames it reaches through Linux's direct map, its heap is `kmalloc` behind a service, and its console and log go to files the holder sets, or to `printk` if it sets none. The endovisor starts it by calling `kernelet_entry`, which ends in the kernel proper's `main`.
+**Recap.** A kernelet talks to the host through three C-layout tables: boot arguments in, a service table of function pointers out, and an entry table the host calls. Its memory is a grant whose frames it reaches through Linux's direct map, its heap uses host allocations through a service, and its console and log go to files the holder sets, or to `printk` if it sets none. The endovisor starts it by calling `kernelet_entry`, which ends in the kernel proper's `main`.
 
 </div>

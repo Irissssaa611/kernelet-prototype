@@ -1,0 +1,1 @@
+../../../../../test/initramfs/src/regression/common/yama_ptrace_scope.h

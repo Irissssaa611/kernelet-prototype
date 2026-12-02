@@ -107,8 +107,8 @@ impl TimerfdFile {
             let ticks = ticks.clone();
             let pollee = pollee.clone();
 
-            let expired_fn = move |_guard: TimerGuard| {
-                ticks.fetch_add(1, Ordering::Relaxed);
+            let expired_fn = move |guard: TimerGuard| {
+                ticks.fetch_add(guard.overruns().saturating_add(1), Ordering::Relaxed);
                 pollee.notify(IoEvents::IN);
             };
             create_timer_for_clock(clock_id, expired_fn, ctx)
@@ -146,7 +146,7 @@ impl TimerfdFile {
 
         let (old_interval, remain) = (timer_guard.interval(), timer_guard.remain());
 
-        timer_guard.set_interval(interval);
+        timer_guard.set_fixed_rate_interval(interval);
 
         // Cancel the timer and clear the ticks counter.
         timer_guard.cancel();

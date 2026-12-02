@@ -54,7 +54,7 @@ pub fn main() {
 }
 ```
 
-`main` builds an address space holding the program, makes it current on this processor with local interrupts disabled, creates a task to run the program, and puts the task on the scheduler's queue with `start()`. `#[ostd::main]` marks it as the function the framework calls once it has booted, and generates the entry, `__ostd_main`, that calls it.
+`main` builds an address space holding the program, makes it current on this processor with `activate`, creates a task to run the program, and puts the task on the scheduler's queue with `start()`. `#[ostd::main]` marks it as the function the framework calls once it has booted, and generates the entry, `__ostd_main`, that calls it.
 
 The address space `main` activates is still active when the task runs. `main` runs before any task exists; the task first runs when `main` returns, on the same processor, and nothing in between switches address spaces.
 

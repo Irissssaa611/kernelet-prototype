@@ -471,6 +471,8 @@ pub(crate) struct CWinSize {
     ws_ypixel: u16,
 }
 
+// Only the display-backed virtual terminal accepts font ioctls.
+#[cfg(not(feature = "kernelet"))]
 /// A font operation; `struct console_font_op` in Linux.
 ///
 /// Reference: <https://elixir.bootlin.com/linux/v6.15/source/include/uapi/linux/kd.h#L159>.
@@ -486,6 +488,8 @@ pub(crate) struct CFontOp {
     pub(super) data: usize,
 }
 
+// The display-backed virtual terminal interprets the font operation codes and limits.
+#[cfg(not(feature = "kernelet"))]
 impl CFontOp {
     // https://elixir.bootlin.com/linux/v6.15/source/include/uapi/linux/kd.h#L177
     pub(super) const OP_SET: u32 = 0;

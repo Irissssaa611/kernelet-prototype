@@ -16,6 +16,11 @@ use crate::{
     clocksource::{ClockSource, Instant},
 };
 
+// The guest correlates TSC ticks with the endovisor wall-clock sample.
+#[cfg(feature = "kernelet")]
+#[path = "../../../../../kernelet/asterinas/clock.rs"]
+mod kernelet;
+
 /// An instance of the TSC clocksource.
 pub(super) static CLOCK: Once<Arc<ClockSource>> = Once::new();
 
@@ -38,12 +43,17 @@ fn init_clock() {
     });
 }
 
-/// Calibrates the TSC and system time based on the RTC time.
+/// Sets the wall-clock time corresponding to cycle zero of the monotonic clock.
 fn calibrate() {
     let clock = CLOCK.get().unwrap();
     let cycles = clock.read_cycles();
     clock.calibrate(cycles);
-    START_TIME.call_once(|| crate::RTC_DRIVER.get().unwrap().read_rtc());
+    // A native clock obtains its wall-time epoch from the RTC.
+    #[cfg(not(feature = "kernelet"))]
+    START_TIME.call_once(|| crate::rtc::RTC_DRIVER.get().unwrap().read_rtc());
+    // The guest obtains the same epoch from its boot snapshot.
+    #[cfg(feature = "kernelet")]
+    START_TIME.call_once(|| kernelet::read_clock(cycles, clock.freq()));
 }
 
 /// Reads an `Instant` of the TSC clocksource.

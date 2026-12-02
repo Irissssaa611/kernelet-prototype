@@ -3,6 +3,8 @@
 //! Virtual memory (VM).
 
 pub(crate) mod backend;
+pub mod dma;
+pub mod fault;
 pub mod frame;
 pub mod heap;
 pub mod io;
@@ -21,7 +23,10 @@ pub use self::{
         untyped::{AnyUFrameMeta, UFrame},
         Frame, FrameRef,
     },
-    io::{Fallible, FallibleVmRead, FallibleVmWrite, Infallible, VmIo, VmReader, VmWriter},
+    io::{
+        Fallible, FallibleVmRead, FallibleVmWrite, Infallible, PodAtomic, PodOnce, VmIo, VmIoFill,
+        VmIoOnce, VmReader, VmWriter,
+    },
     page_prop::{CachePolicy, PageFlags, PageProperty},
     vm_space::{Cursor, CursorMut, VmQueriedItem, VmSpace},
 };
@@ -67,17 +72,11 @@ pub(crate) trait PagingConstsTrait: Clone + Debug + Send + Sync + 'static {
 /// The page size.
 pub const PAGE_SIZE: usize = PagingConsts::BASE_PAGE_SIZE;
 
-/// A trait for objects that have a physical address.
-pub trait HasPaddr {
-    /// Returns the physical address.
-    fn paddr(&self) -> Paddr;
-}
+/// Addresses in a device's address space.
+pub type Daddr = usize;
 
-/// A trait for objects that have a size.
-pub trait HasSize {
-    /// Returns the size in bytes.
-    fn size(&self) -> usize;
-}
+mod mem_obj;
+pub use mem_obj::{HasDaddr, HasPaddr, HasPaddrRange, HasSize, Split};
 
 /// Maps a physical address to the host's linear-map alias of it.
 ///
@@ -87,3 +86,6 @@ pub trait HasSize {
 pub(crate) fn paddr_to_vaddr(paddr: Paddr) -> usize {
     crate::abi::linear_map_base() + paddr
 }
+
+/// Canonical upper half on the x86-64 host.
+pub const KERNEL_VADDR_RANGE: core::ops::Range<Vaddr> = 0xffff_8000_0000_0000..usize::MAX;

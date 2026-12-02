@@ -54,6 +54,8 @@ int find_kind(int sys_fd, const char *name);
 void join_cgroup(const char *dir);
 void start_carrier(int exec_fd, unsigned int vcpu,
 		   const struct sandbox_opts *opt);
+void start_carriers(int sandbox_fd, unsigned int nr_vcpus, pid_t *pids,
+		    const struct sandbox_opts *opt);
 void wait_sandbox(int sandbox_fd, const pid_t *pids, unsigned int nr_vcpus,
 		  struct klet_exit *ex);
 int run_sandbox(int sys_fd, const char *name, unsigned int nr_vcpus,

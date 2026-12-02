@@ -1,0 +1,1 @@
+../../../../../test/initramfs/src/conformance/ltp/Makefile

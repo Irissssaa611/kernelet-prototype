@@ -91,6 +91,7 @@ dependencies = [
  "smoltcp",
  "spin",
  "takeable",
+ "vostd",
  "zerocopy",
 ]
 
@@ -111,6 +112,7 @@ dependencies = [
  "ostd",
  "ostd-pod",
  "spin",
+ "vostd",
  "zerocopy",
 ]
 
@@ -122,6 +124,7 @@ dependencies = [
  "inventory",
  "ostd",
  "spin",
+ "vostd",
 ]
 
 [[package]]
@@ -131,6 +134,7 @@ dependencies = [
  "component",
  "ostd",
  "spin",
+ "vostd",
 ]
 
 [[package]]
@@ -162,6 +166,7 @@ dependencies = [
  "component",
  "const_format",
  "cpio-decoder",
+ "crc32fast",
  "device-id",
  "getset",
  "hashbrown 0.14.5",
@@ -194,6 +199,7 @@ dependencies = [
  "time",
  "typeflags",
  "typeflags-util",
+ "vostd",
  "x86_64",
  "xarray",
  "xmas-elf",
@@ -210,6 +216,7 @@ dependencies = [
  "device-id",
  "ostd",
  "spin",
+ "vostd",
 ]
 
 [[package]]
@@ -289,6 +296,7 @@ dependencies = [
  "component",
  "ostd",
  "owo-colors",
+ "vostd",
 ]
 
 [[package]]
@@ -392,6 +400,7 @@ dependencies = [
  "intrusive-collections",
  "ostd",
  "spin",
+ "vostd",
 ]
 
 [[package]]
@@ -405,6 +414,7 @@ dependencies = [
  "inherit-methods-macro",
  "ostd",
  "spin",
+ "vostd",
 ]
 
 [[package]]
@@ -418,6 +428,7 @@ dependencies = [
  "fdt-util",
  "ostd",
  "spin",
+ "vostd",
 ]
 
 [[package]]
@@ -447,6 +458,7 @@ dependencies = [
  "ostd",
  "ostd-pod",
  "typeflags-util",
+ "vostd",
  "zerocopy",
 ]
 
@@ -790,6 +802,7 @@ dependencies = [
  "aster-util",
  "bitvec",
  "ostd",
+ "vostd",
 ]
 
 [[package]]
@@ -1294,6 +1307,7 @@ version = "0.19.0"
 dependencies = [
  "log",
  "ostd",
+ "vostd",
 ]
 
 [[package]]
@@ -1545,6 +1559,7 @@ dependencies = [
  "inherit-methods-macro",
  "ostd",
  "ostd-pod",
+ "vostd",
 ]
 
 [[package]]
@@ -2009,6 +2024,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af8ca9a5d4debca0633e697c88269395493cebf2e10db21ca2dbde37c1356452"
 
 [[package]]
+name = "vostd"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.0",
+ "bitvec",
+ "gimli 0.28.1",
+ "inherit-methods-macro",
+ "log",
+ "ostd-macros",
+ "ostd-pod",
+ "smallvec",
+ "spin",
+ "unwinding",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2104,6 +2135,7 @@ name = "xarray"
 version = "0.1.0"
 dependencies = [
  "ostd",
+ "vostd",
 ]
 
 [[package]]

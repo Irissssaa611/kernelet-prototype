@@ -36,9 +36,35 @@ endovisor refuses to load on a kernel built with it):
 
 The book explains the hooks and this configuration in chapter 7.
 
+`runkl.config.fragment` is the self-contained host configuration for Docker,
+Podman and containerd. Its marked base section must stay identical to
+`config.fragment`; `make check-linux-config` verifies this. The remaining
+section adds container-manager features and the disk and network drivers for
+the manager VM. Pass this file directly as `FRAGMENT` when building its kernel.
+
+## Development-image cache
+
+The development image stores the Linux source archive under
+`/opt/kernelet/linux` and a prepared runkl build under
+`/opt/kernelet/linux/runkl-build`. A clean `make linux` restores the prepared
+build when the requested fragment, Linux version, patches and compiler/linker
+identities match its manifest. The cache includes `.config`, `bzImage`,
+`Module.symvers`, generated headers and build tools, so `make module` can
+compile a changed endovisor without rebuilding Linux. Restoration copies the
+tree into the workspace; the shared cache is never used as a writable build
+directory. Existing workspace trees always go through Kbuild to account for
+local source edits.
+
+A miss builds normally, unpacking the local source archive before considering
+`LINUX_MIRROR`. Set `LINUX_CACHE` or `LINUX_SOURCE_CACHE` to choose other cache
+locations. The Dockerfile runs `make cache-linux` to build and publish a new
+cache; publishing refuses to overwrite an existing cache. Clearing `.build`
+does not remove the development image's caches.
+
 ## Files
 
 | file | what it is |
 |---|---|
 | `config.fragment` | the configuration fragment |
+| `runkl.config.fragment` | self-contained host configuration for runkl’s container managers |
 | `patches/` | the carrier hooks, `0001-carrier-hooks.patch` (chapter 7) |

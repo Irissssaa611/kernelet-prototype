@@ -1,6 +1,10 @@
 name: test_kernelet
 
-on: [pull_request, push]
+# Main and runkl-poc pushes run the same suite before publishing the new image.
+on:
+  pull_request:
+  push:
+    branches-ignore: [main, runkl-poc]
 
 permissions:
   contents: read
@@ -8,15 +12,39 @@ permissions:
 jobs:
   test_kernelet:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Make space for the development image and guest kernel
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
-      - name: Boot and test the teaching kernels
+      - name: Build this revision's development image
+        run: |
+          docker build --platform linux/amd64 --build-arg BASE_VERSION="$(cat DOCKER_IMAGE_VERSION)" \
+            --file kernelet/tools/docker/Dockerfile --tag kernelet-ci .
+      - name: Test kernels, the runkl developer guide and all Dockerfile demos offline
         run: |
           docker run --rm --network none --device /dev/kvm \
-            --volume "$GITHUB_WORKSPACE:/workspace" \
-            "asterinas/kernelet:$(cat DOCKER_IMAGE_VERSION)" make test
+            --volume "$GITHUB_WORKSPACE:/asterinas" --workdir /asterinas/kernelet \
+            kernelet-ci make test
+      - name: Make container-created log directories readable
+        if: always()
+        run: |
+          # mktemp creates these directories as root with mode 0700 inside Docker.
+          # The artifact action runs as the host runner user and must enumerate them.
+          if [ -d kernelet/.build ]; then
+            sudo find kernelet/.build -mindepth 1 -maxdepth 1 -type d \
+              -name 'runkl-test.*' -exec chmod a+rx {} +
+          fi
+      - name: Save test logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kernelet-tests
+          path: |
+            kernelet/.build/test-*.out
+            kernelet/.build/serial*.log
+            kernelet/.build/runkl-test.*/*.serial
+          include-hidden-files: true
+          if-no-files-found: warn

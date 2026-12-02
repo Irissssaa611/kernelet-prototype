@@ -11,6 +11,8 @@ build check render serve clean:
 #   make test         every functional test, in order, stopping at the first
 #                     failure: hello pie probe yield sched-policy sched-coop
 #                     sched-fpu mem-func mem-r2 mem-conc mem-kill mem-pressure
+#                     asterinas-test asterinas-shell-test
+#   make asterinas    open an interactive BusyBox shell inside Asterinas
 #   make bench        the three measurements, sched-fair sched-perf mem-perf,
 #                     reported but never failing the suite: their assertions
 #                     depend on the host being quiet
@@ -21,7 +23,7 @@ build check render serve clean:
 #   make hello        (also) uapi-check, the endovisor UAPI's refusals, and
 #                     two sandboxes of two kinds at once
 #   make pie          concurrent instances of one PIE kind: sharing and private state
-#   make probe        demand paging, a 4 MiB write the heap refuses,
+#   make probe        demand paging, a 2 GiB write the heap refuses,
 #                     exceptions other than page faults (ud2 twice, int3,
 #                     hlt), eviction of a spinner by the watch timer after a
 #                     SIGKILL; then a second boot under a seccomp filter that
@@ -32,7 +34,7 @@ build check render serve clean:
 #   make sched-coop   the mirror: with it, without it, and with an overstayer
 #   make sched-fpu    floating-point state survives task switches
 #   make mem-func     tenant memory: faults, protection, the withheld set
-#   make mem-r2       the sleeping contract, broken on purpose
+#   make mem-r2       host sleep during a locked guest mapping
 #   make mem-conc     two virtual CPUs: copies, the range lock, retire
 #   make mem-kill     a carrier sent signals it must ignore, stopped,
 #                     continued and killed from outside: the kill ends the
@@ -67,6 +69,8 @@ build check render serve clean:
 LINUX_VERSION ?= 6.12
 BUILD         ?= $(CURDIR)/.build
 LINUX_DIR     ?= $(BUILD)/linux-$(LINUX_VERSION)
+LINUX_CACHE   ?= /opt/kernelet/linux/runkl-build
+LINUX_SOURCE_CACHE ?= /opt/kernelet/linux
 # Any qemu-system-x86_64 with KVM; the one on PATH unless QEMU names another.
 QEMU          ?= qemu-system-x86_64
 
@@ -95,7 +99,7 @@ SERIAL    := $(BUILD)/serial.log
 KBUILD := $(MAKE) -C $(LINUX_DIR) ARCH=$(ARCH)
 
 # --- kernelet images ---------------------------------------------
-PATCH      := $(CURDIR)/linux/patches/0001-carrier-hooks.patch
+PATCH      := $(sort $(wildcard $(CURDIR)/linux/patches/*.patch))
 CARGO      ?= cargo
 RUST_TARGET := x86_64-unknown-none
 CARGO_DIR  := $(BUILD)/cargo
@@ -103,7 +107,9 @@ CARGO_DIR  := $(BUILD)/cargo
 # kernel), `probe`, `yieldk`, `schedk` or `mem`. One image per module build;
 # any other name is an error.
 KLET_KERNEL ?= hello
-STATICLIB  := $(CARGO_DIR)/$(RUST_TARGET)/release/lib$(KLET_KERNEL).a
+IMAGE_PACKAGE := $(KLET_KERNEL)
+STATICLIB = $(CARGO_DIR)/$(RUST_TARGET)/release/lib$(subst -,_,$(IMAGE_PACKAGE)).a
+IMAGE_CARGO_CMD := build
 ifeq ($(KLET_KERNEL),hello)
 KERNEL_PROPER_DEP := $(CURDIR)/kernels/hello/hello
 else ifeq ($(KLET_KERNEL),probe)
@@ -114,10 +120,15 @@ else ifeq ($(KLET_KERNEL),schedk)
 KERNEL_PROPER_DEP := $(CURDIR)/kernels/sched/sched
 else ifeq ($(KLET_KERNEL),mem)
 KERNEL_PROPER_DEP := $(CURDIR)/kernels/mem/mem
-else ifeq ($(KLET_KERNEL),piecheck)
+else ifeq ($(KLET_KERNEL),asterinas)
+KERNEL_PROPER_DEP :=
+IMAGE_CARGO_CMD := rustc
+IMAGE_PACKAGE := aster-core
+IMAGE_BUILD_ARGS := --manifest-path ../Cargo.toml --no-default-features --features kernelet --crate-type staticlib
+else ifneq ($(filter $(KLET_KERNEL),piecheck paniccheck),)
 KERNEL_PROPER_DEP :=
 else
-$(error KLET_KERNEL=$(KLET_KERNEL) is not a kernel proper of this repository: hello, probe, yieldk, schedk, mem or piecheck)
+$(error KLET_KERNEL=$(KLET_KERNEL) is not a kernel proper of this repository: hello, probe, yieldk, schedk, mem, piecheck, paniccheck or asterinas)
 endif
 IMAGE      := $(BUILD)/$(KLET_KERNEL).image
 HELLO_ELF  := $(CURDIR)/kernels/hello/hello
@@ -130,8 +141,18 @@ RUNTEST    := $(BUILD)/run-test
 
 # The final PIE link resolves code-relative references before registration.
 # Data pointers use per-sandbox R_X86_64_RELATIVE relocations; shared text has none.
+# Kernel code uses the same panic API with either strategy. Keep abort as the
+# default; unwind additionally emits cleanup paths for catch_unwind and Drop.
+KLET_PANIC ?= abort
+ifeq ($(filter $(KLET_PANIC),abort unwind),)
+$(error KLET_PANIC must be abort or unwind)
+endif
 KLET_RUSTFLAGS := -C relocation-model=pic -C code-model=small \
-                  -C no-redzone=y -C panic=abort -C force-unwind-tables=no
+                  -C no-redzone=y -C panic=$(KLET_PANIC) -C force-unwind-tables=yes
+ifeq ($(KLET_KERNEL),asterinas)
+# The guest component registry matches workspace-relative package directories.
+KLET_RUSTFLAGS += --remap-path-prefix=$(abspath ..)/kernel=kernel
+endif
 KLET_BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins \
                   -Zbuild-std-features=compiler-builtins-mem
 
@@ -148,7 +169,7 @@ guest: linux initramfs
 # lines are shown; the first failure stops the suite and prints the tail of
 # that output. Every test's serial log stays in .build (see each target).
 TESTS := hello pie probe yield sched-policy sched-coop sched-fpu \
-         mem-func mem-r2 mem-conc mem-kill mem-pressure
+         mem-func mem-r2 mem-conc mem-kill mem-pressure panic-test asterinas-test asterinas-shell-test runkl-test
 BENCHES := sched-fair sched-perf mem-perf
 BENCH_OUT := $(BUILD)/bench
 
@@ -167,6 +188,24 @@ test:
 	  fi; \
 	done; \
 	echo "make test: PASS ($(words $(TESTS)) tests, $$(( $$(date +%s) - start )) s)"
+
+# Keep each manager rootfs and its evidence disk separate so rerunning the tests
+# cannot accidentally reuse a previous installation. All guest images are local.
+.PHONY: runkl-test
+runkl-test:
+	$(MAKE) -C runkl check test
+	@mkdir -p $(BUILD)
+	@set -eu; workdir=$$(mktemp -d "$(BUILD)/runkl-test.XXXXXX"); \
+	  export RUNKL_MANAGER_BUILD="$$workdir"; \
+	  echo "runkl test artifacts: $$workdir"; \
+	  runkl/tests/manager/build-kernel.sh; \
+	  runkl/tests/manager/prepare-root.sh; \
+	  runkl/tests/manager/boot.sh
+
+TESTS += test-runkl-workflow
+.PHONY: test-runkl-workflow
+test-runkl-workflow:
+	@python3 runkl/tests/workflow.py
 
 # The measurements. Each one's boots go to .build/bench/<name>.out, and its
 # check, run once, to .build/bench/<name>.table, which is what is printed. The
@@ -194,11 +233,12 @@ patch: $(PATCH_STAMP)
 
 $(PATCH_STAMP): $(PATCH) $(LINUX_DIR)/Makefile
 	@cd $(LINUX_DIR) && \
-	 if patch -p1 -R --dry-run --silent --force < $(PATCH) >/dev/null 2>&1; then \
-	   echo "patch: already applied"; \
+	 for patch_file in $(PATCH); do \
+	 if patch -p1 -R --dry-run --silent --force < "$$patch_file" >/dev/null 2>&1; then \
+	   echo "patch: $$patch_file already applied"; \
 	 else \
-	   patch -p1 --force --silent < $(PATCH) && echo "patch: applied"; \
-	 fi
+	   patch -p1 --force --silent < "$$patch_file" && echo "patch: $$patch_file applied" || exit 1; \
+	 fi; done
 	@touch $@
 
 # --- kernel -------------------------------------------------------------
@@ -224,17 +264,30 @@ df-guard:
 $(LINUX_DIR)/Makefile:
 	$(MAKE) --no-print-directory df-guard
 	mkdir -p $(BUILD)
-	@echo "fetching $(LINUX_URL)"
-	cd $(BUILD) && curl -fL -o $(LINUX_TARBALL) $(LINUX_URL)
-	cd $(BUILD) && tar xf $(LINUX_TARBALL)
-	rm -f $(BUILD)/$(LINUX_TARBALL)
+	@mkdir -p "$(LINUX_DIR)"
+	@if test -f "$(LINUX_SOURCE_CACHE)/$(LINUX_TARBALL)"; then \
+	  echo "linux: unpacking local source cache"; \
+	  tar xf "$(LINUX_SOURCE_CACHE)/$(LINUX_TARBALL)" --strip-components=1 -C "$(LINUX_DIR)"; \
+	else \
+	  echo "linux: fetching $(LINUX_URL)"; \
+	  curl -fL -o "$(BUILD)/$(LINUX_TARBALL)" "$(LINUX_URL)" && \
+	  tar xf "$(BUILD)/$(LINUX_TARBALL)" --strip-components=1 -C "$(LINUX_DIR)" && \
+	  rm -f "$(BUILD)/$(LINUX_TARBALL)"; \
+	fi
 	@test -f $@ || { echo "unpack failed: no $@"; exit 1; }
 
 .PHONY: source
 source: $(LINUX_DIR)/Makefile $(PATCH_STAMP)
 
+# Compare contents as well as timestamps: a different FRAGMENT may be older
+# than .config, and a fresh checkout may have newer dates but identical content.
+.PHONY: force-linux-config-check
+$(LINUX_DIR)/.kernelet-config-request: force-linux-config-check | $(LINUX_DIR)/Makefile
+	@sha256sum "$(FRAGMENT)" | cut -d ' ' -f 1 > "$@.new"; \
+	 if cmp -s "$@.new" "$@"; then rm "$@.new"; else mv "$@.new" "$@"; fi
+
 # tinyconfig, then the fragment, then let olddefconfig settle the rest.
-$(CONFIG): $(FRAGMENT) $(PATCH_STAMP)
+$(CONFIG): $(LINUX_DIR)/.kernelet-config-request $(PATCH_STAMP)
 	$(KBUILD) tinyconfig
 	cd $(LINUX_DIR) && ARCH=$(ARCH) ./scripts/kconfig/merge_config.sh -m -O . .config $(FRAGMENT)
 	$(KBUILD) olddefconfig
@@ -244,7 +297,28 @@ config: $(CONFIG)
 # `modules` is not redundant next to `modules_prepare`: only it writes the
 # tree's Module.symvers, and without that modpost cannot resolve even
 # _printk for an out-of-tree module.
-linux: $(PATCH_STAMP) $(CONFIG)
+.PHONY: linux-build cache-linux check-linux-config
+.PHONY: test-linux-cache
+test-linux-cache: check-linux-config
+	python3 -B linux/test-cache.py
+
+check-linux-config:
+	python3 linux/check-config.py
+
+LINUX_CACHE_ARGS = --tree "$(LINUX_DIR)" --cache "$(LINUX_CACHE)" \
+    --fragment "$(FRAGMENT)" --patches "$(CURDIR)/linux/patches" \
+    --version "$(LINUX_VERSION)" --arch "$(ARCH)"
+
+linux: check-linux-config
+	+@if ! python3 linux/cache.py restore $(LINUX_CACHE_ARGS); then \
+	  $(MAKE) --no-print-directory linux-build; \
+	fi
+
+# Publish only after Kbuild has validated the source tree and configuration.
+cache-linux: linux
+	python3 linux/cache.py publish $(LINUX_CACHE_ARGS)
+
+linux-build: $(PATCH_STAMP) $(CONFIG)
 	@test -f $(BZIMAGE) -a -f $(LINUX_DIR)/Module.symvers || \
 	  $(MAKE) --no-print-directory df-guard
 	$(KBUILD) -j$(JOBS) bzImage
@@ -268,23 +342,30 @@ stage-module: module
 # crates the workspace's Cargo.lock names, and the ones the standard library's
 # own build needs, are downloaded once: by `make crates`, or by the first build,
 # through the stamp, if the local registry does not have them yet.
+ifeq ($(KLET_KERNEL),asterinas)
+CRATES_STAMP := $(BUILD)/asterinas-crates.stamp
+CRATES_LOCK := ../Cargo.lock
+FETCH_MANIFEST := --manifest-path ../Cargo.toml
+else
 CRATES_STAMP := $(BUILD)/crates.stamp
+CRATES_LOCK := Cargo.lock
+endif
 FETCH_STD    := -Zbuild-std=core,alloc,compiler_builtins --target $(RUST_TARGET)
 
 .PHONY: crates
 crates:
-	cd $(CURDIR) && $(CARGO) fetch
-	cd $(CURDIR) && $(CARGO) fetch $(FETCH_STD)
+	cd $(CURDIR) && $(CARGO) fetch $(FETCH_MANIFEST)
+	cd $(CURDIR) && $(CARGO) fetch $(FETCH_MANIFEST) $(FETCH_STD)
 	@mkdir -p $(BUILD) && touch $(CRATES_STAMP)
 
-$(CRATES_STAMP): Cargo.lock
+$(CRATES_STAMP): $(CRATES_LOCK)
 	@cd $(CURDIR) && \
-	 if $(CARGO) fetch --offline >/dev/null 2>&1 && \
-	    $(CARGO) fetch --offline $(FETCH_STD) >/dev/null 2>&1; then \
+	 if $(CARGO) fetch $(FETCH_MANIFEST) --offline >/dev/null 2>&1 && \
+	    $(CARGO) fetch $(FETCH_MANIFEST) --offline $(FETCH_STD) >/dev/null 2>&1; then \
 	   echo "crates: every crate is in the local registry"; \
 	 else \
 	   echo "crates: downloading what the local registry lacks (once; needs the network)"; \
-	   $(CARGO) fetch && $(CARGO) fetch $(FETCH_STD) || \
+	   $(CARGO) fetch $(FETCH_MANIFEST) && $(CARGO) fetch $(FETCH_MANIFEST) $(FETCH_STD) || \
 	   { echo "crates: the download failed; run make crates where there is a network"; exit 1; }; \
 	 fi
 	@mkdir -p $(BUILD) && touch $@
@@ -325,14 +406,17 @@ KLET_LINKER_SCRIPT := endovisor/kernelet.lds
 image: $(CRATES_STAMP) $(KERNEL_PROPER_DEP) $(KLET_LINKER_SCRIPT) tools/check-image.py
 	cd $(CURDIR) && CARGO_TARGET_DIR=$(CARGO_DIR) RUSTFLAGS="$(KLET_RUSTFLAGS)" \
 	  OSTD_TASK_STACK_SIZE_IN_PAGES=$(KLET_STACK_PAGES) \
-	  $(CARGO) build --offline --release -p $(KLET_KERNEL) \
+	  $(CARGO) $(IMAGE_CARGO_CMD) --offline --release $(IMAGE_BUILD_ARGS) -p $(IMAGE_PACKAGE) \
 	    --target $(RUST_TARGET) $(KLET_BUILD_STD) || \
 	  { echo "image: the build failed; it is --offline, so if a crate is missing, run make crates (once, with a network)"; exit 1; }
-	ld -pie --no-dynamic-linker --no-undefined --gc-sections --exclude-libs ALL \
-	  --build-id=none -z text -z noexecstack -z max-page-size=0x1000 \
-	  -T $(KLET_LINKER_SCRIPT) -u kernelet_entry_table -o $(IMAGE) \
-	  --whole-archive $(STATICLIB) --no-whole-archive
-	python3 tools/check-image.py $(IMAGE)
+	@set -eu; dir=$$(mktemp -d "$(BUILD)/.link-$(KLET_KERNEL).XXXXXX"); \
+	  out="$$dir/$(notdir $(IMAGE))"; trap 'rm -f "$$out"; rmdir "$$dir"' EXIT; \
+	  ld -pie --no-dynamic-linker --no-undefined --gc-sections --exclude-libs ALL \
+	    --build-id=none -z text -z noexecstack -z max-page-size=0x1000 \
+	    -T $(KLET_LINKER_SCRIPT) -u kernelet_entry_table -o "$$out" \
+	    --whole-archive $(STATICLIB) --no-whole-archive; \
+	  python3 tools/check-image.py "$$out"; \
+	  mv -f "$$out" "$(IMAGE)"
 
 $(PROBE_ELF): $(CURDIR)/kernels/probe/probe.S
 	gcc -static -nostdlib $< -o $@
@@ -347,7 +431,7 @@ $(CURDIR)/kernels/mem/mem: $(CURDIR)/kernels/mem/mem.S
 	gcc -static -nostdlib $< -o $@
 
 # One module for every kernel proper: the images are files of their own.
-endovisor-module:
+endovisor-module: $(BZIMAGE)
 	$(MAKE) module DIR=endovisor
 	@echo "endovisor.ko built; it carries no kernelet image"
 
@@ -380,7 +464,14 @@ initramfs: $(INITRAMFS)
 GEN_INIT_CPIO := $(LINUX_DIR)/usr/gen_init_cpio
 INITRAMFS_LIST := $(BUILD)/initramfs.list
 
-$(GEN_INIT_CPIO): $(PATCH_STAMP)
+# Scenarios with a fixed manifest can whitelist files under their stage.
+ifdef INITRAMFS_FILES
+stage_file_list = find $(INITRAMFS_FILES) -maxdepth 0 -type f -printf 'file /%p $(STAGE)/%p %m 0 0\n'
+else
+stage_file_list = find . -type f -printf 'file /%P $(STAGE)/%P %m 0 0\n'
+endif
+
+$(GEN_INIT_CPIO): $(PATCH_STAMP) | $(BZIMAGE)
 	$(KBUILD) usr/gen_init_cpio
 
 .PHONY: $(INITRAMFS)
@@ -392,7 +483,7 @@ $(INITRAMFS): host/initramfs/init.c $(GEN_INIT_CPIO)
 	cd $(STAGE) && { \
 	  find . -mindepth 1 -type d -printf 'dir /%P %m 0 0\n'; \
 	  echo 'nod /dev/console 0600 0 0 c 5 1'; \
-	  find . -type f -printf 'file /%P $(STAGE)/%P %m 0 0\n'; \
+	  $(stage_file_list); \
 	} > $(INITRAMFS_LIST)
 	$(GEN_INIT_CPIO) $(INITRAMFS_LIST) | gzip -9 > $@
 	@ls -l $@
@@ -446,6 +537,194 @@ stage-pie: endovisor-module image runtime
 	$(call stage_cmd,pie)
 	printf '%s\n' 'run /run-pie /piecheck.image' > $(STAGE)/tests/10-pie.cmd
 	@echo "staged: endovisor.ko, /piecheck.image, /tests/10-pie"
+
+# The same task code must work with either strategy; the host verifies that
+# abort really stops the sandbox and that unwind runs its cleanup paths.
+.PHONY: stage-panic panic-test panic-test-one
+stage-panic: endovisor-module image runtime
+	$(call stage_base,)
+	$(call stage_cmd,panic)
+	printf '%s\n' \
+	  'run /holder register panic /paniccheck.image' \
+	  'run /holder run -k -c $(SANDBOX_CG) panic 1 catch' \
+	  'run /holder run -k -c $(SANDBOX_CG) panic 1 abort' > $(STAGE)/tests/10-panic.cmd
+
+panic-test:
+	$(MAKE) panic-test-one KLET_PANIC=abort
+	$(MAKE) panic-test-one KLET_PANIC=unwind
+
+panic-test-one:
+	$(MAKE) KLET_KERNEL=paniccheck linux stage-panic initramfs
+	$(MAKE) run SERIAL=$(BUILD)/serial-panic-$(KLET_PANIC).log TIMEOUT=$(call boot_timeout,60)
+	python3 tools/check-panic-log.py $(BUILD)/serial-panic-$(KLET_PANIC).log $(KLET_PANIC)
+
+# Guest PID 1 drives the server and the PTY locally. The outer Linux initramfs
+# contains a separate archive and diagnostic console for each sandbox.
+ASTER_SRC := host/asterinas
+ASTER_FIXTURES := $(BUILD)/aster-guest
+ASTER_GUEST_CC ?= $(or $(shell command -v musl-gcc 2>/dev/null),$(firstword $(wildcard /nix/store/*-musl-*/bin/musl-gcc)),$(CC))
+ASTER_BUSYBOX ?=
+ASTER_STAGE := $(BUILD)/stage-aster-test
+ASTER_SERIAL := $(BUILD)/serial-asterinas.log
+ASTER_BINS := $(addprefix $(ASTER_FIXTURES)/,init server foreground local-services)
+
+$(ASTER_FIXTURES)/%: $(ASTER_SRC)/%.c $(ASTER_SRC)/test.h
+	mkdir -p $(ASTER_FIXTURES)
+	$(ASTER_GUEST_CC) -std=gnu11 -static -no-pie -Os -s -Wall -Wextra $< -o $@
+
+$(ASTER_FIXTURES)/init: $(ASTER_SRC)/fixture.h
+
+$(BUILD)/run-asterinas: $(RT_SRC)/run-asterinas.c $(ASTER_SRC)/fixture.h $(RT_SRC)/sandbox.c $(RT_SRC)/sandbox.h endovisor/uapi/endovisor.h
+	mkdir -p $(BUILD)
+	$(RT_CC) -o $@ $(RT_SRC)/run-asterinas.c $(RT_SRC)/sandbox.c
+
+.PHONY: asterinas-archives stage-asterinas asterinas-test
+asterinas-archives: export ASTER_BUSYBOX := $(ASTER_BUSYBOX)
+asterinas-archives: $(ASTER_BINS) $(GEN_INIT_CPIO)
+	@set -eu; busybox=$$($(ASTER_SRC)/find-busybox.sh); export busybox; \
+	for marker in one two; do \
+	  echo "$$marker" > "$(ASTER_FIXTURES)/$$marker.marker"; \
+	  printf '%s\n' 'dir /test 0755 0 0' 'dir /bin 0755 0 0' 'dir /proc 0555 0 0' \
+	    'file /test/init $(ASTER_FIXTURES)/init 0755 0 0' \
+	    'file /bin/server $(ASTER_FIXTURES)/server 0755 0 0' \
+	    'file /bin/foreground $(ASTER_FIXTURES)/foreground 0755 0 0' \
+	    'file /bin/local-services $(ASTER_FIXTURES)/local-services 0755 0 0' \
+	    'file /bin/busybox $${busybox} 0755 0 0' \
+	    "file /marker $(ASTER_FIXTURES)/$$marker.marker 0444 0 0" > "$(ASTER_FIXTURES)/$$marker.list"; \
+	  $(GEN_INIT_CPIO) "$(ASTER_FIXTURES)/$$marker.list" > "$(ASTER_FIXTURES)/$$marker.cpio"; \
+	done
+
+stage-asterinas: endovisor-module asterinas-archives $(BUILD)/run-asterinas
+	$(MAKE) image KLET_KERNEL=asterinas
+	mkdir -p $(ASTER_STAGE)/modules $(ASTER_STAGE)/tests
+	cp $(ENDOVISOR_KO) $(ASTER_STAGE)/modules/
+	printf '%s\n' endovisor.ko > $(ASTER_STAGE)/modules/order
+	cp $(BUILD)/asterinas.image $(ASTER_STAGE)/asterinas.image
+	cp $(ASTER_FIXTURES)/one.cpio $(ASTER_STAGE)/
+	gzip -N -c $(ASTER_FIXTURES)/two.cpio > $(ASTER_STAGE)/two.cpio.gz
+	cp $(BUILD)/run-asterinas $(ASTER_STAGE)/tests/10-asterinas
+
+asterinas-test:
+	$(MAKE) stage-asterinas
+	CARGO="$(CARGO)" tools/check-asterinas-backends.sh
+	$(MAKE) run QEMU_CPU="$(QEMU_CPU),+invtsc" STAGE=$(ASTER_STAGE) SERIAL=$(ASTER_SERIAL) \
+	  INITRAMFS=$(BUILD)/aster-host.cpio.gz INITRAMFS_LIST=$(BUILD)/aster-host.list \
+	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image one.cpio two.cpio.gz tests/10-asterinas' \
+	  TIMEOUT=$(call boot_timeout,240)
+	@grep -Exq '(\[[[:space:]]*[0-9]+\.[0-9]+\] )?ASTER-TEST: PASS Asterinas workloads on 1 and 2 vCPUs, isolation and teardown[[:space:]]?' $(ASTER_SERIAL)
+	@grep -Exq '(\[[[:space:]]*[0-9]+\.[0-9]+\] )?INIT: /tests/10-asterinas exited 0[[:space:]]?' $(ASTER_SERIAL)
+	@grep -Exq '(\[[[:space:]]*[0-9]+\.[0-9]+\] )?kernelet: endovisor unloaded[[:space:]]?' $(ASTER_SERIAL)
+	@grep -Exq '(\[[[:space:]]*[0-9]+\.[0-9]+\] )?INIT: done[[:space:]]?' $(ASTER_SERIAL)
+	@! grep -Eq 'ASTER-TEST: FAIL|PORT FAIL|panicked at|Kernel panic|BUG:|Oops:' $(ASTER_SERIAL)
+	@rc=0; $(call CHECK_UNLOAD,$(ASTER_SERIAL)); exit $$rc
+
+ASTER_SHELL_STAGE := $(BUILD)/stage-aster-shell
+ASTER_SHELL_INITRAMFS := $(BUILD)/aster-shell-host.cpio.gz
+ASTER_SHELL_SERIAL := $(BUILD)/serial-asterinas-shell.log
+
+$(BUILD)/asterinas-shell: $(RT_SRC)/asterinas-shell.c $(RT_SRC)/sandbox.c $(RT_SRC)/sandbox.h endovisor/uapi/endovisor.h
+	mkdir -p $(BUILD)
+	$(RT_CC) -o $@ $(RT_SRC)/asterinas-shell.c $(RT_SRC)/sandbox.c -pthread
+
+.PHONY: stage-asterinas-shell asterinas asterinas-shell-test
+stage-asterinas-shell: export ASTER_BUSYBOX := $(ASTER_BUSYBOX)
+stage-asterinas-shell: endovisor-module $(BUILD)/asterinas-shell $(ASTER_FIXTURES)/shell-init $(GEN_INIT_CPIO)
+	$(MAKE) image KLET_KERNEL=asterinas
+	mkdir -p $(ASTER_SHELL_STAGE)/modules $(ASTER_SHELL_STAGE)/tests
+	cp $(ENDOVISOR_KO) $(ASTER_SHELL_STAGE)/modules/
+	echo endovisor.ko > $(ASTER_SHELL_STAGE)/modules/order
+	cp $(BUILD)/asterinas.image $(ASTER_SHELL_STAGE)/
+	cp $(BUILD)/asterinas-shell $(ASTER_SHELL_STAGE)/tests/10-shell
+	@set -eu; busybox=$$($(ASTER_SRC)/find-busybox.sh --interactive "$(BUILD)/busybox-static"); export busybox; \
+	  "$$busybox" --list > $(ASTER_FIXTURES)/applets; \
+	  printf '%s\n' 'dir /bin 0755 0 0' 'dir /dev 0755 0 0' 'dir /proc 0555 0 0' \
+	    'dir /sys 0555 0 0' 'dir /tmp 1777 0 0' 'file /init $(ASTER_FIXTURES)/shell-init 0755 0 0' \
+	    'file /bin/busybox $${busybox} 0755 0 0' 'file /applets $(ASTER_FIXTURES)/applets 0444 0 0' > $(ASTER_FIXTURES)/shell.list; \
+	  $(GEN_INIT_CPIO) $(ASTER_FIXTURES)/shell.list > $(ASTER_SHELL_STAGE)/shell.cpio
+	$(MAKE) initramfs STAGE=$(ASTER_SHELL_STAGE) INITRAMFS=$(ASTER_SHELL_INITRAMFS) \
+	  INITRAMFS_LIST=$(BUILD)/aster-shell-host.list \
+	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image shell.cpio tests/10-shell'
+
+# QEMU puts the user's terminal in raw mode. Forward Ctrl-C to the guest tty.
+ASTER_SHELL_QEMU = $(QEMU) -enable-kvm -cpu $(KLET_QEMU_CPU),+invtsc -smp 2 -m 512M \
+  -display none -no-reboot -monitor none \
+  -chardev stdio,id=terminal,signal=off,logfile=$(ASTER_SHELL_SERIAL) -serial chardev:terminal \
+  -kernel $(BZIMAGE) -initrd $(ASTER_SHELL_INITRAMFS) -append "loglevel=4 $(KERNEL_CMDLINE)" $(QEMU_EXTRA)
+
+asterinas: stage-asterinas-shell
+	@$(ASTER_SHELL_QEMU)
+	@grep -q '^INIT: /tests/10-shell exited 0[[:space:]]*$$' $(ASTER_SHELL_SERIAL)
+	@grep -q '^INIT: done[[:space:]]*$$' $(ASTER_SHELL_SERIAL)
+	@! grep -q 'INIT: delete_module endovisor failed' $(ASTER_SHELL_SERIAL)
+
+asterinas-shell-test: stage-asterinas-shell
+	python3 tools/test-asterinas-shell.py $(ASTER_SHELL_QEMU)
+
+# Boot the archive produced by the top-level initramfs target inside Asterinas.
+# ASTER_INITRAMFS selects an existing archive (plain or gzip) for a repeated run.
+ASTER_NATIVE_RUN ?= $(BUILD)/aster-native
+ASTER_NATIVE_STAGE := $(ASTER_NATIVE_RUN)/stage
+ASTER_NATIVE_SERIAL ?= $(ASTER_NATIVE_RUN)/serial.log
+ASTER_NATIVE_IMAGE_DIR := $(abspath $(ASTER_NATIVE_RUN)/image-build)
+ASTER_NATIVE_IMAGE := $(ASTER_NATIVE_IMAGE_DIR)/initramfs.cpio$(if $(filter 1,$(INITRAMFS_SKIP_GZIP)),,.gz)
+ASTER_NATIVE_ARCHIVE := $(or $(ASTER_INITRAMFS),$(ASTER_NATIVE_IMAGE))
+ifeq ($(AUTO_TEST),conformance)
+# The eligible gVisor PipeFdCount variants peak at roughly 2.5 GiB.
+ifeq ($(CONFORMANCE_TEST_SUITE),gvisor)
+ASTER_MEMORY_MIB ?= 3072
+ASTER_HOST_MEMORY ?= 6G
+else ifeq ($(CONFORMANCE_TEST_SUITE),xfstests)
+# The tmpfs short run peaks at 1.37 GiB.
+ASTER_MEMORY_MIB ?= 2048
+ASTER_HOST_MEMORY ?= 4G
+else
+ASTER_MEMORY_MIB ?= 1024
+ASTER_HOST_MEMORY ?= 3G
+endif
+endif
+ASTER_MEMORY_MIB ?= 256
+ASTER_HOST_MEMORY ?= 2G
+ASTER_NATIVE_CONFIG := $(ASTER_NATIVE_STAGE)/asterinas.conf
+
+.PHONY: asterinas-initramfs stage-asterinas-native asterinas-native run-asterinas-native
+asterinas-initramfs:
+	mkdir -p "$(ASTER_NATIVE_IMAGE_DIR)"
+	+test/build-initramfs.sh $(MAKE) BUILD_DIR="$(ASTER_NATIVE_IMAGE_DIR)" BENCHMARK="$(or $(BENCHMARK),none)" \
+	  $(if $(filter regression,$(AUTO_TEST)),ENABLE_REGRESSION_TEST=true) \
+	  $(if $(filter conformance,$(AUTO_TEST)),ENABLE_CONFORMANCE_TEST=true) "$(ASTER_NATIVE_IMAGE)"
+
+# A supplied archive is used verbatim. Otherwise build the kernelet test tree.
+ifeq ($(strip $(ASTER_INITRAMFS)),)
+stage-asterinas-native: asterinas-initramfs
+endif
+# Pass workload values through the environment to preserve shell metacharacters in filters.
+stage-asterinas-native: export ASTER_MEMORY_MIB := $(ASTER_MEMORY_MIB)
+stage-asterinas-native:
+	@mkdir -p "$(BUILD)"
+	+@flock "$(BUILD)/.native-components.lock" $(MAKE) KLET_KERNEL=asterinas endovisor-module $(BUILD)/asterinas-shell image
+	mkdir -p "$(ASTER_NATIVE_STAGE)/modules" "$(ASTER_NATIVE_STAGE)/tests"
+	cp $(ENDOVISOR_KO) "$(ASTER_NATIVE_STAGE)/modules/"
+	echo endovisor.ko > "$(ASTER_NATIVE_STAGE)/modules/order"
+	cp $(BUILD)/asterinas.image "$(ASTER_NATIVE_STAGE)/"
+	cp $(BUILD)/asterinas-shell "$(ASTER_NATIVE_STAGE)/tests/10-native"
+	@if ! test "$(ASTER_NATIVE_ARCHIVE)" -ef "$(ASTER_NATIVE_STAGE)/native.cpio"; then \
+	  cp --remove-destination --reflink=auto "$(ASTER_NATIVE_ARCHIVE)" "$(ASTER_NATIVE_STAGE)/native.cpio"; \
+	fi
+	sha256sum "$(ASTER_NATIVE_STAGE)/native.cpio" > "$(ASTER_NATIVE_RUN)/archive.sha256"
+	python3 tools/run-asterinas-native.py configure "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_ARCHIVE)"
+	$(MAKE) initramfs STAGE="$(ASTER_NATIVE_STAGE)" INIT="$(ASTER_NATIVE_RUN)/init" INITRAMFS="$(ASTER_NATIVE_RUN)/host.cpio.gz" \
+	  INITRAMFS_LIST="$(ASTER_NATIVE_RUN)/host.list" \
+	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image native.cpio asterinas.conf tests/10-native'
+
+asterinas-native:
+	@mkdir -p "$(ASTER_NATIVE_RUN)"
+	+@flock "$(ASTER_NATIVE_RUN)/.lock" $(MAKE) run-asterinas-native
+
+run-asterinas-native: stage-asterinas-native
+	python3 tools/run-asterinas-native.py run "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_SERIAL)" \
+	  $(call boot_timeout,1800) $(QEMU) -enable-kvm -cpu $(KLET_QEMU_CPU),+invtsc -smp $(if $(filter-out 1,$(SMP)),$(SMP),2) -m $(ASTER_HOST_MEMORY) \
+	  -display none -no-reboot -monitor none -kernel $(BZIMAGE) -initrd "$(ASTER_NATIVE_RUN)/host.cpio.gz" \
+	  -append "$(KERNEL_CMDLINE)" $(QEMU_EXTRA)
 
 # WATCH=0 loads the module with the per-processor watch timer turned off, which
 # is the control for the yield test. The carrier of the sandbox's one virtual
@@ -791,22 +1070,14 @@ mem-func:
 	$(MAKE) mem-boot MEM_ARGS="mode=func" MEM_LOG=func
 	@$(MAKE) --no-print-directory check-mem-log MEM_LOG=func
 
-# E5: a sleeping service under a kernelet spin lock ends the kernelet by vOSTD's
-# R2 assertion, and Linux reports nothing.
+# E5: Linux sleeps during vm_map while the guest task retains its spin lock.
 mem-r2:
-	$(MAKE) mem-boot MEM_ARGS="mode=r2" MEM_LOG=r2
+	$(MAKE) mem-boot MEM_ARGS="mode=r2" MEM_LOG=r2 MEM_MODPARAMS="klet_test_hooks=1 klet_test_sleep_ms=20"
 	@$(MAKE) --no-print-directory check-mem-r2
 
 check-mem-r2:
-	@f=$(MEM_LOGDIR)/r2.log; rc=0; sed 's/\r$$//' $$f | grep -E 'MEM-E5|R2 violated|panicked|kernelet: stopped|sleeping function'; \
-	if grep -q 'R2 violated: the sleeping service vm_map was called holding 1 kernelet spin lock' $$f; then echo "  ok      vOSTD's assertion fired"; else echo "  MISSING the R2 assertion"; rc=1; fi; \
-	if grep -q 'kernelet: stopped, exit code [1-9]' $$f; then echo "  ok      the kernelet was stopped by its own panic"; else echo "  MISSING the stop"; rc=1; fi; \
-	if grep -q 'MEM-E5 FAIL' $$f; then echo "  BAD     the map returned"; rc=1; fi; \
-	m=$$(grep -o 'MEMSTATS faults=[0-9]* mkwrites=[0-9]* reported=[0-9]* kernel_faults=[0-9]* maps=[0-9]*' $$f | sed 's/.*maps=//'); \
-	if [ "$${m:-1}" = "0" ]; then echo "  ok      no vm_map ever reached the endovisor"; else echo "  BAD     vm_map crossed ($$m)"; rc=1; fi; \
-	for pat in $(CHECK_BAD); do if grep -qF "$$pat" $$f; then echo "  BAD     Linux reported $$pat"; rc=1; fi; done; \
-	$(call CHECK_UNLOAD,$$f); \
-	if [ $$rc -eq 0 ]; then echo "make mem-r2: PASS"; else echo "make mem-r2: FAIL"; fi; exit $$rc
+	@grep -qF 'MEM-CHECK ok E5: host sleep while holding a guest spin lock' $(MEM_LOGDIR)/r2.log
+	@$(MAKE) --no-print-directory check-mem-log MEM_LOG=r2
 
 # E8 and E11 on two virtual CPUs: lockless copies against concurrent unmaps,
 # a contended cursor whose holder sleeps in vm_map (the test hook), and a
@@ -956,7 +1227,7 @@ mem: mem-func mem-r2 mem-conc mem-kill mem-pressure
 
 # Only builds the kernel if the image is not there at all; an existing
 # bzImage is left alone.
-$(BZIMAGE):
+$(BZIMAGE): $(PATCH_STAMP) $(CONFIG)
 	$(MAKE) linux
 
 # A normal boot ends with init powering the guest off, and QEMU then exits 0;
@@ -965,12 +1236,21 @@ $(BZIMAGE):
 # missing from the log. Any other status fails the boot: 124 is the timeout,
 # a guest still running after TIMEOUT seconds; anything else, with no serial
 # log, is a QEMU that did not start.
+# The current one-page FPU layout cannot preserve AMX tile state.
+KLET_QEMU_CPU_EXCLUSIONS = ,-amx-tile,-amx-int8,-amx-bf16
+QEMU_CPU ?= host
+KLET_QEMU_CPU = $(QEMU_CPU)$(KLET_QEMU_CPU_EXCLUSIONS)
+
+.PHONY: print-qemu-cpu
+print-qemu-cpu:
+	@printf '%s\n' '$(KLET_QEMU_CPU)'
+
 run: $(BZIMAGE) $(INITRAMFS)
 	rm -f $(SERIAL)
 	@echo "booting with $(QEMU): $$($(QEMU) --version 2>&1 | head -1)"
 	@echo "booting (timeout $(TIMEOUT)s), serial -> $(SERIAL)"
 	@timeout $(TIMEOUT) $(QEMU) \
-	  -enable-kvm -cpu host -smp 2 -m 512M \
+	  -enable-kvm -cpu $(KLET_QEMU_CPU) -smp 2 -m 512M \
 	  -nographic -no-reboot -monitor none \
 	  -kernel $(BZIMAGE) -initrd $(INITRAMFS) \
 	  -append "$(KERNEL_CMDLINE)" \
@@ -1133,9 +1413,9 @@ check-probe-log:
 	if grep -qE 'holder: vcpu 0 carrier \(pid [0-9]+\) SigIgn fffffffffffbfeff SigBlk 0000000000000000 SigPnd 0000000000000000' $(PROBE_LOG); then \
 	  echo "  ok      after the faults, the vCPU carrier ignores every signal but SIGKILL and SIGSTOP again"; \
 	else echo "  BAD     the vCPU carrier's signals after the faults: $$(grep -o 'holder: vcpu 0 carrier .*Sig.*' $(PROBE_LOG) | tr -d '\r')"; rc=1; fi; \
-	if grep -qF 'probe: a write of 4194304 bytes refused: no memory for its buffer' $(PROBE_LOG); then \
-	  echo "  ok      a 4 MiB write was refused for want of a buffer: the endovisor refused the allocation, and kmalloc never saw it"; \
-	else echo "  MISSING probe: a write of 4194304 bytes refused: no memory for its buffer"; rc=1; fi; \
+	if grep -qF 'probe: a write of 2147483648 bytes refused: no memory for its buffer' $(PROBE_LOG); then \
+	  echo "  ok      a 2 GiB write was refused for want of a buffer: the endovisor refused the oversized allocation"; \
+	else echo "  MISSING probe: a write of 2147483648 bytes refused: no memory for its buffer"; rc=1; fi; \
 	for pat in 'probe: demand paging: read back "PROBE-OK"' \
 	           'probe: breakpoint before' \
 	           'probe: general protection fault at' \
@@ -1204,7 +1484,7 @@ check-probe-seccomp:
 	exit $$rc
 
 # uapi-check's checks, every one of which must pass (host/runtime/uapi-check.c).
-UAPI_CHECKS := 114
+UAPI_CHECKS := 129
 # The probe ended by KLET_KILL: the sandbox is marked dying first, so the
 # watch timer stops and leaves the carrier spinning in kernelet code to the
 # eviction sweep, which the kill arms because no root carrier is left to.
@@ -1282,6 +1562,8 @@ check-log:
 
 clean-runtime:
 	rm -rf $(STAGE) $(INIT) $(INITRAMFS) $(SERIAL)
+	rm -rf $(ASTER_SHELL_STAGE) $(ASTER_SHELL_INITRAMFS) $(BUILD)/aster-shell-host.list $(BUILD)/asterinas-shell
+	rm -f $(addprefix $(ASTER_FIXTURES)/,shell-init shell.list applets)
 	-$(KBUILD) M=$(CURDIR)/endovisor clean
 	rm -f $(BUILD)/*.image $(HELLO_ELF) $(PROBE_ELF) $(YIELD_ELF) $(SCHED_ELF) $(CURDIR)/kernels/mem/mem
 	rm -f $(HOLDER) $(RUNTEST) $(BUILD)/yield-rival $(BUILD)/uapi-check $(BUILD)/run-pie $(BUILD)/run-sched $(BUILD)/run-mem
@@ -1292,3 +1574,15 @@ clean-runtime:
 # Also throws away the configured and built kernel.
 distclean: clean-runtime
 	-$(KBUILD) mrproper
+
+# Pass workload inputs as data. IMAGE also names a kernel build artifact above.
+RUNKL_COMMANDS := create-manager stop-manager create-runkl start-runkl run-runkl inspect-runkl rm-runkl
+.PHONY: $(RUNKL_COMMANDS)
+$(RUNKL_COMMANDS): private export RUNKL_SOURCE_IMAGE := $(if $(filter command line environment,$(origin IMAGE)),$(value IMAGE))
+$(RUNKL_COMMANDS): private export DOCKERFILE := $(value DOCKERFILE)
+$(RUNKL_COMMANDS): private export NAME := $(value NAME)
+$(RUNKL_COMMANDS): private export RUN_ID := $(value RUN_ID)
+$(RUNKL_COMMANDS): private export MANAGER := $(value MANAGER)
+$(RUNKL_COMMANDS): private export MANAGER_DAEMON := $(value MANAGER_DAEMON)
+$(RUNKL_COMMANDS):
+	@python3 runkl/workflow/main.py $@

@@ -1,0 +1,1 @@
+../../../../../test/initramfs/src/regression/network/msg_trunc.c

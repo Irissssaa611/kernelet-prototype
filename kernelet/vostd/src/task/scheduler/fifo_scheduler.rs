@@ -26,6 +26,7 @@ use crate::{
     cpu::{num_cpus, CpuId, PinCurrentCpu},
     sync::SpinLock,
     task::{disable_preempt, Task},
+    util::id_set::Id,
 };
 
 pub(super) fn new_instance() -> &'static dyn Scheduler {

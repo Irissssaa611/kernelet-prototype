@@ -6,8 +6,10 @@ pub mod local;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-pub use self::local::{AtomicCpuSet, CpuSet};
-use crate::task::atomic_mode::InAtomicMode;
+use crate::{
+    task::atomic_mode::InAtomicMode,
+    util::id_set::{AtomicIdSet, Id, IdSet},
+};
 
 /// The largest number of virtual CPUs a sandbox may have.
 pub const MAX_CPUS: usize = 8;
@@ -15,7 +17,7 @@ pub const MAX_CPUS: usize = 8;
 static NUM_CPUS: AtomicU32 = AtomicU32::new(1);
 
 /// The ID of a virtual CPU in the sandbox.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct CpuId(u32);
 
 impl CpuId {
@@ -41,10 +43,23 @@ impl CpuId {
     pub fn current_racy() -> Self {
         Self(crate::vcpu::current_id())
     }
+}
 
-    /// The raw index.
-    pub const fn as_usize(self) -> usize {
-        self.0 as usize
+/// A set of virtual CPUs in this sandbox.
+pub type CpuSet = IdSet<CpuId>;
+
+/// A set of virtual CPUs with concurrent access.
+pub type AtomicCpuSet = AtomicIdSet<CpuId>;
+
+// SAFETY: vCPU IDs are exactly 0..num_cpus(). The boot vCPU sets the count
+// before guest code runs, and it is fixed for the lifetime of the sandbox.
+unsafe impl Id for CpuId {
+    unsafe fn new_unchecked(raw_id: u32) -> Self {
+        Self(raw_id)
+    }
+
+    fn cardinality() -> u32 {
+        num_cpus() as u32
     }
 }
 

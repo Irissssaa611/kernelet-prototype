@@ -41,19 +41,30 @@
  * ours and the serial log stops reflecting the true order of events.
  * Draining after each line costs nothing here and keeps the log readable.
  */
-static void out(const char *s)
+static int status_fd = -1;
+
+static void write_line(int fd, const char *s)
 {
 	size_t len = strlen(s);
 	ssize_t n;
 
 	while (len > 0) {
-		n = write(1, s, len);
+		n = write(fd, s, len);
+		if (n < 0 && errno == EINTR)
+			continue;
 		if (n <= 0)
 			return;
 		s += n;
 		len -= (size_t)n;
 	}
-	tcdrain(1);
+	tcdrain(fd);
+}
+
+static void out(const char *s)
+{
+	write_line(STDOUT_FILENO, s);
+	if (status_fd >= 0)
+		write_line(status_fd, s);
 }
 
 __attribute__((format(printf, 1, 2))) static void outf(const char *fmt, ...)
@@ -302,6 +313,8 @@ static void unload_modules(void)
 		if (delete_module(loaded[i], 0) != 0)
 			outf("INIT: delete_module %s failed: %s (errno %d)\n",
 			     loaded[i], strerror(errno), errno);
+		else
+			outf("INIT: unloaded %s\n", loaded[i]);
 	}
 }
 
@@ -411,6 +424,10 @@ int main(void)
 	}
 	mount_one("devtmpfs", "/dev", "devtmpfs");
 	ensure_console();
+	/* Native workloads share ttyS0 with the kernel log. Only PID 1 writes
+	 * the test and teardown records on this second UART. */
+	if (access("/asterinas.conf", F_OK) == 0)
+		status_fd = open("/dev/ttyS1", O_WRONLY | O_NOCTTY | O_CLOEXEC);
 
 	out("\n");
 	out("========================================\n");

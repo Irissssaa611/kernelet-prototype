@@ -5,11 +5,8 @@ This kernel uses the same API as the 100-line kernel to exercise three mechanism
 1. **demand paging**: only the program's text is mapped; the program stores
    to an unmapped page, the area's fault handler reports the fault to the
    kernelet as a page-fault exception, the kernel maps a fresh frame there,
-   and the store is retried. Then a `write` of 4 MiB, whose buffer is more
-   than the kernelet's heap gives (`kmalloc`'s limit, less the few bytes the
-   endovisor puts in front of every block): the endovisor refuses the
-   allocation without asking `kmalloc`, and the kernel proper answers the call
-   with `-ENOMEM` and goes on;
+   and the store is retried. A 2 GiB write exceeds the host heap's per-allocation limit.
+   The endovisor refuses the buffer and the kernel proper returns `-ENOMEM`.
 2. **three exceptions other than page faults**: `ud2` (trap 6), twice in a
    row, which Linux turns into `SIGILL` and the resume hook into a
    `CpuException::InvalidOpcode` (the second shows that a fault signal the
@@ -52,5 +49,5 @@ arms takes the processor back; `check-probe-klet-kill`.
 | file | what it is |
 |---|---|
 | `src/lib.rs` | the kernel proper |
-| `probe.S` | the tenant program: a store to an unmapped page, a 4 MiB `write`, `ud2` twice, `int3`, `hlt`, and the endless system call |
+| `probe.S` | the tenant program: a store to an unmapped page, a 2 GiB `write`, `ud2` twice, `int3`, `hlt`, and the endless system call |
 | `Cargo.toml` | the crate |

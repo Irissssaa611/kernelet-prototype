@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::{
-    collections::HashMap, fs::File, io::Read, ops::Add, path::PathBuf, process::Command,
-    str::FromStr,
-};
+use std::{collections::HashMap, fs::File, io::Read, ops::Add, process::Command, str::FromStr};
 
 use json::JsonValue;
 use proc_macro2::{Group, TokenStream};
@@ -14,7 +11,7 @@ use crate::COMPONENT_FILE_NAME;
 #[derive(Debug)]
 pub(crate) struct ComponentInfo {
     name: String,
-    /// The absolute path to the component
+    /// The package directory used to match a component registration.
     path: String,
     priority: u16,
 }
@@ -76,27 +73,17 @@ pub(crate) fn component_generate() -> Vec<ComponentInfo> {
     // priority calculation complete
     let mut components_info = Vec::new();
     for package in component_packages {
-        let path = {
-            // Parse the package ID <https://doc.rust-lang.org/cargo/reference/pkgid-spec.html>
-            // and extract the path. Let's take `path+file:///path/to/comps/pci#aster-pci@0.1.0`
-            // as an example package ID.
-            let id = package["id"].as_str().unwrap();
-            // Remove the prefix `path+file://`.
-            assert!(id.starts_with("path+file://"));
-            let id = id.trim_start_matches("path+file://");
-            // Remove the fragment part `#aster-pci@0.1.0`. Note that the package name part
-            // may be missing if the directory name is the same as the package name.
-            id.split(['#', '@']).next().unwrap()
-        };
+        let path = std::path::Path::new(package["manifest_path"].as_str().unwrap())
+            .parent()
+            .unwrap();
+        // The kernelet image records file!() relative to the workspace root.
+        #[cfg(feature = "kernelet")]
+        let path = path.strip_prefix(&workspace_root).unwrap();
         let component_info = {
             let package_name = package["name"].as_str().unwrap().to_string();
             ComponentInfo {
                 name: package_name.clone(),
-                path: PathBuf::from(&workspace_root)
-                    .join(path)
-                    .to_str()
-                    .unwrap()
-                    .to_string(),
+                path: path.to_str().unwrap().to_string(),
                 priority: *mapping.get(&package_name).unwrap(),
             }
         };

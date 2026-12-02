@@ -36,7 +36,12 @@
 /* The image ABI. Mirrors vostd/src/abi.rs; keep the two in step.     */
 /* ------------------------------------------------------------------ */
 
-#define KLET_ABI_VERSION 6ULL
+#define KLET_ABI_VERSION 9ULL
+#define KLET_BOOT_STABLE_TSC BIT(0)
+#define KLET_BOOT_FOUR_LEVEL_PT BIT(1)
+#define KLET_BOOT_AGENT_XFER BIT(2)
+#define KLET_BOOT_PLATFORM_REQUIREMENTS \
+	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT)
 
 /* Errors of the vm_* services, returned negated. */
 #define KLET_INVALID \
@@ -66,7 +71,7 @@
 	 KLET_PROT_CACHE_MASK | KLET_PROT_LARGE | KLET_PROT_TEST_SLEEP)
 
 /* How many address spaces one kernelet may have at once. */
-#define KLET_MAX_SPACES 64
+#define KLET_MAX_SPACES 4096
 /* The range lock's words per space: one per 2 MiB region, modulo this. */
 #define KLET_SPACE_LOCK_WORDS 16
 
@@ -110,7 +115,7 @@ struct klet_mem_stats {
 
 struct klet_boot_args {
 	u64 abi_version;
-	u64 grant_paddr;
+	u64 grant_pages_ptr;
 	u64 grant_len;
 	u64 linear_map_base;
 	u64 nr_vcpus;
@@ -134,10 +139,13 @@ struct klet_boot_args {
 	u64 image_text_lo;
 	u64 image_text_hi;
 	/* Where the address spaces' shared state is. */
-	u64 space_recs; /* struct klet_space_rec[KLET_MAX_SPACES] */
+	u64 space_recs; /* struct klet_space_rec[nr_space_recs] */
 	u64 nr_space_recs;
 	u64 mem_stats; /* struct klet_mem_stats */
 	u64 pgtable_levels; /* 4, or 5 under LA57: what vOSTD's walk must follow */
+	u64 initramfs_ptr, initramfs_len;
+	u64 realtime_ns, realtime_tsc;
+	u8 rng_seed[32];
 };
 
 /* The eighteen general registers, in the order vOSTD's GeneralRegs has them. */
@@ -148,6 +156,9 @@ struct klet_user_ctx {
 	u64 trap_num;
 	u64 error_code;
 	u64 fault_addr;
+	u64 fs_base, gs_base;
+	u16 fsindex, gsindex;
+	u32 pkru;
 };
 
 /*
@@ -206,6 +217,9 @@ struct klet_vcpu_rec {
 	/* How long the host has kept this vCPU off a processor while it was
 	 * running kernelet code. Written by the endovisor, read by the kernelet. */
 	u64 stolen_ns;
+	/* Timer samples since the guest last consumed them, split by interrupted mode. */
+	atomic64_t kernel_ticks;
+	atomic64_t user_ticks;
 };
 
 /*
@@ -223,6 +237,7 @@ struct klet_vcpu_rec {
 #define KLET_VIRQ_KICK (1u << 1)
 /* The summary bit for device lines. No device currently raises it. */
 #define KLET_VIRQ_LINES (1u << 2)
+#define KLET_VIRQ_CONSOLE (1u << 3)
 
 struct klet_services {
 	u64 abi_version;
@@ -252,6 +267,9 @@ struct klet_services {
 	void (*stop)(u64 code);
 	/* The console, what the kernel proper prints; log_write is vOSTD's log. */
 	void (*console_write)(const char *ptr, u64 len);
+	// Returns the next input byte, or `-EAGAIN` if the queue is empty.
+	s64 (*console_read_byte)(void);
+	s64 (*agent_xfer)(u64 channel, u64 send, void *buf, u64 size);
 };
 
 struct klet_entry_table {
@@ -261,12 +279,15 @@ struct klet_entry_table {
 	void (*vcpu_entry)(u64 id);
 	/* Never called: the endovisor points an interrupted regs->ip here. */
 	void (*virq_entry)(void);
+	u32 max_vcpus;
+	u32 boot_requirements;
 };
 
 /* Return values of the user_run service. */
 #define KLET_RUN_SYSCALL 0ULL
 #define KLET_RUN_EXCEPTION 1ULL
-#define KLET_RUN_EVENT 2ULL
+#define KLET_RUN_USER_EVENT 2ULL
+#define KLET_RUN_KERNEL_EVENT 3ULL
 
 /* ------------------------------------------------------------------ */
 /* Endovisor-internal types                                           */
@@ -277,12 +298,9 @@ struct klet_entry_table {
 #define KLET_MAX_SANDBOXES 8
 
 /*
- * The grant is one physically contiguous run, allocated at the sandbox's start,
- * of memory_initial bytes in whole 2 MiB units: at most order 10, 4 MiB, the
- * largest run the page allocator gives (MAX_PAGE_ORDER).
+ * Round the grant to whole 2 MiB units. Linux may back it with smaller runs.
  */
 #define KLET_GRANT_UNIT (2UL << 20)
-#define KLET_GRANT_MAX (PAGE_SIZE << MAX_PAGE_ORDER)
 
 /*
  * The first bytes of an exec descriptor's file, which the binary-format handler
@@ -383,6 +401,9 @@ struct klet_carrier {
 	void *linux_sp;
 	u64 run_ret;
 	struct klet_user_ctx *ctx;
+	u64 host_fs, host_gs;
+	u16 host_fsindex, host_gsindex;
+	u32 host_pkru;
 
 	/*
 	 * How deep the carrier is inside host services. Zero means the kernelet
@@ -540,6 +561,8 @@ struct klet_kind {
 	struct klet_image_segment segments[KLET_IMAGE_SEGMENTS];
 	struct klet_image_reloc *relocs;
 	u64 entry_offset;
+	u32 max_vcpus;
+	u32 boot_requirements;
 	size_t text_size, data_size; // Shared and private mapped bytes.
 	unsigned long text_lo, text_hi; // Executable offsets within the image.
 	unsigned int nr_sandboxes;
@@ -561,6 +584,12 @@ struct klet_out {
 	spinlock_t lock;
 };
 
+enum klet_agent_channel {
+	KLET_AGENT_CONTROL,
+	KLET_AGENT_IO,
+	KLET_AGENT_CHANNELS,
+};
+
 struct klet_inst {
 	refcount_t refs; /* the sandbox file's, and each carrier record's */
 	struct klet_kind *kind;
@@ -570,14 +599,14 @@ struct klet_inst {
 	unsigned long text_lo, text_hi;
 	int slot;
 	struct mutex mutex; /* the sandbox operations, against each other */
+	struct mutex archive_mutex; /* bounds in-flight snapshot memory */
 
 	/* KLET_CREATE */
 	u64 memory_initial, memory_max, max_tasks;
 	struct cgroup *cgrp; /* the sandbox's control group, held */
 
 	/* the grant */
-	struct page *grant_pages;
-	unsigned int grant_order;
+	u64 *grant_pages;
 	struct klet_boot_args boot;
 
 	unsigned int nr_vcpus;
@@ -596,7 +625,8 @@ struct klet_inst {
 
 	/* address spaces, and their shared records */
 	struct mutex spaces_lock;
-	struct klet_space spaces[KLET_MAX_SPACES];
+	struct klet_space *spaces;
+	unsigned int nr_spaces;
 	struct klet_space_rec *space_recs;
 
 	/* counters of the memory paths, shared with the kernelet */
@@ -624,7 +654,10 @@ struct klet_inst {
 	 */
 	struct klet_heap {
 		spinlock_t lock;
-		void **block; /* block[n]: the block numbered n, or NULL */
+		struct klet_heap_block {
+			void *base;
+			size_t bytes;
+		} *block;
 		u32 *free; /* the numbers not in use, a stack */
 		u32 nr_free;
 		u32 size; /* entries in block[] and free[] */
@@ -652,12 +685,23 @@ struct klet_inst {
 	struct klet_exit exit;
 	wait_queue_head_t exit_wq;
 	struct work_struct destroy_work;
+	// The table mutex protects the retained descriptor and instance key.
+	// Set under the instance mutex when the first exec descriptor is installed.
+	bool exec_issued;
+	struct file *managed_file;
+	struct klet_instance_id instance_id;
+	struct file *proxy_pidfd;
+	struct delayed_work proxy_watch;
 
 	/* the sandbox's command line, from KLET_CREATE */
 	char *cmdline;
 
 	/* the console and the log, drained by out_work */
 	struct klet_out console, log;
+	struct socket *agent_sockets[KLET_AGENT_CHANNELS];
+	// Console input from the sandbox descriptor, protected by `lock`.
+	DECLARE_KFIFO(console_input, u8, 4096);
+	wait_queue_head_t input_wq;
 	struct work_struct out_work;
 	atomic64_t log_dropped;
 
@@ -673,6 +717,12 @@ struct klet_inst {
 	u64 body_cycles;
 	bool stub_reported;
 };
+
+int klet_agent_get(int control_fd, int io_fd, struct socket **socks);
+void klet_agent_put(struct socket **socks);
+void klet_agent_shutdown(struct klet_inst *inst);
+s64 klet_agent_xfer(struct klet_inst *inst, u64 channel, u64 send, void *buf,
+		    u64 size);
 
 /* The module's totals, of every sandbox destroyed (main.c). */
 struct klet_totals {
@@ -745,11 +795,7 @@ static inline bool klet_in_kernelet(struct klet_carrier *c)
 	       READ_ONCE(c->depth) == 0 && !READ_ONCE(c->idle) && !c->evicted;
 }
 
-static inline bool klet_in_grant(struct klet_inst *inst, u64 paddr, u64 len)
-{
-	return paddr >= inst->boot.grant_paddr &&
-	       paddr + len <= inst->boot.grant_paddr + inst->boot.grant_len;
-}
+bool klet_owns_frame(struct klet_inst *inst, u64 paddr);
 
 // Is `ip` inside this sandbox's executable image mapping?
 static inline bool klet_in_image_text(struct klet_inst *inst, unsigned long ip)
@@ -776,6 +822,7 @@ enum klet_svc_op {
 	KLET_SVC_FPU_SAVE,
 	KLET_SVC_FPU_LOAD,
 	KLET_SVC_STOP,
+	KLET_SVC_CONSOLE_READ_BYTE,
 	KLET_SVC_VM_CREATE,
 	KLET_SVC_VM_DESTROY,
 	KLET_SVC_VM_ACTIVATE,
@@ -786,6 +833,7 @@ enum klet_svc_op {
 	KLET_SVC_VM_WAIT,
 	KLET_SVC_VM_WAKE,
 	KLET_SVC_CONSOLE_WRITE,
+	KLET_SVC_AGENT_XFER,
 };
 
 /*
@@ -830,6 +878,7 @@ extern const struct carrier_event_hooks klet_carrier_hooks;
 /* main.c */
 struct file *klet_lifeline_create(struct klet_carrier *c);
 int klet_publish_host_offsets(struct klet_inst *inst);
+int klet_fpu_init(void);
 u64 klet_fpu_area_size(void);
 extern struct workqueue_struct *klet_wq;
 extern struct mutex klet_table_lock;
@@ -843,6 +892,7 @@ int klet_image_start(struct klet_inst *inst);
 void klet_image_stop(struct klet_inst *inst);
 
 /* sandbox.c: KLET_CREATE, the sandbox descriptor, the exec descriptors, the end */
+long klet_sandbox_reopen(void __user *arg);
 long klet_sandbox_create(struct klet_create __user *uarg);
 struct linux_binprm;
 struct klet_inst *klet_exec_lookup(struct linux_binprm *bprm,

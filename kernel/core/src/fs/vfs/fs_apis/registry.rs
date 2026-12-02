@@ -130,6 +130,8 @@ impl<'a> FsCreationCtx<'a> {
         }
     }
 
+    // Only disk-root boot supplies a pre-resolved device. The guest boots from initramfs.
+    #[cfg(not(feature = "kernelet"))]
     /// Creates a file system creation context from an already resolved block device.
     pub(in crate::fs) fn from_block_device(
         block_device: Arc<dyn BlockDevice>,

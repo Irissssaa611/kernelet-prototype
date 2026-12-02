@@ -18,7 +18,10 @@ pub use self::guard::{disable_preempt, DisabledPreemptGuard};
 /// Panics if called in the atomic mode.
 #[track_caller]
 pub fn halt_cpu() {
-    crate::task::atomic_mode::might_sleep();
+    crate::task::atomic_mode::assert_quiescent();
+
+    // SAFETY: an idle task holds no preemption guard and cannot be an RCU reader.
+    unsafe { crate::sync::finish_grace_period() };
 
     if !cpu_local::need_preempt() {
         crate::vcpu::idle(0);

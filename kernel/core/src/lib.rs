@@ -7,7 +7,8 @@
 #![no_std]
 #![deny(unsafe_code)]
 #![feature(alloc_io)]
-#![feature(array_try_from_fn)]
+// Only the display-backed virtual terminal allocates its terminals with array::try_from_fn.
+#![cfg_attr(not(feature = "kernelet"), feature(array_try_from_fn))]
 #![feature(associated_type_defaults)]
 #![feature(btree_cursors)]
 #![feature(format_args_nl)]
@@ -19,6 +20,13 @@
 #![feature(thin_box)]
 #![feature(unique_rc_arc)]
 #![feature(custom_inner_attributes)]
+
+// Task, frame and address-space types must all come from the same OSTD implementation.
+#[cfg(any(
+    all(feature = "kernelet", feature = "native"),
+    not(any(feature = "kernelet", feature = "native"))
+))]
+compile_error!("aster-core requires exactly one execution backend: native or kernelet");
 
 extern crate alloc;
 extern crate lru;
@@ -43,6 +51,8 @@ mod arch;
 pub mod context;
 mod cpu;
 pub mod device;
+// The native boot sequence enumerates input devices. The sandbox receives console bytes from the host.
+#[cfg(not(feature = "kernelet"))]
 mod driver;
 pub mod error;
 pub mod events;
@@ -65,6 +75,8 @@ mod vdso;
 pub mod vm;
 
 /// Boots the Asterinas core kernel.
+/// The kernelet links aster-core directly; vOSTD needs its image entry here.
+#[cfg_attr(feature = "kernelet", ostd::main)]
 pub fn boot() {
     init::main();
 }

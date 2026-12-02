@@ -16,8 +16,8 @@
 //!   present (E3), a map under a preemption guard is legal because the service
 //!   lifts the mirror (E4), and a page without read permission goes through
 //!   the withheld set and back (E10);
-//! - `r2`: a sleeping service called under a kernelet spin lock ends the
-//!   kernelet by vOSTD's own assertion (E5);
+//! - `r2`: a host memory service sleeps under a guest spin lock without
+//!   switching guest tasks (E5);
 //! - `pressure`: the entries survive Linux's reclaim (E7);
 //! - `conc`, two virtual CPUs: lockless copies against concurrent unmaps, a
 //!   contended cursor, and a process that exits under a copy (E8, E11);
@@ -67,7 +67,7 @@ use ostd::{
     },
     power::{poweroff, ExitCode},
     prelude::*,
-    sync::SpinLock,
+    sync::{GuardTransfer, SpinLock},
     task::{
         disable_preempt,
         scheduler::{
@@ -77,6 +77,7 @@ use ostd::{
         Task, TaskOptions,
     },
     user::{DummyUserHooks, ReturnReason, UserContextApi, UserMode},
+    util::id_set::Id,
 };
 
 // ---------------------------------------------------------------------------
@@ -243,7 +244,7 @@ fn spawn<F: FnOnce() + Send + 'static>(pin: u32, f: F) {
         .data(TaskInfo { pin: Some(pin) })
         .build()
         .unwrap();
-    Arc::new(task).run();
+    Arc::new(task).start();
 }
 
 // ---------------------------------------------------------------------------
@@ -403,7 +404,7 @@ impl Tenant {
             ctx.set_r9(results);
         }
         loop {
-            self.space.activate();
+            self.space.activate(&ostd::irq::disable_local());
             match self.um.execute(&DummyUserHooks) {
                 ReturnReason::UserSyscall => {
                     let ctx = self.um.context_mut();
@@ -631,11 +632,20 @@ pub fn main() {
 
 fn ap_main() {
     enable_preemption_on_cpu();
+    if arg("mode") == Some("conc") {
+        // The BSP queues a task for this CPU before its bootstrap callback returns.
+        while !AP_TASK_QUEUED.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        drop(ostd::irq::disable_local());
+        ostd::task::scheduler::might_preempt();
+    }
     AP_UP.store(true, Ordering::Release);
 }
 
 /// Set once the application processor, vCPU 1, has started.
 static AP_UP: AtomicBool = AtomicBool::new(false);
+static AP_TASK_QUEUED: AtomicBool = AtomicBool::new(false);
 
 fn finish() {
     let failed = FAILED.load(Ordering::Relaxed);
@@ -654,6 +664,109 @@ fn finish() {
 // ---------------------------------------------------------------------------
 // func: E2, E3, E4, E10
 // ---------------------------------------------------------------------------
+
+/// Exercise the user-copy fault contract used by Asterinas page-backed files.
+fn check_lazy_copy(space: &Arc<VmSpace>) {
+    struct PageTag(Arc<AtomicUsize>);
+
+    ostd::impl_untyped_frame_meta_for!(PageTag);
+
+    impl Drop for PageTag {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    static PENDING: SpinLock<Option<(Arc<VmSpace>, UFrame)>> = SpinLock::new(None);
+    const PAGE: usize = REGION_F;
+
+    ostd::mm::fault::inject_user_page_fault_handler(|exception| {
+        let CpuException::PageFault(fault) = exception else {
+            return Err(());
+        };
+        if !(PAGE..PAGE + PAGE_SIZE).contains(&fault.addr) {
+            return Err(());
+        }
+        let (space, frame) = PENDING.lock().take().ok_or(())?;
+        map_frames(&space, PAGE, &[frame], rw());
+        Ok(())
+    });
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let page = FrameAllocOptions::new()
+        .alloc_frame_with(PageTag(drops.clone()))
+        .unwrap();
+    assert!(Arc::ptr_eq(&page.clone().meta().0, &drops));
+    *PENDING.lock() = Some((space.clone(), page.into()));
+    space.activate(&ostd::irq::disable_local());
+
+    // Only the first four bytes are in the page our handler will map.
+    let mut writer = space.writer(PAGE + PAGE_SIZE - 4, 8).unwrap();
+    let payload = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut reader = VmReader::from(&payload[..]);
+    // With preemption disabled the handler can still map the first page.
+    // The second page has no backing frame, so the copy stops halfway.
+    {
+        let _guard = disable_preempt();
+        assert_eq!(
+            writer.write_fallible(&mut reader),
+            Err((ostd::Error::PageFault, 4))
+        );
+    }
+    assert_eq!((reader.remain(), writer.avail()), (4, 4));
+
+    // While IRQs are masked these reads require no sleeping host service.
+    let mapped = space.reader(PAGE + PAGE_SIZE - 4, 4).unwrap();
+    let missing = space.reader(PAGE + PAGE_SIZE, 4).unwrap();
+    let outer = ostd::irq::disable_local();
+    let inner = ostd::irq::disable_local();
+    drop(outer);
+    assert_eq!(
+        mapped.atomic_load::<u32>(),
+        Ok(u32::from_ne_bytes([1, 2, 3, 4]))
+    );
+    drop(inner);
+
+    let mut original = ostd::irq::disable_local();
+    let transferred = original.transfer_to();
+    drop(transferred);
+    assert_eq!(missing.atomic_load::<u32>(), Err(ostd::Error::PageFault));
+    drop(original);
+
+    let mut reader = space.reader(PAGE + PAGE_SIZE - 4, 8).unwrap();
+    let mut data = [0; 8];
+    let result = reader.read_fallible(&mut VmWriter::from(&mut data[..]));
+    assert_eq!(result, Err((ostd::Error::PageFault, 4)));
+    assert_eq!(data, [1, 2, 3, 4, 0, 0, 0, 0]);
+    assert_eq!(reader.remain(), 4);
+
+    // The same virtual address in another space names a different word.
+    let first_reader = space.reader(PAGE, 4).unwrap();
+    let other = Arc::new(VmSpace::new());
+    map_frames(&other, PAGE, &new_frames(1), rw());
+    other.activate(&ostd::irq::disable_local());
+    let (other_reader, other_writer) = other.reader_writer(PAGE, 4).unwrap();
+    assert_eq!(
+        other_writer.atomic_compare_exchange(&first_reader, 0u32, 1),
+        Err(ostd::Error::InvalidArgs)
+    );
+    assert_eq!(other_reader.atomic_load::<u32>(), Ok(0));
+    assert_eq!(
+        other_writer.atomic_compare_exchange(&other_reader, 0u32, 1),
+        Ok((0, true))
+    );
+    assert_eq!(unmap_pages(&other, PAGE, 1), 1);
+    space.activate(&ostd::irq::disable_local());
+    drop(other);
+
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    assert_eq!(unmap_pages(space, PAGE, 1), 1);
+    expect(
+        "lazy user copy preserves partial progress and page metadata",
+        drops.load(Ordering::Relaxed) == 1,
+        format_args!("metadata drops={}", drops.load(Ordering::Relaxed)),
+    );
+}
 
 /// The functional tests of tenant memory, in one tenant process.
 fn func_main() {
@@ -823,6 +936,41 @@ fn func_main() {
     );
     unmap_pages(&t.space, REGION_W, n);
     drop(frames);
+    check_lazy_copy(&t.space);
+    check_deferred_ticks();
+}
+
+/// Several watch samples can arrive while one TICK notification is pending.
+fn check_deferred_ticks() {
+    static LARGEST_BATCH: AtomicU64 = AtomicU64::new(0);
+    ostd::timer::register_counted_callback_on_cpu(|count| {
+        if matches!(
+            ostd::irq::InterruptLevel::current(),
+            ostd::irq::InterruptLevel::L1(ostd::cpu::PrivilegeLevel::Kernel)
+        ) {
+            LARGEST_BATCH.fetch_max(count, Ordering::Relaxed);
+        }
+    });
+    // A descheduled carrier receives no watch samples. Give a busy host several
+    // chances to deliver two samples during the same masked interval.
+    let wait_cycles = ostd::time::tsc_khz().max(1_000_000) * 10;
+    for _ in 0..5 {
+        let irq_guard = ostd::irq::disable_local();
+        let started = read_tsc();
+        while read_tsc().wrapping_sub(started) < wait_cycles {
+            core::hint::spin_loop();
+        }
+        drop(irq_guard);
+        if LARGEST_BATCH.load(Ordering::Relaxed) > 1 {
+            break;
+        }
+    }
+    let samples = LARGEST_BATCH.load(Ordering::Relaxed);
+    expect(
+        "timer retains kernel samples while IRQs are masked",
+        samples > 1,
+        format_args!("largest batch={samples}"),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -831,22 +979,39 @@ fn func_main() {
 
 static A_SPIN_LOCK: SpinLock<u32> = SpinLock::new(0);
 
-/// A sleeping service (`vm_map`) called while holding a kernelet spin lock:
-/// vOSTD's assertion must end the kernelet before the call crosses.
+/// Exercise a host sleep while a guest task retains its spin lock.
 fn r2_main() {
     let space = VmSpace::new();
     let f = new_frames(1);
-    println!("MEM-E5 calling a sleeping service (vm_map) under a kernelet spin lock");
+    let before = stats();
     let held = A_SPIN_LOCK.lock();
     let guard = disable_preempt();
-    let mut c = space
+    let cpu = CpuId::current_racy().as_usize();
+    let sw0 = switches(cpu);
+    let mut cursor = space
         .cursor_mut(&guard, &(REGION_Q..REGION_Q + PAGE_SIZE))
         .unwrap();
-    c.map(f[0].clone(), rw());
-    drop(c);
+    klet::set_map_test_sleep(true);
+    cursor.map(f[0].clone(), rw());
+    klet::set_map_test_sleep(false);
+    drop(cursor);
+    let sw1 = switches(cpu);
+    drop(guard);
     drop(held);
-    println!("MEM-E5 FAIL: the map under a spin lock returned");
-    poweroff(ExitCode::Failure);
+    let d = stats().since(&before);
+    let unmapped = unmap_pages(&space, REGION_Q, 1);
+    expect(
+        "E5: host sleep while holding a guest spin lock",
+        d.maps == 1 && d.lifted == 1 && sw0 == sw1 && unmapped == 1,
+        format_args!(
+            "maps={} lifted={} switches={} unmapped={}",
+            d.maps,
+            d.lifted,
+            sw1 - sw0,
+            unmapped
+        ),
+    );
+    finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -928,7 +1093,7 @@ fn perf_main() {
 
     // E6d: a copy through the walk.
     map_frames(&t.space, REGION_A, &pool[..1], rw());
-    t.space.activate();
+    t.space.activate(&ostd::irq::disable_local());
     let mut c64 = Vec::new();
     let mut c4k = Vec::new();
     let mut buf = vec![0u8; PAGE_SIZE];
@@ -967,9 +1132,7 @@ fn cow_copy_pt(src: &mut CursorMut<'_>, dst: &mut CursorMut<'_>, size: usize) ->
             panic!("found a mapped page but the query failed");
         };
         debug_assert_eq!(mapped_va, va.start);
-        let VmQueriedItem::MappedRam { frame, mut prop } = item else {
-            panic!("device memory in a tenant space");
-        };
+        let VmQueriedItem::MappedRam { frame, mut prop } = item;
         let frame = (*frame).clone();
         src.protect_next(end_va - mapped_va, op).unwrap();
         dst.jump(mapped_va).unwrap();
@@ -1082,7 +1245,7 @@ fn e9(t: &mut Tenant, pool: &[UFrame], rounds: usize) {
         let before = stats().drained;
         drop(ct);
         drop(child);
-        t.space.activate();
+        t.space.activate(&ostd::irq::disable_local());
         drain_retired(before);
     }
     report("fork_64m", &mut f_t);
@@ -1205,8 +1368,9 @@ fn conc_spawn() {
     }
     *SPACE_S.lock() = Some(Arc::new(VmSpace::new()));
     *SPACE_D.lock() = Some(Arc::new(VmSpace::new()));
-    spawn(0, conc_a);
     spawn(1, conc_b);
+    AP_TASK_QUEUED.store(true, Ordering::Release);
+    spawn(0, conc_a);
 }
 
 fn s_space() -> Arc<VmSpace> {
@@ -1218,7 +1382,7 @@ fn s_space() -> Arc<VmSpace> {
 fn conc_a() {
     let dur = arg_u64("dur", 3000);
     let space = s_space();
-    space.activate();
+    space.activate(&ostd::irq::disable_local());
     let pool = new_frames(E8_PAGES);
     *POOL_SIG.lock() = pool.iter().map(|f| f.paddr()).collect();
     let mut gen = 1u64;
@@ -1277,7 +1441,7 @@ fn conc_a() {
     // E11: a process exits under a copy into its memory.
     let x = Arc::new(VmSpace::new());
     *SPACE_S.lock() = Some(x.clone());
-    x.activate();
+    x.activate(&ostd::irq::disable_local());
     let victims = new_frames(E8_PAGES);
     let victim_paddrs: Vec<usize> = victims.iter().map(|f| f.paddr()).collect();
     map_frames(&x, REGION_A, &victims, rw());
@@ -1321,7 +1485,7 @@ fn conc_a() {
     // Drop the last reference with interrupts off, as the post-schedule
     // handler would: Drop must neither sleep nor cross.
     let d_space = SPACE_D.lock().clone().unwrap();
-    d_space.activate(); // vCPU 0 lets go of x
+    d_space.activate(&ostd::irq::disable_local()); // vCPU 0 lets go of x
     *SPACE_S.lock() = None;
     let before = stats().drained;
     let retired0 = stats().retired;
@@ -1462,9 +1626,7 @@ fn kill_spinner() {
 /// tenant in user mode for `dur` ms in steps of 50 ms. The kill must end the
 /// sandbox long before that; reaching the end is the failure.
 fn kill_outlive(what: &str) {
-    // Not AP_UP for the spinner: vCPU 1 may switch to it from inside
-    // `ap_main`, when the guard drop in `enable_preemption_on_cpu` delivers the
-    // KICK its spawn raised, and then never come back to finish `ap_main`.
+    // In the spin case the kill must interrupt the target inside the task loop.
     let ready = if what == "spin" { &SPINNING } else { &AP_UP };
     while !ready.load(Ordering::Acquire) {
         core::hint::spin_loop();
@@ -1495,8 +1657,13 @@ fn kill_outlive(what: &str) {
 /// (E8.1), opens a contended cursor (E8.2), then copies into a space whose
 /// process exits (E11).
 fn conc_b() {
+    expect(
+        "AP bootstrap precedes first task",
+        AP_UP.load(Ordering::Acquire),
+        format_args!("vCPU 1"),
+    );
     let space = s_space();
-    space.activate();
+    space.activate(&ostd::irq::disable_local());
     wait_phase(1);
     let pool: Vec<usize> = POOL_SIG.lock().clone();
     let mut buf = vec![0u8; PAGE_SIZE];
@@ -1594,7 +1761,7 @@ fn conc_b() {
     // E11
     wait_phase(3);
     let x = s_space();
-    x.activate();
+    x.activate(&ostd::irq::disable_local());
     let pattern = vec![0xb0u8; PAGE_SIZE];
     DONE_B.store(3, Ordering::Release);
     while !STOP.load(Ordering::Acquire) {
@@ -1606,6 +1773,6 @@ fn conc_b() {
     }
     drop(x);
     let d_space = SPACE_D.lock().clone().unwrap();
-    d_space.activate(); // vCPU 1 lets go of x
+    d_space.activate(&ostd::irq::disable_local()); // vCPU 1 lets go of x
     DONE_B.store(4, Ordering::Release);
 }

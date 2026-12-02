@@ -16,6 +16,8 @@ pub(crate) mod pseudofs;
 pub(crate) mod ramfs;
 pub(crate) mod sysfs;
 pub(crate) mod tmpfs;
+// virtiofs issues FUSE requests through a VirtIO filesystem device.
+#[cfg(not(feature = "kernelet"))]
 pub(crate) mod virtiofs;
 
 pub(super) fn init() {
@@ -32,6 +34,8 @@ pub(super) fn init() {
     ext4::init();
     exfat::init();
     overlayfs::init();
+    // The sandbox cannot register a virtiofs transport until it has a host filesystem backend.
+    #[cfg(not(feature = "kernelet"))]
     virtiofs::init();
 }
 

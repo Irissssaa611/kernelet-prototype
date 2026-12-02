@@ -25,6 +25,16 @@ const NSEC_PER_USEC: i64 = 1_000;
 const USEC_PER_SEC: i64 = 1_000_000;
 pub(crate) const NSEC_PER_SEC: i64 = 1_000_000_000;
 
+/// Returns the number of CPU-time samples in this timer interrupt.
+/// The endovisor can deliver multiple elapsed samples in a single virtual interrupt.
+#[cfg(feature = "kernelet")]
+pub(crate) use ostd::timer::current_sample_count as tick_samples;
+// The native timer accounts one tick per interrupt.
+#[cfg(not(feature = "kernelet"))]
+pub(crate) const fn tick_samples() -> u64 {
+    1
+}
+
 pub(super) fn init() {
     clocks::init();
     softirq::init();

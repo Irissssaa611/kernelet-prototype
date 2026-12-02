@@ -23,6 +23,14 @@ pub fn might_sleep() {
     }
 }
 
+/// A context switch or idle report ends an RCU read-side interval, even during boot.
+#[track_caller]
+pub(crate) fn assert_quiescent() {
+    assert_eq!(super::preempt::cpu_local::get_guard_count(), 0);
+    assert!(!crate::irq::has_local_guard());
+    might_sleep();
+}
+
 /// A marker trait for guard types that enforce the atomic mode.
 ///
 /// # Safety

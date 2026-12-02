@@ -7,11 +7,17 @@ edition.workspace = true
 
 [dependencies]
 aster-systree.workspace = true
-aster-util.workspace = true
+aster-util = { path = "../../../libs/aster-util", default-features = false }
 component.workspace = true
-device-id.workspace = true
-ostd.workspace = true
+device-id = { path = "../../../libs/device-id", default-features = false }
+ostd = { workspace = true, optional = true }
+vostd = { workspace = true, optional = true }
 spin.workspace = true
+
+[features]
+default = ["native"]
+native = ["dep:ostd", "aster-systree/native", "aster-util/native", "device-id/native"]
+kernelet = ["dep:vostd", "aster-systree/kernelet", "aster-util/kernelet", "device-id/kernelet"]
 
 [lints]
 workspace = true

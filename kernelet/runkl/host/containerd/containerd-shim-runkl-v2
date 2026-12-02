@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+
+# For this shim instance, resolve the upstream shim's default OCI command to runkl.
+runtime_dir=/usr/libexec/runkl/containerd
+if [ ! -x "$runtime_dir/runc" ]; then
+    echo "containerd-shim-runkl-v2: missing $runtime_dir/runc" >&2
+    exit 1
+fi
+export PATH="$runtime_dir:$PATH"
+exec containerd-shim-runc-v2 "$@"

@@ -119,6 +119,7 @@ default-members = [
 # Their crate-level `Cargo.toml` files are not affected
 # by the shared in-kernel workspace configuration.
 exclude = [
+    "kernelet/vostd", # Built and tested in the nested kernelet workspace.
     "kernel/libs/comp-sys/cargo-component",
     "kernel/libs/comp-sys/component",
     "kernel/libs/comp-sys/component-macro",
@@ -152,6 +153,7 @@ edition = "2024"
 
 [workspace.dependencies]
 ostd = { path = "ostd", version = "0.19.0" }
+vostd = { path = "kernelet/vostd" }
 
 # Crates under ostd/libs
 align_ext = { path = "ostd/libs/align_ext", version = "0.1.0" }
@@ -165,7 +167,7 @@ ostd-pod-macros = { path = "ostd/libs/ostd-pod/macros", version = "0.4.0" }
 ostd-test = { path = "ostd/libs/ostd-test", version = "0.19.0" }
 padding-struct = { path = "ostd/libs/padding-struct", version = "0.2.0" }
 
-aster-core = { path = "kernel/core", default-features = false }
+aster-core = { path = "kernel/core", default-features = false, features = ["native"] }
 
 # Crates under kernel/comps
 aster-drm = { path = "kernel/comps/drm" }
@@ -180,13 +182,13 @@ aster-console = { path = "kernel/core/comps/console" }
 aster-device = { path = "kernel/core/comps/device" }
 aster-framebuffer = { path = "kernel/core/comps/framebuffer" }
 aster-input = { path = "kernel/core/comps/input" }
-aster-logger = { path = "kernel/core/comps/logger" }
+aster-logger = { path = "kernel/core/comps/logger", default-features = false }
 aster-network = { path = "kernel/core/comps/network" }
 aster-nvme = { path = "kernel/core/comps/nvme" }
 aster-pci = { path = "kernel/core/comps/pci" }
 aster-softirq = { path = "kernel/core/comps/softirq" }
-aster-systree = { path = "kernel/core/comps/systree" }
-aster-time = { path = "kernel/core/comps/time" }
+aster-systree = { path = "kernel/core/comps/systree", default-features = false }
+aster-time = { path = "kernel/core/comps/time", default-features = false }
 aster-virtio = { path = "kernel/core/comps/virtio" }
 
 # Crates under kernel/libs
@@ -204,19 +206,19 @@ io-util = { path = "kernel/libs/io-util" }
 jhash = { path = "kernel/libs/jhash" }
 keyable-arc = { path = "kernel/libs/keyable-arc" }
 logo-ascii-art = { path = "kernel/libs/logo-ascii-art" }
-ring-buffer = { path = "kernel/libs/ring-buffer" }
+ring-buffer = { path = "kernel/libs/ring-buffer", default-features = false }
 short-vis-path = { path = "kernel/libs/short-vis-path" }
 sparse-id-alloc = { path = "kernel/libs/sparse-id-alloc" }
 typeflags = { path = "kernel/libs/typeflags" }
 typeflags-util = { path = "kernel/libs/typeflags-util" }
-xarray = { path = "kernel/libs/xarray" }
+xarray = { path = "kernel/libs/xarray", default-features = false }
 
 # Crates under kernel/libs/comp-sys
 component = { path = "kernel/libs/comp-sys/component" }
 
 # Crates under osdk/deps
 osdk-frame-allocator = { path = "osdk/deps/frame-allocator" }
-osdk-heap-allocator = { path = "osdk/deps/heap-allocator" }
+osdk-heap-allocator = { path = "osdk/deps/heap-allocator", default-features = false }
 
 # External dependencies only for unsafe crates (i.e., crates under ostd directory)
 acpi = "=5.2.0" # This upstream often bump minor versions with API changes

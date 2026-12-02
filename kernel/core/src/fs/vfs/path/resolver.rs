@@ -390,6 +390,8 @@ impl PathResolver {
         Ok(())
     }
 
+    // The guest keeps its initramfs root. Only disk-root boot replaces the bootstrap mount.
+    #[cfg(not(feature = "kernelet"))]
     /// Switches the bootstrap resolver to `new_root` and detaches its old root mount.
     ///
     /// This combines the final topology effects of `pivot_root(".", ".")` followed by detaching

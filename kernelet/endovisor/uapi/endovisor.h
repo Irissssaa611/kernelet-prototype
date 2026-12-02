@@ -4,12 +4,13 @@
 //
 // - The system descriptor, from `open("/dev/endovisor")`, registers kinds and creates sandboxes.
 // - A sandbox descriptor, returned by `KLET_CREATE`, controls one sandbox.
-//   Closing its last copy kills the sandbox and destroys it once it has exited.
+//   Closing the last reference kills the sandbox and destroys it once it has exited.
+//   KLET_MANAGE can retain a reference in the endovisor until KLET_RETIRE.
 // - An exec descriptor, returned by `KLET_GET_VCPU_EXEC_FD`, starts one virtual CPU.
 //   Executing it with `execveat` and `AT_EMPTY_PATH` makes the caller that virtual CPU's carrier.
 //
 // The descriptors support the ioctls defined below;
-// a sandbox descriptor also supports `read` and readiness notification.
+// a sandbox descriptor also supports `read`, `write`, and readiness notification.
 // They return -1 with `errno` set on failure,
 // and otherwise return what their comments specify, or zero when nothing is specified.
 //
@@ -122,7 +123,8 @@ struct klet_kind_list {
 // The ioctl for creating a sandbox of a registered kind.
 //
 // `kind` identifies the registered image (`ENOENT` for an unknown kind).
-// `nr_vcpus` must be between one and `KLET_MAX_VCPUS`.
+// `nr_vcpus` must be in the inclusive range from one through
+// `min(image_max_vcpus, KLET_MAX_VCPUS)`.
 // `memory_initial` is what the kernelet is given before it boots;
 // `memory_max` is the ceiling for memory granted in response to the kernelet's own requests.
 // Both are in bytes, rounded up to whole 2 MiB units.
@@ -157,11 +159,12 @@ struct klet_kind_list {
 //
 // # Implementation limits
 //
-// `memory_initial` must round to 2 or 4 MiB,
-// the grant being one physically contiguous run (`EINVAL` otherwise).
+// The initial grant rounds up to a multiple of 2 MiB and must fit in
+// `KLET_GRANT_MAX` (`EINVAL` otherwise).
+#define KLET_GRANT_MAX (4ULL << 30)
 struct klet_create {
 	__u32 kind;
-	__u32 nr_vcpus; // 1 to `KLET_MAX_VCPUS`
+	__u32 nr_vcpus; // 1 through the smaller of the image and UAPI limits
 	__u64 memory_initial;
 	__u64 memory_max;
 	__u64 max_tasks;
@@ -175,6 +178,15 @@ struct klet_create {
 // ------------------------------------------------------------------
 // The sandbox descriptor
 // ------------------------------------------------------------------
+
+// Writing to a sandbox descriptor supplies console input to the guest.
+// The holder can queue bytes from creation until teardown begins.
+// A successful write returns the number of bytes queued, which may be a short count.
+// If the queue is full, a blocking write waits interruptibly for space
+// and a nonblocking write returns `EAGAIN`.
+// Once teardown begins, writes fail with `EPIPE`.
+// A zero-length write always returns zero.
+// Poll for `POLLOUT` to wait for queue space and `POLLIN` to detect exit.
 
 // The ioctl for obtaining a virtual CPU's exec descriptor.
 //
@@ -250,27 +262,40 @@ struct klet_device {
 };
 #define KLET_ATTACH_DEVICE _IOW(KLET_IOC, 0x11, struct klet_device)
 
-// The ioctls for setting the sandbox's console and kernel log files.
+// The ioctls for selecting the sandbox's console and kernel log outputs.
 //
-// The argument points to a file descriptor.
-// The endovisor takes its own reference to the file.
-// `KLET_SET_CONSOLE` sets the file serving the sandbox's console;
-// `KLET_SET_LOG` sets the file receiving its kernel log.
-// Both operations are legal until the sandbox starts (`EBUSY` after)
-// and return zero on success.
+// Pass a pointer to a writable file descriptor (a read-only or invalid fd yields `EBADF`).
+// The endovisor takes its own reference, so the caller may close the fd on success.
+// These calls return zero on success and allow replacement until the first carrier starts.
+// A sandbox that has started or is being torn down yields `EBUSY`.
 //
-// The console carries both directions, what the tenant writes and what it reads,
-// so its file must be one that does: a terminal or a socket.
-// A pipe carries output only.
-// Without a log file, the log is kept only in a bounded ring;
-// `KLET_GET_STATS` counts drops from that ring.
-//
-// # Implementation limits
-//
-// The console carries output only.
-// A console or log not given goes to the host's kernel log, prefixed `kernelet:`.
+// `KLET_SET_CONSOLE` sends guest console bytes to the file as output.
+// It adds no delimiters between writes.
+// `KLET_SET_LOG` appends a newline to each guest kernel log record.
+// The endovisor queues both outputs for a host worker.
+// `KLET_GET_STATS` counts writes dropped when either output ring is full.
+// A stream without a configured file goes to the host kernel log, prefixed `kernelet:`.
 #define KLET_SET_CONSOLE _IOW(KLET_IOC, 0x12, __s32)
 #define KLET_SET_LOG _IOW(KLET_IOC, 0x13, __s32)
+
+// The ioctl for supplying the sandbox's immutable boot archive.
+//
+// Pass a pointer to a signed 32-bit fd for a readable regular file.
+// The endovisor copies from offset zero and preserves the file offset.
+// Keep the source stable during the copy.
+// On success the caller may close or modify the source.
+// The sandbox retains the copied bytes until replacement or teardown.
+//
+// Returns zero on success.
+// An invalid or unreadable fd yields `EBADF`.
+// An empty or nonregular file yields `EINVAL`.
+// A file larger than `KLET_INITRAMFS_MAX` yields `EFBIG`.
+// An early end of file yields `EIO`.
+// A concurrent replacement, the first carrier's arrival, or teardown yields `EBUSY`.
+// Allocation, read, and user-pointer errors propagate to the caller.
+// A failed replacement preserves the previous archive.
+#define KLET_INITRAMFS_MAX (1U << 30)
+#define KLET_SET_INITRAMFS _IOW(KLET_IOC, 0x18, __s32)
 
 // The ioctl for marking a kernelet dying and recording the reason.
 //
@@ -334,6 +359,10 @@ enum klet_end {
 	KLET_END_PANICKED = 2, // a panic nothing in it caught
 	KLET_END_KILLED = 3, // the host decided
 };
+// The endovisor reserves the high bit for its own termination reasons.
+#define KLET_KILL_REASON_RESERVED 0x80000000u
+#define KLET_KILLED_PROXY_EXITED \
+	0x80000005u // the monitored host PID proxy exited
 #define KLET_KILLED_REQUESTED \
 	0x80000000u // the last copy of the descriptor closed
 #define KLET_KILLED_CARRIER_LOST \
@@ -395,5 +424,57 @@ struct klet_stats {
 	struct klet_exit exit; // out: final exit record, zero before exit
 };
 #define KLET_GET_STATS _IOWR(KLET_IOC, 0x17, struct klet_stats)
+
+// The runtime chooses a fresh opaque 16-byte key with at least one nonzero byte.
+struct klet_instance_id {
+	__u8 bytes[16];
+};
+struct klet_manage {
+	struct klet_instance_id id;
+	__s32 control_fd; // connected Unix stream socket for lifecycle and keepalive
+	__s32 io_fd; // distinct connected Unix stream socket for stdio and terminal changes
+	__s32 proxy_pidfd; // process pidfd for the runtime's host PID proxy
+	__u32 reserved; // must be zero
+};
+
+// Retains a sandbox under a persisted instance key before any vCPU exec descriptor is issued.
+//
+// The runtime provides two connected Unix stream sockets for the temporary guest transport.
+// After success, it may close both descriptors and its proxy pidfd.
+// The endovisor monitors that process and stops the sandbox when it exits.
+// Call this before `KLET_GET_VCPU_EXEC_FD`.
+// The ioctl returns zero on success.
+// It returns `EBUSY` if a vCPU exec descriptor has been issued,
+// the sandbox is already managed, or shutdown has started.
+// It returns `EEXIST` for a key collision and `ESRCH` for an already terminated proxy.
+// A closed descriptor yields `EBADF` and a non-socket stream descriptor yields `ENOTSOCK`.
+// A zero key, nonzero `reserved`, invalid or thread-only pidfd, unsupported socket type or state,
+// or two descriptors referring to the same socket yields `EINVAL`.
+//
+// # Security
+//
+// Requires `CAP_SYS_ADMIN` in the initial user namespace.
+#define KLET_MANAGE _IOW(KLET_IOC, 0x19, struct klet_manage)
+
+// Reopens the managed sandbox identified by `id` on the system descriptor.
+//
+// The ioctl returns a close-on-exec sandbox descriptor, or `ENOENT` after retirement.
+//
+// # Security
+//
+// Requires `CAP_SYS_ADMIN` in the initial user namespace.
+#define KLET_REOPEN _IOW(KLET_IOC, 0x05, struct klet_instance_id)
+
+// Retires an exited sandbox on its descriptor.
+//
+// The ioctl removes the key and releases the endovisor's retained reference.
+// The last open reference releases the remaining resources.
+// The ioctl returns zero on success, `EBUSY` while live, or `ENOENT` when an exited
+// sandbox has no retained reference, including after a previous retirement.
+//
+// # Security
+//
+// Requires `CAP_SYS_ADMIN` in the initial user namespace.
+#define KLET_RETIRE _IO(KLET_IOC, 0x1a)
 
 #endif // `_UAPI_LINUX_KLET_H`
