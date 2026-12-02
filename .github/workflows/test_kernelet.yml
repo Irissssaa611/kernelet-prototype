@@ -18,10 +18,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Make space for the development image and guest kernel
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup
+          df -h /
       - name: Build this revision's development image
         run: |
-          BASE_VERSION="$(cat DOCKER_IMAGE_VERSION)" IMAGE_TAG=kernelet-ci docker buildx bake -f kernelet/tools/docker/bake.hcl --load
+          kernelet/tools/docker/build-ci-image.sh kernelet-ci
       - name: Test kernels, the runkl developer guide and all Dockerfile demos offline
         run: |
           docker run --rm --network none --device /dev/kvm \
