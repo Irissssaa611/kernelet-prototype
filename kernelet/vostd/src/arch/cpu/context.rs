@@ -288,21 +288,27 @@ impl UserContextApiInternal for UserContext {
         loop {
             let guard = crate::irq::disable_local();
             hooks.pre_user_run(&guard);
-            let fs = USER_FS.load();
-            let gs = USER_GS.load();
+            let fs = USER_FS.load_with(&guard);
+            let gs = USER_GS.load_with(&guard);
             self.user_context.fs_base = fs.base;
             self.user_context.fsindex = fs.selector;
             self.user_context.gs_base = gs.base;
             self.user_context.gsindex = gs.selector;
             let reason = self.user_context.run();
-            USER_FS.store(FsBase {
-                base: self.user_context.fs_base,
-                selector: self.user_context.fsindex,
-            });
-            USER_GS.store(GsBase {
-                base: self.user_context.gs_base,
-                selector: self.user_context.gsindex,
-            });
+            USER_FS.store_with(
+                &guard,
+                FsBase {
+                    base: self.user_context.fs_base,
+                    selector: self.user_context.fsindex,
+                },
+            );
+            USER_GS.store_with(
+                &guard,
+                GsBase {
+                    base: self.user_context.gs_base,
+                    selector: self.user_context.gsindex,
+                },
+            );
             if reason == KLET_RUN_USER_EVENT || reason == KLET_RUN_KERNEL_EVENT {
                 // Attribute pending ticks before unmasking can drain them in kernel mode.
                 let level = if reason == KLET_RUN_USER_EVENT {

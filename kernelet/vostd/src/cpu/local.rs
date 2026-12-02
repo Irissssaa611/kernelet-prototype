@@ -95,6 +95,20 @@ impl<T: Copy> CpuLocalCell<T> {
         self.with_slot(|slot| unsafe { slot.write(value) });
     }
 
+    /// Reads the current slot under a guard already held by the caller.
+    pub(crate) fn load_with(&self, guard: &crate::irq::DisabledLocalIrqGuard) -> T {
+        let cpu = super::PinCurrentCpu::current_cpu(guard).as_usize();
+        // SAFETY: the guard pins the caller and excludes local interrupt handlers.
+        unsafe { (*self.slots.get())[cpu] }
+    }
+
+    /// Writes the current slot under a guard already held by the caller.
+    pub(crate) fn store_with(&self, guard: &crate::irq::DisabledLocalIrqGuard, value: T) {
+        let cpu = super::PinCurrentCpu::current_cpu(guard).as_usize();
+        // SAFETY: the guard pins the caller and excludes local interrupt handlers.
+        unsafe { (*self.slots.get())[cpu] = value };
+    }
+
     fn update(&self, f: impl FnOnce(T) -> T) {
         let _guard = crate::irq::disable_local();
         self.store(f(self.load()));
