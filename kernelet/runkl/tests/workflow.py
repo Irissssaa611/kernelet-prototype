@@ -65,7 +65,7 @@ def guide_and_demos(env):
 
 def database_examples(env):
     redis = make(env, "run-runkl", "DOCKERFILE=./examples/redis/Dockerfile",
-                 stdin="set -e\nredis-server /etc/redis/leaderboard.conf\n"
+                 stdin="set -e\nredis-start\n"
                        "redis-cli -s /tmp/redis.sock ZADD race 12 Pip 18 Waddle\n"
                        "redis-cli -s /tmp/redis.sock ZINCRBY race 10 Pip\n"
                        "redis-cli -s /tmp/redis.sock --raw ZREVRANGE race 0 0 WITHSCORES\n")
