@@ -9,17 +9,30 @@ on:
       - .github/workflows/kernelet-book-pages.yml
       - .github/actions/setup-kernelet-book/**
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Deploy the book or collect benchmark trends
+        type: choice
+        default: deploy
+        options: [deploy, measure]
 
 permissions:
   contents: read
 
 concurrency:
-  group: github-pages
+  group: ${{ inputs.operation == 'measure' && format('benchmark-{0}', github.run_id) || 'github-pages' }}
   cancel-in-progress: false
 
 jobs:
+  measure:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'measure'
+    uses: ./.github/workflows/kernelet-benchmark-trends.yml
+    permissions:
+      contents: write
+      actions: write
+
   build:
-    if: github.repository == 'asterinas/kernelet-prototype' && github.ref == 'refs/heads/main'
+    if: github.repository == 'asterinas/kernelet-prototype' && github.ref == 'refs/heads/main' && inputs.operation != 'measure'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -41,6 +54,30 @@ jobs:
         env:
           MDBOOK_OUTPUT__HTML__SITE_URL: ${{ steps.pages.outputs.base_path }}/
         run: make -C kernelet/book check build
+
+      - name: Locate the published benchmark history
+        id: benchmarks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/benchmark-data" \
+            --jq '.[] | select(.ref == "refs/heads/benchmark-data") | .object.sha')
+          echo "sha=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the benchmark site
+        if: steps.benchmarks.outputs.sha != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.benchmarks.outputs.sha }}
+          path: benchmark-history
+          sparse-checkout: site
+          persist-credentials: false
+
+      - name: Include the dashboard alongside the book
+        if: steps.benchmarks.outputs.sha != ''
+        run: |
+          test -f benchmark-history/site/index.html
+          cp -R benchmark-history/site kernelet/book/build/benchmarks
 
       - name: Upload the generated site
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4

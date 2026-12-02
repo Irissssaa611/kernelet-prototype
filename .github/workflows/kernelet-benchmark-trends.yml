@@ -1,0 +1,119 @@
+name: Kernelet benchmark trends
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: github.repository == 'asterinas/kernelet-prototype'
+    runs-on: ${{ vars.KERNELET_BENCHMARK_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Freeze this revision's benchmark inventory
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-yaml
+          /usr/bin/python3 kernelet/bench/trends/collect.py plan evidence/run.json
+
+      - name: Prepare the benchmark environment
+        env:
+          HOSTED: ${{ runner.environment == 'github-hosted' }}
+        run: |
+          test -c /dev/kvm
+          if [[ "$HOSTED" == true ]]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          fi
+          base="asterinas/kernelet:$(cat DOCKER_IMAGE_VERSION)"
+          docker pull --platform linux/amd64 "$base"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base")
+          echo "BENCH_IMAGE_ID=$digest" >> "$GITHUB_ENV"
+          docker build --build-arg "KERNELET_IMAGE=$digest" -t "kernelet-bench:$GITHUB_RUN_ID" kernelet/bench/trends
+
+      - name: Measure each workload once per system
+        timeout-minutes: 300
+        env:
+          RUNNER_PROFILE: ${{ vars.KERNELET_BENCHMARK_RUNNER || 'ubuntu-24.04' }}
+        run: |
+          docker run --rm --privileged --cgroupns=host --device /dev/kvm \
+            -e RUNNER_PROFILE -e BENCH_IMAGE_ID \
+            -v "$GITHUB_WORKSPACE:/src" -w /src "kernelet-bench:$GITHUB_RUN_ID" bash -ec '
+              git config --global --add safe.directory /src
+              export CARGO_INSTALL_ROOT=/tmp/benchmark-osdk
+              export PATH="$CARGO_INSTALL_ROOT/bin:$PATH"
+              export MAKEFLAGS="CARGO_OSDK=$CARGO_INSTALL_ROOT/bin/cargo-osdk"
+              make install_osdk
+              make -C kernelet linux JOBS="$(nproc)"
+              /usr/bin/python3 kernelet/bench/trends/collect.py collect evidence/run.json --logs evidence/logs
+            '
+
+      - name: Record an interruption
+        if: failure()
+        run: |
+          sudo python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+          path = Path("evidence/run.json")
+          if path.exists():
+              run = json.loads(path.read_text())
+              run["interruption"] = "Environment preparation or collection stopped. See the Actions log."
+              path.write_text(json.dumps(run))
+          PYTHON
+
+      - name: Make checkpoints readable
+        if: always()
+        run: sudo chmod -R a+rX evidence
+
+      - name: Save the run record
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-record
+          path: evidence/run.json
+          if-no-files-found: error
+
+      - name: Save diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-logs
+          path: evidence/logs/*/*/*/*.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: measure
+    if: ${{ !cancelled() && github.repository == 'asterinas/kernelet-prototype' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Append the checkpoint to benchmark-data
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name benchmark-record --dir "$RUNNER_TEMP/record"
+          gh auth setup-git
+          python3 kernelet/bench/trends/publish.py "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/record/run.json"
+      - name: Refresh the shared Pages site after its integration is merged
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/kernelet-book-pages.yml?ref=$DEFAULT_BRANCH" \
+            --jq .content | base64 -d > "$RUNNER_TEMP/pages.yml"
+          if grep -q 'benchmark-history/site' "$RUNNER_TEMP/pages.yml"; then
+            gh workflow run kernelet-book-pages.yml --ref "$DEFAULT_BRANCH"
+          fi
