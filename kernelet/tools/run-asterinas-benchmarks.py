@@ -23,28 +23,33 @@ COPY_GRANT_MIB = {"lmbench/ramfs_copy_files_bw": 2048, "lmbench/mem_copy_bw": 20
 NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 
 
-def measurements(specs, log):
-    serial = log.read_text(errors="replace")
+def measurement(spec, serial):
     # lmdd and its shell label write separately. The enclosing Linux kernel
     # can print shutdown messages between the label and the guest's result.
-    serial = re.sub(r"(?m)^(lmdd result: )(?:kernelet:[^\n]*\n)+"
-                    r"(?=\d+(?:\.\d+)? MB in )", r"\1", serial)
+    serial = re.sub(r"(?m)^((?:lmdd result|Simple syscall): )(?:kernelet:[^\n]*\n)+(?=[0-9])", r"\1", serial)
     lines = serial.splitlines()
-    metrics = {}
-    for name, spec in specs.items():
-        rule = spec["result_extraction"]
-        pattern = re.compile(rule["search_pattern"])
-        matches = [line for line in lines if pattern.search(line)]
-        fields = matches[rule.get("nth_occurrence", 1) - 1].split()
-        column = rule["result_index"]
-        field = fields[-1 if column == "NF" else int(column) - 1]
-        unit = spec["chart"]["unit"]
-        # SQLite prints durations as e.g. "1.23s".
-        number = field.removesuffix("s") if unit == "second" else field
-        if not NUMBER.fullmatch(number) or not math.isfinite(float(number)):
-            raise ValueError(f"invalid measurement for {name}: {field}")
-        metrics[name] = {"value": float(number), "unit": unit}
-    return metrics
+    rule = spec["result_extraction"]
+    pattern = re.compile(rule["search_pattern"])
+    matches = [line for line in lines if pattern.search(line)]
+    occurrence = rule.get("nth_occurrence", 1)
+    if len(matches) < occurrence:
+        raise ValueError(f"Missing output matching {pattern.pattern}")
+    line = matches[occurrence - 1]
+    fields = line.split()
+    column = rule["result_index"]
+    field = fields[-1 if column == "NF" else int(column) - 1]
+    unit = spec["chart"]["unit"]
+    # SQLite prints durations as e.g. "1.23s".
+    number = field.removesuffix("s") if unit == "second" else field
+    if not NUMBER.fullmatch(number) or not math.isfinite(float(number)):
+        raise ValueError(f"invalid measurement: {field}")
+    return float(number), line
+
+
+def measurements(specs, log):
+    serial = log.read_text(errors="replace")
+    return {name: {"value": measurement(spec, serial)[0], "unit": spec["chart"]["unit"]}
+            for name, spec in specs.items()}
 
 
 def run_benchmark(name, directory, run):
