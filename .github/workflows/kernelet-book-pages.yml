@@ -9,17 +9,30 @@ on:
       - .github/workflows/kernelet-book-pages.yml
       - .github/actions/setup-kernelet-book/**
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Deploy the book or collect benchmark trends
+        type: choice
+        default: deploy
+        options: [deploy, measure]
 
 permissions:
   contents: read
 
 concurrency:
-  group: github-pages
+  group: ${{ inputs.operation == 'measure' && format('benchmark-{0}', github.run_id) || 'github-pages' }}
   cancel-in-progress: false
 
 jobs:
+  measure:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'measure'
+    uses: ./.github/workflows/kernelet-benchmark-trends.yml
+    permissions:
+      contents: write
+      actions: write
+
   build:
-    if: github.repository == 'asterinas/kernelet-prototype' && github.ref == 'refs/heads/main'
+    if: github.repository == 'asterinas/kernelet-prototype' && github.ref == 'refs/heads/main' && inputs.operation != 'measure'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

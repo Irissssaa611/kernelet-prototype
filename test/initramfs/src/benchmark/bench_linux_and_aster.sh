@@ -144,7 +144,7 @@ run_benchmark() {
     local runtime_configs_str="$3" # String with key=value pairs, one per line
 
     echo "Preparing libraries..."
-    prepare_libs
+    if [[ "$single_system" != asterinas ]]; then prepare_libs; fi
 
     # Default values
     local smp_val=1
@@ -259,16 +259,28 @@ run_benchmark() {
     # Run the benchmark depending on the mode
     case "${run_mode}" in
         "guest_only")
-            echo "Running benchmark ${benchmark} on Asterinas..."
-            # Execute directly from array, redirect stderr to stdout, then tee
-            "${asterinas_cmd_arr[@]}" 2>&1 | tee "${ASTER_OUTPUT}"
+            if [[ "$single_system" == asterinas ]]; then
+                "${asterinas_cmd_arr[@]}"
+                return
+            fi
+            if [[ -z "$single_system" ]]; then
+                echo "Running benchmark ${benchmark} on Asterinas..."
+                "${asterinas_cmd_arr[@]}" 2>&1 | tee "${ASTER_OUTPUT}"
+            fi
+            if [[ "$single_system" == linux ]]; then
+                make -C test/initramfs data-disk-images
+            fi
             prepare_fs "$benchmark"
             if [[ "$virtiofs" == "on" ]]; then
                 start_linux_virtiofsd
             fi
             echo "Running benchmark ${benchmark} on Linux..."
             # Execute directly from array, redirect stderr to stdout, then tee
-            "${linux_cmd_arr[@]}" 2>&1 | tee "${LINUX_OUTPUT}"
+            if [[ "$single_system" == linux ]]; then
+                "${linux_cmd_arr[@]}"
+            else
+                "${linux_cmd_arr[@]}" 2>&1 | tee "${LINUX_OUTPUT}"
+            fi
             ;;
         "host_guest")
             # Note: host_guest_bench_runner.sh expects commands as single strings.
@@ -330,6 +342,12 @@ cleanup() {
 main() {
     local benchmark="$1"
     local platform="$2"
+    # Single-system callers consume the guest transcript directly.
+    local single_system="${3:-}"
+    case "$single_system" in
+        ""|asterinas|linux) ;;
+        *) echo "Unknown baseline: $single_system" >&2; exit 2 ;;
+    esac
 
     if [[ -z "${BENCHMARK_ROOT}/${benchmark}" ]]; then
         echo "Error: No benchmark specified" >&2
@@ -340,6 +358,11 @@ main() {
     # Determine the run mode (host-only or host-guest)
     local run_mode="guest_only"
     [[ -f "${BENCHMARK_ROOT}/${benchmark}/host.sh" ]] && run_mode="host_guest"
+
+    if [[ -n "$single_system" && "$run_mode" == host_guest ]]; then
+        echo "Single-system collection needs a host client for $benchmark" >&2
+        return 1
+    fi
 
     local bench_result="${BENCHMARK_ROOT}/${benchmark}/bench_result.yaml"
     local runtime_configs_str=""
@@ -365,6 +388,8 @@ main() {
 
     # Run the benchmark, passing the config string
     run_benchmark "$benchmark" "$run_mode" "$runtime_configs_str"
+
+    if [[ -n "$single_system" ]]; then return; fi
 
     # Parse results if benchmark configuration exists
     if [[ -f "$bench_result" ]]; then

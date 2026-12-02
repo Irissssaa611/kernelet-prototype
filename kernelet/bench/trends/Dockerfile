@@ -1,0 +1,12 @@
+# syntax=docker/dockerfile:1
+# SPDX-License-Identifier: MPL-2.0
+ARG KERNELET_IMAGE
+FROM ${KERNELET_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends jq yq python3-yaml zstd \
+    && rm -rf /var/lib/apt/lists/*
+ADD --checksum=sha256:1d3e8a88663bca07a62aa769559f49153ddbdda1062b0ce2c1dc9d77b06d24e7 \
+    https://raw.githubusercontent.com/asterinas/linux_binary_cache/8e6e8ad382aac7e605d7a058811d09bce478cd7d/6.16.0/vmlinuz /opt/linux_binary_cache/vmlinuz
+RUN curl -fsSL --retry 4 https://storage.googleapis.com/gvisor/releases/release/20261123.2/x86_64/gvisor.tar.zstd -o /tmp/gvisor.tar.zstd \
+    && echo '124075661a9a40451f3e8c4ba363778a538bfb36521fbebb96a4945f261920383ccce2c6e39081f355907d4767730de48abe548f978cffe19a640353e96dd84d  /tmp/gvisor.tar.zstd' | sha512sum -c - \
+    && tar --zstd -xf /tmp/gvisor.tar.zstd -C /usr/local/bin \
+    && rm /tmp/gvisor.tar.zstd && runsc --version

@@ -6,6 +6,8 @@ The guest kernel adaptations for running Asterinas as a kernelet are in [asterin
 
 [Read the book online](https://asterinas.github.io/kernelet-prototype/) for the design and a walkthrough of the Hello World kernel.
 
+[Explore benchmark trends](https://asterinas.github.io/kernelet-prototype/benchmarks/) to compare workloads on Kernelet, standalone Asterinas, Linux and gVisor across CI runs.
+
 ## Building and running
 
 From the repository root, run Hello World in the Kernelet development image on an x86-64 Linux host with Docker, access to `/dev/kvm`, and at least 6 GiB free for the guest build:
