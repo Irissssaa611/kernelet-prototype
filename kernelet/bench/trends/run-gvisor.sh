@@ -34,7 +34,7 @@ allowed = sorted(os.sched_getaffinity(0))[:int(count)]
 if len(allowed) != int(count):
     sys.exit("Insufficient runner CPUs for the workload")
 spec["root"] = {"path": root, "readonly": True}
-spec["process"].update(args=["/bin/sh", f"/benchmark/{name}/run.sh"], cwd="/", terminal=False)
+spec["process"].update(args=["/bin/sh", f"/benchmark/{name}/run.sh"], cwd="/tmp", terminal=False)
 spec["linux"]["resources"] = {"cpu": {"cpus": ",".join(map(str, allowed))},
                               "memory": {"limit": int(memory) * 1024**2}}
 spec["mounts"].append({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
