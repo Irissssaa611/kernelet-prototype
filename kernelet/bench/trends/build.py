@@ -29,10 +29,12 @@ def build(history, site):
             raise ValueError(f"Invalid run record: {path}")
         run_id = path.stem
         runs.append({key: run[key] for key in ("id", "attempt", "time", "sha", "trigger", "branch", "repository")})
+        machine = run.get("machine", {})
         measured = sum("value" in metric for job in run["workloads"].values()
                        for result in job["systems"].values() for metric in result.get("metrics", {}).values())
         runs[-1].update(measured=measured, expected=sum(len(job["metrics"])*4 for job in run["workloads"].values()),
-                        arch=run["environment"].get("arch"), cpu=run["environment"].get("cpu"))
+                        arch=run["environment"].get("arch"), cpu=run["environment"].get("cpu"),
+                        boot=machine.get("boot_id_sha256"), kernel=machine.get("kernel"))
         write(site / "runs" / path.name, run)
         env = run["environment"]
         for name, job in run["workloads"].items():
@@ -43,6 +45,8 @@ def build(history, site):
                     result = job["systems"].get(system, {})
                     point = result.get("metrics", {}).get(metric, {})
                     profile = {k: env.get(k) for k in ("arch","cpu","affinity","host_kernel","runner","qemu","qemu_cpu","threads_per_core","image")}
+                    profile["machine"] = {k: machine.get(k) for k in
+                                          ("cpuinfo", "topology", "memory_kib", "machine_model", "runner_image_version")}
                     if system == "gvisor":
                         profile.update(platform=env.get("platform"), runsc=env.get("runsc"))
                     if system == "linux":
