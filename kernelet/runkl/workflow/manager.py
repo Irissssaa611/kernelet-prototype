@@ -167,7 +167,7 @@ def boot(archive, install, cpu, identity, existing=None):
             sock.bind(("127.0.0.1", 0))
             vm["port"] = sock.getsockname()[1]
         cmd = ["qemu-system-x86_64", "-name", vm["name"], "-machine", "q35,accel=kvm",
-               "-cpu", cpu, "-smp", "2", "-m", "4096", "-display", "none", "-monitor", "none",
+               "-cpu", cpu, "-smp", "2", "-m", "8G", "-display", "none", "-monitor", "none",
                "-serial", f"file:{serial}", "-no-reboot", "-kernel", WORK / "kernel/bzImage",
                "-drive", f"file={disk},format=raw,if=virtio", "-append", "root=/dev/vda rw rootwait console=ttyS0",
                "-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{vm['port']}-:22"]
@@ -185,7 +185,7 @@ def boot(archive, install, cpu, identity, existing=None):
                     # Docker archives restore tags. Seed the demo base and the
                     # guide's short tag before publishing a fresh VM as ready.
                     with (directory / "demo-images.log").open("wb") as output:
-                        remote(vm, ["docker", "load", "-i", "/opt/runkl/images/alpine-3.22.8.tar"],
+                        remote(vm, ["sh", "-ec", 'for image in /opt/runkl/images/*.tar; do docker load -i "$image"; done'],
                                check=True, stdout=output, stderr=output)
                         remote(vm, ["docker", "tag", "alpine:3.22.8", "alpine:3.22"], check=True)
                     vm["demo_base"] = remote(vm, ["docker", "image", "inspect", "--format", "{{.Id}}",

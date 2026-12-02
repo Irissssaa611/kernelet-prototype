@@ -1,0 +1,13 @@
+model = "qwen3"
+model_provider = "guest"
+model_context_window = 4096
+model_instructions_file = "/opt/demo/instructions.md"
+approval_policy = "never"
+sandbox_mode = "read-only"
+web_search = "disabled"
+
+[model_providers.guest]
+name = "Local llama.cpp"
+base_url = "http://127.0.0.1:8176/v1"
+wire_api = "responses"
+supports_websockets = false

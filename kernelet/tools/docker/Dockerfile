@@ -1,15 +1,19 @@
 # syntax=docker/dockerfile:1
 # SPDX-License-Identifier: MPL-2.0
 
+# From the repository root, set BASE_VERSION and build with docker buildx bake -f kernelet/tools/docker/bake.hcl --load.
 ARG BASE_VERSION
 
-# Pin the full amd64 Alpine base used by the offline Dockerfile demos.
+# Seed the public amd64 bases used by the offline Dockerfile demos.
 FROM ubuntu:24.04 AS demo-image
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates skopeo \
     && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /out && skopeo copy --override-arch amd64 \
     docker://docker.io/library/alpine@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63 \
     docker-archive:/out/alpine-3.22.8.tar:docker.io/library/alpine:3.22.8
+RUN skopeo copy --override-arch amd64 \
+    docker://docker.io/library/busybox@sha256:42a9ff19af33811ee466b24c66384461d37c32dcc28d1d27d49b8aca816bd5ee \
+    docker-archive:/out/busybox-1.37.0-glibc.tar:docker.io/library/busybox:1.37.0-glibc
 
 # This filesystem is booted by the patched Linux kernel in the runkl guide.
 FROM ubuntu:24.04 AS manager-root
@@ -48,12 +52,23 @@ RUN printf '%s\n' '[storage]' 'driver = "vfs"' \
 RUN truncate -s 0 /etc/machine-id && ln -sf /etc/machine-id /var/lib/dbus/machine-id
 
 FROM asterinas/dev:${BASE_VERSION}
+# Bake supplies these contexts from the examples' own dependency stages.
+COPY --from=deepseek-deps / /opt/kernelet/runkl/examples/deepseek-harness/dependencies/
+COPY --from=openclaw-deps / /opt/kernelet/runkl/examples/openclaw/dependencies/
+COPY --from=codex-deps / /opt/kernelet/runkl/examples/codex/dependencies/
+COPY --from=redis-deps / /opt/kernelet/runkl/examples/redis/dependencies/
+COPY --from=sqlite-deps / /opt/kernelet/runkl/examples/sqlite/dependencies/
+COPY kernelet/examples/deepseek-harness/Dockerfile kernelet/examples/deepseek-harness/package*.json kernelet/examples/deepseek-harness/runtime-files.txt /opt/kernelet/runkl/examples/deepseek-harness/source/
+COPY kernelet/examples/openclaw/Dockerfile kernelet/examples/openclaw/package*.json kernelet/examples/openclaw/runtime-files.txt /opt/kernelet/runkl/examples/openclaw/source/
+COPY kernelet/examples/codex/Dockerfile /opt/kernelet/runkl/examples/codex/source/
+COPY kernelet/examples/redis/Dockerfile /opt/kernelet/runkl/examples/redis/source/
+COPY kernelet/examples/sqlite/Dockerfile /opt/kernelet/runkl/examples/sqlite/source/
 
 # Use a full static BusyBox so the interactive shell also provides commands like ls.
 RUN --mount=type=bind,source=kernelet/host/asterinas/find-busybox.sh,target=/tmp/find-busybox.sh \
     apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        bc bison build-essential busybox-static ca-certificates curl e2fsprogs findutils flex \
+        bc bison build-essential busybox-static ca-certificates curl docker-buildx e2fsprogs findutils flex \
         gzip libelf-dev musl-tools openssh-client patch perl python3 tar util-linux xz-utils \
     && /tmp/find-busybox.sh --interactive \
     && apt-get clean \
