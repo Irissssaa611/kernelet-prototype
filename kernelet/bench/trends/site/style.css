@@ -479,3 +479,30 @@ canvas {
   max-height: 13em;
   overflow: auto;
 }
+
+.tabs {
+  display: flex;
+  align-self: stretch;
+  align-items: stretch;
+  gap: 18px;
+  margin-left: auto;
+}
+.tabs a {
+  display: flex;
+  align-items: center;
+  color: #dae8e2;
+  text-decoration: none;
+  font-size: 14px;
+  border-bottom: 3px solid transparent;
+}
+.tabs a[aria-current="page"] {
+  color: white;
+  font-weight: 700;
+  border-color: #85e4bc;
+}
+@media (max-width: 480px) {
+  .bar .divider,
+  .bar .section {
+    display: none;
+  }
+}
