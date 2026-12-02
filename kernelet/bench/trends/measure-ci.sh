@@ -1,0 +1,28 @@
+#!/bin/bash
+# SPDX-License-Identifier: MPL-2.0
+set -euo pipefail
+
+image="kernelet-bench:$GITHUB_RUN_ID"
+options=(--rm --privileged --cgroupns=host --device /dev/kvm
+    -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas
+    -v /proc/sys/kernel/random/boot_id:/run/benchmark-boot-id:ro
+    -e RUNNER_BOOT_ID_FILE=/run/benchmark-boot-id
+    -e CARGO_INSTALL_ROOT=/root/asterinas/kernelet/.build/benchmark-osdk
+    -e RUNNER_PROFILE -e BENCH_IMAGE_ID -e RUNSC_PLATFORM -e RUNSC_PROBE_OUTCOME)
+docker run "${options[@]}" "$image" bash -ec '
+    git config --global --add safe.directory /root/asterinas
+    make install_osdk
+    make -C kernelet linux JOBS="$(nproc)"
+'
+# All groups run in this one Actions job. Restrict the whole process tree, including
+# QEMU and runsc helpers, through Docker before starting any measured process.
+groups=$(jq -r '[.workloads[].host_cpus | select(length > 0) | join(",")] | unique[]' evidence/run.json)
+for mask in $groups; do
+    docker run "${options[@]}" --cpuset-cpus "$mask" "$image" bash -ec '
+        git config --global --add safe.directory /root/asterinas
+        export PATH="$CARGO_INSTALL_ROOT/bin:$PATH"
+        export MAKEFLAGS="CARGO_OSDK=$CARGO_INSTALL_ROOT/bin/cargo-osdk"
+        /usr/bin/python3 kernelet/bench/trends/collect.py collect evidence/run.json \
+            --host-cpus "$1" --logs evidence/logs
+    ' bash "$mask"
+done

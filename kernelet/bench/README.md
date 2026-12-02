@@ -76,7 +76,20 @@ The `Kernelet benchmark trends` workflow runs nightly at 02:17 UTC on the
 default branch and supports manual dispatch. Both use the inventory from the
 tested revision. Workloads run serially on one x86-64 KVM runner.
 The repository variable `KERNELET_BENCHMARK_RUNNER` can select a dedicated
-runner label. The default is GitHub-hosted `ubuntu-24.04`. gVisor uses systrap.
+runner label. The default is GitHub-hosted `ubuntu-24.04`. gVisor uses the KVM platform. Before measuring, CI starts a small KVM sandbox
+and runs a command inside it.
+
+Every workload compares its systems sequentially on the same runner boot. CI freezes
+the allowed CPU topology before collection and grants all four runtimes the same
+Docker cpuset, using one logical CPU per distinct core reported by the runner.
+A one-vCPU workload gets two host cores, including its runtime helpers. An
+eight-vCPU workload gets eight. A runner with too few distinct cores records an
+unsupported result. QEMU keeps the workload’s guest vCPU count, and runsc uses
+the common host cpuset with the workload's affinity set inside the sandbox.
+The runner's kernel, OS and image version, CPU identification and flags, socket,
+core, SMT and NUMA topology, memory, disk characteristics and hashed boot ID are
+stored in the run JSON on `benchmark-data`. Identical hardware profiles across
+runs can come from different runner boots. The dashboard identifies each boot.
 Guest-uptime boot metrics have no comparable start event on gVisor.
 
 The workflow appends `runs/<run_id>.json` and the dashboard to the
