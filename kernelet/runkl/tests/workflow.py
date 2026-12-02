@@ -70,10 +70,12 @@ def database_examples(env):
                        "redis-cli -s /tmp/redis.sock ZINCRBY race 10 Pip\n"
                        "redis-cli -s /tmp/redis.sock --raw ZREVRANGE race 0 0 WITHSCORES\n")
     assert redis.stdout.splitlines()[-2:] == ["Pip", "22"], redis
+    make(env, "rm-runkl", "NAME=redis")
     sqlite = make(env, "run-runkl", "DOCKERFILE=./examples/sqlite/Dockerfile",
                   stdin="set -e\nsqlite3 cafe.db \"INSERT INTO menu VALUES ('Mocha', 375);\"\n"
                         "sqlite3 cafe.db 'SELECT drink FROM menu WHERE price_cents < 400 ORDER BY price_cents;'\n")
     assert sqlite.stdout.splitlines() == ["Espresso", "Mocha"], sqlite
+    make(env, "rm-runkl", "NAME=sqlite")
     print("PASS offline Redis and SQLite examples", flush=True)
 
 
