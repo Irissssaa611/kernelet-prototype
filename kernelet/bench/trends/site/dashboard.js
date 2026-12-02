@@ -106,6 +106,8 @@ function render() {
   $("commit").href = repo + "/commit/" + r.sha;
   $("action").textContent = "#" + r.id + " ↗";
   $("action").href = repo + "/actions/runs/" + r.id + "/attempts/" + r.attempt;
+  $("machine").textContent = r.boot ? r.boot.slice(0, 12) : "Unknown";
+  $("machine").title = r.kernel || "";
   $("coverage").textContent =
     r.measured + " / " + r.expected + " metric values";
   $("trigger").textContent =
@@ -126,6 +128,7 @@ function render() {
       $("profile").textContent = config
         ? [
             r.cpu,
+            config.host_cpus && "host CPUs " + config.host_cpus.join(", "),
             point.runtime,
             config.vcpus + " vCPU",
             config.memory_mib + " MiB",

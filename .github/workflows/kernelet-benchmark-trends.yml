@@ -14,6 +14,9 @@ jobs:
     if: github.repository == 'asterinas/kernelet-prototype'
     runs-on: ${{ vars.KERNELET_BENCHMARK_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 355
+    env:
+      RUNSC_PLATFORM: kvm
+      RUNNER_PROFILE: ${{ vars.KERNELET_BENCHMARK_RUNNER || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -39,22 +42,21 @@ jobs:
           echo "BENCH_IMAGE_ID=$digest" >> "$GITHUB_ENV"
           docker build --build-arg "KERNELET_IMAGE=$digest" -t "kernelet-bench:$GITHUB_RUN_ID" kernelet/bench/trends
 
+      - name: Boot a gVisor sandbox using KVM
+        id: gvisor
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          mask=$(jq -r '.machine.core_cpus[:2] | join(",")' evidence/run.json)
+          docker run --rm --privileged --cgroupns=host --device /dev/kvm --cpuset-cpus "$mask" -e RUNSC_PLATFORM \
+            -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas "kernelet-bench:$GITHUB_RUN_ID" \
+            bash kernelet/bench/trends/run-gvisor.sh --probe 1 8192
+
       - name: Measure each workload once per system
         timeout-minutes: 300
         env:
-          RUNNER_PROFILE: ${{ vars.KERNELET_BENCHMARK_RUNNER || 'ubuntu-24.04' }}
-        run: |
-          docker run --rm --privileged --cgroupns=host --device /dev/kvm \
-            -e RUNNER_PROFILE -e BENCH_IMAGE_ID \
-            -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas "kernelet-bench:$GITHUB_RUN_ID" bash -ec '
-              git config --global --add safe.directory /root/asterinas
-              export CARGO_INSTALL_ROOT=/tmp/benchmark-osdk
-              export PATH="$CARGO_INSTALL_ROOT/bin:$PATH"
-              export MAKEFLAGS="CARGO_OSDK=$CARGO_INSTALL_ROOT/bin/cargo-osdk"
-              make install_osdk
-              make -C kernelet linux JOBS="$(nproc)"
-              /usr/bin/python3 kernelet/bench/trends/collect.py collect evidence/run.json --logs evidence/logs
-            '
+          RUNSC_PROBE_OUTCOME: ${{ steps.gvisor.outcome }}
+        run: bash kernelet/bench/trends/measure-ci.sh
 
       - name: Record an interruption
         if: failure()

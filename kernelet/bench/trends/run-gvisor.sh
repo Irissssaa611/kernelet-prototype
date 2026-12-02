@@ -7,7 +7,7 @@ cpus=$2
 memory_mib=$3
 bundle=$(mktemp -d)
 id="bench-${bundle##*.}"
-platform=${RUNSC_PLATFORM:-systrap}
+platform=${RUNSC_PLATFORM:-kvm}
 runtime=(runsc --root="$bundle/state" --platform="$platform" --network=none)
 cleanup() {
     "${runtime[@]}" delete --force "$id" >/dev/null 2>&1 || true
@@ -18,8 +18,14 @@ cleanup() {
     rm -rf -- "$bundle"
 }
 trap cleanup EXIT
-make initramfs "BENCHMARK=$workload" "SMP=$cpus"
-rootfs=$(realpath test/initramfs/build/initramfs)
+if [[ $workload == --probe ]]; then
+    rootfs="$bundle/rootfs"
+    mkdir -p "$rootfs"/{bin,dev,proc,sys,tmp}
+    cp "$(kernelet/host/asterinas/find-busybox.sh --interactive)" "$rootfs/bin/busybox"
+else
+    make initramfs "BENCHMARK=$workload" "SMP=$cpus"
+    rootfs=$(realpath test/initramfs/build/initramfs)
+fi
 cd "$bundle"
 runsc spec
 python3 - "$workload" "$cpus" "$memory_mib" "$rootfs" <<'PY'
@@ -30,11 +36,14 @@ from pathlib import Path
 
 name, count, memory, root = sys.argv[1:]
 spec = json.loads(Path("config.json").read_text())
-allowed = sorted(os.sched_getaffinity(0))[:int(count)]
-if len(allowed) != int(count):
+allowed = sorted(os.sched_getaffinity(0))
+if len(allowed) < int(count):
     sys.exit("Insufficient runner CPUs for the workload")
 spec["root"] = {"path": root, "readonly": True}
-spec["process"].update(args=["/bin/sh", f"/benchmark/{name}/run.sh"], cwd="/tmp", terminal=False)
+command = ["/bin/busybox", "echo", "gVisor sandbox started"] if name == "--probe" else [
+    "/bin/taskset", format((1 << int(count)) - 1, "x"), "/bin/sh", f"/benchmark/{name}/run.sh"
+]
+spec["process"].update(args=command, cwd="/tmp", terminal=False)
 spec["linux"]["resources"] = {"cpu": {"cpus": ",".join(map(str, allowed))},
                               "memory": {"limit": int(memory) * 1024**2}}
 spec["mounts"].append({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",

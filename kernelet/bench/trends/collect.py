@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 
 import yaml
 
+import machine
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 TOOLS = ROOT / "kernelet/tools"
@@ -61,22 +63,31 @@ def plan(destination, selection):
     names.sort(key=lambda name: (name != "lmbench/process_getppid_lat", name))
     sources = ROOT / "test/initramfs/nix/benchmark"
     common_inputs = b"".join(p.read_bytes() for p in sorted(sources.glob("*.nix")))
+    host = machine.capture()
     jobs = {}
     for name in selection or names:
         definitions = specs(name)
+        vcpus = max(s.get("runtime_config", {}).get("smp", 1) for s in definitions.values())
+        budget = max(2, vcpus)
+        cpus = host["core_cpus"][:budget]
+        unsupported = {}
+        if len(cpus) < budget:
+            reason = f"Needs {budget} distinct host cores, runner offers {len(cpus)}."
+            unsupported = {system: {"status": "unsupported", "reason": reason} for system in SYSTEMS}
+            cpus = []
         jobs[name] = {"metrics": {
             key: {"title": spec["chart"]["title"], "unit": spec["chart"]["unit"],
                   "higher": spec["alert"]["bigger_is_better"],
                   "definition": hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()}
             for key, spec in definitions.items()},
-            "input": hashlib.sha256(common_inputs + (BENCH / name / "run.sh").read_bytes()).hexdigest(), "systems": {}}
+            "input": hashlib.sha256(common_inputs + (BENCH / name / "run.sh").read_bytes()).hexdigest(), "host_cpus": cpus, "systems": unsupported}
     started = datetime.now(timezone.utc)
     record = {"schema": 1, "id": os.getenv("GITHUB_RUN_ID", started.strftime("%Y%m%d%H%M%S")),
               "attempt": int(os.getenv("GITHUB_RUN_ATTEMPT", "1")), "time": started.isoformat(),
               "sha": output("git", "rev-parse", "HEAD"), "branch": os.getenv("GITHUB_REF_NAME", output("git", "branch", "--show-current")),
               "repository": os.getenv("GITHUB_REPOSITORY", "asterinas/kernelet-prototype"),
               "trigger": os.getenv("GITHUB_EVENT_NAME", "local"), "inventory": inventory,
-              "environment": {}, "workloads": jobs}
+              "machine": host, "environment": {}, "workloads": jobs}
     save(destination, record)
 
 
@@ -90,7 +101,7 @@ def environment():
             "threads_per_core": cpu.get("Thread(s) per core", "").strip(), "qemu": output("qemu-system-x86_64", "--version").splitlines()[0],
             "qemu_cpu": output("make", "-s", "--no-print-directory", "-C", "kernelet", "print-qemu-cpu"),
             "runsc": output(runsc, "--version").splitlines()[0] if runsc else None,
-            "platform": os.getenv("RUNSC_PLATFORM", "systrap"),
+            "platform": os.getenv("RUNSC_PLATFORM", "kvm"),
             "linux_sha256": digest(Path("/opt/linux_binary_cache/vmlinuz")) if Path("/opt/linux_binary_cache/vmlinuz").exists() else None}
 
 
@@ -108,7 +119,7 @@ def values(name, definitions, log):
     return metrics
 
 
-def measure(system, name, definitions, scratch, logs):
+def measure(system, name, definitions, scratch, logs, host_cpus):
     config = next((s["runtime_config"] for s in definitions.values() if s.get("runtime_config")), {})
     cpus = config.get("smp", 1)
     memory = str(config.get("mem", "8G"))
@@ -116,7 +127,7 @@ def measure(system, name, definitions, scratch, logs):
     log = logs / system / name / "run.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     serial = log
-    settings = {"vcpus": cpus, "memory_mib": mib}
+    settings = {"vcpus": cpus, "memory_mib": mib, "host_cpus": host_cpus}
     if system == "gvisor" and name.startswith("boot/"):
         return {"status": "unsupported", "reason": "Guest uptime has no equivalent start event in runsc."}
     if system == "kernelet":
@@ -128,6 +139,9 @@ def measure(system, name, definitions, scratch, logs):
                f"BENCHMARK={name}", f"SMP={cpus}", f"ASTER_MEMORY_MIB={grant}", "ASTER_HOST_MEMORY=4G",
                f"ASTER_NATIVE_RUN={scratch}", f"ASTER_NATIVE_SERIAL={serial}"]
     elif system == "gvisor":
+        if os.getenv("RUNSC_PROBE_OUTCOME") == "failure":
+            return {"status": "failed", "settings": settings,
+                    "reason": "The gVisor KVM sandbox failed its CI startup probe."}
         settings["working_directory"] = "/tmp"
         if cpus > len(os.sched_getaffinity(0)):
             return {"status": "unsupported", "settings": settings,
@@ -137,7 +151,8 @@ def measure(system, name, definitions, scratch, logs):
         cmd = ["bash", BENCH / "bench_linux_and_aster.sh", name, "x86-64", system]
     try:
         with log.open("wb") as transcript:
-            rc = subprocess.run(["timeout", "-k", "15", "1800", *cmd], cwd=ROOT, stdin=subprocess.DEVNULL,
+            mask = ",".join(map(str, host_cpus))
+            rc = subprocess.run(["taskset", "-c", mask, "timeout", "-k", "15", "1800", *cmd], cwd=ROOT, stdin=subprocess.DEVNULL,
                                 stdout=transcript, stderr=subprocess.STDOUT).returncode
         if rc:
             if rc in (124, 137):
@@ -157,22 +172,30 @@ def measure(system, name, definitions, scratch, logs):
         return {"status": "failed", "settings": settings, "reason": str(e)}
 
 
-def collect(path, logs):
+def collect(path, logs, group):
     run = json.loads(path.read_text())
     if run["sha"] != output("git", "rev-parse", "HEAD"):
         raise ValueError("Plan and checkout revisions differ")
+    host = run["machine"]
+    if machine.boot_id(os.getenv("RUNNER_BOOT_ID_FILE", "/proc/sys/kernel/random/boot_id")) != host["boot_id_sha256"]:
+        raise ValueError("Checkpoint belongs to a different runner boot")
+    if group and set(group) != os.sched_getaffinity(0):
+        raise ValueError("Effective container CPU mask differs from the frozen budget")
     env = environment()
+    env["affinity"] = host["allowed_cpus"]
     if run["environment"] and run["environment"] != env:
         raise ValueError("Runner environment changed during this collection")
     run["environment"] = env
     save(path, run)
     scratch = logs / "native-build"
     for name, job in run["workloads"].items():
+        if group and job["host_cpus"] != group:
+            continue
         for system in SYSTEMS:
             if system in job["systems"]:
                 continue
             print(name, system, flush=True)
-            result = measure(system, name, specs(name), scratch, logs)
+            result = measure(system, name, specs(name), scratch, logs, job["host_cpus"])
             job["systems"][system] = result
             if result["status"] == "ok":
                 files = {"kernelet": {"guest": scratch / "stage/asterinas.image",
@@ -192,10 +215,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["plan", "collect"])
     parser.add_argument("record", type=Path)
+    parser.add_argument("--host-cpus", help="Measure the frozen group matching this Docker cpuset")
     parser.add_argument("--logs", type=Path, default=ROOT / "kernelet/.build/trend-logs")
     parser.add_argument("--workload", action="append", default=[], help="Select a workload for a local/preview run")
     args = parser.parse_args()
     if args.action == "plan":
         plan(args.record.resolve(), args.workload)
     else:
-        collect(args.record.resolve(), args.logs.resolve())
+        group = [int(cpu) for cpu in args.host_cpus.split(",")] if args.host_cpus else None
+        collect(args.record.resolve(), args.logs.resolve(), group)
