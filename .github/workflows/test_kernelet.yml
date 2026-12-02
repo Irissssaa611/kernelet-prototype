@@ -21,8 +21,7 @@ jobs:
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
       - name: Build this revision's development image
         run: |
-          docker build --platform linux/amd64 --build-arg BASE_VERSION="$(cat DOCKER_IMAGE_VERSION)" \
-            --file kernelet/tools/docker/Dockerfile --tag kernelet-ci .
+          BASE_VERSION="$(cat DOCKER_IMAGE_VERSION)" IMAGE_TAG=kernelet-ci docker buildx bake -f kernelet/tools/docker/bake.hcl --load
       - name: Test kernels, the runkl developer guide and all Dockerfile demos offline
         run: |
           docker run --rm --network none --device /dev/kvm \
