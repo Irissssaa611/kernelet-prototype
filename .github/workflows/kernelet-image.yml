@@ -40,8 +40,7 @@ jobs:
         run: |
           version=$(cat DOCKER_IMAGE_VERSION)
           image="asterinas/kernelet:$version"
-          docker build --platform linux/amd64 --build-arg BASE_VERSION="$version" \
-            --file kernelet/tools/docker/Dockerfile --tag "$image" .
+          BASE_VERSION="$version" IMAGE_TAG="$image" docker buildx bake -f kernelet/tools/docker/bake.hcl --load
           echo "IMAGE=$image" >> "$GITHUB_ENV"
 
       - name: Test kernels, the runkl developer guide and all Dockerfile demos offline

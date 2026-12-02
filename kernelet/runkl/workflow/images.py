@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from manager import HERE, WORK, digest, remote, write_json
+from manager import HERE, ROOT, WORK, digest, remote, write_json
 
 CACHE = WORK / "images"
 
@@ -27,6 +27,30 @@ def valid(image_id, index):
     return path.is_file() and index["archives"].get(image_id) == digest(path)
 
 
+def cached_dependencies(file):
+    # Only the shipped dependency recipe and its exact source files may use the
+    # prebuilt stage. Changes to the final image, scripts and guide stay local.
+    cache = Path("/opt/kernelet/runkl/examples") / file.parent.name
+    source = cache / "source"
+    if file != ROOT / "examples" / file.parent.name / "Dockerfile" or not (source / "Dockerfile").is_file():
+        return []
+    if not (cache / "dependencies").is_dir():
+        return []
+    marker = b"\nFROM ${DEPENDENCIES} AS inputs\n"
+    recipe, found, _ = file.read_bytes().partition(marker)
+    if not found or (source / "Dockerfile").read_bytes().partition(marker)[0] != recipe:
+        return []
+    for item in source.iterdir():
+        if item.name != "Dockerfile":
+            local = file.parent / item.name
+            if not local.is_file() or local.read_bytes() != item.read_bytes():
+                return []
+    if any((file.parent / name).exists() for name in (".dockerignore", "Dockerfile.dockerignore")):
+        return []
+    return ["--build-arg", "DEPENDENCIES=offline-dependencies",
+            "--build-context", f"offline-dependencies={cache / 'dependencies'}"]
+
+
 def build(vm, file, cache_from, log):
     # Let the Docker client select and stream the context, including its native
     # .dockerignore rules. Only the daemon inside the manager executes the build.
@@ -35,7 +59,9 @@ def build(vm, file, cache_from, log):
         env = {k: v for k, v in os.environ.items() if not k.startswith("DOCKER_")}
         env["PATH"] = str(HERE) + os.pathsep + env["PATH"]
         endpoint = f"ssh://root@127.0.0.1:{vm['port']}"
-        subprocess.run([WORK / "docker", "--config", tmp, "--host", endpoint, "build",
+        contexts = cached_dependencies(file)
+        builder = ["buildx", "build", "--load", *contexts] if contexts else ["build"]
+        subprocess.run([WORK / "docker", "--config", tmp, "--host", endpoint, *builder,
                         "--network=host", "--platform=linux/amd64", *cache_from,
                         "--iidfile", iid, "-f", file, file.parent], env=env, check=True,
                        stdin=subprocess.DEVNULL, stdout=log, stderr=log)

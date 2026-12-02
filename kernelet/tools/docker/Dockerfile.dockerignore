@@ -5,6 +5,9 @@
 !**/src/main.rs
 !Cargo.lock
 !rust-toolchain.toml
+!kernelet/examples/*/Dockerfile
+!kernelet/examples/*/package*.json
+!kernelet/examples/*/runtime-files.txt
 !kernelet/tools/docker/manager-daemon.json
 !kernelet/Makefile
 !kernelet/linux/**
