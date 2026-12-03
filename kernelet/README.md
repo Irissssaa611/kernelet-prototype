@@ -1,8 +1,11 @@
 # Kernelet
 
-Kernelet runs kernels written in safe Rust inside Linux. A kernel uses the Rust APIs in [vOSTD](vostd/README.md). The [endovisor](endovisor/README.md) loads the kernel image, and a [host program](host/runtime/README.md) creates and runs each sandbox.
+[![Test](https://github.com/asterinas/kernelet-prototype/actions/workflows/test_kernelet.yml/badge.svg?branch=main)](https://github.com/asterinas/kernelet-prototype/actions/workflows/test_kernelet.yml)
+[![Benchmark](https://github.com/asterinas/kernelet-prototype/actions/workflows/kernelet-benchmark-trends.yml/badge.svg?branch=main)](https://asterinas.github.io/kernelet-prototype/benchmarks/)
 
-The guest kernel adaptations for running Asterinas as a kernelet are in [asterinas/](asterinas/README.md).
+Kernelet runs kernels written in safe Rust inside Linux. A kernel uses the Rust APIs in [vOSTD](/kernelet/vostd/README.md). The [endovisor](/kernelet/endovisor/README.md) loads the kernel image, and a [host program](/kernelet/host/runtime/README.md) creates and runs each sandbox.
+
+The guest kernel adaptations for running Asterinas as a kernelet are in [asterinas/](/kernelet/asterinas/README.md).
 
 [Read the book online](https://asterinas.github.io/kernelet-prototype/) for the design and a walkthrough of the Hello World kernel.
 
@@ -32,11 +35,11 @@ Use `make test` to run the teaching kernels and the Asterinas workload suite.
 Asterinas requires KVM to expose an invariant TSC with synchronized counters across CPUs, including when the build host is itself a VM.
 The image includes the Rust toolchain, Cargo dependencies, QEMU, guest build tools, and Linux 6.12 sources. Build artifacts and serial logs appear in the mounted checkout under `kernelet/.build/`.
 
-Tests pull the development image pinned by digest in `kernelet/DOCKER_IMAGE` and run against the mounted checkout. To change the environment, open a dedicated image PR and apply the `release-kernelet-image` label before merging it into `main`. The [release workflow](../.github/workflows/kernelet-image.yml) builds that merged revision and publishes it as `asterinas/kernelet:git-<merge SHA>`. After publication, copy the image reference from the workflow summary into `kernelet/DOCKER_IMAGE` in a follow-up PR. Its tests will pull the new digest. The top-level `DOCKER_IMAGE_VERSION` selects the upstream Asterinas base for the build.
+Tests pull the development image pinned by digest in `kernelet/DOCKER_IMAGE` and run against the mounted checkout. To change the environment, open a dedicated image PR and apply the `release-kernelet-image` label before merging it into `main`. The [release workflow](/.github/workflows/kernelet-image.yml) builds that merged revision and publishes it as `asterinas/kernelet:git-<merge SHA>`. After publication, copy the image reference from the workflow summary into `kernelet/DOCKER_IMAGE` in a follow-up PR. Its tests will pull the new digest. The top-level `DOCKER_IMAGE_VERSION` selects the upstream Asterinas base for the build.
 
 ### Running the native Asterinas userspace
 
-From the repository root in the Asterinas development environment, build the [kernelet test tree](test/README.md) with the Asterinas Nix recipes and boot the resulting initramfs inside a kernelet. With no selection the packaged `/init` starts a shell. Supply `ASTER_INITRAMFS=/absolute/path/to/initramfs.cpio.gz` to reuse an existing archive.
+From the repository root in the Asterinas development environment, build the [kernelet test tree](/kernelet/test/README.md) with the Asterinas Nix recipes and boot the resulting initramfs inside a kernelet. With no selection the packaged `/init` starts a shell. Supply `ASTER_INITRAMFS=/absolute/path/to/initramfs.cpio.gz` to reuse an existing archive.
 
 ```sh
 make -C kernelet asterinas
@@ -75,4 +78,4 @@ Run `make check-format clippy` from this directory to check the Rust and C sourc
 
 ## Building the book
 
-Use mdBook 0.5.2 and mdbook-mermaid 0.17.0. Run `make check build` to check the source references and generate `book/build/index.html`, or `make serve` for a local preview. See the [book README](book/README.md) for publishing instructions.
+Use mdBook 0.5.2 and mdbook-mermaid 0.17.0. Run `make check build` to check the source references and generate `book/build/index.html`, or `make serve` for a local preview. See the [book README](/kernelet/book/README.md) for publishing instructions.
