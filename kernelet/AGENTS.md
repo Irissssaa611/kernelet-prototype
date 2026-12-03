@@ -5,10 +5,6 @@
 - Run tests in the pinned, published Kernelet development image. Test jobs may pull that image, but must never build or publish it, including when a pull fails.
 - When a test needs a different development image, submit a dedicated image PR to build and publish a new version first. Once that version is available from the registry, update the test's image reference and run the tests against it.
 
-## Local development goals
-
-- Follow `records/goals/README.md` when maintaining local development goals. When an assigned goal's completion criteria are met, record the result, mark it `Done`, and automatically move its file or entire directory (including artifacts) into `records/goals/completed/` without a separate confirmation. Update the unfinished and completed indexes, incoming links and internal relative links together. Keep incomplete goals outside `completed/`; goal completion does not change associated records' review status.
-
 ## Scripts and directory documentation
 
 - Give every script a `--help` option that prints usage and exits before starting work.
