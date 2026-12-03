@@ -15,7 +15,7 @@ From the repository root, run Hello World in the Kernelet development image on a
 ```sh
 docker run --rm --device /dev/kvm --network none \
     -v "$PWD:/workspace" \
-    "asterinas/kernelet:$(cat DOCKER_IMAGE_VERSION)" make hello
+    "$(cat kernelet/DOCKER_IMAGE)" make hello
 ```
 
 To open a shell inside an Asterinas kernelet, give Docker a terminal and run the Asterinas target:
@@ -23,7 +23,7 @@ To open a shell inside an Asterinas kernelet, give Docker a terminal and run the
 ```sh
 docker run --rm -it --device /dev/kvm --network none \
     -v "$PWD:/workspace" \
-    "asterinas/kernelet:$(cat DOCKER_IMAGE_VERSION)" make asterinas
+    "$(cat kernelet/DOCKER_IMAGE)" make asterinas
 ```
 
 At the `asterinas#` prompt, try `ls /` or `cat /proc/version`. Ctrl-C interrupts the foreground job. Type `exit` to shut down the sandbox and return to your terminal.
@@ -32,7 +32,7 @@ Use `make test` to run the teaching kernels and the Asterinas workload suite.
 Asterinas requires KVM to expose an invariant TSC with synchronized counters across CPUs, including when the build host is itself a VM.
 The image includes the Rust toolchain, Cargo dependencies, QEMU, guest build tools, and Linux 6.12 sources. Build artifacts and serial logs appear in the mounted checkout under `kernelet/.build/`.
 
-The [image workflow](../.github/workflows/kernelet-image.yml) runs when a push to `main` changes the image inputs or the workflow itself. It can also be started manually. On `main` it publishes to Docker Hub using `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` with write access to `asterinas/kernelet`. The base image and published image both use the tag in `DOCKER_IMAGE_VERSION`.
+Tests pull the development image pinned by digest in `kernelet/DOCKER_IMAGE` and run against the mounted checkout. To change the environment, open a dedicated image PR and apply the `release-kernelet-image` label before merging it into `main`. The [release workflow](../.github/workflows/kernelet-image.yml) builds that merged revision and publishes it as `asterinas/kernelet:git-<merge SHA>`. After publication, copy the image reference from the workflow summary into `kernelet/DOCKER_IMAGE` in a follow-up PR. Its tests will pull the new digest. The top-level `DOCKER_IMAGE_VERSION` selects the upstream Asterinas base for the build.
 
 ### Running the native Asterinas userspace
 
