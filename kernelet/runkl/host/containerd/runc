@@ -3,6 +3,12 @@
 
 # go-runc passes --root first, with containerd's namespace as the final component.
 # Preserve that namespace under runkl's own state directory.
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0 [--root ROOT] COMMAND [ARGS...]" \
+        "Invoke runkl for containerd, selecting its state directory from the namespace."
+    exit 0
+fi
+
 if [ "$1" = --root ]; then
     namespace=${2##*/}
     case "$namespace" in

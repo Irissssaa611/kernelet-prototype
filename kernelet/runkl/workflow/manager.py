@@ -103,7 +103,7 @@ def build_inputs(archive):
     log = WORK / "prepare.log"
     with log.open("wb") as output:
         for cmd in ([ROOT / "runkl/tests/manager/build-kernel.sh"],
-                    ["make", "image", "KLET_KERNEL=asterinas"],
+                    ["make", "image"],
                     ["make", "-C", "runkl", "install", "install-profile", f"DESTDIR={install}"]):
             result = subprocess.run(cmd, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT)
             if result.returncode:
@@ -244,3 +244,9 @@ def stop():
     if vm:
         discard(vm, graceful=True)
         VM_STATE.unlink()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    argparse.ArgumentParser(description=__doc__).parse_args()

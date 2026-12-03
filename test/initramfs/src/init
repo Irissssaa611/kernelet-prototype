@@ -13,6 +13,12 @@
 # as performed by a generic init process.
 # It should later be replaced by the actual init process.
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0 [PROGRAM [ARGS...]]" \
+        "Mount the guest filesystems and run the given program or an interactive shell."
+    exit 0
+fi
+
 if [ "$#" -eq 0 ]; then
     echo "No arguments were provided to the init process. Spawn a shell by default."
     echo "Usage: $0 <prog> [args...]"

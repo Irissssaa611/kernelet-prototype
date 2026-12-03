@@ -65,7 +65,7 @@ COPY kernelet/examples/redis/Dockerfile /opt/kernelet/runkl/examples/redis/sourc
 COPY kernelet/examples/sqlite/Dockerfile /opt/kernelet/runkl/examples/sqlite/source/
 
 # The runkl workflow tests and gVisor probe use a full static BusyBox.
-RUN --mount=type=bind,source=kernelet/host/asterinas/find-busybox.sh,target=/tmp/find-busybox.sh \
+RUN --mount=type=bind,source=kernelet/tools/find-busybox.sh,target=/tmp/find-busybox.sh \
     apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         bc bison build-essential busybox-static ca-certificates curl docker-buildx e2fsprogs findutils flex \
@@ -87,7 +87,7 @@ RUN make -C /opt/kernelet-build cache-linux BUILD=/tmp/kernelet-linux \
 RUN --mount=type=bind,target=/src --mount=type=tmpfs,target=/tmp/kernelet-fetch \
     cd /src/kernelet && rustup show active-toolchain \
     && make crates BUILD=/tmp/kernelet-fetch \
-    && make crates KLET_KERNEL=asterinas BUILD=/tmp/kernelet-fetch \
+    && make -C poc crates BUILD=/tmp/kernelet-fetch \
     && make -C runkl crates
 
 # Bind the finished stage so only its compressed archive enters the development image.

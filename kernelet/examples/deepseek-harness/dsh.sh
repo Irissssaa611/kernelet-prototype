@@ -8,6 +8,12 @@
 # conversation, this wrapper reads the session ID from the first turn's final
 # JSON event and passes it to subsequent processes with --session-id. Harness
 # stores the conversation history. Arguments or piped input select a single turn.
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0 [--guest-shell | HARNESS_ARGS...]" \
+        "Open the guest shell or pass the arguments to the DeepSeek harness."
+    exit 0
+fi
+
 set -eu
 
 # At guest startup, load the model while the user gets a shell.

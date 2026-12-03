@@ -192,4 +192,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--help"]:
+        print('Usage: guest.py {create,start,status,rm} MANAGER NAME [ARGS...]\nContainer manager operations executed inside the Linux VM.')
+        sys.exit(0)
     sys.exit(main())

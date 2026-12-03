@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Exercise management refusals before a carrier starts, inside the test VM."""
 
+import sys
 from contextlib import ExitStack
 import errno
 import fcntl
@@ -84,4 +85,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--help"]:
+        print('Usage: managed-sandbox.py\nExercise management refusals before a carrier starts, inside the test VM.')
+        sys.exit(0)
     main()

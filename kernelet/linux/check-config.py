@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Check that the runkl fragment retains the complete shared Linux configuration."""
 
+import sys
 from pathlib import Path
 
 
@@ -17,4 +18,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--help"]:
+        print('Usage: check-config.py\nCheck that the runkl fragment retains the complete shared Linux configuration.')
+        sys.exit(0)
     main()

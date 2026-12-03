@@ -79,7 +79,7 @@ jobs:
           test -f benchmark-history/site/index.html
           cp -R benchmark-history/site kernelet/book/build/benchmarks
           # Use the dashboard from main even when an older collector publishes a run.
-          cp -R kernelet/bench/trends/site/. kernelet/book/build/benchmarks/
+          cp -R kernelet/test/benchmark/trends/site/. kernelet/book/build/benchmarks/
 
       - name: Upload the generated site
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4

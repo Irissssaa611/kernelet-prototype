@@ -2,6 +2,12 @@
 
 # SPDX-License-Identifier: MPL-2.0
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0" \
+        "Run the selected LTP cases. CONFORMANCE_TEST_SELECTOR selects cases."
+    exit 0
+fi
+
 LTP_DIR=$(dirname "$0")
 TEST_TMP_DIR=${CONFORMANCE_TEST_WORKDIR:-/tmp}
 KIRK_TMP_DIR=${KIRK_TMP_DIR:-/tmp}

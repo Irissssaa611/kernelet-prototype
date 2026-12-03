@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["vostd", "kernels/hello", "kernels/probe", "kernels/yield", "kernels/sched", "kernels/mem", "kernels/pie", "kernels/panic"]
+members = ["vostd", "poc/kernels/hello", "poc/kernels/probe", "poc/kernels/yield", "poc/kernels/sched", "poc/kernels/mem", "poc/kernels/pie", "poc/kernels/panic"]
 
 [workspace.dependencies]
 align_ext = { path = "../ostd/libs/align_ext" }

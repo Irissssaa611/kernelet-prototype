@@ -10,11 +10,12 @@
 !kernelet/examples/*/runtime-files.txt
 !kernelet/tools/docker/manager-daemon.json
 !kernelet/Makefile
+!kernelet/poc/Makefile
 !kernelet/linux/**
 !kernelet/Cargo.lock
 !kernelet/runkl/Makefile
 !kernelet/runkl/Cargo.lock
-!kernelet/host/asterinas/find-busybox.sh
+!kernelet/tools/find-busybox.sh
 **/.build
 **/target
 **/__pycache__

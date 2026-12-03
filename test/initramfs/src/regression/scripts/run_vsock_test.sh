@@ -6,6 +6,12 @@
 # 1. Run vsock server binding port 1234 on the host, before running ./vsock_client
 # 2. Run vsock client connecting (cid,port)=(3,4321) on the host, after running ./vsock_server
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0" \
+        "Run the guest vsock tests with the host peer available."
+    exit 0
+fi
+
 set -e
 
 VSOCK_DIR=/test/network/vsock
