@@ -46,8 +46,7 @@ function keepSelection() {
     systems: [...visible].join(","),
     system: selectedSystem,
   });
-  $("summaryLink").href =
-    "summary.html?run=" + encodeURIComponent(current().id);
+  $("summaryLink").href = "../?run=" + encodeURIComponent(current().id);
   window.history.replaceState(null, "", "?" + params);
 }
 function notice(message) {
@@ -66,7 +65,7 @@ async function loadWorkload(preferred) {
   series = null;
   render();
   try {
-    const data = await read("workloads/" + job.file);
+    const data = await read("../workloads/" + job.file);
     if (request !== generation) return;
     series = data;
     render();
@@ -96,7 +95,7 @@ function render() {
   $("trigger").textContent =
     { schedule: "Nightly", workflow_dispatch: "Manual" }[r.trigger] ||
     r.trigger;
-  $("record").href = "runs/" + encodeURIComponent(r.id) + ".json";
+  $("record").href = "../runs/" + encodeURIComponent(r.id) + ".json";
   $("tableDate").textContent = date(r) + " · " + r.sha.slice(0, 7);
   $("rows").replaceChildren();
   systems.forEach(([key, label], i) => {
@@ -347,7 +346,7 @@ $("metric").onchange = render;
 $("work").onchange = () => loadWorkload();
 new ResizeObserver(draw).observe($("chart"));
 try {
-  const index = await read("index.json");
+  const index = await read("../index.json");
   history = index.runs;
   catalog = index.workloads;
   const names = Object.keys(catalog).sort();

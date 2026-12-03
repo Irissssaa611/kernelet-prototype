@@ -66,13 +66,13 @@ and pending samples and displays a median once all three samples are available.
 
 ## CI performance trends
 
-The [dashboard](https://asterinas.github.io/kernelet-prototype/benchmarks/) plots
+The [Trends page](https://asterinas.github.io/kernelet-prototype/benchmarks/trends/) plots
 one observation per workload and system per Actions run. Select a workload,
 metric and run to inspect the output, source revision and hardware. Click a
 system in the legend to toggle its curve. The comparison table retains all four
 systems, including missing measurements and their reasons.
 
-The [run summary](https://asterinas.github.io/kernelet-prototype/benchmarks/summary.html)
+The [run summary](https://asterinas.github.io/kernelet-prototype/benchmarks/)
 shows every metric from one run, grouped by benchmark suite. A score above 1×
 means faster than the Linux VM in that run. Throughput uses system / Linux,
 and latency uses Linux / system. The overall and suite scores use the metrics

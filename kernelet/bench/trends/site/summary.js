@@ -163,7 +163,7 @@ function rawDetails(row) {
           : "Excluded from the four-system averages."),
     ),
     explanation,
-    link("View this metric in Trends →", "./?" + params),
+    link("View this metric in Trends →", "trends/?" + params),
   );
 }
 function coverageDetails() {
@@ -370,8 +370,12 @@ async function loadRun() {
         .map((group) => [group, rows.filter((row) => row.group === group)]),
     );
     const params = new URLSearchParams({ run: id });
-    window.history.replaceState(null, "", "?" + params);
-    $("trends").href = "./?" + params;
+    if (
+      id !== $("run").options[0].value ||
+      new URLSearchParams(location.search).has("run")
+    )
+      window.history.replaceState(null, "", "?" + params + location.hash);
+    $("trends").href = "trends/?" + params;
     $("record").href = path;
     const repository = "https://github.com/" + run.repository;
     $("action").href =

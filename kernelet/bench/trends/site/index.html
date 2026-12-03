@@ -1,117 +1,128 @@
 <!doctype html>
 <html lang="en">
-  <meta charset="utf-8" /><meta
-    name="viewport"
-    content="width=device-width, initial-scale=1"
-  />
-  <title>Kernelet · Performance trends</title>
-  <link rel="stylesheet" href="style.css" />
-
-  <header>
-    <div class="shell bar">
-      <span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span
-      ><strong class="brand">Kernelet</strong><span class="divider">/</span
-      ><span class="section">Benchmarks</span>
-      <nav class="tabs" aria-label="Benchmarks">
-        <a id="summaryLink" href="summary.html">Summary</a>
-        <a aria-current="page" href="./">Trends</a>
-      </nav>
-    </div>
-  </header>
-  <main class="shell">
-    <div class="intro">
-      <div>
-        <h1>Performance trends</h1>
-        <p class="sub">
-          Kernelet, standalone Asterinas, Linux and gVisor across revisions.
-        </p>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kernelet · Benchmark summary</title>
+    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="summary.css" />
+  </head>
+  <body>
+    <header>
+      <div class="shell bar">
+        <span class="mark" aria-hidden="true"
+          ><i></i><i></i><i></i><i></i
+        ></span>
+        <strong class="brand">Kernelet</strong><span class="divider">/</span
+        ><span class="section">Benchmarks</span>
+        <nav class="tabs" aria-label="Benchmarks">
+          <a href="./" aria-current="page">Summary</a
+          ><a id="trends" href="trends/">Trends</a>
+        </nav>
       </div>
-      <div class="meta"><span id="branch"></span> · UTC</div>
-    </div>
-    <p id="notice" class="empty" role="status">Loading benchmark history…</p>
-    <div id="dashboard" hidden>
-      <div class="settings">
-        <label>Workload<select id="work"></select></label
-        ><label>Metric<select id="metric"></select></label>
-        <div class="window" role="group" aria-label="Recent runs">
-          <button data-days="7">7 runs</button
-          ><button data-days="14" aria-pressed="true">14 runs</button
-          ><button data-days="21">21 runs</button
-          ><button data-days="28">28 runs</button>
+    </header>
+    <main class="shell">
+      <div class="intro">
+        <div>
+          <h1>Benchmark summary</h1>
+          <p class="sub">
+            All workloads in one run. Linux VM = 1.00×. Higher is better.
+          </p>
         </div>
+        <label id="selector" hidden
+          >Benchmark run (UTC)<select id="run"></select
+        ></label>
       </div>
-      <div class="layout">
-        <section class="card">
-          <div class="panel">
+      <p id="notice" class="empty" role="status">Loading benchmark history…</p>
+      <div id="summary" hidden>
+        <section class="overview">
+          <div class="card score">
             <div class="titleRow">
-              <h2 id="chartTitle"></h2>
-              <span class="direction" id="direction"></span>
+              <h2>Overall performance</h2>
+              <button id="method">How it’s scored</button>
+            </div>
+            <p>Geometric mean across comparable workloads</p>
+            <div id="scores"></div>
+            <button
+              id="coverage"
+              title="View included and excluded metrics"
+            ></button>
+          </div>
+          <div class="card suites">
+            <div class="titleRow">
+              <h2>Suite comparison</h2>
+              <small>Relative to Linux · log scale</small>
             </div>
             <div
-              class="legend"
               id="legend"
+              class="legend"
               role="group"
-              aria-label="Visible systems"
+              aria-label="Systems in suite comparison"
             ></div>
-            <canvas
-              id="chart"
-              tabindex="0"
-              role="img"
-              aria-label="Measured value by CI run. Left and right arrow keys select a run."
-            ></canvas>
-          </div>
-          <div class="chartfoot">
-            Each line connects one system’s measurements across runs and runner
-            configurations. Select a point to inspect its run.
+            <div id="plot"></div>
           </div>
         </section>
-        <aside class="card detail" aria-live="polite">
-          <h3 style="border: 0; padding: 0">Selected run</h3>
-          <div class="head-date" id="runDate"></div>
-          <dl>
-            <dt>Commit</dt>
-            <dd><a id="commit" class="link meta"></a></dd>
-            <dt>Actions run</dt>
-            <dd><a id="action" class="link meta"></a></dd>
-            <dt>Sample record</dt>
-            <dd><a class="link" id="record">View JSON</a></dd>
-            <dt>Runner boot</dt>
-            <dd id="machine" class="meta"></dd>
-            <dt>Coverage</dt>
-            <dd id="coverage"></dd>
-            <dt>Trigger</dt>
-            <dd id="trigger"></dd>
-          </dl>
-          <h3 id="rawTitle"></h3>
-          <div class="raw" id="samples"></div>
-          <p class="note" id="reason"></p>
-          <p class="note" id="profile"></p>
-        </aside>
+        <section class="results">
+          <div class="titleRow">
+            <div>
+              <h2>All results</h2>
+              <small id="count"></small>
+            </div>
+            <input
+              id="search"
+              type="search"
+              placeholder="Search workloads or metrics"
+              aria-label="Search workloads or metrics"
+            />
+          </div>
+          <nav id="jumps" aria-label="Jump to a suite"></nav>
+          <div id="tables"></div>
+        </section>
+        <p class="footer">
+          <span id="host"></span> · <a id="commit"></a> ·
+          <a id="action">Actions run</a> ·
+          <a id="record">Run JSON</a>
+        </p>
       </div>
-      <section class="card tablecard">
-        <div class="titleRow">
-          <h2>System comparison</h2>
-          <span id="tableDate" class="meta"></span>
-        </div>
-        <div class="scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>System</th>
-                <th class="num">Measured value</th>
-                <th class="num">vs. previous run¹</th>
-                <th class="num">Status</th>
-              </tr>
-            </thead>
-            <tbody id="rows"></tbody>
-          </table>
-        </div>
-      </section>
-      <p class="footer">
-        ¹ Previous successful measurement with comparable settings. Percentages
-        show the change in the measured value.
+    </main>
+    <dialog id="detail" aria-labelledby="heading">
+      <div class="titleRow">
+        <h2 id="heading"></h2>
+        <form method="dialog"><button>Close</button></form>
+      </div>
+      <div id="content"></div>
+    </dialog>
+    <template id="methodText">
+      <p>
+        Linux VM in this run is 1.00×. Divide system throughput by Linux
+        throughput, or Linux latency by system latency. A score of 2× means
+        twice the performance in either case.
       </p>
-    </div>
-  </main>
-  <script type="module" src="dashboard.js"></script>
+      <p>
+        Take the geometric mean of the shared metrics within each workload, then
+        the geometric mean across those workloads. Each workload has equal
+        weight. Suite scores apply the same calculation within each suite.
+      </p>
+      <p>
+        All four systems must have positive, finite results for a metric to
+        count. The table includes partial results. Search and legend selections
+        leave the averages unchanged.
+      </p>
+    </template>
+    <script type="module">
+      const query = new URLSearchParams(location.search);
+      const trendOptions = [
+        "workload",
+        "metric",
+        "window",
+        "systems",
+        "system",
+      ];
+      if (trendOptions.some((key) => query.has(key))) {
+        location.replace("trends/" + location.search + location.hash);
+      } else {
+        await import("./summary.js");
+      }
+    </script>
+  </body>
 </html>
