@@ -274,21 +274,15 @@ function draw() {
     ctx.fillStyle = color;
     ctx.strokeStyle = color;
     ctx.lineWidth = shape === 0 ? 2.8 : 1.8;
+    const measurements = points.filter((point) => point.key === key);
     ctx.beginPath();
-    let previous;
-    for (const point of points.filter((p) => p.key === key)) {
+    measurements.forEach((point, index) => {
       point.y = y(point.value);
-      if (
-        previous &&
-        previous.i === point.i - 1 &&
-        record(previous.i, key).cohort === record(point.i, key).cohort
-      )
-        ctx.lineTo(point.x, point.y);
-      else ctx.moveTo(point.x, point.y);
-      previous = point;
-    }
+      if (index === 0) ctx.moveTo(point.x, point.y);
+      else ctx.lineTo(point.x, point.y);
+    });
     ctx.stroke();
-    for (const p of points.filter((p) => p.key === key))
+    for (const p of measurements)
       marker(ctx, shape, p.x, p.y, p.i === selectedRun ? 4.5 : 2.8);
   });
 }
