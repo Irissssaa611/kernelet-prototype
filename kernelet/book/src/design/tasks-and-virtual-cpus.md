@@ -58,7 +58,7 @@ The context switch is OSTD's `switch.S`, byte for byte: save eight words (the st
 
 The kernel proper chooses the policy. It implements OSTD's `Scheduler` trait, a run queue per CPU with `enqueue`, `pick_next` and `update_current`, and registers it with `inject_scheduler` before it creates any task; OSTD calls those functions without knowing the type, which is how a scheduler written for a bare-metal kernel runs unchanged in a kernelet. If the kernel proper registers none, OSTD's own first-in-first-out scheduler is used, which is what the hundred-line kernel gets.
 
-A test shows that the policy is the kernelet's and not Linux's. The test kernel in `kernels/sched/src/lib.rs` injects a strict-priority scheduler with round-robin inside each level, a policy that Linux's fair scheduler, under which every carrier runs, would never produce, and the test `make sched-policy` checks every one of its switches against a model of the policy.
+A test shows that the policy is the kernelet's and not Linux's. The test kernel in `poc/kernels/sched/src/lib.rs` injects a strict-priority scheduler with round-robin inside each level, a policy that Linux's fair scheduler, under which every carrier runs, would never produce, and the test `make -C poc sched-policy` checks every one of its switches against a model of the policy.
 
 ## The virtual CPU record
 

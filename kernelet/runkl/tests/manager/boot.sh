@@ -3,6 +3,12 @@
 # Boot the manager fixture on the patched host kernel. Persist guest evidence
 # on the disk so a failed manager command can be inspected after poweroff.
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0" \
+        "Boot the prepared manager test VM. RUNKL_MANAGER_BUILD selects its artifacts."
+    exit 0
+fi
+
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -13,7 +19,7 @@ test -x "$stage/usr/bin/docker"
 test -x "$stage/usr/bin/podman"
 test -x "$stage/usr/bin/ctr"
 
-make -C "$top" image KLET_KERNEL=asterinas
+make -C "$top" image
 make -C "$top/runkl" install DESTDIR="$stage" IMAGE="$top/.build/asterinas.image"
 
 install -D -m644 "$work/endovisor.ko" "$stage/opt/runkl/endovisor.ko"

@@ -26,7 +26,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y python3-yaml
-          /usr/bin/python3 kernelet/bench/trends/collect.py plan evidence/run.json
+          /usr/bin/python3 kernelet/test/benchmark/trends/collect.py plan evidence/run.json
 
       - name: Prepare the benchmark environment
         env:
@@ -40,7 +40,7 @@ jobs:
           docker pull --platform linux/amd64 "$base"
           digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base")
           echo "BENCH_IMAGE_ID=$digest" >> "$GITHUB_ENV"
-          docker build --build-arg "KERNELET_IMAGE=$digest" -t "kernelet-bench:$GITHUB_RUN_ID" kernelet/bench/trends
+          docker build --build-arg "KERNELET_IMAGE=$digest" -t "kernelet-bench:$GITHUB_RUN_ID" kernelet/test/benchmark/trends
 
       - name: Boot a gVisor sandbox using KVM
         id: gvisor
@@ -50,7 +50,7 @@ jobs:
           mask=$(jq -r '.machine.core_cpus[:2] | join(",")' evidence/run.json)
           docker run --rm --privileged --cgroupns=host --device /dev/kvm --cpuset-cpus "$mask" -e RUNSC_PLATFORM \
             -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas "kernelet-bench:$GITHUB_RUN_ID" \
-            bash kernelet/bench/trends/run-gvisor.sh --probe 1 8192
+            bash kernelet/test/benchmark/trends/run-gvisor.sh --probe 1 8192
 
       - name: Build upstream PVM and verify both sides of a guest boot
         id: pvm
@@ -61,10 +61,10 @@ jobs:
           mask=$(jq -r '.machine.core_cpus[:2] | join(",")' evidence/run.json)
           {
             docker run --rm -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas "kernelet-bench:$GITHUB_RUN_ID" \
-              bash kernelet/bench/trends/pvm/build.sh kernelet/.build/benchmark-pvm &&
+              bash kernelet/test/benchmark/trends/pvm/build.sh kernelet/.build/benchmark-pvm &&
             docker run --rm --device /dev/kvm --cpuset-cpus "$mask" \
               -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas "kernelet-bench:$GITHUB_RUN_ID" \
-              timeout -k 10 120 bash kernelet/bench/trends/pvm/run.sh --probe 1 1024
+              timeout -k 10 120 bash kernelet/test/benchmark/trends/pvm/run.sh --probe 1 1024
           } 2>&1 | tee evidence/pvm-setup.log
 
       - name: Measure each workload once per system
@@ -72,7 +72,7 @@ jobs:
         env:
           PVM_PROBE_OUTCOME: ${{ steps.pvm.outcome }}
           RUNSC_PROBE_OUTCOME: ${{ steps.gvisor.outcome }}
-        run: bash kernelet/bench/trends/measure-ci.sh
+        run: bash kernelet/test/benchmark/trends/measure-ci.sh
 
       - name: Record an interruption
         if: failure()
@@ -129,7 +129,7 @@ jobs:
         run: |
           gh run download "$GITHUB_RUN_ID" --name benchmark-record --dir "$RUNNER_TEMP/record"
           gh auth setup-git
-          python3 kernelet/bench/trends/publish.py "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/record/run.json"
+          python3 kernelet/test/benchmark/trends/publish.py "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/record/run.json"
       - name: Refresh the shared Pages site after its integration is merged
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}

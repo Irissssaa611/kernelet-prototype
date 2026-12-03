@@ -2,6 +2,12 @@
 
 # SPDX-License-Identifier: MPL-2.0
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0" \
+        "Run the conformance suite selected by CONFORMANCE_TEST_SUITE."
+    exit 0
+fi
+
 set -e
 
 CONFORMANCE_TEST_SUITE=${CONFORMANCE_TEST_SUITE:-ltp}

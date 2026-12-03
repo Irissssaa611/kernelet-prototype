@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: MPL-2.0
 # Embedded mode handles one message per invocation. A shared session ID lets
 # OpenClaw keep the conversation locally without starting a gateway or channel.
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0" \
+        "Start a local OpenClaw chat session. Enter /exit to finish."
+    exit 0
+fi
+
 set -eu
 chat=$(mktemp -d)
 trap 'rm -rf "$chat"' EXIT

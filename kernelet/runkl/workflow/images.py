@@ -191,3 +191,9 @@ def drop_copies(vm, image_id, sources, log):
 def read_index():
     path = CACHE / "index.json"
     return json.loads(path.read_text()) if path.exists() else {"archives": {}, "sources": {}}
+
+
+if __name__ == "__main__":
+    import argparse
+
+    argparse.ArgumentParser(description=__doc__).parse_args()

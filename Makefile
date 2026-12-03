@@ -336,7 +336,7 @@ rootfs: check_vdso
 # Build the x86-64 Asterinas kernelet image
 .PHONY: kernelet
 kernelet:
-	$(MAKE) -C kernelet KLET_KERNEL=asterinas image
+	$(MAKE) -C kernelet image
 
 # Build the kernel with an initramfs
 .PHONY: kernel

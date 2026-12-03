@@ -3,7 +3,7 @@
 vOSTD is the library a kernel proper is compiled against when it runs as a
 kernelet on Linux. Its crate is `vostd` and its library name is `ostd`, so a
 kernel proper says `ostd = { package = "vostd", ... }` and its source does not
-change: the 100-line kernel in `../kernels/hello` is compiled against it byte for
+change: the 100-line kernel in `../poc/kernels/hello` is compiled against it byte for
 byte. It exposes the same paths, types and signatures as Asterinas's OSTD at
 commit `ab9a4cfdc` for everything the kernels in this repository use, plus a
 few members of the same interface that no kernel here calls but a kernel

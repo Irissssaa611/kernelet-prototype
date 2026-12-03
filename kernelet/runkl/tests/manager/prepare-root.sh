@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: MPL-2.0
 # Install official manager packages in a private Ubuntu root for the test VM.
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0" \
+        "Install the manager fixture in the root filesystem under RUNKL_MANAGER_BUILD."
+    exit 0
+fi
+
 set -eu
 
 here=$(cd "$(dirname "$0")/../../.." && pwd)

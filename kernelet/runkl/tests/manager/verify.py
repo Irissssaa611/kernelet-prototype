@@ -21,7 +21,6 @@ import time
 import traceback
 from pathlib import Path
 
-IMAGE = Path("/opt/runkl/image").read_text().strip()
 EXPECTED = "3.22.8"
 IMAGE_ARCHIVE = "/opt/runkl/images/alpine-3.22.8.tar"
 LOG = Path("/var/log/runkl")
@@ -497,10 +496,11 @@ def main():
 
 
 if __name__ == "__main__":
-    LOG.mkdir(parents=True, exist_ok=True)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=("all", "guide", "guide-podman"), default="all")
     case = parser.parse_args().case
+    IMAGE = Path("/opt/runkl/image").read_text().strip()
+    LOG.mkdir(parents=True, exist_ok=True)
     if case == "guide":
         guide_examples()
         print("PASS guide/manager-commands", flush=True)

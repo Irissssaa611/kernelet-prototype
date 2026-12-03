@@ -114,7 +114,10 @@ def check(path):
     print(f'image: {path}: ET_DYN, {len(loads)} load segments, {count} RELATIVE relocations, {len(data)} file bytes, {loads[-1][1]} bytes virtual span')
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--help"]:
+        print('Usage: check-image.py IMAGE\nCheck the restricted ELF PIE contract before an image reaches the kernel.')
+        sys.exit(0)
     if len(sys.argv) != 2:
         sys.exit('usage: check-image.py IMAGE')
     try:

@@ -21,8 +21,8 @@ modules.order
 endovisor/image.o_shipped
 
 # the tenant programs, assembled next to the kernels that include_bytes! them
-kernels/hello/hello
-kernels/probe/probe
-kernels/yield/yield
-kernels/sched/sched
-kernels/mem/mem
+poc/kernels/hello/hello
+poc/kernels/probe/probe
+poc/kernels/yield/yield
+poc/kernels/sched/sched
+poc/kernels/mem/mem
