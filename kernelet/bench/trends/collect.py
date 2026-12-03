@@ -24,7 +24,8 @@ ROOT = HERE.parents[2]
 TOOLS = ROOT / "kernelet/tools"
 NATIVE = runpy.run_path(str(TOOLS / "run-asterinas-benchmarks.py"))
 BENCH = NATIVE["BENCHMARKS"]
-SYSTEMS = ("kernelet", "asterinas", "linux", "gvisor")
+SYSTEMS = ("kernelet", "asterinas", "linux", "gvisor", "pvm")
+PVM_IMAGES = ROOT / "kernelet/.build/benchmark-pvm"
 
 
 def save(path, value):
@@ -87,8 +88,19 @@ def plan(destination, selection):
               "sha": output("git", "rev-parse", "HEAD"), "branch": os.getenv("GITHUB_REF_NAME", output("git", "branch", "--show-current")),
               "repository": os.getenv("GITHUB_REPOSITORY", "asterinas/kernelet-prototype"),
               "trigger": os.getenv("GITHUB_EVENT_NAME", "local"), "inventory": inventory,
-              "machine": host, "environment": {}, "workloads": jobs}
+              "machine": host, "environment": {}, "systems": SYSTEMS, "workloads": jobs}
     save(destination, record)
+
+
+def pvm_build():
+    manifest = PVM_IMAGES / "hashes"
+    if not manifest.exists():
+        return None
+    hashes = {}
+    for line in manifest.read_text().splitlines():
+        checksum, name = line.split()
+        hashes[name] = checksum
+    return {"revision": (PVM_IMAGES / "revision").read_text().strip(), "sha256": hashes}
 
 
 def environment():
@@ -101,12 +113,15 @@ def environment():
             "threads_per_core": cpu.get("Thread(s) per core", "").strip(), "qemu": output("qemu-system-x86_64", "--version").splitlines()[0],
             "qemu_cpu": output("make", "-s", "--no-print-directory", "-C", "kernelet", "print-qemu-cpu"),
             "runsc": output(runsc, "--version").splitlines()[0] if runsc else None,
+            "pvm": pvm_build(),
             "platform": os.getenv("RUNSC_PLATFORM", "kvm"),
             "linux_sha256": digest(Path("/opt/linux_binary_cache/vmlinuz")) if Path("/opt/linux_binary_cache/vmlinuz").exists() else None}
 
 
-def values(name, definitions, log):
+def values(name, definitions, log, system=None):
     text = log.read_text(errors="replace")
+    if system == "pvm":
+        text = text.partition("\nPVM-GUEST-READY\n")[2].partition(f"\nPVM-WORKLOAD-DONE {name}\n")[0]
     metrics = {}
     for key, spec in definitions.items():
         try:
@@ -130,14 +145,21 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
     settings = {"vcpus": cpus, "memory_mib": mib, "host_cpus": host_cpus}
     if system == "gvisor" and name.startswith("boot/"):
         return {"status": "unsupported", "reason": "Guest uptime has no equivalent start event in runsc."}
+    if system in ("kernelet", "pvm"):
+        grant = NATIVE["COPY_GRANT_MIB"].get(name, NATIVE["DEFAULT_GRANT_MIB"])
+        settings.update(memory_mib=grant, outer_memory_mib=4096, outer_vcpus=max(cpus, 2))
     if system == "kernelet":
         serial = log.with_name("serial.log")
         serial.unlink(missing_ok=True)
-        grant = NATIVE["COPY_GRANT_MIB"].get(name, NATIVE["DEFAULT_GRANT_MIB"])
-        settings.update(memory_mib=grant, outer_memory_mib=4096, outer_vcpus=max(cpus, 2))
         cmd = ["make", "-s", "-C", "kernelet", "asterinas-native", "AUTO_TEST=none", "ASTER_COMMAND=",
                f"BENCHMARK={name}", f"SMP={cpus}", f"ASTER_MEMORY_MIB={grant}", "ASTER_HOST_MEMORY=4G",
                f"ASTER_NATIVE_RUN={scratch}", f"ASTER_NATIVE_SERIAL={serial}"]
+    elif system == "pvm":
+        settings.update(working_directory="/tmp", tmpfs_size="100%")
+        if os.getenv("PVM_PROBE_OUTCOME", "success") != "success" or not (PVM_IMAGES / "hashes").is_file():
+            return {"status": "failed", "settings": settings,
+                    "reason": "PVM preparation or verified guest boot failed. See pvm-setup.log."}
+        cmd = [HERE / "pvm/run.sh", name, str(cpus), str(grant)]
     elif system == "gvisor":
         if os.getenv("RUNSC_PROBE_OUTCOME") == "failure":
             return {"status": "failed", "settings": settings,
@@ -158,6 +180,13 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
             if rc in (124, 137):
                 raise ValueError("Measurement timed out after 30 minutes")
             transcript = log.read_text(errors="replace")
+            if system == "pvm":
+                if "Initramfs unpacking failed: write error" in transcript and name == "boot/boot_lat_500MB":
+                    return {"status": "unsupported", "settings": settings,
+                            "reason": f"The {grant} MiB guest could not unpack the 500 MB padded initramfs."}
+                missing = re.search(r"^Missing (PVM-[^\n]+)$", transcript, re.M)
+                if missing:
+                    raise ValueError(f"Missing {missing[1]} in the PVM serial log.")
             if "ComponentSystemInitError" in transcript:
                 raise ValueError("Standalone Asterinas could not initialize its kernel components.")
             if "The kernel seems panicked" in transcript:
@@ -165,7 +194,7 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
             raise ValueError(f"Runner exited with status {rc}. See the run log artifact.")
         if system in ("linux", "asterinas") and f"Benchmark finished: {name} on {system}" not in log.read_text(errors="replace"):
             raise ValueError("Guest did not report benchmark completion")
-        metrics = values(name, definitions, serial)
+        metrics = values(name, definitions, serial, system)
         status = "ok" if all("value" in m for m in metrics.values()) else "partial"
         return {"status": status, "settings": settings, "metrics": metrics}
     except (OSError, ValueError) as e:
@@ -200,6 +229,7 @@ def collect(path, logs, group):
             if result["status"] == "ok":
                 files = {"kernelet": {"guest": scratch / "stage/asterinas.image",
                                       "endovisor": scratch / "stage/modules/endovisor.ko"},
+                         "pvm": {"workload_initramfs": ROOT / "test/initramfs/build/initramfs.cpio.gz"},
                          "asterinas": {"bundle": ROOT / "target/osdk/asterinas/bundle.toml"}}
                 for label, file in files.get(system, {}).items():
                     if file.exists():
