@@ -1,6 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 # Run the shared image build with the kernelet test sources.
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0 MAKE [MAKE_ARGS...]" \
+        "Build the Kernelet initramfs from the selected test sources and the shared Nix recipes."
+    exit 0
+fi
+
 set -eu
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)

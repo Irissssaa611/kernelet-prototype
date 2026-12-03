@@ -1,6 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 # Redis daemonizes before the Unix socket is ready to accept commands.
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0" \
+        "Start the leaderboard Redis service and wait for its Unix socket."
+    exit 0
+fi
+
 set -eu
 redis-server /etc/redis/leaderboard.conf
 for _ in $(seq 1 100); do

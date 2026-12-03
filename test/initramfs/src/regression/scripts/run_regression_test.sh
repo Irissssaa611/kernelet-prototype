@@ -2,6 +2,12 @@
 
 # SPDX-License-Identifier: MPL-2.0
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0" \
+        "Run the installed regression suites inside the guest."
+    exit 0
+fi
+
 set -e
 
 SCRIPT_DIR=/test

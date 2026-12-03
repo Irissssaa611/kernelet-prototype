@@ -20,7 +20,7 @@ endovisor refuses to load on a kernel built with it):
 - seccomp filters, because the syscall hook offers a carrier's system calls to the
   kernelet after seccomp;
 - full preemption with `PREEMPT_DYNAMIC`, so that `preempt=none` on the command
-  line gives `make yield` a kernel that does not preempt kernel code;
+  line gives `make -C poc yield` a kernel that does not preempt kernel code;
 - control groups and group scheduling, for the fairness and cooperation tests;
 - `CONFIG_KERNELET`, the carrier hooks (`patches/`), which selects
   `PREEMPT_NOTIFIERS`;
@@ -32,7 +32,7 @@ endovisor refuses to load on a kernel built with it):
   is silent, and the tests' check that a log has no `WARNING:` would prove
   nothing; and `DEBUG_BUGVERBOSE`, so that a warning names its file and line;
 - swap on virtio, `LRU_GEN`, compaction and transparent huge pages, so that
-  `make mem-pressure` drives the reclaim paths a distribution kernel has.
+  `make -C poc mem-pressure` drives the reclaim paths a distribution kernel has.
 
 The book explains the hooks and this configuration in chapter 7.
 

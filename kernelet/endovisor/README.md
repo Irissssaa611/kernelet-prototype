@@ -4,7 +4,7 @@ The endovisor is the component inside the host kernel that creates, runs,
 schedules and destroys kernelets. Here it is one loadable Linux module,
 `endovisor.ko`, which offers the endovisor UAPI, `uapi/endovisor.h`: the
 device node `/dev/endovisor`, its `ioctl`s and their structures, which the
-book's chapter 5 specifies and `../host/runtime/sandbox.c` uses.
+book's chapter 5 specifies and `userspace/sandbox.c` uses.
 
 The module carries no kernelet image. An image is a self-contained PIE
 (`ET_DYN`) containing a kernel proper and vOSTD. `KLET_KIND_REGISTER` reads it
@@ -36,9 +36,9 @@ module serves every kernel proper.
 
 | parameter | default | what it does |
 |---|---|---|
-| `klet_watch` | 1 | the per-processor watch timer: the kernelet's tick, the delivery of virtual interrupts into kernelet code, and the bound on a critical section; `make yield` turns it off for its control boot |
-| `klet_mirror` | 1 | vOSTD mirrors its guard depth into Linux's preemption count; `make sched-coop` turns it off for its control boot |
-| `klet_test_hooks` | 0 | the test hook: a `vm_map` whose protection carries `KLET_PROT_TEST_SLEEP` sleeps in Linux; `make mem-conc` turns it on |
+| `klet_watch` | 1 | the per-processor watch timer: the kernelet's tick, the delivery of virtual interrupts into kernelet code, and the bound on a critical section; `make -C poc yield` turns it off for its control boot |
+| `klet_mirror` | 1 | vOSTD mirrors its guard depth into Linux's preemption count; `make -C poc sched-coop` turns it off for its control boot |
+| `klet_test_hooks` | 0 | the test hook: a `vm_map` whose protection carries `KLET_PROT_TEST_SLEEP` sleeps in Linux; `make -C poc mem-conc` turns it on |
 | `klet_test_sleep_ms` | 20 | how long such a `vm_map` sleeps, in milliseconds |
 
 ## Files

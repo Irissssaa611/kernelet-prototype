@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: MPL-2.0
 # Build the patched host and its matching endovisor module for manager tests.
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0" \
+        "Build the patched Linux kernel and matching module in RUNKL_MANAGER_BUILD."
+    exit 0
+fi
+
 set -eu
 
 cd "$(dirname "$0")/../../.."

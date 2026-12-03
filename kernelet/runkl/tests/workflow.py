@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 """Exercise the developer Make interface offline in an isolated KVM workspace."""
+import sys
 import json
 import os
 from pathlib import Path
@@ -93,7 +94,7 @@ def walkthrough(work):
 
     source = work / "hello"
     source.mkdir()
-    sh = subprocess.check_output([ROOT / "host/asterinas/find-busybox.sh", "--interactive"], text=True).strip()
+    sh = subprocess.check_output([ROOT / "tools/find-busybox.sh", "--interactive"], text=True).strip()
     shutil.copy2(sh, source / "sh")
     script = source / "hello.sh"
     script.write_text("echo version-one\n")
@@ -132,6 +133,9 @@ def walkthrough(work):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--help"]:
+        print('Usage: workflow.py\nExercise the developer Make interface offline in an isolated KVM workspace.')
+        sys.exit(0)
     build = ROOT / ".build"
     build.mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="workflow-test-", dir=build))

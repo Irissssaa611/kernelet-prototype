@@ -10,6 +10,12 @@
 # found, one is fetched into the project cache with `npx @puppeteer/browsers`, which needs Node.js.
 # Nothing is installed outside the repository.
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0 [--install | PAGE [OUTPUT.png]]" \
+        "Render an mdBook page with headless Chrome. Set CHROME to use an existing browser."
+    exit 0
+fi
+
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
