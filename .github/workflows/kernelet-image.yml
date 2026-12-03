@@ -1,28 +1,42 @@
 name: Publish Kernelet image
 
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
 
 permissions:
   contents: read
 
 jobs:
+  check-release:
+    if: github.repository == 'asterinas/kernelet-prototype'
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - name: Check the merged PR for the release label
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls")
+          publish=$(jq --arg sha "$GITHUB_SHA" 'any(.[];
+            .base.ref == "main" and .merged_at != null and .merge_commit_sha == $sha and
+            any(.labels[]; .name == "release-kernelet-image"))' <<< "$prs")
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
   image:
-    if: >-
-      github.repository == 'asterinas/kernelet-prototype' &&
-      github.event.pull_request.merged &&
-      contains(github.event.pull_request.labels.*.name, 'release-kernelet-image')
+    needs: check-release
+    if: needs.check-release.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      IMAGE: asterinas/kernelet:git-${{ github.event.pull_request.merge_commit_sha }}
+      IMAGE: asterinas/kernelet:git-${{ github.sha }}
     steps:
-      # Only build the revision that was merged into main.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
           persist-credentials: false
 
       - name: Make space for the base image and guest kernel
