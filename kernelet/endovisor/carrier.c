@@ -265,25 +265,45 @@ int klet_carrier_attach(struct klet_carrier *c)
 	return 0;
 }
 
-// Install a consistent TLS state for both user return and Linux scheduling.
-// The caller pins the carrier while reading or replacing the live registers.
-static void klet_set_tls(u16 fsindex, u16 gsindex, u64 fs, u64 gs)
+// Take a hardware snapshot while the caller pins the carrier.
+static struct klet_tls klet_read_tls(void)
 {
-	loadsegment(fs, fsindex);
-	load_gs_index(gsindex);
-	x86_fsbase_write_cpu(fs);
-	x86_gsbase_write_cpu_inactive(gs);
-	current->thread.fsindex = fsindex;
-	current->thread.gsindex = gsindex;
-	// Linux's legacy context switch relies on these cached bases.
-	current->thread.fsbase = fs;
-	current->thread.gsbase = gs;
+	struct klet_tls tls;
+
+	savesegment(fs, tls.fsindex);
+	savesegment(gs, tls.gsindex);
+	tls.fs = x86_fsbase_read_cpu();
+	tls.gs = x86_gsbase_read_cpu_inactive();
+	return tls;
+}
+
+// Install user TLS in hardware and in Linux's context-switch state.
+// With null selectors on FSGSBASE machines only the bases can differ.
+// Teardown passes no live snapshot and performs a full restore.
+static void klet_set_tls(const struct klet_tls *from, const struct klet_tls *to)
+{
+	if (from && boot_cpu_has(X86_FEATURE_FSGSBASE) && !from->fsindex &&
+	    !from->gsindex && !to->fsindex && !to->gsindex) {
+		if (from->fs != to->fs)
+			x86_fsbase_write_cpu(to->fs);
+		if (from->gs != to->gs)
+			x86_gsbase_write_cpu_inactive(to->gs);
+	} else {
+		loadsegment(fs, to->fsindex);
+		load_gs_index(to->gsindex);
+		x86_fsbase_write_cpu(to->fs);
+		x86_gsbase_write_cpu_inactive(to->gs);
+	}
+	current->thread.fsindex = to->fsindex;
+	current->thread.gsindex = to->gsindex;
+	current->thread.fsbase = to->fs;
+	current->thread.gsbase = to->gs;
 }
 
 static void klet_exit_user_tls(struct klet_carrier *c)
 {
 	preempt_disable();
-	klet_set_tls(c->host_fsindex, c->host_gsindex, c->host_fs, c->host_gs);
+	klet_set_tls(NULL, &c->host_tls);
 	write_pkru(c->host_pkru);
 	preempt_enable();
 	c->user_live = false;
@@ -783,8 +803,12 @@ static bool klet_user_selector(u16 selector)
 static bool klet_install_guest_tls(struct klet_carrier *c)
 {
 	struct klet_user_ctx *x = c->ctx;
-	u64 fs = READ_ONCE(x->fs_base), gs = READ_ONCE(x->gs_base);
-	u16 fsindex = READ_ONCE(x->fsindex), gsindex = READ_ONCE(x->gsindex);
+	struct klet_tls guest = {
+		.fs = READ_ONCE(x->fs_base),
+		.gs = READ_ONCE(x->gs_base),
+		.fsindex = READ_ONCE(x->fsindex),
+		.gsindex = READ_ONCE(x->gsindex),
+	};
 	u8 bits = boot_cpu_has(X86_FEATURE_FSGSBASE) &&
 				  boot_cpu_data.x86_vendor == X86_VENDOR_INTEL ?
 			  boot_cpu_data.x86_virt_bits :
@@ -792,11 +816,13 @@ static bool klet_install_guest_tls(struct klet_carrier *c)
 
 	// Segment-base writes require canonical addresses. Without FSGSBASE,
 	// Linux also identifies kernel GS in paranoid_entry() by its sign bit.
-	if (!__is_canonical_address(fs, bits) ||
-	    !__is_canonical_address(gs, bits) || !klet_user_selector(fsindex) ||
-	    !klet_user_selector(gsindex) ||
+	if (!__is_canonical_address(guest.fs, bits) ||
+	    !__is_canonical_address(guest.gs, bits) ||
+	    !klet_user_selector(guest.fsindex) ||
+	    !klet_user_selector(guest.gsindex) ||
 	    (!boot_cpu_has(X86_FEATURE_FSGSBASE) &&
-	     ((s64)gs < 0 || (fsindex > 3 && fs) || (gsindex > 3 && gs)))) {
+	     ((s64)guest.gs < 0 || (guest.fsindex > 3 && guest.fs) ||
+	      (guest.gsindex > 3 && guest.gs)))) {
 		c->exc_trap = X86_TRAP_GP;
 		c->exc_error = 0;
 		c->exc_addr = 0;
@@ -806,12 +832,9 @@ static bool klet_install_guest_tls(struct klet_carrier *c)
 	}
 
 	preempt_disable();
-	savesegment(fs, c->host_fsindex);
-	savesegment(gs, c->host_gsindex);
-	c->host_fs = x86_fsbase_read_cpu();
-	c->host_gs = x86_gsbase_read_cpu_inactive();
+	c->host_tls = klet_read_tls();
 	c->host_pkru = read_pkru();
-	klet_set_tls(fsindex, gsindex, fs, gs);
+	klet_set_tls(&c->host_tls, &guest);
 	write_pkru(READ_ONCE(x->pkru));
 	preempt_enable();
 	return true;
@@ -854,15 +877,17 @@ static void klet_install_user_context(struct klet_carrier *c,
 static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
 {
 	struct klet_user_ctx *x = c->ctx;
+	struct klet_tls guest;
 
 	/* The system call number as issued; ax itself holds -ENOSYS by now. */
 	preempt_disable();
-	savesegment(fs, x->fsindex);
-	savesegment(gs, x->gsindex);
+	guest = klet_read_tls();
+	x->fsindex = guest.fsindex;
+	x->gsindex = guest.gsindex;
 	x->pkru = read_pkru();
-	x->fs_base = x86_fsbase_read_cpu();
-	x->gs_base = x86_gsbase_read_cpu_inactive();
-	klet_set_tls(c->host_fsindex, c->host_gsindex, c->host_fs, c->host_gs);
+	x->fs_base = guest.fs;
+	x->gs_base = guest.gs;
+	klet_set_tls(&guest, &c->host_tls);
 	write_pkru(c->host_pkru);
 	preempt_enable();
 	x->rax = regs->orig_ax;
