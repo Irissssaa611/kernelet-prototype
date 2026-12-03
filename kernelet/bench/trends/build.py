@@ -30,9 +30,10 @@ def build(history, site):
         run_id = path.stem
         runs.append({key: run[key] for key in ("id", "attempt", "time", "sha", "trigger", "branch", "repository")})
         machine = run.get("machine", {})
+        systems = run.get("systems", ("kernelet", "asterinas", "linux", "gvisor"))
         measured = sum("value" in metric for job in run["workloads"].values()
                        for result in job["systems"].values() for metric in result.get("metrics", {}).values())
-        runs[-1].update(measured=measured, expected=sum(len(job["metrics"])*4 for job in run["workloads"].values()),
+        runs[-1].update(measured=measured, expected=sum(len(job["metrics"]) * len(systems) for job in run["workloads"].values()),
                         arch=run["environment"].get("arch"), cpu=run["environment"].get("cpu"),
                         boot=machine.get("boot_id_sha256"), kernel=machine.get("kernel"))
         write(site / "runs" / path.name, run)
@@ -41,7 +42,7 @@ def build(history, site):
             file = fingerprint(name) + ".json"
             for metric, definition in job["metrics"].items():
                 row = {}
-                for system in ("kernelet", "asterinas", "linux", "gvisor"):
+                for system in systems:
                     result = job["systems"].get(system, {})
                     point = result.get("metrics", {}).get(metric, {})
                     profile = {k: env.get(k) for k in ("arch","cpu","affinity","host_kernel","runner","qemu","qemu_cpu","threads_per_core","image")}
@@ -49,6 +50,8 @@ def build(history, site):
                                           ("cpuinfo", "topology", "memory_kib", "machine_model", "runner_image_version")}
                     if system == "gvisor":
                         profile.update(platform=env.get("platform"), runsc=env.get("runsc"))
+                    if system == "pvm":
+                        profile["pvm"] = env.get("pvm")
                     if system == "linux":
                         profile["kernel"] = env.get("linux_sha256")
                     row[system] = {**point, "unit": definition["unit"],
@@ -56,7 +59,7 @@ def build(history, site):
                                    "status": result.get("status", "unavailable")}
                     if "settings" in result:
                         row[system]["settings"] = result["settings"]
-                        row[system]["runtime"] = (env.get("platform") if system == "gvisor" else "QEMU/KVM")
+                        row[system]["runtime"] = {"gvisor": env.get("platform"), "pvm": "KVM/PVM"}.get(system, "QEMU/KVM")
                     if point.get("value") is None:
                         row[system]["reason"] = point.get("reason") or result.get("reason") or run.get("interruption") or "Measurement did not complete"
                 timelines[file].setdefault(metric, {})[run_id] = row

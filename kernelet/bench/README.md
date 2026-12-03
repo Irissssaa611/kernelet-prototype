@@ -75,7 +75,7 @@ and pending samples and displays a median once all three samples are available.
 The [Trends page](https://asterinas.github.io/kernelet-prototype/benchmarks/trends/) plots
 one observation per workload and system per Actions run. Select a workload,
 metric and run to inspect the output, source revision and hardware. Click a
-system in the legend to toggle its curve. The comparison table retains all four
+system in the legend to toggle its curve. The comparison table retains all measured
 systems, including missing measurements and their reasons.
 
 The [run summary](https://asterinas.github.io/kernelet-prototype/benchmarks/)
@@ -94,7 +94,7 @@ runner label. The default is GitHub-hosted `ubuntu-24.04`. gVisor uses the KVM p
 and runs a command inside it.
 
 Every workload compares its systems sequentially on the same runner boot. CI freezes
-the allowed CPU topology before collection and grants all four runtimes the same
+the allowed CPU topology before collection and grants all runtimes the same
 Docker cpuset, using one logical CPU per distinct core reported by the runner.
 A one-vCPU workload gets two host cores, including its runtime helpers. An
 eight-vCPU workload gets eight. A runner with too few distinct cores records an
@@ -105,6 +105,18 @@ core, SMT and NUMA topology, memory, disk characteristics and hashed boot ID are
 stored in the run JSON on `benchmark-data`. Identical hardware profiles across
 runs can come from different runner boots. The dashboard identifies each boot.
 Guest-uptime boot metrics have no comparable start event on gVisor.
+
+PVM runs the workload in a second Linux guest inside a disposable QEMU/KVM VM.
+Both Linux kernels are built from the checksum-pinned, unmodified
+`virt-pvm/linux` revision in `trends/pvm/build.sh`. PVM and Kernelet get the
+same outer VM budget and the same workload CPU and memory budget. PVM's outer
+kernel boots with `pti=off nokaslr` and the guest with `pti=off`. Each sample
+requires the PVM KVM backend, the guest's paravirtual CPU feature, and a
+successful workload exit. The run record identifies the source revision and
+kernel/config hashes. A failed PVM probe records missing PVM results while
+the other systems run. PVM raw values appear in Trends and the run tables.
+The additional Kernelet/PVM score uses their common metrics, with PVM at 1×.
+The historical Linux-normalized four-system average retains its original sample set.
 
 The workflow appends `runs/<run_id>.json` and the dashboard to the
 `benchmark-data` branch. Open **View JSON** for settings, metric definitions,

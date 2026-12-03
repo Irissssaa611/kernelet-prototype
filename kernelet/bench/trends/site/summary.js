@@ -9,6 +9,9 @@ const suiteNames = new Map([
   ["sqlite", "SQLite"],
   ["boot", "Boot"],
 ]);
+const historical = systems.filter(([key]) => key !== "pvm");
+const pvm = systems.findIndex(([key]) => key === "pvm");
+const kernelet = systems.findIndex(([key]) => key === "kernelet");
 const linux = systems.findIndex(([key]) => key === "linux");
 const labels = systems.map(([key, label]) =>
   key === "asterinas" ? "Asterinas" : label,
@@ -37,6 +40,12 @@ function ratio(value) {
   );
 }
 
+function relativeScore(value, baseline, higher) {
+  if (!(baseline > 0 && value > 0)) return null;
+  const score = higher ? value / baseline : baseline / value;
+  return score > 0 && Number.isFinite(score) ? score : null;
+}
+
 function metricRows(record) {
   const result = [];
   for (const [workload, job] of Object.entries(record.workloads).sort(
@@ -56,16 +65,16 @@ function metricRows(record) {
             ? ""
             : point?.reason ||
               outcome?.reason ||
+              (system === "pvm" &&
+                !record.systems?.includes("pvm") &&
+                "PVM was outside this run’s inventory.") ||
               record.interruption ||
               "Measurement did not complete.",
         };
       });
-      const baseline = samples[linux].value;
-      const scores = samples.map(({ value }) => {
-        if (!(baseline > 0 && value > 0)) return null;
-        const score = definition.higher ? value / baseline : baseline / value;
-        return score > 0 && Number.isFinite(score) ? score : null;
-      });
+      const scores = samples.map(({ value }) =>
+        relativeScore(value, samples[linux].value, definition.higher),
+      );
       result.push({
         workload,
         group,
@@ -73,7 +82,12 @@ function metricRows(record) {
         definition,
         samples,
         scores,
-        shared: scores.every((v) => v != null),
+        shared: historical.every((_, i) => scores[i] != null),
+        pair: relativeScore(
+          samples[kernelet].value,
+          samples[pvm].value,
+          definition.higher,
+        ),
       });
     }
   }
@@ -85,23 +99,25 @@ function geometricMean(values) {
     values.reduce((sum, v) => sum + Math.log(v), 0) / values.length,
   );
 }
-function aggregate(metrics) {
+function groupWorkloads(metrics) {
   const workloads = new Map();
-  let shared = 0;
   for (const row of metrics) {
-    if (!row.shared) continue;
     if (!workloads.has(row.workload)) workloads.set(row.workload, []);
     workloads.get(row.workload).push(row);
-    shared++;
   }
-  const scores = systems.map((_, i) =>
+  return workloads;
+}
+function aggregate(metrics) {
+  const shared = metrics.filter((row) => row.shared);
+  const workloads = groupWorkloads(shared);
+  const scores = historical.map((_, i) =>
     geometricMean(
       Array.from(workloads.values(), (group) =>
         geometricMean(group.map((row) => row.scores[i])),
       ),
     ),
   );
-  return { scores, shared, workloadCount: workloads.size };
+  return { scores, shared: shared.length, workloadCount: workloads.size };
 }
 function showDialog(title, ...content) {
   $("heading").textContent = title;
@@ -162,6 +178,9 @@ function rawDetails(row) {
           ? "Included in the averages."
           : "Excluded from the four-system averages."),
     ),
+    ...(run.systems?.includes("pvm")
+      ? [element("p", "Kernelet relative to PVM: " + ratio(row.pair))]
+      : []),
     explanation,
     link("View this metric in Trends →", "trends/?" + params),
   );
@@ -181,11 +200,32 @@ function coverageDetails() {
   );
 }
 
+function drawPair() {
+  const paired = rows.filter((row) => row.pair != null);
+  const workloads = groupWorkloads(paired);
+  $("pair").hidden = !run.systems?.includes("pvm");
+  $("pair").textContent =
+    "Kernelet relative to PVM: " +
+    ratio(
+      geometricMean(
+        Array.from(workloads.values(), (group) =>
+          geometricMean(group.map((row) => row.pair)),
+        ),
+      ),
+    ) +
+    " · " +
+    workloads.size +
+    " workloads · " +
+    paired.length +
+    "/" +
+    rows.length +
+    " paired metrics";
+}
 function drawScores() {
   const total = aggregate(rows);
   const max = Math.max(1, ...total.scores.filter((v) => v != null));
   $("scores").replaceChildren(
-    ...systems.map((_, i) => {
+    ...historical.map((_, i) => {
       const item = element("div", undefined, "score-row");
       const track = element("span", undefined, "bar-track");
       const bar = element("i");
@@ -387,6 +427,7 @@ async function loadRun() {
       run.environment?.cpu ||
       "CPU unrecorded";
     drawScores();
+    drawPair();
     drawPlot();
     drawTables();
     $("notice").hidden = true;
@@ -396,7 +437,7 @@ async function loadRun() {
   }
 }
 
-systems.forEach(([key], i) => {
+historical.forEach(([key], i) => {
   const toggle = element("button");
   toggle.append(symbol(i), labels[i]);
   toggle.setAttribute("aria-pressed", "true");

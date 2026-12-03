@@ -8,7 +8,7 @@ options=(--rm --privileged --cgroupns=host --device /dev/kvm
     -v /proc/sys/kernel/random/boot_id:/run/benchmark-boot-id:ro
     -e RUNNER_BOOT_ID_FILE=/run/benchmark-boot-id
     -e CARGO_INSTALL_ROOT=/root/asterinas/kernelet/.build/benchmark-osdk
-    -e RUNNER_PROFILE -e BENCH_IMAGE_ID -e RUNSC_PLATFORM -e RUNSC_PROBE_OUTCOME)
+    -e RUNNER_PROFILE -e BENCH_IMAGE_ID -e RUNSC_PLATFORM -e RUNSC_PROBE_OUTCOME -e PVM_PROBE_OUTCOME)
 docker run "${options[@]}" "$image" bash -ec '
     git config --global --add safe.directory /root/asterinas
     make install_osdk
