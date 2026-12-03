@@ -383,6 +383,12 @@ struct klet_space {
 	struct klet_space_rec *rec;
 };
 
+// Segment selectors and their live user bases on one pinned carrier.
+struct klet_tls {
+	u64 fs, gs;
+	u16 fsindex, gsindex;
+};
+
 struct klet_carrier {
 	/* Must be first: the published hooks->vrec offset assumes nothing, but
 	 * keeping the hooks first makes the two offsets easy to read. */
@@ -401,8 +407,7 @@ struct klet_carrier {
 	void *linux_sp;
 	u64 run_ret;
 	struct klet_user_ctx *ctx;
-	u64 host_fs, host_gs;
-	u16 host_fsindex, host_gsindex;
+	struct klet_tls host_tls;
 	u32 host_pkru;
 
 	/*
