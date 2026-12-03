@@ -108,7 +108,8 @@ CARGO_DIR  := $(BUILD)/cargo
 # any other name is an error.
 KLET_KERNEL ?= hello
 IMAGE_PACKAGE := $(KLET_KERNEL)
-STATICLIB = $(CARGO_DIR)/$(RUST_TARGET)/release/lib$(subst -,_,$(IMAGE_PACKAGE)).a
+IMAGE_PROFILE := release
+STATICLIB = $(CARGO_DIR)/$(RUST_TARGET)/$(IMAGE_PROFILE)/lib$(subst -,_,$(IMAGE_PACKAGE)).a
 IMAGE_CARGO_CMD := build
 ifeq ($(KLET_KERNEL),hello)
 KERNEL_PROPER_DEP := $(CURDIR)/kernels/hello/hello
@@ -124,6 +125,10 @@ else ifeq ($(KLET_KERNEL),asterinas)
 KERNEL_PROPER_DEP :=
 IMAGE_CARGO_CMD := rustc
 IMAGE_PACKAGE := aster-core
+RELEASE_LTO ?= $(if $(filter-out none,$(BENCHMARK)),1,0)
+ifeq ($(RELEASE_LTO),1)
+IMAGE_PROFILE := release-lto
+endif
 IMAGE_BUILD_ARGS := --manifest-path ../Cargo.toml --no-default-features --features kernelet --crate-type staticlib
 else ifneq ($(filter $(KLET_KERNEL),piecheck paniccheck),)
 KERNEL_PROPER_DEP :=
@@ -406,7 +411,7 @@ KLET_LINKER_SCRIPT := endovisor/kernelet.lds
 image: $(CRATES_STAMP) $(KERNEL_PROPER_DEP) $(KLET_LINKER_SCRIPT) tools/check-image.py
 	cd $(CURDIR) && CARGO_TARGET_DIR=$(CARGO_DIR) RUSTFLAGS="$(KLET_RUSTFLAGS)" \
 	  OSTD_TASK_STACK_SIZE_IN_PAGES=$(KLET_STACK_PAGES) \
-	  $(CARGO) $(IMAGE_CARGO_CMD) --offline --release $(IMAGE_BUILD_ARGS) -p $(IMAGE_PACKAGE) \
+	  $(CARGO) $(IMAGE_CARGO_CMD) --offline --profile $(IMAGE_PROFILE) $(IMAGE_BUILD_ARGS) -p $(IMAGE_PACKAGE) \
 	    --target $(RUST_TARGET) $(KLET_BUILD_STD) || \
 	  { echo "image: the build failed; it is --offline, so if a crate is missing, run make crates (once, with a network)"; exit 1; }
 	@set -eu; dir=$$(mktemp -d "$(BUILD)/.link-$(KLET_KERNEL).XXXXXX"); \
@@ -700,12 +705,11 @@ endif
 # Pass workload values through the environment to preserve shell metacharacters in filters.
 stage-asterinas-native: export ASTER_MEMORY_MIB := $(ASTER_MEMORY_MIB)
 stage-asterinas-native:
-	@mkdir -p "$(BUILD)"
-	+@flock "$(BUILD)/.native-components.lock" $(MAKE) KLET_KERNEL=asterinas endovisor-module $(BUILD)/asterinas-shell image
-	mkdir -p "$(ASTER_NATIVE_STAGE)/modules" "$(ASTER_NATIVE_STAGE)/tests"
+	@mkdir -p "$(BUILD)" "$(ASTER_NATIVE_STAGE)/modules" "$(ASTER_NATIVE_STAGE)/tests"
+	+@flock "$(BUILD)/.native-components.lock" $(MAKE) KLET_KERNEL=asterinas \
+	  IMAGE="$(ASTER_NATIVE_STAGE)/asterinas.image" endovisor-module $(BUILD)/asterinas-shell image
 	cp $(ENDOVISOR_KO) "$(ASTER_NATIVE_STAGE)/modules/"
 	echo endovisor.ko > "$(ASTER_NATIVE_STAGE)/modules/order"
-	cp $(BUILD)/asterinas.image "$(ASTER_NATIVE_STAGE)/"
 	cp $(BUILD)/asterinas-shell "$(ASTER_NATIVE_STAGE)/tests/10-native"
 	@if ! test "$(ASTER_NATIVE_ARCHIVE)" -ef "$(ASTER_NATIVE_STAGE)/native.cpio"; then \
 	  cp --remove-destination --reflink=auto "$(ASTER_NATIVE_ARCHIVE)" "$(ASTER_NATIVE_STAGE)/native.cpio"; \
