@@ -84,8 +84,14 @@ def configure(path, archive):
     if not 1 <= max_tasks <= 0xffffffff:
         sys.exit("invalid ASTER_MAX_TASKS")
     path.write_text(f"{cpus} {mib} {int(not command)} {max_tasks}\n{line}\n")
+    # The development container can run as a different UID from the checkout owner.
+    checkout = Path(__file__).resolve().parents[2]
+    revision = subprocess.check_output(
+        ["git", "-C", checkout, "-c", f"safe.directory={checkout}", "rev-parse", "HEAD"],
+        text=True,
+    ).strip()
     manifest = {
-        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        "revision": revision,
         "archive": str(archive.resolve(strict=True)),
         "size_bytes": archive.stat().st_size,
         "command": command,
@@ -153,7 +159,7 @@ def run(config, log, timeout, qemu):
         if code:
             print(f"Asterinas workload exited {code}, see {log}", file=sys.stderr)
             sys.exit(code if code <= 255 else 1)
-    print(f"Asterinas native workload passed. Serial log: {log}")
+    print(f"Asterinas workload passed. Serial log: {log}")
 
 
 if sys.argv[1] == "configure":

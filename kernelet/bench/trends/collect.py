@@ -151,7 +151,7 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
     if system == "kernelet":
         serial = log.with_name("serial.log")
         serial.unlink(missing_ok=True)
-        cmd = ["make", "-s", "-C", "kernelet", "asterinas-native", "AUTO_TEST=none", "ASTER_COMMAND=",
+        cmd = ["make", "-s", "-C", "kernelet", "asterinas", "AUTO_TEST=none", "ASTER_COMMAND=",
                f"BENCHMARK={name}", f"SMP={cpus}", f"ASTER_MEMORY_MIB={grant}", "ASTER_HOST_MEMORY=4G",
                f"ASTER_NATIVE_RUN={scratch}", f"ASTER_NATIVE_SERIAL={serial}"]
     elif system == "pvm":
