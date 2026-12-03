@@ -2,7 +2,7 @@
 
 This chapter reads the kernel the book is built around: Asterinas's teaching example, a kernel in about a hundred lines of safe Rust.
 
-The Kernelet crate's `kernels/hello/src/lib.rs` and `kernels/hello/hello.S` link to the OSDK teaching example in this checkout. Building it against vOSTD lets the same kernel run inside Linux.
+The Kernelet crate's `poc/kernels/hello/src/lib.rs` and `poc/kernels/hello/hello.S` link to the OSDK teaching example in this checkout. Building it against vOSTD lets the same kernel run inside Linux. From the enclosing repository, run `make -C kernelet/poc hello` to build the image, boot it and check its serial output.
 
 The excerpts below drop only the file's comments and imports; of what the imports bring, `align_up` comes from the small `align_ext` crate, and `println!` is OSTD's, writing to the console.
 
@@ -14,7 +14,7 @@ First comes the user program the kernel runs, then the kernel itself in four pie
 
 The kernel runs one user program, a few lines of assembly, given here in full apart from its license line:
 
-*Unchanged: `kernels/hello/hello.S`.*
+*Unchanged: `poc/kernels/hello/hello.S`.*
 
 ```asm
 .global _start                      # entry point
@@ -42,7 +42,7 @@ The kernel places the program in memory rather than loading it. A real kernel re
 
 ## Piece 1: main
 
-*Unchanged: `kernels/hello/src/lib.rs`.*
+*Unchanged: `poc/kernels/hello/src/lib.rs`.*
 
 ```rust
 #[ostd::main]
@@ -62,7 +62,7 @@ The address space `main` activates is still active when the task runs. `main` ru
 
 ## Piece 2: building the address space
 
-*Simplified from `kernels/hello/src/lib.rs`: `create_vm_space`.*
+*Simplified from `poc/kernels/hello/src/lib.rs`: `create_vm_space`.*
 
 ```rust
 fn create_vm_space(program: &[u8]) -> VmSpace {
@@ -103,7 +103,7 @@ The cursor holds the range locked while it exists, so two parts of a kernel cann
 
 ## Piece 3: the task and the loop
 
-*Simplified from `kernels/hello/src/lib.rs`: `create_user_task`, `create_user_context`.*
+*Simplified from `poc/kernels/hello/src/lib.rs`: `create_user_task`, `create_user_context`.*
 
 ```rust
 fn create_user_task(vm_space: Arc<VmSpace>) -> Arc<Task> {
@@ -170,7 +170,7 @@ sequenceDiagram
 
 ## Piece 4: the system calls
 
-*Simplified from `kernels/hello/src/lib.rs`: `handle_syscall`.*
+*Simplified from `poc/kernels/hello/src/lib.rs`: `handle_syscall`.*
 
 ```rust
 fn handle_syscall(user_context: &mut UserContext, vm_space: &VmSpace) {

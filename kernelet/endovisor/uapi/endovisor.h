@@ -20,7 +20,7 @@
 // other operations are named for what they do
 // (`KLET_GET_API_VERSION`, `KLET_KILL`, `KLET_SET_CONSOLE`, `KLET_GET_VCPU_EXEC_FD`).
 //
-// This header is shared by the endovisor and host programs such as `host/runtime/holder.c`,
+// This header is shared by the endovisor and host programs such as `poc/holder.c`,
 // which includes it with `-I endovisor/uapi`.
 #ifndef _UAPI_LINUX_KLET_H
 #define _UAPI_LINUX_KLET_H

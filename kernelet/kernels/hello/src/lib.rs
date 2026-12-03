@@ -1,1 +1,0 @@
-../../../../osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/lib.rs

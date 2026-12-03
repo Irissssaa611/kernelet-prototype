@@ -351,6 +351,9 @@ def main(cmd):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--help"]:
+        print("Usage: main.py {create-manager,stop-manager,create-runkl,start-runkl,run-runkl,inspect-runkl,rm-runkl}\nMake entry points for the developer's workspace-local runkl workflow.")
+        sys.exit(0)
     try:
         sys.exit(main(sys.argv[1]))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, tarfile.TarError, EOFError) as error:

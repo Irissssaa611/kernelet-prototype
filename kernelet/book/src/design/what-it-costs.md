@@ -1,12 +1,12 @@
 # What it costs
 
-Every mechanism in this book has a price, and this chapter gives the handful of numbers that say whether the design is worth it. All of them were measured on the implementation, built from this repository, by `make bench` and `make hello`, except one figure from an earlier build, named where it appears. The numbers depend on the machine, so run `make bench` yourself and compare.
+Every mechanism in this book has a price, and this chapter gives the handful of numbers that say whether the design is worth it. All of them were measured on the implementation, built from this repository, by `make -C poc bench` and `make -C poc hello`, except one figure from an earlier build, named where it appears. The numbers depend on the machine, so run `make -C poc bench` yourself and compare.
 
 **Measured on:** a Linux 6.12 guest under QEMU with KVM, two processors and 512 MiB, on a host with an Intel Xeon E3-1270 v6 processor whose cycle counter runs at 3.79 GHz, so one cycle is 0.26 ns. The host was shared with other work, which shows in the worst cases. Unless a row says otherwise, a figure is the median over five boots of each boot's own median over its samples; the last column is the worst 99th percentile any boot reported.
 
 ## The crossing
 
-The endovisor's stub times the crossing, an indirect function call plus two stack switches (chapter 9), at every sandbox's start. It times it with interrupts off, in seven rounds of 2,000 calls of a service that does nothing, and keeps the cheapest round, since the machine beneath the guest can take the processor away in the middle of one; the line is in every `make hello` log, and these three rows are from the one boot quoted in chapter 10.
+The endovisor's stub times the crossing, an indirect function call plus two stack switches (chapter 9), at every sandbox's start. It times it with interrupts off, in seven rounds of 2,000 calls of a service that does nothing, and keeps the cheapest round, since the machine beneath the guest can take the processor away in the middle of one; the line is in every `make -C poc hello` log, and these three rows are from the one boot quoted in chapter 10.
 
 | | cycles |
 |---|---|
@@ -20,7 +20,7 @@ The heap pair is two crossings, Linux's `kmalloc` and `kfree`, and the endovisor
 
 ## Tasks
 
-Measured by the scheduler test kernel on its two virtual CPUs (`make sched-perf`), with the sandbox in a control group of its own.
+Measured by the scheduler test kernel on its two virtual CPUs (`make -C poc sched-perf`), with the sandbox in a control group of its own.
 
 | | median | worst 99th percentile |
 |---|---|---|
@@ -41,7 +41,7 @@ The wake-up across virtual CPUs takes about a microsecond and a half when the ki
 
 ## Fairness
 
-The sandbox's control group and a sibling group with equal weight, both confined to the same two processors; the sibling runs busy loops for ten seconds (`make sched-fair`).
+The sandbox's control group and a sibling group with equal weight, both confined to the same two processors; the sibling runs busy loops for ten seconds (`make -C poc sched-fair`).
 
 | the sandbox runs | the sibling's share, in processors | runnable tasks of the sandbox that Linux saw at once |
 |---|---|---|
@@ -51,11 +51,11 @@ The sandbox's control group and a sibling group with equal weight, both confined
 
 Linux never saw more than two of the sandbox's tasks runnable at once, its two carriers, whether the kernelet ran one task or fifty: that is the two-level argument of chapter 11, and the reason chapter 13's fairness holds.
 
-One run of the third row fell short, for a reason never found. In the bench run of that row, and in two runs on earlier builds, the sibling got less than nine tenths of a processor; the two reruns of the row are given beside it, and the claim rests on no more than that. The one thing the test measures about interference, the time the sandbox's carriers spent descheduled by the guest's own Linux while running kernelet code, which it reports as *stolen*, was no higher in the odd run of this build than in the passing ones, and the test does not read how long the host kept the whole guest off a processor. A measurement of fairness on a shared host means little, so the test is in `make bench`, which reports and does not fail.
+One run of the third row fell short, for a reason never found. In the bench run of that row, and in two runs on earlier builds, the sibling got less than nine tenths of a processor; the two reruns of the row are given beside it, and the claim rests on no more than that. The one thing the test measures about interference, the time the sandbox's carriers spent descheduled by the guest's own Linux while running kernelet code, which it reports as *stolen*, was no higher in the odd run of this build than in the passing ones, and the test does not read how long the host kept the whole guest off a processor. A measurement of fairness on a shared host means little, so the test is in `make -C poc bench`, which reports and does not fail.
 
 ## Memory
 
-Measured by the memory test kernel (`make mem-perf`), with a tenant program that times each access with the cycle counter.
+Measured by the memory test kernel (`make -C poc mem-perf`), with a tenant program that times each access with the cycle counter.
 
 | | median | worst 99th percentile |
 |---|---|---|

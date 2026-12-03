@@ -2,6 +2,12 @@
 
 # SPDX-License-Identifier: MPL-2.0
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0 TARGET_DIR" \
+        "Install the selected prebuilt LTP tests from LTP_PREBUILT_DIR into TARGET_DIR."
+    exit 0
+fi
+
 set -eu
 
 if [ "$#" -ne 1 ]; then

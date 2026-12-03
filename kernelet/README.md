@@ -3,7 +3,7 @@
 [![Test](https://github.com/asterinas/kernelet-prototype/actions/workflows/test_kernelet.yml/badge.svg?branch=main)](https://github.com/asterinas/kernelet-prototype/actions/workflows/test_kernelet.yml)
 [![Benchmark](https://github.com/asterinas/kernelet-prototype/actions/workflows/kernelet-benchmark-trends.yml/badge.svg?branch=main)](https://asterinas.github.io/kernelet-prototype/benchmarks/)
 
-Kernelet runs kernels written in safe Rust inside Linux. A kernel uses the Rust APIs in [vOSTD](/kernelet/vostd/README.md). The [endovisor](/kernelet/endovisor/README.md) loads the kernel image, and a [host program](/kernelet/host/runtime/README.md) creates and runs each sandbox.
+Kernelet runs kernels written in safe Rust inside Linux. A kernel uses the Rust APIs in [vOSTD](/kernelet/vostd/README.md). The [endovisor](/kernelet/endovisor/README.md) loads the kernel image, and a [host program](/kernelet/endovisor/userspace/README.md) creates and runs each sandbox.
 
 The guest kernel adaptations for running Asterinas as a kernelet are in [asterinas/](/kernelet/asterinas/README.md).
 
@@ -13,15 +13,7 @@ The guest kernel adaptations for running Asterinas as a kernelet are in [asterin
 
 ## Building and running
 
-From the repository root, run Hello World in the Kernelet development image on an x86-64 Linux host with Docker, access to `/dev/kvm`, and at least 6 GiB free for the guest build:
-
-```sh
-docker run --rm --device /dev/kvm --network none \
-    -v "$PWD:/workspace" \
-    "$(cat kernelet/DOCKER_IMAGE)" make hello
-```
-
-To open a shell inside an Asterinas kernelet, give Docker a terminal and run the Asterinas target:
+From the repository root on an x86-64 Linux host with KVM, give Docker a terminal and run the Asterinas target:
 
 ```sh
 docker run --rm -it --device /dev/kvm --network none \
@@ -31,7 +23,7 @@ docker run --rm -it --device /dev/kvm --network none \
 
 At the guest shell prompt, try `ls /` or `cat /proc/version`. Ctrl-C interrupts the foreground job. Type `exit` to shut down the sandbox and return to your terminal.
 
-Use `make test` to run the teaching kernels and the Asterinas workload suite.
+Use `make test` for Asterinas and runkl integration. The [early proof of concept](/kernelet/poc/README.md) has its own teaching kernels, functional suite and measurements.
 Asterinas requires KVM to expose an invariant TSC with synchronized counters across CPUs, including when the build host is itself a VM.
 The image includes the Rust toolchain, Cargo dependencies, QEMU, guest build tools, and Linux 6.12 sources. Build artifacts and serial logs appear in the mounted checkout under `kernelet/.build/`.
 
@@ -54,7 +46,7 @@ Use `ASTER_NATIVE_RUN` to keep each run’s archive hash, configuration and seri
 With Python 3 and PyYAML, run the benchmark inventory once and save each workload’s metrics, units, logs and skip reason. Repeat the command with the same output directory to resume. Append an individual workload name to rerun it.
 
 ```sh
-python3 kernelet/tools/run-asterinas-benchmarks.py kernelet/.build/native-benchmarks
+python3 kernelet/test/benchmark/run-asterinas-benchmarks.py kernelet/.build/native-benchmarks
 ```
 
 ### Running directly on the host
@@ -67,9 +59,7 @@ Install rustup, GCC with static libc and pthread support, GNU Make, binutils, fl
 The one- and two-vCPU fixture (`make asterinas-test`) uses a static x86-64 BusyBox with job-control-enabled `ash` and the host's `script` utility to check it. Set `ASTER_BUSYBOX=/path/to/busybox` to select the fixture binary. The fixture prefers `musl-gcc` for its static test programs.
 
 ```sh
-make hello    # Build and boot the Hello World kernel, then check its serial log
-make test     # Run the full QEMU test suite
-make bench    # Run the scheduling and memory benchmarks
+make test     # Run the Asterinas and runkl integration suites
 ```
 
 The first boot downloads Linux 6.12, applies the patches in `linux/patches/`, and builds the guest kernel. Build products and serial logs are in `.build/`.

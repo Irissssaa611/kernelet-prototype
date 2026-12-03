@@ -41,7 +41,7 @@ SUMMARY_PREFIX_RE = re.compile(r"^\[([^\]]*)\]\(([^)]+)\)\s*$")
 CODE_SPAN_RE = re.compile(r"`([^`]+)`")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*(?:\(\))?$")
 CAPTION_RE = re.compile(r"^\s*\*(Simplified from|Unchanged from|Unchanged:|From) ")
-SOURCE_DIRS = ("endovisor/", "host/", "kernels/", "vostd/", "linux/", "tools/", "bench/")
+SOURCE_DIRS = ("endovisor/", "poc/", "test/integration/", "test/benchmark/", "vostd/", "linux/", "tools/")
 ALLOWED_EXTERNAL = ("https://elixir.bootlin.com/linux/v6.12/",)
 
 
@@ -238,4 +238,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--help"]:
+        print("Usage: check.py\nThe book's checker. Run from the repository root: `python3 book/tools/check.py`.")
+        sys.exit(0)
     sys.exit(main())

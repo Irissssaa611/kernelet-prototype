@@ -20,7 +20,7 @@ A descriptor need not come from a file system at all: a module can make an *anon
 
 **The operator's step.** Once per boot, someone with the right to load kernel code registers each **kernelet image** the machine will run, one file holding a compiled kernelet (its format is given with `KLET_KIND_REGISTER` below), and names it:
 
-*Simplified from `host/runtime/sandbox.c`: `open_system`, `register_kind`.*
+*Simplified from `endovisor/userspace/sandbox.c`: `open_system`, `register_kind`.*
 
 ```c
 int open_system(void)
@@ -51,58 +51,33 @@ A registered image is a **kind**, and a kind is what sandboxes are made of. Regi
 
 **The holder's step.** To run a sandbox, the holder creates it, gives it its console and log, and then makes one carrier per virtual CPU:
 
-*Simplified from `host/runtime/sandbox.c`: `run_sandbox`, `wait_sandbox`.*
+*Simplified from `poc/experiment.c` and `endovisor/userspace/sandbox.c`.*
 
 ```c
-int run_sandbox(int sys_fd, const char *name, unsigned int nr_vcpus, const char *cmdline,
-		const struct sandbox_opts *opt)
-{
-	struct klet_create create = {
-		.kind = find_kind(sys_fd, name),               /* KLET_KIND_LIST, matched by name */
-		.nr_vcpus = nr_vcpus,
-		.memory_initial = opt->memory_initial,        /* 4 MiB unless asked otherwise */
-		.memory_max = opt->memory_max,
-		.max_tasks = opt->max_tasks,
-		.cmdline = (__u64)(unsigned long)cmdline,
-		.cmdline_len = strlen(cmdline),
-	};
-	struct sandbox sb = { .sys_fd = sys_fd, .nr_vcpus = nr_vcpus };
-	int out = 1, err = 2;
+struct sandbox sb;
+struct klet_create create = {
+	.kind = find_kind(sys_fd, name),
+	.nr_vcpus = nr_vcpus,
+	.memory_initial = 4 << 20,
+	.memory_max = 64 << 20,
+	.max_tasks = 256,
+	.cmdline = (__u64)(unsigned long)cmdline,
+	.cmdline_len = strlen(cmdline),
+};
 
-	if (opt->cgroup)
-		join_cgroup(opt->cgroup);                   /* before the create: this group becomes the sandbox's */
-	sb.fd = ioctl(sys_fd, KLET_CREATE, &create);        /* the sandbox descriptor */
-	ioctl(sb.fd, KLET_SET_CONSOLE, &out);               /* the sandbox's console: our standard output, or a file */
-	ioctl(sb.fd, KLET_SET_LOG, &err);                   /* its kernel log: our standard error, or a file */
-	/* a disk would be attached here: KLET_ATTACH_DEVICE with its open file */
-
-	for (i = 0; i < nr_vcpus; i++) {
-		int exec_fd = ioctl(sb.fd, KLET_GET_VCPU_EXEC_FD, &i);
-
-		sb.pids[i] = fork();
-		if (sb.pids[i] == 0)
-			start_carrier(exec_fd, i, opt);         /* the child; does not return */
-		close(exec_fd);
-	}
-
-	wait_sandbox(sb.fd, sb.pids, nr_vcpus, &sb.ex);     // Poll, then read the exit record.
-	// The helper also watches the children: a child that dies before its exec
-	// never became a carrier, so the holder kills the sandbox itself if one does.
-	for (i = 0; i < nr_vcpus; i++)
-		waitpid(sb.pids[i], NULL, 0);               /* the carriers died by SIGKILL */
-	close(sb.fd);                                  // The last close releases the exited sandbox.
-
-	switch (sb.ex.how) {
-	case KLET_END_EXITED:   return sb.ex.code;      /* the kernel proper's exit code */
-	case KLET_END_PANICKED: return 128;
-	default:                return 129;             /* killed */
-	}
-}
+join_cgroup(group);
+sandbox_create(&sb, sys_fd, &create);
+ioctl(sb.fd, KLET_SET_CONSOLE, &out);
+ioctl(sb.fd, KLET_SET_LOG, &err);
+start_carriers(&sb, &opts);
+wait_sandbox(sb.fd, sb.pids, sb.nr_vcpus, &sb.ex);
+sandbox_reap(&sb);
+sandbox_close(&sb);
 ```
 
-The loop in the middle is the heart of the interface. A **carrier**, the [introduction](../introduction/why-a-kernel-of-your-own.md#the-words)'s term for a Linux task that carries one of the sandbox's virtual CPUs and may run the tenant's programs, is not made by the kernel. The holder forks a child for it, the child arranges itself with ordinary system calls, and then the child *executes* a descriptor the sandbox handed out:
+The handle records the sandbox descriptor and each carrier PID as it is forked. The wait helper monitors both the descriptor and the children. If a child dies before its exec succeeds, the holder can still end the sandbox. A **carrier**, the [introduction](../introduction/why-a-kernel-of-your-own.md#the-words)'s term for a Linux task that carries one of the sandbox's virtual CPUs and may run the tenant's programs, is not made by the kernel. The holder forks a child for it, the child arranges itself with ordinary system calls, and then the child *executes* a descriptor the sandbox handed out:
 
-*Simplified from `host/runtime/sandbox.c`: `start_carrier`, `join_cgroup`.*
+*Simplified from `endovisor/userspace/sandbox.c`: `start_carrier`, `join_cgroup`.*
 
 ```c
 void start_carrier(int exec_fd, unsigned int vcpu, const struct sandbox_opts *opt)

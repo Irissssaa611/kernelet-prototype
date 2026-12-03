@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
 # Run at the repository root on a hosted CI runner.
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0 IMAGE" \
+        "Build the Kernelet CI development image from the repository root."
+    exit 0
+fi
+
 set -euo pipefail
 image=${1:?expected a development image tag}
 version=$(cat DOCKER_IMAGE_VERSION)

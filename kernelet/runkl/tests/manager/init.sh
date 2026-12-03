@@ -1,6 +1,12 @@
 #!/bin/bash
 # SPDX-License-Identifier: MPL-2.0
 
+if [ "${1:-}" = "--help" ]; then
+    printf '%s\n' "Usage: $0" \
+        "Initialize the manager test VM and run the installed manager checks."
+    exit 0
+fi
+
 set -eu
 [[ $$ == 1 ]] || { echo 'This init runs as PID 1 of the manager VM.' >&2; exit 1; }
 
