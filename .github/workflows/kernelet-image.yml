@@ -1,36 +1,28 @@
-name: Build Kernelet image
+name: Publish Kernelet image
 
 on:
-  workflow_dispatch:
-  push:
-    branches: [main, runkl-poc]
-    paths:
-      - .github/workflows/kernelet-image.yml
-      - .github/workflows/test_kernelet.yml
-      - Cargo.toml
-      - Cargo.lock
-      - DOCKER_IMAGE_VERSION
-      - rust-toolchain.toml
-      - kernelet/**
-      - kernel/**
-      - ostd/**
-      - osdk/**
+  pull_request_target:
+    branches: [main]
+    types: [closed]
 
 permissions:
   contents: read
 
-concurrency:
-  # Both branches publish the same tag; serialize their build/test/publish runs.
-  group: kernelet-image-refs/heads/main
-  cancel-in-progress: false
-
 jobs:
   image:
+    if: >-
+      github.repository == 'asterinas/kernelet-prototype' &&
+      github.event.pull_request.merged &&
+      contains(github.event.pull_request.labels.*.name, 'release-kernelet-image')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      IMAGE: asterinas/kernelet:git-${{ github.event.pull_request.merge_commit_sha }}
     steps:
+      # Only build the revision that was merged into main.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
           persist-credentials: false
 
       - name: Make space for the base image and guest kernel
@@ -38,44 +30,14 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup
           df -h /
 
-      - name: Build the image
-        run: |
-          version=$(cat DOCKER_IMAGE_VERSION)
-          image="asterinas/kernelet:$version"
-          kernelet/tools/docker/build-ci-image.sh "$image"
-          echo "IMAGE=$image" >> "$GITHUB_ENV"
-
-      - name: Test kernels, the runkl developer guide and all Dockerfile demos offline
-        run: |
-          docker run --rm --network none --device /dev/kvm \
-            --volume "$GITHUB_WORKSPACE:/asterinas" --workdir /asterinas/kernelet "$IMAGE" make test
-
-      - name: Make container-created log directories readable
-        if: always()
-        run: |
-          # mktemp creates these directories as root with mode 0700 inside Docker.
-          # The artifact action runs as the host runner user and must enumerate them.
-          if [ -d kernelet/.build ]; then
-            sudo find kernelet/.build -mindepth 1 -maxdepth 1 -type d \
-              -name 'runkl-test.*' -exec chmod a+rx {} +
-          fi
-      - name: Save test logs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: kernelet-image-tests
-          path: |
-            kernelet/.build/test-*.out
-            kernelet/.build/serial*.log
-            kernelet/.build/runkl-test.*/*.serial
-          include-hidden-files: true
-          if-no-files-found: warn
+      - name: Build the release image
+        run: kernelet/tools/docker/build-ci-image.sh "$IMAGE"
 
       - name: Publish to Docker Hub
-        if: github.repository == 'asterinas/kernelet-prototype' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/runkl-poc')
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
           docker push "$IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
