@@ -6,7 +6,7 @@ The guest kernel adaptations for running Asterinas as a kernelet are in [asterin
 
 [Read the book online](https://asterinas.github.io/kernelet-prototype/) for the design and a walkthrough of the Hello World kernel.
 
-[Explore benchmark trends](https://asterinas.github.io/kernelet-prototype/benchmarks/) to compare workloads on Kernelet, standalone Asterinas, Linux and gVisor across CI runs. [View the run summary](https://asterinas.github.io/kernelet-prototype/benchmarks/summary.html) for all workloads in a single run.
+[View the benchmark summary](https://asterinas.github.io/kernelet-prototype/benchmarks/) for all workloads in one CI run, or [explore performance trends](https://asterinas.github.io/kernelet-prototype/benchmarks/trends/) across runs on Kernelet, standalone Asterinas, Linux and gVisor.
 
 ## Building and running
 
