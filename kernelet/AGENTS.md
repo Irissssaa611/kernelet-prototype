@@ -1,4 +1,9 @@
-# Documentation conventions
+# Kernelet development conventions
+
+## Test environments
+
+- Run tests in the pinned, published Kernelet development image. Test jobs may pull that image, but must never build or publish it, including when a pull fails.
+- When a test needs a different development image, submit a dedicated image PR to build and publish a new version first. Once that version is available from the registry, update the test's image reference and run the tests against it.
 
 ## Local development goals
 

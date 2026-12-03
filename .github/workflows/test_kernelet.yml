@@ -1,10 +1,9 @@
 name: test_kernelet
 
-# Main and runkl-poc pushes run the same suite before publishing the new image.
 on:
   pull_request:
   push:
-    branches-ignore: [main, runkl-poc]
+    branches: [main]
 
 permissions:
   contents: read
@@ -21,14 +20,16 @@ jobs:
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup
           df -h /
-      - name: Build this revision's development image
+      - name: Pull the published development image
         run: |
-          kernelet/tools/docker/build-ci-image.sh kernelet-ci
+          image=$(cat kernelet/DOCKER_IMAGE)
+          docker pull --platform linux/amd64 "$image"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
       - name: Test kernels, the runkl developer guide and all Dockerfile demos offline
         run: |
-          docker run --rm --network none --device /dev/kvm \
+          docker run --rm --pull never --network none --device /dev/kvm \
             --volume "$GITHUB_WORKSPACE:/asterinas" --workdir /asterinas/kernelet \
-            kernelet-ci make test
+            "$IMAGE" make test
       - name: Make container-created log directories readable
         if: always()
         run: |

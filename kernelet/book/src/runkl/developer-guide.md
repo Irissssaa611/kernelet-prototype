@@ -7,9 +7,9 @@ This guide is for developers building and validating `runkl` with Docker Engine,
 From the top-level checkout on an x86-64 host with `/dev/kvm`, pull the development image and open a shell:
 
 ```sh
-docker pull "asterinas/kernelet:$(cat DOCKER_IMAGE_VERSION)"
+docker pull "$(cat kernelet/DOCKER_IMAGE)"
 docker run --name runkl-dev -it --device /dev/kvm -v "$PWD:/asterinas" -w /asterinas/kernelet \
-    "asterinas/kernelet:$(cat DOCKER_IMAGE_VERSION)" bash
+    "$(cat kernelet/DOCKER_IMAGE)" bash
 ```
 
 The development image includes the Alpine base used by all four demos. Inside the development container, run hello:
