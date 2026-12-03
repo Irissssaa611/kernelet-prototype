@@ -31,25 +31,24 @@ def exercise(terminal):
             pending = pending[-8192:] + data
         pending = pending.split(marker, 1)[1]
 
-    expect(b"asterinas# ", timeout=120)
+    expect(b"Spawn a shell by default.", timeout=120)
+    expect(b"# ")
     # The shell must resolve both commands through the guest's PATH.
     os.write(terminal, b"ls -1 / | cat\r")
     expect(b"\nproc")
-    expect(b"asterinas# ")
+    expect(b"# ")
     os.write(terminal, b"printf 'GUEST-%s\\n' READY\r")
     expect(b"GUEST-READY")
-    expect(b"asterinas# ")
+    expect(b"# ")
     # Print the marker from the foreground job after ash gives it the terminal.
     os.write(terminal, b"/bin/sh -c 'printf JOB-%s RUNNING; while :; do :; done'\r")
     expect(b"JOB-RUNNING")
     os.write(terminal, b"\x03")
-    expect(b"asterinas# ")
+    expect(b"# ")
     os.write(terminal, b"printf 'STATUS-%s\\n' \"$?\"\r")
     expect(b"STATUS-130")
-    expect(b"asterinas# ")
+    expect(b"# ")
     os.write(terminal, b"exit 0\r")
-    expect(b"INIT: /tests/10-shell exited 0")
-    expect(b"INIT: done")
 
 
 def main():

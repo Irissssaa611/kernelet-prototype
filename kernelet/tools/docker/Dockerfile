@@ -64,7 +64,7 @@ COPY kernelet/examples/codex/Dockerfile /opt/kernelet/runkl/examples/codex/sourc
 COPY kernelet/examples/redis/Dockerfile /opt/kernelet/runkl/examples/redis/source/
 COPY kernelet/examples/sqlite/Dockerfile /opt/kernelet/runkl/examples/sqlite/source/
 
-# Use a full static BusyBox so the interactive shell also provides commands like ls.
+# The runkl workflow tests and gVisor probe use a full static BusyBox.
 RUN --mount=type=bind,source=kernelet/host/asterinas/find-busybox.sh,target=/tmp/find-busybox.sh \
     apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

@@ -175,58 +175,41 @@ error:
 
 int main(void)
 {
-	char command[KLET_CMDLINE_MAX + 1] =
-		"rdinit=/init console=ttyS0 loglevel=warn";
-	struct klet_create create = {
-		.nr_vcpus = 1,
-		.memory_initial = 4 << 20,
-		.memory_max = 64 << 20,
-		.max_tasks = 256,
-		.cmdline = (unsigned long)command,
-	};
+	char command[KLET_CMDLINE_MAX + 1];
+	struct klet_create create = { .cmdline = (unsigned long)command };
 	struct sandbox_opts opts;
 	struct batch_console spool = {};
 	pthread_t relay;
 	struct klet_exit ex;
 	struct termios raw;
 	int archive, output = STDOUT_FILENO, flags;
-
-	const char *archive_path = "/shell.cpio";
-	unsigned int memory_mib, interactive = 1;
+	unsigned int memory_mib, interactive;
 	FILE *config = fopen("/asterinas.conf", "re");
 
-	if (config) {
-		check(fscanf(config, "%u %u %u %llu\n", &create.nr_vcpus,
-			     &memory_mib, &interactive,
-			     &create.max_tasks) == 4 &&
-			      create.nr_vcpus > 0 &&
-			      create.nr_vcpus <= KLET_MAX_VCPUS,
-		      "read native workload resources");
-		check(fgets(command, sizeof(command), config) &&
-			      strchr(command, '\n'),
-		      "read native kernel command line");
-		command[strcspn(command, "\n")] = 0;
-		fclose(config);
-		create.memory_initial = create.memory_max = (__u64)memory_mib
-							    << 20;
-		archive_path = "/native.cpio";
-	} else {
-		check(errno == ENOENT, "open native workload config");
-	}
+	check(config != NULL, "open workload config");
+	check(fscanf(config, "%u %u %u %llu\n", &create.nr_vcpus, &memory_mib,
+		     &interactive, &create.max_tasks) == 4 &&
+		      create.nr_vcpus > 0 && create.nr_vcpus <= KLET_MAX_VCPUS,
+	      "read workload resources");
+	check(fgets(command, sizeof(command), config) && strchr(command, '\n'),
+	      "read kernel command line");
+	command[strcspn(command, "\n")] = 0;
+	fclose(config);
+	create.memory_initial = create.memory_max = (__u64)memory_mib << 20;
 	create.cmdline_len = strlen(command);
 
-	sandbox_who = "asterinas-shell";
+	sandbox_who = "launch-asterinas";
 	atexit(cleanup);
 	system_fd = open_system();
 	kind = register_kind(system_fd, "asterinas", "/asterinas.image");
-	join_cgroup("/sys/fs/cgroup/asterinas-shell");
+	join_cgroup("/sys/fs/cgroup/launch-asterinas");
 	create.kind = kind;
 	sandbox_fd = ioctl(system_fd, KLET_CREATE, &create);
 	check(sandbox_fd >= 0, "create Asterinas sandbox");
-	archive = open(archive_path, O_RDONLY | O_CLOEXEC);
-	check(archive >= 0, archive_path);
+	archive = open("/native.cpio", O_RDONLY | O_CLOEXEC);
+	check(archive >= 0, "open /native.cpio");
 	check(ioctl(sandbox_fd, KLET_SET_INITRAMFS, &archive) == 0,
-	      "attach shell initramfs");
+	      "attach Asterinas initramfs");
 	close(archive);
 	if (!interactive) {
 		spool.fd = memfd_create("guest-console", MFD_CLOEXEC);

@@ -26,7 +26,7 @@ docker run --rm -it --device /dev/kvm --network none \
     "$(cat kernelet/DOCKER_IMAGE)" make asterinas
 ```
 
-At the `asterinas#` prompt, try `ls /` or `cat /proc/version`. Ctrl-C interrupts the foreground job. Type `exit` to shut down the sandbox and return to your terminal.
+At the guest shell prompt, try `ls /` or `cat /proc/version`. Ctrl-C interrupts the foreground job. Type `exit` to shut down the sandbox and return to your terminal.
 
 Use `make test` to run the teaching kernels and the Asterinas workload suite.
 Asterinas requires KVM to expose an invariant TSC with synchronized counters across CPUs, including when the build host is itself a VM.
@@ -39,11 +39,11 @@ Tests pull the development image pinned by digest in `kernelet/DOCKER_IMAGE` and
 From the repository root in the Asterinas development environment, build the [kernelet test tree](test/README.md) with the Asterinas Nix recipes and boot the resulting initramfs inside a kernelet. With no selection the packaged `/init` starts a shell. Supply `ASTER_INITRAMFS=/absolute/path/to/initramfs.cpio.gz` to reuse an existing archive.
 
 ```sh
-make -C kernelet asterinas-native
-make -C kernelet asterinas-native AUTO_TEST=regression
-make -C kernelet asterinas-native AUTO_TEST=conformance CONFORMANCE_TEST_SUITE=ltp
-make -C kernelet asterinas-native AUTO_TEST=conformance CONFORMANCE_TEST_SUITE=gvisor
-make -C kernelet asterinas-native BENCHMARK=lmbench/process_exec_lat
+make -C kernelet asterinas
+make -C kernelet asterinas AUTO_TEST=regression
+make -C kernelet asterinas AUTO_TEST=conformance CONFORMANCE_TEST_SUITE=ltp
+make -C kernelet asterinas AUTO_TEST=conformance CONFORMANCE_TEST_SUITE=gvisor
+make -C kernelet asterinas BENCHMARK=lmbench/process_exec_lat
 ```
 
 Use `ASTER_NATIVE_RUN` to keep each run’s archive hash, configuration and serial log in a separate directory. An automated command returns failure when its guest result or sandbox teardown fails. The conformance runner accepts the upstream suite and case selectors. For filesystem coverage on the in-memory guest, select `PJDFSTEST_FS_TYPE=ramfs` or `XFSTESTS_FS_TYPE=tmpfs` with the corresponding suite.
@@ -61,9 +61,7 @@ From the repository root, `make -C kernelet asterinas` builds and opens the inte
 Run these commands from `kernelet/` on an x86-64 Linux host with QEMU and access to `/dev/kvm`. The first build needs network access and at least 6 GiB free on the filesystem containing `.build/`.
 
 Install rustup, GCC with static libc and pthread support, GNU Make, binutils, flex, bison, bc, Perl, libelf headers, Python 3, curl, patch, tar, xz, gzip, and `qemu-system-x86_64`. Rustup selects the toolchain in the repository root’s `rust-toolchain.toml`.
-The Asterinas workload also needs a static x86-64 ELF64 BusyBox with job-control-enabled `ash` and the `script` utility from util-linux to probe it under a controlling PTY.
-The interactive shell requires the `ash`, `sh`, `ls`, and `cat` applets and installs the selected BusyBox applets under `/bin`. The build searches `PATH`, its local cache, and the Nix store. On Debian or Ubuntu, if only a minimal shell is available, the first build downloads `busybox-static` into `.build/busybox-static/` using APT. Subsequent runs can reuse that copy offline. Set `ASTER_BUSYBOX=/path/to/busybox` to supply your own static binary.
-The fixture prefers `musl-gcc` for the static test programs.
+The one- and two-vCPU fixture (`make asterinas-test`) uses a static x86-64 BusyBox with job-control-enabled `ash` and the host's `script` utility to check it. Set `ASTER_BUSYBOX=/path/to/busybox` to select the fixture binary. The fixture prefers `musl-gcc` for its static test programs.
 
 ```sh
 make hello    # Build and boot the Hello World kernel, then check its serial log

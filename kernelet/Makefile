@@ -11,8 +11,8 @@ build check render serve clean:
 #   make test         every functional test, in order, stopping at the first
 #                     failure: hello pie probe yield sched-policy sched-coop
 #                     sched-fpu mem-func mem-r2 mem-conc mem-kill mem-pressure
-#                     asterinas-test asterinas-shell-test
-#   make asterinas    open an interactive BusyBox shell inside Asterinas
+#                     asterinas-test asterinas-console-test
+#   make asterinas    boot the packaged Asterinas userspace (interactive by default)
 #   make bench        the three measurements, sched-fair sched-perf mem-perf,
 #                     reported but never failing the suite: their assertions
 #                     depend on the host being quiet
@@ -174,7 +174,7 @@ guest: linux initramfs
 # lines are shown; the first failure stops the suite and prints the tail of
 # that output. Every test's serial log stays in .build (see each target).
 TESTS := hello pie probe yield sched-policy sched-coop sched-fpu \
-         mem-func mem-r2 mem-conc mem-kill mem-pressure panic-test asterinas-test asterinas-shell-test runkl-test
+         mem-func mem-r2 mem-conc mem-kill mem-pressure panic-test asterinas-test asterinas-console-test runkl-test
 BENCHES := sched-fair sched-perf mem-perf
 BENCH_OUT := $(BUILD)/bench
 
@@ -623,47 +623,9 @@ asterinas-test:
 	@! grep -Eq 'ASTER-TEST: FAIL|PORT FAIL|panicked at|Kernel panic|BUG:|Oops:' $(ASTER_SERIAL)
 	@rc=0; $(call CHECK_UNLOAD,$(ASTER_SERIAL)); exit $$rc
 
-ASTER_SHELL_STAGE := $(BUILD)/stage-aster-shell
-ASTER_SHELL_INITRAMFS := $(BUILD)/aster-shell-host.cpio.gz
-ASTER_SHELL_SERIAL := $(BUILD)/serial-asterinas-shell.log
-
-$(BUILD)/asterinas-shell: $(RT_SRC)/asterinas-shell.c $(RT_SRC)/sandbox.c $(RT_SRC)/sandbox.h endovisor/uapi/endovisor.h
+$(BUILD)/launch-asterinas: $(RT_SRC)/launch-asterinas.c $(RT_SRC)/sandbox.c $(RT_SRC)/sandbox.h endovisor/uapi/endovisor.h
 	mkdir -p $(BUILD)
-	$(RT_CC) -o $@ $(RT_SRC)/asterinas-shell.c $(RT_SRC)/sandbox.c -pthread
-
-.PHONY: stage-asterinas-shell asterinas asterinas-shell-test
-stage-asterinas-shell: export ASTER_BUSYBOX := $(ASTER_BUSYBOX)
-stage-asterinas-shell: endovisor-module $(BUILD)/asterinas-shell $(ASTER_FIXTURES)/shell-init $(GEN_INIT_CPIO)
-	$(MAKE) image KLET_KERNEL=asterinas
-	mkdir -p $(ASTER_SHELL_STAGE)/modules $(ASTER_SHELL_STAGE)/tests
-	cp $(ENDOVISOR_KO) $(ASTER_SHELL_STAGE)/modules/
-	echo endovisor.ko > $(ASTER_SHELL_STAGE)/modules/order
-	cp $(BUILD)/asterinas.image $(ASTER_SHELL_STAGE)/
-	cp $(BUILD)/asterinas-shell $(ASTER_SHELL_STAGE)/tests/10-shell
-	@set -eu; busybox=$$($(ASTER_SRC)/find-busybox.sh --interactive "$(BUILD)/busybox-static"); export busybox; \
-	  "$$busybox" --list > $(ASTER_FIXTURES)/applets; \
-	  printf '%s\n' 'dir /bin 0755 0 0' 'dir /dev 0755 0 0' 'dir /proc 0555 0 0' \
-	    'dir /sys 0555 0 0' 'dir /tmp 1777 0 0' 'file /init $(ASTER_FIXTURES)/shell-init 0755 0 0' \
-	    'file /bin/busybox $${busybox} 0755 0 0' 'file /applets $(ASTER_FIXTURES)/applets 0444 0 0' > $(ASTER_FIXTURES)/shell.list; \
-	  $(GEN_INIT_CPIO) $(ASTER_FIXTURES)/shell.list > $(ASTER_SHELL_STAGE)/shell.cpio
-	$(MAKE) initramfs STAGE=$(ASTER_SHELL_STAGE) INITRAMFS=$(ASTER_SHELL_INITRAMFS) \
-	  INITRAMFS_LIST=$(BUILD)/aster-shell-host.list \
-	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image shell.cpio tests/10-shell'
-
-# QEMU puts the user's terminal in raw mode. Forward Ctrl-C to the guest tty.
-ASTER_SHELL_QEMU = $(QEMU) -enable-kvm -cpu $(KLET_QEMU_CPU),+invtsc -smp 2 -m 512M \
-  -display none -no-reboot -monitor none \
-  -chardev stdio,id=terminal,signal=off,logfile=$(ASTER_SHELL_SERIAL) -serial chardev:terminal \
-  -kernel $(BZIMAGE) -initrd $(ASTER_SHELL_INITRAMFS) -append "loglevel=4 $(KERNEL_CMDLINE)" $(QEMU_EXTRA)
-
-asterinas: stage-asterinas-shell
-	@$(ASTER_SHELL_QEMU)
-	@grep -q '^INIT: /tests/10-shell exited 0[[:space:]]*$$' $(ASTER_SHELL_SERIAL)
-	@grep -q '^INIT: done[[:space:]]*$$' $(ASTER_SHELL_SERIAL)
-	@! grep -q 'INIT: delete_module endovisor failed' $(ASTER_SHELL_SERIAL)
-
-asterinas-shell-test: stage-asterinas-shell
-	python3 tools/test-asterinas-shell.py $(ASTER_SHELL_QEMU)
+	$(RT_CC) -o $@ $(RT_SRC)/launch-asterinas.c $(RT_SRC)/sandbox.c -pthread
 
 # Boot the archive produced by the top-level initramfs target inside Asterinas.
 # ASTER_INITRAMFS selects an existing archive (plain or gzip) for a repeated run.
@@ -691,7 +653,7 @@ ASTER_MEMORY_MIB ?= 256
 ASTER_HOST_MEMORY ?= 2G
 ASTER_NATIVE_CONFIG := $(ASTER_NATIVE_STAGE)/asterinas.conf
 
-.PHONY: asterinas-initramfs stage-asterinas-native asterinas-native run-asterinas-native
+.PHONY: asterinas-initramfs stage-asterinas-workload asterinas run-asterinas
 asterinas-initramfs:
 	mkdir -p "$(ASTER_NATIVE_IMAGE_DIR)"
 	+test/build-initramfs.sh $(MAKE) BUILD_DIR="$(ASTER_NATIVE_IMAGE_DIR)" BENCHMARK="$(or $(BENCHMARK),none)" \
@@ -700,35 +662,42 @@ asterinas-initramfs:
 
 # A supplied archive is used verbatim. Otherwise build the kernelet test tree.
 ifeq ($(strip $(ASTER_INITRAMFS)),)
-stage-asterinas-native: asterinas-initramfs
+stage-asterinas-workload: asterinas-initramfs
 endif
 # Pass workload values through the environment to preserve shell metacharacters in filters.
-stage-asterinas-native: export ASTER_MEMORY_MIB := $(ASTER_MEMORY_MIB)
-stage-asterinas-native:
+stage-asterinas-workload: export ASTER_MEMORY_MIB := $(ASTER_MEMORY_MIB)
+stage-asterinas-workload:
 	@mkdir -p "$(BUILD)" "$(ASTER_NATIVE_STAGE)/modules" "$(ASTER_NATIVE_STAGE)/tests"
 	+@flock "$(BUILD)/.native-components.lock" $(MAKE) KLET_KERNEL=asterinas \
-	  IMAGE="$(ASTER_NATIVE_STAGE)/asterinas.image" endovisor-module $(BUILD)/asterinas-shell image
+	  IMAGE="$(ASTER_NATIVE_STAGE)/asterinas.image" endovisor-module $(BUILD)/launch-asterinas image
 	cp $(ENDOVISOR_KO) "$(ASTER_NATIVE_STAGE)/modules/"
 	echo endovisor.ko > "$(ASTER_NATIVE_STAGE)/modules/order"
-	cp $(BUILD)/asterinas-shell "$(ASTER_NATIVE_STAGE)/tests/10-native"
+	cp $(BUILD)/launch-asterinas "$(ASTER_NATIVE_STAGE)/tests/10-native"
 	@if ! test "$(ASTER_NATIVE_ARCHIVE)" -ef "$(ASTER_NATIVE_STAGE)/native.cpio"; then \
 	  cp --remove-destination --reflink=auto "$(ASTER_NATIVE_ARCHIVE)" "$(ASTER_NATIVE_STAGE)/native.cpio"; \
 	fi
 	sha256sum "$(ASTER_NATIVE_STAGE)/native.cpio" > "$(ASTER_NATIVE_RUN)/archive.sha256"
-	python3 tools/run-asterinas-native.py configure "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_ARCHIVE)"
+	python3 tools/run-asterinas.py configure "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_ARCHIVE)"
 	$(MAKE) initramfs STAGE="$(ASTER_NATIVE_STAGE)" INIT="$(ASTER_NATIVE_RUN)/init" INITRAMFS="$(ASTER_NATIVE_RUN)/host.cpio.gz" \
 	  INITRAMFS_LIST="$(ASTER_NATIVE_RUN)/host.list" \
 	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image native.cpio asterinas.conf tests/10-native'
 
-asterinas-native:
+asterinas:
 	@mkdir -p "$(ASTER_NATIVE_RUN)"
-	+@flock "$(ASTER_NATIVE_RUN)/.lock" $(MAKE) run-asterinas-native
+	+@flock "$(ASTER_NATIVE_RUN)/.lock" $(MAKE) run-asterinas
 
-run-asterinas-native: stage-asterinas-native
-	python3 tools/run-asterinas-native.py run "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_SERIAL)" \
+run-asterinas: stage-asterinas-workload
+	python3 tools/run-asterinas.py run "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_SERIAL)" \
 	  $(call boot_timeout,1800) $(QEMU) -enable-kvm -cpu $(KLET_QEMU_CPU),+invtsc -smp $(if $(filter-out 1,$(SMP)),$(SMP),2) -m $(ASTER_HOST_MEMORY) \
 	  -display none -no-reboot -monitor none -kernel $(BZIMAGE) -initrd "$(ASTER_NATIVE_RUN)/host.cpio.gz" \
 	  -append "$(KERNEL_CMDLINE)" $(QEMU_EXTRA)
+
+# Drive the packaged shell through a PTY and let the normal runner check teardown.
+.PHONY: asterinas-console-test
+asterinas-console-test:
+	$(MAKE) asterinas QEMU="python3 tools/test-asterinas-console.py $(QEMU)" \
+	  AUTO_TEST=none ASTER_COMMAND= BENCHMARK=none ASTER_NATIVE_RUN="$(BUILD)/asterinas-console-test" \
+	  ASTER_NATIVE_SERIAL="$(BUILD)/serial-asterinas-console.log"
 
 # WATCH=0 loads the module with the per-processor watch timer turned off, which
 # is the control for the yield test. The carrier of the sandbox's one virtual
@@ -1566,8 +1535,7 @@ check-log:
 
 clean-runtime:
 	rm -rf $(STAGE) $(INIT) $(INITRAMFS) $(SERIAL)
-	rm -rf $(ASTER_SHELL_STAGE) $(ASTER_SHELL_INITRAMFS) $(BUILD)/aster-shell-host.list $(BUILD)/asterinas-shell
-	rm -f $(addprefix $(ASTER_FIXTURES)/,shell-init shell.list applets)
+	rm -f $(BUILD)/launch-asterinas
 	-$(KBUILD) M=$(CURDIR)/endovisor clean
 	rm -f $(BUILD)/*.image $(HELLO_ELF) $(PROBE_ELF) $(YIELD_ELF) $(SCHED_ELF) $(CURDIR)/kernels/mem/mem
 	rm -f $(HOLDER) $(RUNTEST) $(BUILD)/yield-rival $(BUILD)/uapi-check $(BUILD)/run-pie $(BUILD)/run-sched $(BUILD)/run-mem

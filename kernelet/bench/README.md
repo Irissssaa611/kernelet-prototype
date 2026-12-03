@@ -25,7 +25,7 @@ numbers in chapter 17 (what it costs).
 Setting `BENCHMARK` to a workload selects the workspace's `release-lto`
 profile (full LTO and one codegen unit) for both the Asterinas kernelet and
 standalone Asterinas. For a ThinLTO comparison, pass `RELEASE_LTO=0` to
-`make -C kernelet asterinas-native`, or `RELEASE=1 RELEASE_LTO=0` to the
+`make -C kernelet asterinas`, or `RELEASE=1 RELEASE_LTO=0` to the
 standalone `make run_kernel`.
 
 Run the three-system comparison from the repository root on a quiet x86-64 KVM
