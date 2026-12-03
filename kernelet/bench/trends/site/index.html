@@ -47,6 +47,7 @@
               id="coverage"
               title="View included and excluded metrics"
             ></button>
+            <p id="pair" hidden></p>
           </div>
           <div class="card suites">
             <div class="titleRow">
@@ -104,9 +105,11 @@
         weight. Suite scores apply the same calculation within each suite.
       </p>
       <p>
-        All four systems must have positive, finite results for a metric to
-        count. The table includes partial results. Search and legend selections
-        leave the averages unchanged.
+        The four-system average requires positive, finite results for Kernelet,
+        Asterinas, Linux and gVisor. The separate Kernelet/PVM score uses the
+        same workload weighting on metrics with valid values for that pair. The
+        table includes partial results. Search and legend selections leave the
+        averages unchanged.
       </p>
     </template>
     <script type="module">
