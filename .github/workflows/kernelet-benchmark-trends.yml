@@ -36,7 +36,7 @@ jobs:
           if [[ "$HOSTED" == true ]]; then
             sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           fi
-          base="asterinas/kernelet:$(cat DOCKER_IMAGE_VERSION)"
+          base="$(cat kernelet/DOCKER_IMAGE)"
           docker pull --platform linux/amd64 "$base"
           digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base")
           echo "BENCH_IMAGE_ID=$digest" >> "$GITHUB_ENV"
