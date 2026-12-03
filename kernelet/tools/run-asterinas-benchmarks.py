@@ -66,7 +66,7 @@ def run_benchmark(name, directory, run):
     digest.unlink(missing_ok=True)
     serial.unlink(missing_ok=True)
     command = [
-        "make", "-s", "-C", str(KERNELET), "asterinas-native",
+        "make", "-s", "-C", str(KERNELET), "asterinas",
         "AUTO_TEST=none", "ASTER_COMMAND=", f"BENCHMARK={name}",
         f"SMP={cpus}", f"ASTER_MEMORY_MIB={grant}", "ASTER_HOST_MEMORY=4G",
         f"ASTER_NATIVE_RUN={run}", f"ASTER_NATIVE_SERIAL={serial}",

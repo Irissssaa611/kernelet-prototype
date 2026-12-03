@@ -1,6 +1,6 @@
 # Asterinas suites on a kernelet
 
-Build the diskless regression archive with `make -C kernelet asterinas-initramfs AUTO_TEST=regression` from the repository root. Use `asterinas-native` in place of `asterinas-initramfs` to boot it and run the suite. For LTP, set `AUTO_TEST=conformance CONFORMANCE_TEST_SUITE=ltp`. An explicit `ASTER_INITRAMFS` uses that archive's tests and fixture requirements verbatim.
+Build the diskless regression archive with `make -C kernelet asterinas-initramfs AUTO_TEST=regression` from the repository root. Use `asterinas` in place of `asterinas-initramfs` to boot it and run the suite. For LTP, set `AUTO_TEST=conformance CONFORMANCE_TEST_SUITE=ltp`. An explicit `ASTER_INITRAMFS` uses that archive's tests and fixture requirements verbatim.
 
 Under `src/`, a relative symlink selects the native source. A directory link shares its entire subtree, including future additions. In directories containing local variants, link each remaining shared file or subtree explicitly. Use a local runner when only the invocation differs. Keep a regular source file here when the test's assertions or setup depend on kernelet facilities. Native runs continue to build from `test/initramfs`.
 
