@@ -30,6 +30,7 @@ for mask in $groups; do
     echo "Starting workloads assigned to host CPUs $mask"
     docker run "${options[@]}" --cpuset-cpus "$mask" "$image" bash -ec '
         git config --global --add safe.directory /root/asterinas
+        umask 022
         export PATH="$CARGO_INSTALL_ROOT/bin:$PATH"
         export MAKEFLAGS="CARGO_OSDK=$CARGO_INSTALL_ROOT/bin/cargo-osdk"
         /usr/bin/python3 kernelet/test/benchmark/trends/collect.py collect evidence/run.json \

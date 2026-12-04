@@ -70,8 +70,7 @@ The `Kernelet benchmark trends` workflow runs nightly at 02:17 UTC on the
 default branch and supports manual dispatch. Both use the inventory from the
 tested revision. Workloads run serially on one x86-64 KVM runner.
 GitHub selects an online runner with the `self-hosted`, `linux` and `x64`
-labels. The host needs Docker, KVM, jq, Python 3 with PyYAML and
-non-interactive sudo for the benchmark workspace. The run record identifies
+labels. The host needs Docker, KVM, jq and Python 3 with PyYAML. The run record identifies
 the runner by name. Before measuring, CI boots a gVisor KVM sandbox and
 runs a command inside it.
 

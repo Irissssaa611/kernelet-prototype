@@ -33,6 +33,8 @@ def save(path, value):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
         json.dump(value, f, ensure_ascii=False, allow_nan=False)
         f.write("\n")
+        # The host runner uploads checkpoints written by the measurement container.
+        os.fchmod(f.fileno(), 0o644)
     os.replace(f.name, path)
 
 
