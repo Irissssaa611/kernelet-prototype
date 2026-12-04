@@ -13,6 +13,8 @@ options=(--rm --privileged --cgroupns=host --device /dev/kvm
     -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas
     -v /proc/sys/kernel/random/boot_id:/run/benchmark-boot-id:ro
     -e RUNNER_BOOT_ID_FILE=/run/benchmark-boot-id
+    # Build the initramfs locally when a Nix binary cache is unavailable.
+    -e 'NIX_CONFIG=fallback = true'
     -e CARGO_INSTALL_ROOT=/root/asterinas/kernelet/.build/benchmark-osdk
     -e RUNNER_NAME -e BENCH_IMAGE_ID -e RUNSC_PLATFORM -e RUNSC_PROBE_OUTCOME)
 jq -r '"Measurement plan: " + (.workloads | length | tostring) + " workloads on " + (.systems | join(", "))' evidence/run.json
