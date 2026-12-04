@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: MPL-2.0
+[net]
+offline = true
+
+[resolver]
+lockfile-path = "Cargo.lock"
