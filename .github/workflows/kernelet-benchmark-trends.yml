@@ -17,15 +17,15 @@ jobs:
     env:
       RUNSC_PLATFORM: kvm
     steps:
-      # Previous benchmark containers can leave root-owned build directories.
-      - name: Restore ownership of the benchmark checkout
-        timeout-minutes: 3
+      # Let the container remove its own build outputs before checkout cleans the workspace.
+      - name: Clean the previous benchmark build
         run: |
-          if [[ -z "$(find "$GITHUB_WORKSPACE" -maxdepth 1 -mindepth 1 -print -quit)" ]]; then
-            echo "Starting with an empty benchmark checkout"
-          else
-            echo "Checking ownership of the existing benchmark checkout"
-            sudo -n chown -hR --from=root "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+          if [[ -d .git && -f kernelet/DOCKER_IMAGE && -d evidence ]]; then
+            base=$(git show HEAD:kernelet/DOCKER_IMAGE)
+            echo "Cleaning generated files in the benchmark checkout"
+            docker run --rm --network none --entrypoint git \
+              -v "$GITHUB_WORKSPACE:/checkout" "$base" \
+              -c safe.directory=/checkout -C /checkout clean -qffdx
           fi
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -65,19 +65,17 @@ jobs:
       - name: Record an interruption
         if: failure() && steps.plan.outcome == 'success'
         run: |
-          sudo -n python3 - <<'PYTHON'
+          python3 - <<'PYTHON'
           import json
           from pathlib import Path
           path = Path("evidence/run.json")
           if path.exists():
               run = json.loads(path.read_text())
               run["interruption"] = "Environment preparation or collection stopped. See the Actions log."
-              path.write_text(json.dumps(run))
+              updated = path.with_suffix(".tmp")
+              updated.write_text(json.dumps(run))
+              updated.replace(path)
           PYTHON
-
-      - name: Make checkpoints readable
-        if: always() && steps.plan.outcome == 'success'
-        run: sudo -n chmod -R a+rX evidence
 
       - name: Save the run record
         if: always() && steps.plan.outcome == 'success'
