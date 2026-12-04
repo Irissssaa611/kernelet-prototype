@@ -1,0 +1,32 @@
+--- a/src/lib_unix.c
++++ b/src/lib_unix.c
+@@ -7,6 +7,7 @@
+  */
+ #define		_LIB /* bench.h needs this */
+ #include	"bench.h"
++#include	<sched.h>
+ 
+ /*
+  * Get a UNIX socket, bind it.
+@@ -81,6 +82,7 @@
+ 	struct	sockaddr_un s;
+ 	int	sock;
+ 
++retry:
+ 	if ((sock = socket(AF_UNIX, SOCK_STREAM, 0)) < 0) {
+ 		perror("socket");
+ 		exit(1);
+@@ -89,6 +91,13 @@
+ 	s.sun_family = AF_UNIX;
+ 	strcpy(s.sun_path, path);
+ 	if (connect(sock, (struct sockaddr*)&s, sizeof(s)) < 0) {
++		/* A full accept queue can return EAGAIN even on a blocking
++		 * UNIX socket. Keep the retry inside the measured operation. */
++		if (errno == EAGAIN) {
++			close(sock);
++			sched_yield();
++			goto retry;
++		}
+ 		perror("connect");
+ 		exit(4);
+ 	}
