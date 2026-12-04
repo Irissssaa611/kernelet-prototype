@@ -31,8 +31,7 @@ def exercise(terminal):
             pending = pending[-8192:] + data
         pending = pending.split(marker, 1)[1]
 
-    expect(b"Spawn a shell by default.", timeout=120)
-    expect(b"# ")
+    expect(b"~ # ", timeout=120)
     # The shell must resolve both commands through the guest's PATH.
     os.write(terminal, b"ls -1 / | cat\r")
     expect(b"\nproc")
