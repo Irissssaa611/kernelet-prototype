@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#define _GNU_SOURCE
 #include "../../common/test.h"
 
+#include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -25,5 +27,24 @@ FN_TEST(getcpu)
 	TEST_RES(syscall(SYS_getcpu, &cpu, &node),
 		 cpu.first < 4 && cpu.second == 0xbeefdead && node.first == 0 &&
 			 node.second == 0xdeadbeef);
+}
+END_TEST()
+
+FN_TEST(getcpu_with_pinned_affinity)
+{
+	cpu_set_t allowed;
+	TEST_SUCC(sched_getaffinity(0, sizeof(allowed), &allowed));
+
+	unsigned int cpu;
+	TEST_RES(syscall(SYS_getcpu, &cpu, NULL, NULL),
+		 _ret == 0 && cpu < CPU_SETSIZE && CPU_ISSET(cpu, &allowed));
+	cpu_set_t pinned;
+	CPU_ZERO(&pinned);
+	CPU_SET(cpu, &pinned);
+	TEST_SUCC(sched_setaffinity(0, sizeof(pinned), &pinned));
+
+	TEST_RES(sched_getcpu(), _ret == (int)cpu);
+
+	TEST_SUCC(sched_setaffinity(0, sizeof(allowed), &allowed));
 }
 END_TEST()
