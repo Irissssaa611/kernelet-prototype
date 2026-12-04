@@ -69,9 +69,11 @@ count to see which metrics count toward the scores.
 The `Kernelet benchmark trends` workflow runs nightly at 02:17 UTC on the
 default branch and supports manual dispatch. Both use the inventory from the
 tested revision. Workloads run serially on one x86-64 KVM runner.
-The repository variable `KERNELET_BENCHMARK_RUNNER` can select a dedicated
-runner label. The default is GitHub-hosted `ubuntu-24.04`. gVisor uses the KVM platform. Before measuring, CI starts a small KVM sandbox
-and runs a command inside it.
+GitHub selects an online runner with the `self-hosted`, `linux` and `x64`
+labels. The host needs Docker, KVM, jq, Python 3 with PyYAML and
+non-interactive sudo for the benchmark workspace. The run record identifies
+the runner by name. Before measuring, CI boots a gVisor KVM sandbox and
+runs a command inside it.
 
 Every workload compares its systems sequentially on the same runner boot. CI freezes
 the allowed CPU topology before collection and grants all runtimes the same
@@ -85,18 +87,6 @@ core, SMT and NUMA topology, memory, disk characteristics and hashed boot ID are
 stored in the run JSON on `benchmark-data`. Identical hardware profiles across
 runs can come from different runner boots. The dashboard identifies each boot.
 Guest-uptime boot metrics have no comparable start event on gVisor.
-
-PVM runs the workload in a second Linux guest inside a disposable QEMU/KVM VM.
-Both Linux kernels are built from the checksum-pinned, unmodified
-`virt-pvm/linux` revision in `trends/pvm/build.sh`. PVM and Kernelet get the
-same outer VM budget and the same workload CPU and memory budget. PVM's outer
-kernel boots with `pti=off nokaslr` and the guest with `pti=off`. Each sample
-requires the PVM KVM backend, the guest's paravirtual CPU feature, and a
-successful workload exit. The run record identifies the source revision and
-kernel/config hashes. A failed PVM probe records missing PVM results while
-the other systems run. PVM raw values appear in Trends and the run tables.
-The additional Kernelet/PVM score uses their common metrics, with PVM at 1×.
-The historical Linux-normalized four-system average retains its original sample set.
 
 The workflow appends `runs/<run_id>.json` and the dashboard to the
 `benchmark-data` branch. Open **View JSON** for settings, metric definitions,
