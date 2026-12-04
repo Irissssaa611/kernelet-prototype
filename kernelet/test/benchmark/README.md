@@ -69,9 +69,11 @@ count to see which metrics count toward the scores.
 The `Kernelet benchmark trends` workflow runs nightly at 02:17 UTC on the
 default branch and supports manual dispatch. Both use the inventory from the
 tested revision. Workloads run serially on one x86-64 KVM runner.
-The repository variable `KERNELET_BENCHMARK_RUNNER` can select a dedicated
-runner label. The default is GitHub-hosted `ubuntu-24.04`. gVisor uses the KVM platform. Before measuring, CI starts a small KVM sandbox
-and runs a command inside it.
+GitHub selects an online runner with the `self-hosted`, `linux` and `x64`
+labels. The host needs Docker, KVM, jq, Python 3 with PyYAML and
+non-interactive sudo for the benchmark workspace. The run record identifies
+the runner by name. Before measuring, CI boots a gVisor KVM sandbox and
+runs a command inside it.
 
 Every workload compares its systems sequentially on the same runner boot. CI freezes
 the allowed CPU topology before collection and grants all runtimes the same

@@ -12,30 +12,27 @@ permissions:
 jobs:
   measure:
     if: github.repository == 'asterinas/kernelet-prototype'
-    runs-on: ${{ vars.KERNELET_BENCHMARK_RUNNER || 'ubuntu-24.04' }}
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 355
     env:
       RUNSC_PLATFORM: kvm
-      RUNNER_PROFILE: ${{ vars.KERNELET_BENCHMARK_RUNNER || 'ubuntu-24.04' }}
     steps:
+      # Previous benchmark containers can leave root-owned build directories.
+      - name: Restore ownership of the benchmark checkout
+        run: sudo chown -hR --from=root "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Freeze this revision's benchmark inventory
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y python3-yaml
-          /usr/bin/python3 kernelet/test/benchmark/trends/collect.py plan evidence/run.json
+        id: plan
+        run: /usr/bin/python3 kernelet/test/benchmark/trends/collect.py plan evidence/run.json
 
       - name: Prepare the benchmark environment
-        env:
-          HOSTED: ${{ runner.environment == 'github-hosted' }}
+        id: image
         run: |
           test -c /dev/kvm
-          if [[ "$HOSTED" == true ]]; then
-            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
-          fi
           base="$(cat kernelet/DOCKER_IMAGE)"
           docker pull --platform linux/amd64 "$base"
           digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base")
@@ -59,7 +56,7 @@ jobs:
         run: bash kernelet/test/benchmark/trends/measure-ci.sh
 
       - name: Record an interruption
-        if: failure()
+        if: failure() && steps.plan.outcome == 'success'
         run: |
           sudo python3 - <<'PYTHON'
           import json
@@ -72,11 +69,11 @@ jobs:
           PYTHON
 
       - name: Make checkpoints readable
-        if: always()
+        if: always() && steps.plan.outcome == 'success'
         run: sudo chmod -R a+rX evidence
 
       - name: Save the run record
-        if: always()
+        if: always() && steps.plan.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: benchmark-record
@@ -84,13 +81,17 @@ jobs:
           if-no-files-found: error
 
       - name: Save diagnostic logs
-        if: always()
+        if: always() && steps.plan.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: benchmark-logs
           path: evidence/logs/*/*/*/*.log
           retention-days: 14
           if-no-files-found: ignore
+
+      - name: Remove this run's benchmark image tag
+        if: always() && steps.image.outcome == 'success'
+        run: docker image rm "kernelet-bench:$GITHUB_RUN_ID"
 
   publish:
     needs: measure
