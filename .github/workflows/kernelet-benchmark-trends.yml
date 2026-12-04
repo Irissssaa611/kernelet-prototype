@@ -52,25 +52,9 @@ jobs:
             -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas "kernelet-bench:$GITHUB_RUN_ID" \
             bash kernelet/test/benchmark/trends/run-gvisor.sh --probe 1 8192
 
-      - name: Build upstream PVM and verify both sides of a guest boot
-        id: pvm
-        continue-on-error: true
-        timeout-minutes: 40
-        run: |
-          set -o pipefail
-          mask=$(jq -r '.machine.core_cpus[:2] | join(",")' evidence/run.json)
-          {
-            docker run --rm -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas "kernelet-bench:$GITHUB_RUN_ID" \
-              bash kernelet/test/benchmark/trends/pvm/build.sh kernelet/.build/benchmark-pvm &&
-            docker run --rm --device /dev/kvm --cpuset-cpus "$mask" \
-              -v "$GITHUB_WORKSPACE:/root/asterinas" -w /root/asterinas "kernelet-bench:$GITHUB_RUN_ID" \
-              timeout -k 10 120 bash kernelet/test/benchmark/trends/pvm/run.sh --probe 1 1024
-          } 2>&1 | tee evidence/pvm-setup.log
-
       - name: Measure each workload once per system
         timeout-minutes: 300
         env:
-          PVM_PROBE_OUTCOME: ${{ steps.pvm.outcome }}
           RUNSC_PROBE_OUTCOME: ${{ steps.gvisor.outcome }}
         run: bash kernelet/test/benchmark/trends/measure-ci.sh
 
@@ -104,11 +88,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: benchmark-logs
-          path: |
-            evidence/logs/*/*/*/*.log
-            evidence/pvm-setup.log
-            kernelet/.build/benchmark-pvm/*.config
-          include-hidden-files: true
+          path: evidence/logs/*/*/*/*.log
           retention-days: 14
           if-no-files-found: ignore
 

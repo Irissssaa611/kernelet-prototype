@@ -86,18 +86,6 @@ stored in the run JSON on `benchmark-data`. Identical hardware profiles across
 runs can come from different runner boots. The dashboard identifies each boot.
 Guest-uptime boot metrics have no comparable start event on gVisor.
 
-PVM runs the workload in a second Linux guest inside a disposable QEMU/KVM VM.
-Both Linux kernels are built from the checksum-pinned, unmodified
-`virt-pvm/linux` revision in `trends/pvm/build.sh`. PVM and Kernelet get the
-same outer VM budget and the same workload CPU and memory budget. PVM's outer
-kernel boots with `pti=off nokaslr` and the guest with `pti=off`. Each sample
-requires the PVM KVM backend, the guest's paravirtual CPU feature, and a
-successful workload exit. The run record identifies the source revision and
-kernel/config hashes. A failed PVM probe records missing PVM results while
-the other systems run. PVM raw values appear in Trends and the run tables.
-The additional Kernelet/PVM score uses their common metrics, with PVM at 1×.
-The historical Linux-normalized four-system average retains its original sample set.
-
 The workflow appends `runs/<run_id>.json` and the dashboard to the
 `benchmark-data` branch. Open **View JSON** for settings, metric definitions,
 the inventory and individual samples. Raw logs are Actions artifacts for 14 days.

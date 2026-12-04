@@ -5,7 +5,6 @@ export const systems = [
   ["asterinas", "Standalone Asterinas", "#4166b2"],
   ["linux", "Linux", "#9a6126"],
   ["gvisor", "gVisor", "#945b9f"],
-  ["pvm", "PVM", "#b44139"],
 ];
 
 export const fmt = (n) =>
