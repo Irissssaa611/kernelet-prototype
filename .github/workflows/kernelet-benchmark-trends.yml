@@ -44,7 +44,10 @@ jobs:
           docker pull --platform linux/amd64 "$base"
           digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base")
           echo "BENCH_IMAGE_ID=$digest" >> "$GITHUB_ENV"
-          docker build --build-arg "KERNELET_IMAGE=$digest" -t "kernelet-bench:$GITHUB_RUN_ID" kernelet/test/benchmark/trends
+          docker build --network host --build-arg "KERNELET_IMAGE=$digest" \
+            --build-arg http_proxy --build-arg https_proxy --build-arg no_proxy \
+            --build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY \
+            -f kernelet/test/benchmark/trends/Dockerfile -t "kernelet-bench:$GITHUB_RUN_ID" .
 
       - name: Boot a gVisor sandbox using KVM
         id: gvisor
