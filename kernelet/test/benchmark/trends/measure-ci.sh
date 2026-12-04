@@ -20,6 +20,10 @@ docker run "${options[@]}" "$image" bash -ec '
     git config --global --add safe.directory /root/asterinas
     echo "Building OSDK for this run"
     make install_osdk
+    # The generated standalone kernel has its own workspace under target/osdk.
+    # Give Cargo a writable copy of the revisions cached in the development image.
+    install -D kernelet/test/benchmark/trends/osdk-cargo.toml target/osdk/.cargo/config.toml
+    cp Cargo.lock target/osdk/Cargo.lock
     echo "Preparing the Linux kernel for the measurements"
     make -C kernelet linux JOBS="$(nproc)"
 '
