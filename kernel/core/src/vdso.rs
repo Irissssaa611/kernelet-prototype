@@ -215,7 +215,7 @@ struct Vdso {
     data_frame: UFrame,
 }
 
-/// The binary of a prebuilt Linux vDSO library.
+/// The prebuilt Linux vDSO library. On x86-64 the build script routes getcpu through the kernel.
 ///
 /// These binaries can be found in [this repo](https://github.com/asterinas/linux_vdso).
 /// The development environment should download these binaries before compiling the kernel.
@@ -226,8 +226,7 @@ struct Vdso {
 // As long as our vDSO provides the same symbols as Linux does,
 // the libc will work just fine.
 #[cfg(target_arch = "x86_64")]
-const PREBUILT_VDSO_LIB: &[u8] =
-    include_bytes!(concat!(env!("VDSO_LIBRARY_DIR"), "/vdso_x86_64.so"));
+const PREBUILT_VDSO_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vdso_x86_64.so"));
 #[cfg(target_arch = "riscv64")]
 const PREBUILT_VDSO_LIB: &[u8] =
     include_bytes!(concat!(env!("VDSO_LIBRARY_DIR"), "/vdso_riscv64.so"));
