@@ -15,15 +15,19 @@ options=(--rm --privileged --cgroupns=host --device /dev/kvm
     -e RUNNER_BOOT_ID_FILE=/run/benchmark-boot-id
     -e CARGO_INSTALL_ROOT=/root/asterinas/kernelet/.build/benchmark-osdk
     -e RUNNER_NAME -e BENCH_IMAGE_ID -e RUNSC_PLATFORM -e RUNSC_PROBE_OUTCOME)
+jq -r '"Measurement plan: " + (.workloads | length | tostring) + " workloads on " + (.systems | join(", "))' evidence/run.json
 docker run "${options[@]}" "$image" bash -ec '
     git config --global --add safe.directory /root/asterinas
+    echo "Building OSDK for this run"
     make install_osdk
+    echo "Preparing the Linux kernel for the measurements"
     make -C kernelet linux JOBS="$(nproc)"
 '
 # All groups run in this one Actions job. Restrict the whole process tree, including
 # QEMU and runsc helpers, through Docker before starting any measured process.
 groups=$(jq -r '[.workloads[].host_cpus | select(length > 0) | join(",")] | unique[]' evidence/run.json)
 for mask in $groups; do
+    echo "Starting workloads assigned to host CPUs $mask"
     docker run "${options[@]}" --cpuset-cpus "$mask" "$image" bash -ec '
         git config --global --add safe.directory /root/asterinas
         export PATH="$CARGO_INSTALL_ROOT/bin:$PATH"
