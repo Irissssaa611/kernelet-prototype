@@ -10,14 +10,12 @@ few members of the same interface that no kernel here calls but a kernel
 written against OSTD would reasonably reach for, kept for completeness:
 `Task::need_yield`, `CpuId::bsp`, `SpinLock::try_lock`, `WaitQueue::wake_one`,
 `VmSpace::reader_writer`, and `UserContext::general_regs` and
-`general_regs_mut`. Four more blocks carry `#[allow(dead_code)]` because they
+`general_regs_mut`. Three more blocks carry `#[allow(dead_code)]` because they
 describe a format whole although only part of it is read: the
 `PagingConstsTrait` in `src/mm/mod.rs` (the shape OSTD gives the trait; only
 `BASE_PAGE_SIZE` is read), the `pte` bits in `src/mm/page_table.rs` (every x86-64
-entry bit; the walk reads a few), the constants of `PageFaultErrorCode` in
-`src/arch/cpu/context.rs` (every bit of the hardware's error code), and the
-methods the flags macro in `src/mm/page_prop.rs` gives every flag type (not
-every type uses every method). Nothing else.
+entry bit; the walk reads a few), and the constants of `PageFaultErrorCode` in
+`src/arch/cpu/context.rs` (every bit of the hardware's error code).
 
 Where real OSTD talks to hardware, vOSTD talks to the endovisor through the
 image ABI (`src/abi.rs`): a table of services the kernelet may call, a table
@@ -64,19 +62,20 @@ endovisor's pool hands out.
 | `src/arch/cpu/mod.rs` | the CPU module: `context` | 10 |
 | `src/arch/irq.rs` | interrupt masking: the vCPU record's `irq_off` | 12 |
 | `src/arch/mm.rs` | x86-64 paging constants; what this vCPU has activated | 15 |
-| `src/arch/task/mod.rs`, `src/arch/task/switch.S` | OSTD's context switch, `switch.S` byte for byte | 9, 11 |
+| `src/arch/task/mod.rs`, `src/arch/task/switch.S` | x86-64 task context and context-switch assembly shared with OSTD | 9, 11 |
 | `src/boot/mod.rs` | the boot information: the sandbox's command line | 6 |
 | `src/boot/smp.rs` | starting the other virtual CPUs with `vcpu_boot` | 11 |
 | `src/cpu/mod.rs`, `src/cpu/local.rs` | `CpuId`, CPU-local storage indexed by vCPU, `cpu_local_cell!` | 11 |
 | `src/irq/mod.rs` | `disable_local` and `DisabledLocalIrqGuard`; interrupt or task level | 12 |
 | `src/sync/spin.rs` | OSTD's spin lock, telling the host after a long spin; `r2`, guest spin-lock tracking for idle, user entry and deferred teardown | 13, 16 |
-| `src/sync/wait.rs`, `src/sync/guard.rs`, `src/sync/mod.rs` | wait queues and lock guard behaviors, ported | 11 |
+| `src/sync/wait.rs` | wait queues shared with OSTD through a relative symbolic link | 11 |
+| `src/sync/guard.rs`, `src/sync/mod.rs` | lock guard behaviors, ported | 11 |
 | `src/task/mod.rs`, `src/task/processor.rs` | OSTD's task layer: `Task`, `switch_to_task`, `after_switching_to` | 11 |
 | `src/task/kernel_stack.rs` | `KernelStack`: kernelet stacks from the endovisor's pool | 9 |
 | `src/task/atomic_mode.rs` | `might_sleep` and atomic mode, which here is the vCPU record's two facts | 11 |
 | `src/task/preempt/` | the preemption word in the vCPU record, `inc_guard_count`, `dec_guard_count`, `irq_mask`, `irq_unmask`; the guard; `halt_cpu` | 11, 13 |
-| `src/task/scheduler/` | OSTD's scheduler injection, `might_preempt`, `reschedule`, `vcpu_idle_loop`, the default FIFO scheduler | 11 |
-| `src/task/utils.rs` | a helper of the task module, ported | – |
+| `src/task/scheduler/` | scheduler injection, `might_preempt`, `reschedule`, `vcpu_idle_loop`, the default FIFO scheduler, and OSTD's shared task scheduling information | 11 |
+| `src/task/utils.rs` | task helper shared with OSTD | – |
 | `src/timer/mod.rs`, `src/timer/jiffies.rs` | tick callbacks, run by the TICK virtual interrupt; `Jiffies` computed from the clock | 12 |
 | `src/mm/mod.rs` | address types, `paddr_to_vaddr`: every access to tenant memory goes through the host's direct map | 6 |
 | `src/mm/frame.rs` | frames of the grant, reference-counted: `Frame::into_raw`, `from_raw`, `FrameRef` | 6, 16 |
@@ -87,4 +86,4 @@ endovisor's pool hands out.
 | `src/mm/io.rs` | `VmReader`, `VmWriter`: copies that walk the table chunk by chunk | 16 |
 | `src/mm/rcu.rs` | the grace period before an unmapped frame is freed | 16 |
 | `src/mm/tlb.rs` | `TlbFlusher`, dispatched as `vm_flush` | 16 |
-| `src/mm/page_prop.rs` | page flags and properties, real OSTD's values | 15 |
+| `src/mm/page_prop.rs` | page flags and mapping properties shared with OSTD | 15 |
