@@ -93,7 +93,7 @@ guest: linux initramfs
 # --- the suite and the measurements -------------------------------------
 
 # Each test's whole output goes to .build/test-<name>.out and only its verdict
-# lines are shown; the first failure stops the suite and prints the tail of
+# lines and the active test are shown; the first failure prints the tail of
 # that output. Every test's serial log stays in .build (see each target).
 TESTS ?= asterinas-test asterinas-console-test asterinas-command-test runkl-test test-runkl-workflow
 SUITE_MAKE ?= $(MAKE)
@@ -101,8 +101,9 @@ SUITE_MAKE ?= $(MAKE)
 .PHONY: test
 test:
 	@mkdir -p $(BUILD)
-	@start=$$(date +%s); \
+	@start=$$(date +%s); index=0; \
 	for t in $(TESTS); do \
+	  index=$$((index + 1)); echo "  RUN     [$$index/$(words $(TESTS))] $$t"; \
 	  t0=$$(date +%s); \
 	  if $(SUITE_MAKE) --no-print-directory $$t > $(BUILD)/test-$$t.out 2>&1; then \
 	    echo "  PASS    $$t ($$(( $$(date +%s) - t0 )) s)"; \
