@@ -15,14 +15,11 @@ stdenv.mkDerivation {
 
   dontPatchShebangs = true;
   makeFlags = [ "CC=${stdenv.cc.targetPrefix}cc OS=${stdenv.targetPlatform.config}" ];
-  patchPhase = ''
-    runHook prePatch
-
+  patches = [ ./lmbench-unix-connect.patch ];
+  postPatch = ''
     substituteInPlace src/Makefile \
       --replace-fail "/bin/rm" "rm" \
       --replace-fail "AR=ar" ""
-
-    runHook postPatch
   '';
   buildInputs = [ libtirpc ];
   preBuild = ''
