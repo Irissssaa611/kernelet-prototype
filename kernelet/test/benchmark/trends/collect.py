@@ -13,8 +13,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 from datetime import datetime, timezone
 
 
@@ -122,11 +120,6 @@ def values(definitions, log):
     return metrics
 
 
-def report_elapsed(done, label, start):
-    while not done.wait(60):
-        print(f"{label} still running ({time.monotonic() - start:.0f}s)", flush=True)
-
-
 def measure(system, name, definitions, scratch, logs, host_cpus):
     config = next((s["runtime_config"] for s in definitions.values() if s.get("runtime_config")), {})
     cpus = config.get("smp", 1)
@@ -196,27 +189,14 @@ def collect(path, logs, group):
     run["environment"] = env
     save(path, run)
     scratch = logs / "native-build"
-    jobs = run["workloads"]
-    total = len(jobs) * len(SYSTEMS)
-    recorded = sum(len(job["systems"]) for job in jobs.values())
-    print(f"{recorded}/{total} system results already recorded; host CPUs {group}", flush=True)
-    for name, job in jobs.items():
+    for name, job in run["workloads"].items():
         if group and job["host_cpus"] != group:
             continue
         for system in SYSTEMS:
             if system in job["systems"]:
                 continue
-            label = f"[{recorded + 1}/{total}] {name} on {system}"
-            print(f"{label} started", flush=True)
-            start = time.monotonic()
-            done = threading.Event()
-            reporter = threading.Thread(target=report_elapsed, args=(done, label, start), daemon=True)
-            reporter.start()
-            try:
-                result = measure(system, name, specs(name), scratch, logs, job["host_cpus"])
-            finally:
-                done.set()
-                reporter.join()
+            print(name, system, flush=True)
+            result = measure(system, name, specs(name), scratch, logs, job["host_cpus"])
             job["systems"][system] = result
             if result["status"] == "ok":
                 files = {"kernelet": {"guest": scratch / "stage/asterinas.image",
@@ -226,8 +206,7 @@ def collect(path, logs, group):
                     if file.exists():
                         result.setdefault("artifacts", {})[label] = digest(file)
             save(path, run)
-            recorded += 1
-            print(f"{label} {result['status']} ({time.monotonic() - start:.0f}s) {result.get('reason', '')}".rstrip(), flush=True)
+            print(result["status"], result.get("reason", ""), flush=True)
     if not any("value" in metric for job in run["workloads"].values()
                for result in job["systems"].values() for metric in result.get("metrics", {}).values()):
         raise SystemExit("No system produced a measurement")
