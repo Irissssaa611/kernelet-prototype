@@ -119,25 +119,32 @@ def configure(path, archive):
 def run(config, log, timeout, qemu):
     interactive = config.read_text().splitlines()[0].split()[2] == "1"
     host_status = config.parent.parent / "host-status.log"
-    if log.resolve() == host_status.resolve():
-        sys.exit("ASTER_NATIVE_SERIAL must be separate from host-status.log")
+    host_console = config.parent.parent / "host-console.log"
+    host_logs = [host_status] if interactive else [host_status, host_console]
+    for path in host_logs:
+        if log.resolve() == path.resolve():
+            sys.exit(f"ASTER_NATIVE_SERIAL must be separate from {path}")
     log.parent.mkdir(parents=True, exist_ok=True)
-    log.unlink(missing_ok=True)
-    host_status.unlink(missing_ok=True)
+    for path in [log, *host_logs]:
+        path.unlink(missing_ok=True)
+
     # QEMU parses a comma in a chardev option even inside a single argv entry.
-    log_path = str(log).replace(",", ",,")
+    def file_backend(name, path):
+        return f"file,id={name},path={str(path).replace(',', ',,')}"
+
     if interactive:
+        log_path = str(log).replace(",", ",,")
         backend = f"stdio,id=terminal,signal=off,logfile={log_path}"
     else:
-        backend = f"file,id=terminal,path={log_path}"
-    status_path = str(host_status).replace(",", ",,")
+        backend = file_backend("terminal", host_console)
     serial = [
         "-chardev", backend, "-serial", "chardev:terminal",
-        "-chardev", f"file,id=hoststatus,path={status_path}", "-serial", "chardev:hoststatus",
+        "-chardev", file_backend("hoststatus", host_status), "-serial", "chardev:hoststatus",
     ]
+    if not interactive:
+        serial.extend(["-chardev", file_backend("workload", log), "-serial", "chardev:workload"])
     subprocess.run(qemu + serial, check=True, timeout=None if interactive else timeout)
-    # ttyS1 belongs to the outer Linux PID 1. Workload stdout is confined
-    # to ttyS0, so even an exact copy of these records cannot certify teardown.
+    # Only the outer Linux PID 1 writes the teardown records on ttyS1.
     required = [
         b"INIT: /tests/10-native exited 0",
         b"INIT: unloaded endovisor",

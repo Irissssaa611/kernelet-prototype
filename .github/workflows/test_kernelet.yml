@@ -47,6 +47,7 @@ jobs:
           path: |
             kernelet/.build/test-*.out
             kernelet/.build/serial*.log
+            kernelet/.build/asterinas-command-test/*.log
             kernelet/.build/runkl-test.*/*.serial
           include-hidden-files: true
           if-no-files-found: warn

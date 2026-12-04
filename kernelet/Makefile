@@ -508,12 +508,15 @@ asterinas-console-test:
 .PHONY: asterinas-command-test
 asterinas-command-test:
 	@mkdir -p "$(BUILD)"
-	@log="$(BUILD)/asterinas-command.out"; \
+	@log="$(BUILD)/asterinas-command.out"; run="$(BUILD)/asterinas-command-test"; \
 	  if $(MAKE) asterinas ASTER_COMMAND='exit 7' AUTO_TEST=none BENCHMARK=none \
-	        ASTER_NATIVE_RUN="$(BUILD)/asterinas-command-test" > "$$log" 2>&1; then \
+	        ASTER_NATIVE_RUN="$$run" ASTER_NATIVE_SERIAL="$$run/serial.log" > "$$log" 2>&1; then \
 	    cat "$$log"; exit 1; \
 	  fi; \
-	  grep -F 'Asterinas workload exited 7' "$$log" || { tail -40 "$$log"; exit 1; }
+	  grep -F 'Asterinas workload exited 7' "$$log" || { tail -40 "$$log"; exit 1; }; \
+	  if grep -Fq 'INIT: done' "$$run/serial.log"; then \
+	    echo 'Outer Linux wrote to the workload console'; exit 1; \
+	  fi
 
 # A clean end of the sandbox and a clean module unload, in the log $(1): when
 # the last carrier died, the endovisor gave back what the kernelet held

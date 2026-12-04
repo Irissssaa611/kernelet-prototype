@@ -424,8 +424,7 @@ int main(void)
 	}
 	mount_one("devtmpfs", "/dev", "devtmpfs");
 	ensure_console();
-	/* Native workloads share ttyS0 with the kernel log. Only PID 1 writes
-	 * the test and teardown records on this second UART. */
+	// Only PID 1 writes the test and teardown records on `ttyS1`.
 	if (access("/asterinas.conf", F_OK) == 0)
 		status_fd = open("/dev/ttyS1", O_WRONLY | O_NOCTTY | O_CLOEXEC);
 

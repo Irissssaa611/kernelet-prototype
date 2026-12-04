@@ -110,6 +110,7 @@ done:
 // thread copies it to the host serial log, including progress before a timeout.
 struct batch_console {
 	int fd;
+	int serial_fd;
 	atomic_bool closed;
 	int error;
 };
@@ -135,7 +136,8 @@ static void *relay_output(void *arg)
 			continue;
 		}
 		for (ssize_t i = 0; i < n;) {
-			ssize_t written = write(STDOUT_FILENO, buf + i, n - i);
+			ssize_t written =
+				write(console->serial_fd, buf + i, n - i);
 
 			if (written < 0 && errno == EINTR)
 				continue;
@@ -198,6 +200,10 @@ int main(void)
 	check(sandbox_set_initramfs(&sb, "/native.cpio") == 0,
 	      "attach Asterinas initramfs");
 	if (!interactive) {
+		// Outer Linux printk messages on `ttyS0` can split a workload exit record.
+		spool.serial_fd =
+			open("/dev/ttyS2", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+		check(spool.serial_fd >= 0, "open batch console");
 		spool.fd = memfd_create("guest-console", MFD_CLOEXEC);
 		check(spool.fd >= 0, "create console spool");
 		output = spool.fd;
@@ -239,6 +245,8 @@ int main(void)
 		errno = pthread_join(relay, NULL);
 		check(!errno, "finish console relay");
 		close(spool.fd);
+		check(tcdrain(spool.serial_fd) == 0, "drain batch console");
+		close(spool.serial_fd);
 		errno = spool.error;
 		check(!errno, "relay batch console");
 	}
