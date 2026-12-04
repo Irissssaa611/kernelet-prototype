@@ -184,7 +184,7 @@ function marker(ctx, shape, x, y, radius) {
   if (shape === 0) ctx.arc(x, y, radius, 0, Math.PI * 2);
   if (shape === 1) ctx.rect(x - radius, y - radius, radius * 2, radius * 2);
   if (shape >= 2) {
-    const sides = [4, 3, 5][shape - 2];
+    const sides = shape === 2 ? 4 : 3;
     for (let i = 0; i < sides; i++) {
       const angle = (i * 2 * Math.PI) / sides - Math.PI / 2;
       const px = x + radius * 1.3 * Math.cos(angle),
