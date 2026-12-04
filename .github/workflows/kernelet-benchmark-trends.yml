@@ -19,7 +19,14 @@ jobs:
     steps:
       # Previous benchmark containers can leave root-owned build directories.
       - name: Restore ownership of the benchmark checkout
-        run: sudo chown -hR --from=root "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+        timeout-minutes: 3
+        run: |
+          if [[ -z "$(find "$GITHUB_WORKSPACE" -maxdepth 1 -mindepth 1 -print -quit)" ]]; then
+            echo "Starting with an empty benchmark checkout"
+          else
+            echo "Checking ownership of the existing benchmark checkout"
+            sudo -n chown -hR --from=root "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+          fi
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -58,7 +65,7 @@ jobs:
       - name: Record an interruption
         if: failure() && steps.plan.outcome == 'success'
         run: |
-          sudo python3 - <<'PYTHON'
+          sudo -n python3 - <<'PYTHON'
           import json
           from pathlib import Path
           path = Path("evidence/run.json")
@@ -70,7 +77,7 @@ jobs:
 
       - name: Make checkpoints readable
         if: always() && steps.plan.outcome == 'success'
-        run: sudo chmod -R a+rX evidence
+        run: sudo -n chmod -R a+rX evidence
 
       - name: Save the run record
         if: always() && steps.plan.outcome == 'success'
