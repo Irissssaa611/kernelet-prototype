@@ -15,11 +15,19 @@
 pub fn might_sleep() {
     let guard_count = super::preempt::cpu_local::get_guard_count();
     let irq_off = super::preempt::cpu_local::irq_is_off();
-    if (guard_count != 0 || irq_off) && !crate::in_bootstrap_context() {
+    if guard_count != 0 || irq_off {
         panic!(
             "this function might break atomic mode (guards = {}, interrupts masked = {}; last masked at {:?})",
             guard_count, irq_off, crate::irq::last_mask()
         );
+    }
+}
+
+/// Checks that the caller can sleep once this vCPU has a current task.
+#[track_caller]
+pub(crate) fn might_sleep_or_in_bootstrap() {
+    if !crate::in_bootstrap_context() {
+        might_sleep();
     }
 }
 
@@ -28,7 +36,7 @@ pub fn might_sleep() {
 pub(crate) fn assert_quiescent() {
     assert_eq!(super::preempt::cpu_local::get_guard_count(), 0);
     assert!(!crate::irq::has_local_guard());
-    might_sleep();
+    might_sleep_or_in_bootstrap();
 }
 
 /// A marker trait for guard types that enforce the atomic mode.
