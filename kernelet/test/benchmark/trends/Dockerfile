@@ -10,3 +10,8 @@ RUN curl -fsSL --retry 4 https://storage.googleapis.com/gvisor/releases/release/
     && echo '124075661a9a40451f3e8c4ba363778a538bfb36521fbebb96a4945f261920383ccce2c6e39081f355907d4767730de48abe548f978cffe19a640353e96dd84d  /tmp/gvisor.tar.zstd' | sha512sum -c - \
     && tar --zstd -xf /tmp/gvisor.tar.zstd -C /usr/local/bin \
     && rm /tmp/gvisor.tar.zstd && runsc --version
+
+# Each CPU group gets a fresh container. Cache the tools from this checkout
+# in their shared image before any workload starts measuring.
+RUN --mount=type=bind,target=/src \
+    nix-build /src/test/initramfs/nix --tarball-ttl 2592000 --no-out-link -A benchmark.package

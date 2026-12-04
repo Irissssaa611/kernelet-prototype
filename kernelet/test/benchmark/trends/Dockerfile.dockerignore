@@ -1,0 +1,5 @@
+**
+!flake.lock
+!distro/nixpkgs.nix
+!test/initramfs/nix/**
+!test/initramfs/src/benchmark/**
