@@ -96,7 +96,7 @@ def environment():
     cpu = dict(line.split(":", 1) for line in output("lscpu").splitlines() if ":" in line)
     runsc = shutil.which("runsc")
     return {"arch": platform.machine(), "cpu": cpu["Model name"].strip(), "host_kernel": platform.release(),
-            "affinity": sorted(os.sched_getaffinity(0)), "runner": os.getenv("RUNNER_PROFILE", "local"),
+            "affinity": sorted(os.sched_getaffinity(0)), "runner": os.getenv("RUNNER_NAME", "local"),
             "image": os.getenv("BENCH_IMAGE_ID"), "toolchain": output("rustc", "--version"),
             "host_memory_mib": int(Path("/proc/meminfo").read_text().splitlines()[0].split()[1]) // 1024,
             "threads_per_core": cpu.get("Thread(s) per core", "").strip(), "qemu": output("qemu-system-x86_64", "--version").splitlines()[0],

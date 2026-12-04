@@ -40,7 +40,7 @@ def capture():
                                      "TYPE,SIZE,MODEL,ROTA"], text=True)
     return {"boot_id_sha256": boot_id(), "arch": platform.machine(), "kernel": platform.release(),
             "os": platform.freedesktop_os_release().get("PRETTY_NAME"),
-            "runner": os.getenv("RUNNER_PROFILE", "local"),
+            "runner": os.getenv("RUNNER_NAME", "local"),
             "runner_image": os.getenv("ImageOS"), "runner_image_version": os.getenv("ImageVersion"),
             "vendor": read("/sys/class/dmi/id/sys_vendor"), "machine_model": read("/sys/class/dmi/id/product_name"),
             "cpuinfo": {k: fields.get(k) for k in ("vendor_id", "model name", "cpu family", "model", "stepping",
