@@ -68,6 +68,10 @@ async function loadWorkload(preferred) {
     const data = await read("../workloads/" + job.file);
     if (request !== generation) return;
     series = data;
+    if (!keys.includes(preferred) && !data[$("metric").value]?.[current().id]) {
+      const available = keys.find((key) => data[key]?.[current().id]);
+      if (available) $("metric").value = available;
+    }
     render();
   } catch (e) {
     if (request === generation) notice(e.message);
