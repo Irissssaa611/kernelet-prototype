@@ -41,7 +41,13 @@ jobs:
         run: |
           test -c /dev/kvm
           base="$(cat kernelet/DOCKER_IMAGE)"
-          docker pull --platform linux/amd64 "$base"
+          if [[ "$base" == *@sha256:* && "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$base" 2>/dev/null)" == linux/amd64 ]]; then
+            echo "Using cached benchmark base $base"
+          elif ! docker pull --platform linux/amd64 "$base"; then
+            echo "Retrying the benchmark base image pull in 5 seconds"
+            sleep 5
+            docker pull --platform linux/amd64 "$base"
+          fi
           digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base")
           echo "BENCH_IMAGE_ID=$digest" >> "$GITHUB_ENV"
           docker build --network host --build-arg "KERNELET_IMAGE=$digest" \
