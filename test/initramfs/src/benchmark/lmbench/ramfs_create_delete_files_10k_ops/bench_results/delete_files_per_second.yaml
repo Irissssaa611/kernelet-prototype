@@ -1,0 +1,11 @@
+alert:
+  bigger_is_better: true
+  threshold: 125%
+chart:
+  description: lat_fs -s 10k
+  legend: File deletion rate on {system}
+  title: '[Ramfs] File deletion throughput (10 KiB)'
+  unit: files per second
+result_extraction:
+  result_index: 4
+  search_pattern: ^10k\t[0-9]+\t[0-9]+\t[0-9]+
