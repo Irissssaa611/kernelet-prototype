@@ -15,6 +15,7 @@
 !kernelet/Cargo.lock
 !kernelet/runkl/Makefile
 !kernelet/runkl/Cargo.lock
+!kernelet/runkl/host/examples/podman/storage.conf
 !kernelet/tools/find-busybox.sh
 **/.build
 **/target
