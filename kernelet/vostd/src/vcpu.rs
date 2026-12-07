@@ -508,6 +508,9 @@ pub(crate) fn idle(deadline_ns: u64) {
     crate::mm::vm_space::retire::drain_if_safe();
     // SAFETY: the service sleeps on the current kernelet stack and returns.
     unsafe { (svc().vcpu_idle)(deadline_ns) }
+    // An idle return raises a timer interrupt, including when a pending kick
+    // prevented sleep. Service it before the idle task tests for preemption.
+    deliver_pending_no_switch();
 }
 
 /// Tells the host that this vCPU has been spinning on a lock whose holder may
