@@ -2,7 +2,7 @@ name: Deploy Asterinas book to GitHub Pages
 
 on:
   push:
-    branches: [main]
+    branches: [pages-deploy]
     paths:
       - book/**
       - .github/workflows/book-pages.yml
@@ -19,10 +19,10 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
 
       - name: Install mdbook
         run: |
@@ -30,20 +30,23 @@ jobs:
           sudo mv mdbook /usr/local/bin/
 
       - name: Install mdbook-mermaid
-        run: cargo install mdbook-mermaid --version 0.17.0
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          source "$HOME/.cargo/env"
+          cargo install mdbook-mermaid --version 0.17.0
 
       - name: Build the book
         working-directory: book
         run: mdbook build
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v3
         with:
           path: book/book
 
   deploy:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
