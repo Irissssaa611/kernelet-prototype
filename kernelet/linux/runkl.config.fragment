@@ -246,3 +246,7 @@ CONFIG_FANOTIFY=y
 CONFIG_IO_URING=y
 CONFIG_SYSFS_SYSCALL=y
 CONFIG_SHMEM=y
+
+# Share the host image cache with the disposable manager.
+CONFIG_FUSE_FS=y
+CONFIG_VIRTIO_FS=y

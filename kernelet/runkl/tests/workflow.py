@@ -81,7 +81,7 @@ def database_examples(env):
 
 
 def walkthrough(work):
-    env = dict(os.environ, RUNKL_WORK_DIR=str(work))
+    env = dict(os.environ, RUNKL_WORK_DIR=str(work), RUNKL_IMAGE_CACHE_DIR=str(work / "images"))
     for variable in ("IMAGE", "DOCKERFILE", "NAME", "RUN_ID", "MANAGER", "MANAGER_DAEMON", "MAKEFLAGS"):
         env.pop(variable, None)
     for args in (["run-runkl"], ["create-runkl", "NAME=demo"], ["start-runkl"],
@@ -107,8 +107,10 @@ def walkthrough(work):
     make(env, "start-runkl", expected=2)
     script.write_text("echo version-two\n")
     assert make(env, "start-runkl", "RUN_ID=" + record["id"]).stdout == "version-one\n"
+    # A standalone Dockerfile uses the documented Dockerfile-only dependency.
+    os.utime(file, None)
     assert make(env, "run-runkl", recipe).stdout == "version-two\n"
-    old_archive = work / "images" / (record["image_id"][7:] + ".tar")
+    old_archive = work / "images" / "archives" / (record["image_id"][7:] + ".tar")
     assert not old_archive.exists()
     for backend in ("podman", "containerd"):
         assert make(env, "run-runkl", recipe, f"MANAGER={backend}").stdout == "version-two\n"
@@ -128,7 +130,7 @@ def walkthrough(work):
     assert "restored" in make(env, "inspect-runkl", "NAME=offline").stdout
     for _ in range(2):
         make(env, "rm-runkl", "RUN_ID=" + info["id"])
-    assert (work / "images" / (info["image_id"][7:] + ".tar")).exists()
+    assert (work / "images" / "archives" / (info["image_id"][7:] + ".tar")).exists()
     print("PASS runkl developer workflow", flush=True)
 
 

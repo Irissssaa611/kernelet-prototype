@@ -8,7 +8,9 @@ From the top-level checkout on an x86-64 host with `/dev/kvm`, pull the developm
 
 ```sh
 docker pull "$(cat kernelet/DOCKER_IMAGE)"
-docker run --name runkl-dev -it --device /dev/kvm -v "$PWD:/asterinas" -w /asterinas/kernelet \
+docker run --name runkl-dev -it --device /dev/kvm \
+  --cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
+  -v "$PWD:/asterinas" -w /asterinas/kernelet \
     "$(cat kernelet/DOCKER_IMAGE)" bash
 ```
 

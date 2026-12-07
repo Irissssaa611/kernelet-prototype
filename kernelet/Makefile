@@ -128,8 +128,12 @@ runkl-test:
 	  runkl/tests/manager/prepare-root.sh; \
 	  runkl/tests/manager/boot.sh
 
+.PHONY: test-runkl-image-cache
+test-runkl-image-cache:
+	@python3 runkl/tests/image-cache.py
+
 .PHONY: test-runkl-workflow
-test-runkl-workflow:
+test-runkl-workflow: test-runkl-image-cache
 	@python3 runkl/tests/workflow.py
 
 # --- the Linux patch (the carrier hooks)---------------------------------
@@ -611,7 +615,7 @@ distclean: clean-runtime
 	-$(KBUILD) mrproper
 
 # Pass workload inputs as data. IMAGE also names a kernel build artifact above.
-RUNKL_COMMANDS := create-manager stop-manager create-runkl start-runkl run-runkl inspect-runkl rm-runkl
+RUNKL_COMMANDS := build-runkl-image create-manager stop-manager create-runkl start-runkl run-runkl inspect-runkl rm-runkl
 .PHONY: $(RUNKL_COMMANDS)
 $(RUNKL_COMMANDS): private export RUNKL_SOURCE_IMAGE := $(if $(filter command line environment,$(origin IMAGE)),$(value IMAGE))
 $(RUNKL_COMMANDS): private export DOCKERFILE := $(value DOCKERFILE)

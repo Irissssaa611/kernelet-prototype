@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 """Build and control one checkout's dedicated Linux manager."""
+import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +16,10 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get("RUNKL_WORK_DIR", ROOT / ".build/runkl-workflow")).resolve()
+CACHE = Path(os.environ.get("RUNKL_IMAGE_CACHE_DIR", WORK / "images")).resolve()
+PUBLISHED = CACHE / "archives"
+CACHE_MOUNT = Path("/mnt/runkl-cache")
+STAGE_MOUNT = Path("/mnt/runkl-stage")
 VM_STATE = WORK / "manager.json"
 PENDING = WORK / "booting.json"
 HERE = Path(__file__).resolve().parent
@@ -26,6 +31,150 @@ def write_json(path, value):
         tmp.flush()
         os.fsync(tmp.fileno())
     os.replace(tmp.name, path)
+    sync_directory(path.parent)
+
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def prepare_cache():
+    CACHE.mkdir(parents=True, exist_ok=True)
+    # Serialize the first claim even when two work directories race.
+    with (CACHE / "owner").open("a+") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        owner.seek(0)
+        previous = owner.read().strip()
+        if previous and previous != str(WORK):
+            raise RuntimeError(f"Image cache belongs to {previous}; choose another RUNKL_IMAGE_CACHE_DIR")
+        if not previous:
+            owner.write(str(WORK))
+            owner.flush()
+            os.fsync(owner.fileno())
+    PUBLISHED.mkdir(exist_ok=True)
+    # Old indexes keep their image IDs and checksums after this restartable move.
+    for archive in CACHE.glob("*.tar"):
+        destination = PUBLISHED / archive.name
+        if not destination.exists():
+            archive.rename(destination)
+        elif digest(archive) == digest(destination):
+            archive.unlink()
+        else:
+            raise RuntimeError(f"Conflicting image archives: {archive} and {destination}")
+    index_path = CACHE / "index.json"
+    if index_path.exists():
+        index = json.loads(index_path.read_text())
+        for archive in PUBLISHED.glob("*.tar"):
+            if "sha256:" + archive.stem not in index["archives"]:
+                archive.unlink()
+    for pending in CACHE.glob("save-*"):
+        pending.unlink()
+    sync_directory(PUBLISHED)
+    sync_directory(CACHE)
+
+
+def virtiofs_program():
+    program = shutil.which("virtiofsd")
+    if program is None and os.access("/usr/libexec/virtiofsd", os.X_OK):
+        program = "/usr/libexec/virtiofsd"
+    if program is None:
+        raise RuntimeError("Install virtiofsd in the host environment running QEMU")
+    devices = subprocess.check_output(["qemu-system-x86_64", "-device", "help"], text=True)
+    if "vhost-user-fs-pci" not in devices:
+        raise RuntimeError("Install QEMU with vhost-user-fs-pci support to mount the image cache")
+    return program
+
+
+def start_shares(vm):
+    directory = paths(vm)[0]
+    published = directory / "cache"
+    published.mkdir(exist_ok=True)
+    stage = directory / "stage"
+    stage.mkdir(exist_ok=True)
+    # Persist paths before acquiring resources so interrupted startup can recover.
+    vm["shares"] = []
+    vm["share_runtime"] = tempfile.mkdtemp(prefix="runkl-fs-")
+    vm["cache_mount"] = str(published)
+    write_json(PENDING, vm)
+    try:
+        subprocess.run(["mount", "--bind", PUBLISHED, published], check=True)
+        subprocess.run(["mount", "-o", "remount,bind,ro", published], check=True)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError("Cannot mount the host image cache read-only; run the development "
+                           "container with --cap-add SYS_ADMIN --security-opt apparmor=unconfined "
+                           "--security-opt seccomp=unconfined") from exc
+    arguments = ["-object", "memory-backend-memfd,id=mem,size=8G,share=on",
+                 "-numa", "node,memdev=mem"]
+    for tag, source in (("runkl-cache", published), ("runkl-stage", stage)):
+        runtime = directory / tag
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        sock = Path(vm["share_runtime"]) / (tag + ".sock")
+        proc = subprocess.Popen(
+            [ROOT.parent / "tools/run_virtiofsd.sh", "--daemon-bin", virtiofs_program(),
+             "--work-dir", runtime, "--shared-dir", source, "--socket-path", sock, "--cache-mode", "never"],
+            stdin=subprocess.DEVNULL, start_new_session=True)
+        vm["shares"].append({"pid": proc.pid, "socket": str(sock)})
+        write_json(PENDING, vm)
+        deadline = time.monotonic() + 10
+        while not sock.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(.05)
+        if not sock.exists() or proc.poll() is not None:
+            raise RuntimeError(f"virtiofsd failed to start; see {runtime / 'virtiofsd.log'}")
+        arguments += ["-chardev", f"socket,id={tag},path={sock}",
+                      "-device", f"vhost-user-fs-pci,chardev={tag},tag={tag}"]
+    return arguments
+
+
+def stop_shares(vm):
+    for share in vm.get("shares", []):
+        pid = share["pid"]
+        cmdline = Path(f"/proc/{pid}/cmdline")
+        try:
+            args = cmdline.read_bytes().split(b"\0")
+        except FileNotFoundError:
+            args = []
+        if os.fsencode(share["socket"]) in args:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(100):
+                try:
+                    running = cmdline.read_bytes()
+                except FileNotFoundError:
+                    break
+                if not running:
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError(f"virtiofsd is still using {share['socket']}")
+        Path(share["socket"]).unlink(missing_ok=True)
+        Path(share["socket"] + ".pid").unlink(missing_ok=True)
+    runtime = vm.get("share_runtime")
+    if runtime and Path(runtime).exists():
+        Path(runtime).rmdir()
+    mount = vm.get("cache_mount")
+    if mount and subprocess.run(["mountpoint", "-q", mount]).returncode == 0:
+        subprocess.run(["umount", mount], check=True)
+    stage = paths(vm)[0] / "stage"
+    if stage.exists():
+        shutil.rmtree(stage)
+
+
+def mount_shares(vm):
+    with (paths(vm)[0] / "mounts.log").open("ab") as log:
+        result = remote(vm, ["sh", "-ec",
+            "mkdir -p /mnt/runkl-cache /mnt/runkl-stage; "
+            "mountpoint -q /mnt/runkl-cache || mount -t virtiofs -o ro runkl-cache /mnt/runkl-cache; "
+            "mountpoint -q /mnt/runkl-stage || mount -t virtiofs runkl-stage /mnt/runkl-stage; "
+            'test "$(findmnt -n -o SOURCE -T /mnt/runkl-cache)" = runkl-cache; '
+            'test "$(findmnt -n -o SOURCE -T /mnt/runkl-stage)" = runkl-stage; ls /mnt/runkl-cache /mnt/runkl-stage >/dev/null'],
+            stdout=log, stderr=log)
+    if result.returncode:
+        raise RuntimeError(f"Cannot mount virtio-fs; enable CONFIG_VIRTIO_FS in the manager kernel. "
+                           f"See {paths(vm)[0] / 'mounts.log'}")
 
 
 def digest(path):
@@ -41,7 +190,7 @@ def current():
 
 
 def alive(vm):
-    if not vm:
+    if not vm or "pid" not in vm:
         return False
     try:
         args = Path(f"/proc/{vm['pid']}/cmdline").read_bytes().split(b"\0")
@@ -86,6 +235,7 @@ def discard(vm, graceful=False, keep_disk=False):
             time.sleep(.1)
         if alive(vm):
             raise RuntimeError(f"Manager VM is still using {disk}")
+    stop_shares(vm)
     if not keep_disk:
         disk.unlink(missing_ok=True)
     # The serial transcript stays in the host workspace.
@@ -111,8 +261,8 @@ def build_inputs(archive):
     cpu = subprocess.check_output(["make", "-s", "--no-print-directory", "print-qemu-cpu"],
                                   cwd=ROOT, env=env, text=True).strip() + ",+invtsc"
     inputs = [archive, kernel / "bzImage", kernel / "endovisor.ko", Path(__file__),
-              HERE / "guest.py", *sorted(x for x in install.rglob("*") if x.is_file())]
-    identity = hashlib.sha256((cpu + "".join(map(digest, inputs))).encode()).hexdigest()
+              HERE / "guest.py", ROOT.parent / "tools/run_virtiofsd.sh", *sorted(x for x in install.rglob("*") if x.is_file())]
+    identity = hashlib.sha256((str(CACHE) + cpu + "".join(map(digest, inputs))).encode()).hexdigest()
     return identity, cpu, install
 
 
@@ -166,11 +316,13 @@ def boot(archive, install, cpu, identity, existing=None):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             vm["port"] = sock.getsockname()[1]
+        share_args = start_shares(vm)
         cmd = ["qemu-system-x86_64", "-name", vm["name"], "-machine", "q35,accel=kvm",
                "-cpu", cpu, "-smp", "2", "-m", "8G", "-display", "none", "-monitor", "none",
                "-serial", f"file:{serial}", "-no-reboot", "-kernel", WORK / "kernel/bzImage",
                "-drive", f"file={disk},format=raw,if=virtio", "-append", "root=/dev/vda rw rootwait console=ttyS0",
                "-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{vm['port']}-:22"]
+        cmd.extend(share_args)
         with (directory / "qemu.log").open("wb") as log:
             process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                        start_new_session=True)
@@ -181,6 +333,7 @@ def boot(archive, install, cpu, identity, existing=None):
             status = remote(vm, ["sh", "-ec", "test -c /dev/endovisor || insmod /opt/runkl/endovisor.ko; docker info >/dev/null"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if status.returncode == 0:
+                mount_shares(vm)
                 if not existing:
                     # Docker archives restore tags. Seed the demo base and the
                     # guide's short tag before publishing a fresh VM as ready.
@@ -197,8 +350,10 @@ def boot(archive, install, cpu, identity, existing=None):
     except BaseException:
         if "pid" in vm:
             discard(vm, keep_disk=bool(existing))
-        elif not existing:
-            disk.unlink(missing_ok=True)
+        else:
+            stop_shares(vm)
+            if not existing:
+                disk.unlink(missing_ok=True)
         PENDING.unlink(missing_ok=True)
         raise
 
@@ -214,17 +369,22 @@ def recover_boot():
 
 def prepare(active):
     recover_boot()
+    virtiofs_program()
+    prepare_cache()
     archive = Path(os.environ.get("RUNKL_MANAGER_ROOTFS",
                        "/opt/kernelet/runkl/ubuntu24.04-manager-rootfs.tar.gz"))
     identity, cpu, install = build_inputs(archive)
     old = current()
     if alive(old) and old["inputs"] == identity:
         remote(old, ["sh", "-ec", "test -c /dev/endovisor && systemctl is-active --quiet docker containerd"], check=True)
+        mount_shares(old)
         return old
     if active:
         names = ", ".join(f"{r['name']} (run ID {r['id']})" for r in active)
         raise RuntimeError(f"Workloads using an outdated or unavailable manager VM: {names}")
     resume = old if old and old["inputs"] == identity and paths(old)[1].exists() else None
+    if old and not alive(old):
+        stop_shares(old)
     vm = boot(archive, install, cpu, identity, existing=resume)
     try:
         if old and not resume:

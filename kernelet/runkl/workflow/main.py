@@ -74,7 +74,7 @@ def active():
 def validate(cmd, env):
     file, image = env.get("DOCKERFILE"), env.get("RUNKL_SOURCE_IMAGE")
     name, run_id = env.get("NAME"), env.get("RUN_ID")
-    if cmd in ("create-runkl", "run-runkl"):
+    if cmd in ("build-runkl-image", "create-runkl", "run-runkl"):
         if bool(file) == bool(image):
             raise ValueError("Specify exactly one of DOCKERFILE and IMAGE.")
         if run_id:
@@ -84,13 +84,13 @@ def validate(cmd, env):
         if env.get("MANAGER") not in (None, "", "docker", "podman", "containerd"):
             raise ValueError("MANAGER must be docker, podman or containerd.")
     elif file or image:
-        raise ValueError("DOCKERFILE and IMAGE apply only to create-runkl and run-runkl.")
+        raise ValueError("DOCKERFILE and IMAGE apply to build-runkl-image, create-runkl and run-runkl.")
     if cmd == "start-runkl" and not (name or run_id):
         raise ValueError("Specify NAME or RUN_ID to start a created workload.")
-    if cmd not in ("create-runkl", "run-runkl") and env.get("MANAGER"):
+    if cmd not in ("build-runkl-image", "create-runkl", "run-runkl") and env.get("MANAGER"):
         raise ValueError("MANAGER selects the manager when creating a workload.")
-    if cmd not in ("create-manager", "create-runkl", "run-runkl") and env.get("MANAGER_DAEMON"):
-        raise ValueError("Set MANAGER_DAEMON on create-manager, create-runkl or run-runkl.")
+    if cmd not in ("create-manager", "build-runkl-image", "create-runkl", "run-runkl") and env.get("MANAGER_DAEMON"):
+        raise ValueError("Set MANAGER_DAEMON on create-manager, build-runkl-image, create-runkl or run-runkl.")
     if cmd in ("create-manager", "stop-manager") and (name or run_id):
         raise ValueError("NAME and RUN_ID select workloads.")
     if name and run_id:
@@ -132,8 +132,9 @@ def retire(index, vm, log):
                     old["resident"] = False
                     save(old)
             images.drop_copies(vm, image_id, index["sources"], log)
-        images.archive(image_id).unlink(missing_ok=True)
         del index["archives"][image_id]
+        write_json(images.CACHE / "index.json", index)
+        images.archive(image_id).unlink(missing_ok=True)
     if images.CACHE.exists():
         write_json(images.CACHE / "index.json", index)
 
@@ -324,6 +325,21 @@ def main(cmd):
             manager.stop()
             DAEMON.unlink(missing_ok=True)
             return 0
+        if cmd == "build-runkl-image":
+            file = Path(os.path.abspath(env["DOCKERFILE"])) if env.get("DOCKERFILE") else None
+            vm = prepare()
+            try:
+                index = images.read_index()
+                with (WORK / "image-build.log").open("wb") as log:
+                    image_id = images.resolve(vm, file, env.get("RUNKL_SOURCE_IMAGE"), index, log)
+                    retire(index, vm, log)
+                print(image_id)
+            except Exception as exc:
+                raise RuntimeError(f"Image build failed: {exc}. See {WORK / 'image-build.log'}") from exc
+            finally:
+                if not DAEMON.exists() and not active():
+                    manager.stop()
+            return 0
         if cmd in ("create-runkl", "run-runkl"):
             vm, r = create(env, sys.stdout if cmd == "create-runkl" else sys.stderr)
             if cmd == "create-runkl":
@@ -352,7 +368,7 @@ def main(cmd):
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--help"]:
-        print("Usage: main.py {create-manager,stop-manager,create-runkl,start-runkl,run-runkl,inspect-runkl,rm-runkl}\nMake entry points for the developer's workspace-local runkl workflow.")
+        print("Usage: main.py {build-runkl-image,create-manager,stop-manager,create-runkl,start-runkl,run-runkl,inspect-runkl,rm-runkl}\nMake entry points for the developer's workspace-local runkl workflow.")
         sys.exit(0)
     try:
         sys.exit(main(sys.argv[1]))

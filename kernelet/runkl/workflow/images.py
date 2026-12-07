@@ -5,13 +5,16 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
+import sys
+import time
 import subprocess
 import tarfile
 import tempfile
 
-from manager import HERE, ROOT, WORK, digest, remote, write_json
-
-CACHE = WORK / "images"
+from manager import (CACHE, CACHE_MOUNT, HERE, PUBLISHED, ROOT, STAGE_MOUNT, WORK,
+                     current, digest, paths, prepare_cache, remote, sync_directory, write_json)
 
 
 def tag(image_id):
@@ -19,7 +22,7 @@ def tag(image_id):
 
 
 def archive(image_id):
-    return CACHE / (image_id.removeprefix("sha256:") + ".tar")
+    return PUBLISHED / (image_id.removeprefix("sha256:") + ".tar")
 
 
 def valid(image_id, index):
@@ -78,11 +81,16 @@ def container_image(vm, reference):
 
 def save(vm, image_id, index, log):
     path = archive(image_id)
-    with tempfile.NamedTemporaryFile(dir=CACHE, delete=False) as tmp:
+    stage = paths(vm)[0] / "stage"
+    with tempfile.NamedTemporaryFile(dir=stage, delete=False) as exported:
+        export_path = Path(exported.name)
+    with tempfile.NamedTemporaryFile(dir=CACHE, prefix="save-", delete=False) as tmp:
         tmp_path = Path(tmp.name)
     try:
-        with tmp_path.open("wb") as output:
-            remote(vm, ["docker", "image", "save", tag(image_id)], stdout=output, stderr=log, check=True)
+        remote(vm, ["docker", "image", "save", "-o", STAGE_MOUNT / export_path.name, tag(image_id)],
+               stdout=log, stderr=log, check=True)
+        # Verify a private copy, then publish it outside the writable guest share.
+        shutil.copyfile(export_path, tmp_path)
         with tarfile.open(tmp_path) as tar:
             entry, = json.load(tar.extractfile("manifest.json"))
             config = tar.extractfile(entry["Config"]).read()
@@ -98,32 +106,57 @@ def save(vm, image_id, index, log):
                     checksum.update(block)
                 if expected != "sha256:" + checksum.hexdigest():
                     raise RuntimeError("Image archive layer checksum mismatch")
-        index["archives"][image_id] = digest(tmp_path)
+        checksum = digest(tmp_path)
+        with tmp_path.open("rb") as saved:
+            os.fsync(saved.fileno())
         os.replace(tmp_path, path)
+        sync_directory(PUBLISHED)
+        index["archives"][image_id] = checksum
     finally:
         tmp_path.unlink(missing_ok=True)
+        export_path.unlink(missing_ok=True)
 
 
 def resolve(vm, file, reference, index, log):
-    CACHE.mkdir(exist_ok=True)
     source = "file:" + str(file) if file else "image:" + reference
     prior = index["sources"].get(source)
     if file:
-        cache_from = []
-        if prior and valid(prior, index):
-            load(vm, prior, "docker", index, log)
-            cache_from = ["--cache-from", tag(prior)]
-        image_id = build(vm, file, cache_from, log)
-    elif prior and valid(prior, index):
+        stamps = CACHE / "stamps"
+        stamps.mkdir(exist_ok=True)
+        stamp = stamps / hashlib.sha256(os.fsencode(file)).hexdigest()
+        if (not prior or not valid(prior, index) or
+                (stamp.exists() and stamp.read_text().strip() != prior)):
+            stamp.unlink(missing_ok=True)
+        makefile = HERE / "image.mk"
+        example = ROOT / "examples" / file.parent.name
+        if file == example / "Dockerfile" and (example / "Makefile").is_file():
+            makefile = example / "Makefile"
+        env = os.environ.copy()
+        for key in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"):
+            env.pop(key, None)
+        env.update(IMAGE_STAMP=str(stamp), DOCKERFILE=str(file),
+                   RUNKL_BUILD_IMAGE=shlex.join([sys.executable, str(Path(__file__).resolve()),
+                                                "--build", str(file), "--stamp", str(stamp)]))
+        subprocess.run(["make", "--no-print-directory", "-f", makefile, "image"],
+                       cwd=file.parent, env=env, check=True, stdout=log, stderr=log)
+        index.update(read_index())
+        log.write(f"Resolved host image {index['sources'][source]}\n".encode())
+        log.flush()
+        return index["sources"][source]
+    if prior and valid(prior, index):
         return prior
-    else:
+    image_id = container_image(vm, reference)
+    if image_id is None and prior:
+        image_id = container_image(vm, prior)
+    if image_id is None:
+        remote(vm, ["docker", "pull", "--platform=linux/amd64", "--", reference],
+               stdout=log, stderr=log, check=True)
         image_id = container_image(vm, reference)
-        if image_id is None and prior:
-            image_id = container_image(vm, prior)
-        if image_id is None:
-            remote(vm, ["docker", "pull", "--platform=linux/amd64", "--", reference],
-                   stdout=log, stderr=log, check=True)
-            image_id = container_image(vm, reference)
+    publish(vm, source, image_id, index, log)
+    return image_id
+
+
+def publish(vm, source, image_id, index, log):
     if not image_id or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
         raise RuntimeError("Expected a linux/amd64 image ID")
     remote(vm, ["docker", "tag", image_id, tag(image_id)], check=True)
@@ -131,7 +164,32 @@ def resolve(vm, file, reference, index, log):
         save(vm, image_id, index, log)
     index["sources"][source] = image_id
     write_json(CACHE / "index.json", index)
-    return image_id
+
+
+def build_target(file, stamp):
+    # Called by Make while the parent workflow owns the work-directory lock.
+    vm = current()
+    index = read_index()
+    source = "file:" + str(file)
+    prior = index["sources"].get(source)
+    cache_from = []
+    if prior and valid(prior, index):
+        load(vm, prior, "docker", index, sys.stderr)
+        cache_from = ["--cache-from", tag(prior)]
+    started = time.time_ns()
+    image_id = build(vm, file, cache_from, sys.stderr)
+    publish(vm, source, image_id, index, sys.stderr)
+    with tempfile.NamedTemporaryFile(dir=stamp.parent, mode="w", delete=False) as output:
+        pending = Path(output.name)
+        try:
+            output.write(image_id + "\n")
+            output.flush()
+            os.utime(pending, ns=(started, started))
+            os.fsync(output.fileno())
+            os.replace(pending, stamp)
+            sync_directory(stamp.parent)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 def load(vm, image_id, manager, index, log):
@@ -139,17 +197,16 @@ def load(vm, image_id, manager, index, log):
     if not valid(image_id, index):
         raise RuntimeError(f"Missing or corrupt host archive for {image_id}")
     def import_archive(cmd):
-        with archive(image_id).open("rb") as inp:
-            remote(vm, cmd, check=True, stdin=inp, stdout=log, stderr=log)
+        remote(vm, cmd, check=True, stdout=log, stderr=log)
     if manager in ("docker", "containerd") and container_image(vm, ref) != image_id:
-        import_archive(["docker", "load"])
+        import_archive(["docker", "load", "-i", CACHE_MOUNT / archive(image_id).name])
         if container_image(vm, ref) != image_id:
             raise RuntimeError("Imported Docker image ID mismatch")
     if manager == "podman":
         cmd = ["podman", "image", "inspect", "--format", "{{.Id}}", image_id[7:]]
         check = remote(vm, cmd, stdout=subprocess.PIPE, stderr=log, text=True)
         if check.returncode or check.stdout.strip().removeprefix("sha256:") != image_id[7:]:
-            import_archive(["podman", "load"])
+            import_archive(["podman", "load", "-i", CACHE_MOUNT / archive(image_id).name])
             actual = remote(vm, cmd, stdout=subprocess.PIPE, check=True, text=True).stdout.strip()
             if actual.removeprefix("sha256:") != image_id[7:]:
                 raise RuntimeError("Imported Podman image ID mismatch")
@@ -164,7 +221,7 @@ def load(vm, image_id, manager, index, log):
             return None
 
         if config_id() != image_id:
-            import_archive(["ctr", "images", "import", "--snapshotter=native", "-"])
+            import_archive(["ctr", "images", "import", "--snapshotter=native", CACHE_MOUNT / archive(image_id).name])
             if config_id() != image_id:
                 raise RuntimeError("Imported containerd image ID mismatch")
 
@@ -189,6 +246,7 @@ def drop_copies(vm, image_id, sources, log):
 
 
 def read_index():
+    prepare_cache()
     path = CACHE / "index.json"
     return json.loads(path.read_text()) if path.exists() else {"archives": {}, "sources": {}}
 
@@ -196,4 +254,10 @@ def read_index():
 if __name__ == "__main__":
     import argparse
 
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", type=Path, help="build a Dockerfile under the parent workflow lock")
+    parser.add_argument("--stamp", type=Path, help="Make target to publish after a successful build")
+    args = parser.parse_args()
+    if args.build is None or args.stamp is None:
+        parser.error("--build and --stamp are required")
+    build_target(args.build, args.stamp)
