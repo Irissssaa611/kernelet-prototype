@@ -87,6 +87,38 @@
     * [Manifest](osdk/reference/manifest.md)
     * [Environment Variables](osdk/reference/environment-variables.md)
 
+# Asterinas TypedIO
+
+* [TypedIO Overview](typedio/README.md)
+    * [Design Overview](typedio/overview.md)
+    * [Architecture](typedio/architecture.md)
+    * [Protocol](typedio/protocol/README.md)
+        * [Exchangeable Types](typedio/protocol/exchangeable-types.md)
+        * [Transfer and Representation](typedio/protocol/transfer.md)
+        * [Discovery and Configuration](typedio/protocol/discovery.md)
+    * [DMA and Resources](typedio/dma-and-resources/README.md)
+        * [DMA Buffers](typedio/dma-and-resources/dma-buffers.md)
+        * [Lifetime and Resource Bounds](typedio/dma-and-resources/lifetime-and-bounds.md)
+    * [Request Pipeline](typedio/request-pipeline/README.md)
+        * [Queue: Submission and Completion](typedio/request-pipeline/queue-submission.md)
+        * [Backend Dispatch](typedio/request-pipeline/backend-dispatch.md)
+        * [Interrupts and Draining](typedio/request-pipeline/irq-and-draining.md)
+    * [Byte Pipes](typedio/byte-pipes/README.md)
+        * [Reservations and Transfer](typedio/byte-pipes/reservations-and-transfer.md)
+        * [Lifecycle and Notifications](typedio/byte-pipes/lifecycle-and-notifications.md)
+    * [Device Designs](typedio/devices/README.md)
+        * [TypedIO Vsock](typedio/devices/vsock.md)
+        * [TypedIO Block](typedio/devices/block.md)
+    * [Interface Specifications](typedio/interface-spec/README.md)
+        * [Message and Protocol Traits](typedio/interface-spec/message-and-protocol.md)
+        * [Device Discovery](typedio/interface-spec/device-discovery.md)
+        * [Queue API](typedio/interface-spec/queue-api.md)
+        * [DMA Buffers](typedio/interface-spec/dma-buffers.md)
+        * [Backend API](typedio/interface-spec/backend-api.md)
+        * [Byte Pipes](typedio/interface-spec/byte-pipes.md)
+        * [Block Protocol](typedio/interface-spec/block-protocol.md)
+        * [Vsock Protocol](typedio/interface-spec/vsock-protocol.md)
+
 # How to Contribute
 
 * [Before You Contribute](to-contribute/README.md)
