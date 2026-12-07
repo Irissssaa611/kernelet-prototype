@@ -27,8 +27,7 @@ jobs:
           echo "IMAGE=$image" >> "$GITHUB_ENV"
       - name: Test kernels, the runkl developer guide and all Dockerfile demos offline
         run: |
-          docker run --rm --pull never --network none --device /dev/kvm \
-            --cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
+          docker run --rm --privileged --pull never --network none \
             --volume "$GITHUB_WORKSPACE:/asterinas" --workdir /asterinas/kernelet \
             "$IMAGE" sh -ec 'make check-layout && make -C poc test && make test'
       - name: Make container-created log directories readable

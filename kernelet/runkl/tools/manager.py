@@ -106,8 +106,7 @@ def start_shares(vm):
         subprocess.run(["mount", "-o", "remount,bind,ro", published], check=True)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError("Cannot mount the host image cache read-only; run the development "
-                           "container with --cap-add SYS_ADMIN --security-opt apparmor=unconfined "
-                           "--security-opt seccomp=unconfined") from exc
+                           "container with --privileged") from exc
     arguments = ["-object", "memory-backend-memfd,id=mem,size=8G,share=on",
                  "-numa", "node,memdev=mem"]
     for tag, source in (("runkl-cache", published), ("runkl-stage", stage)):

@@ -6,9 +6,9 @@ escape = $(subst $(space),\$(space),$(subst $$,$$$$,$(1)))
 
 .PHONY: image
 ifeq ($(strip $(IMAGE_STAMP)),)
-workflow_dir := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+tools_dir := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 image:
-	+$(MAKE) -C "$(workflow_dir)/../.." build-runkl-image DOCKERFILE="$(CURDIR)/Dockerfile"
+	+$(MAKE) -C "$(tools_dir)/../.." build-runkl-image DOCKERFILE="$(CURDIR)/Dockerfile"
 else
 image: $(call escape,$(IMAGE_STAMP))
 

@@ -8,10 +8,9 @@ From the top-level checkout on an x86-64 host with `/dev/kvm`, pull the developm
 
 ```sh
 docker pull "$(cat kernelet/DOCKER_IMAGE)"
-docker run --name runkl-dev -it --device /dev/kvm \
-  --cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
+docker run --name runkl-dev -it --privileged \
   -v "$PWD:/asterinas" -w /asterinas/kernelet \
-    "$(cat kernelet/DOCKER_IMAGE)" bash
+  "$(cat kernelet/DOCKER_IMAGE)" bash
 ```
 
 The development image includes the Alpine base used by all four demos. Inside the development container, run hello:

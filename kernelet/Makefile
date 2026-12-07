@@ -624,4 +624,4 @@ $(RUNKL_COMMANDS): private export RUN_ID := $(value RUN_ID)
 $(RUNKL_COMMANDS): private export MANAGER := $(value MANAGER)
 $(RUNKL_COMMANDS): private export MANAGER_DAEMON := $(value MANAGER_DAEMON)
 $(RUNKL_COMMANDS):
-	@python3 runkl/workflow/main.py $@
+	@python3 runkl/tools/main.py $@

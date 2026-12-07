@@ -6,6 +6,8 @@ Every container gets one host PID proxy, one endovisor sandbox and a guest agent
 The proxy uses the same executable as the CLI.
 [Installation and manager guide](../book/src/runkl/developer-guide.md) · [Runtime design](../book/src/runkl/runkl-design.md)
 
+The [`tools/`](tools/README.md) directory contains the development Make command implementations for manager VMs, workload images and containers.
+
 ## Following a lifecycle request
 
 1. On `create`, the host saves the bundle configuration and starts the PID proxy.

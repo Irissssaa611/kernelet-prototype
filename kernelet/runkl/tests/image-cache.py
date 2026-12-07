@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "workflow"))
+sys.path.insert(0, str(HERE.parent / "tools"))
 import images
 import manager
 
@@ -27,7 +27,7 @@ class ImageCacheTests(unittest.TestCase):
             (root / "state").mkdir()
             for name in ("Dockerfile", "script", "README.md"):
                 (root / name).touch()
-            rule = HERE.parent / "workflow/image.mk"
+            rule = HERE.parent / "tools/image.mk"
             (root / "Makefile").write_text(f"IMAGE_INPUTS := script\ninclude {rule}\n")
             env = dict(os.environ, IMAGE_STAMP=str(root / "state/built"), DOCKERFILE=str(root / "Dockerfile"),
                        RUNKL_BUILD_IMAGE="touch state/built", MAKEFLAGS="", MAKEOVERRIDES="")
