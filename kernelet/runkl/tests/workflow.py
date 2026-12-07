@@ -23,6 +23,12 @@ def make(env, *args, stdin="", expected=0):
     return result
 
 
+def manager_output(env, *args):
+    vm = json.loads((Path(env["RUNKL_WORK_DIR"]) / "manager.json").read_text())
+    return subprocess.check_output([ROOT / "runkl/tools/ssh", "-T", "-p", str(vm["port"]),
+                                    "root@127.0.0.1", shlex.join(args)], text=True)
+
+
 def guide_and_demos(env):
     guide = (ROOT / "book/src/runkl/developer-guide.md").read_text()
     examples = [shlex.split(line) for block in re.findall(r"^```(?:bash|sh)\n(.*?)^```$", guide, re.M | re.S)
@@ -52,6 +58,18 @@ def guide_and_demos(env):
     directory = ROOT / "runkl/tests/dockerfiles"
     assert {p.parent.name for p in directory.glob("*/Dockerfile")} == {"hello", *cases}
     make(env, "create-manager", "MANAGER_DAEMON=1")
+    assert manager_output(env, "docker", "info", "--format", "{{.Driver}}").strip() == "overlay2"
+    assert manager_output(env, "podman", "info", "--format", "{{.Store.GraphDriverName}}").strip() == "overlay"
+    work = Path(env["RUNKL_WORK_DIR"])
+    vm = (work / "manager.json").read_bytes()
+    artifacts = [ROOT / ".build/asterinas.image", work / "kernel/bzImage", work / "kernel/endovisor.ko",
+                 work / "input-digests.json", *sorted(p for p in (work / "install").rglob("*") if p.is_file())]
+    before = [(p.stat().st_ino, p.stat().st_mtime_ns, p.stat().st_ctime_ns) for p in artifacts]
+    make(env, "create-manager")
+    assert (work / "manager.json").read_bytes() == vm
+    for path, expected in zip(artifacts, before):
+        info = path.stat()
+        assert (info.st_ino, info.st_mtime_ns, info.st_ctime_ns) == expected, path
     make(env, "create-runkl", "IMAGE=alpine:3.22.8")
     make(env, "rm-runkl", "NAME=alpine")
     for name, (stdin, stdout, stderr, exit_code) in cases.items():
@@ -80,9 +98,37 @@ def database_examples(env):
     print("PASS offline Redis and SQLite examples", flush=True)
 
 
+def storage_sharing(env):
+    work = Path(env["RUNKL_WORK_DIR"])
+    source = work / "storage-sharing"
+    source.mkdir()
+    (source / "payload").write_bytes(b"x" * (16 * 1024**2))
+    file = source / "Dockerfile"
+    file.write_text("FROM alpine:3.22.8\nCOPY payload /payload\nCMD " +
+                    json.dumps(["sh", "-ec", 'test "$(head -c1 /payload)" = x; echo shared-root-ok']) + "\n")
+    for backend, storage in (("docker", "/var/lib/docker"), ("podman", "/var/lib/containers/storage")):
+        sizes = []
+        for verbosity in ((), ("VERBOSE=0",), ("VERBOSE=1",)):
+            result = make(env, "run-runkl", f"DOCKERFILE={file}", f"MANAGER={backend}", *verbosity)
+            assert result.stdout == "shared-root-ok\n", result
+            if verbosity == ("VERBOSE=1",):
+                assert "[runkl] Starting workload" in result.stderr
+                assert "[runkl] Collecting workload exit status" in result.stderr
+            else:
+                assert "[runkl]" not in result.stderr, result
+            sizes.append(int(manager_output(env, "du", "-sx", "--block-size=1", storage).split()[0]))
+        # Retain all three containers: their unchanged rootfs must share layers.
+        assert sizes[-1] - sizes[0] < 8 * 1024**2, (backend, sizes)
+    for path in (work / "runs").glob("*/record.json"):
+        record = json.loads(path.read_text())
+        if record.get("source") == str(file):
+            make(env, "rm-runkl", "RUN_ID=" + record["id"])
+    print("PASS Docker and Podman share unchanged image layers across runs", flush=True)
+
+
 def walkthrough(work):
     env = dict(os.environ, RUNKL_WORK_DIR=str(work), RUNKL_IMAGE_CACHE_DIR=str(work / "images"))
-    for variable in ("IMAGE", "DOCKERFILE", "NAME", "RUN_ID", "MANAGER", "MANAGER_DAEMON", "MAKEFLAGS"):
+    for variable in ("IMAGE", "DOCKERFILE", "NAME", "RUN_ID", "MANAGER", "MANAGER_DAEMON", "VERBOSE", "MAKEFLAGS"):
         env.pop(variable, None)
     for args in (["run-runkl"], ["create-runkl", "NAME=demo"], ["start-runkl"],
                  ["create-runkl", "IMAGE=alpine:3.22", "DOCKERFILE=foo"],
@@ -114,6 +160,7 @@ def walkthrough(work):
     assert not old_archive.exists()
     for backend in ("podman", "containerd"):
         assert make(env, "run-runkl", recipe, f"MANAGER={backend}").stdout == "version-two\n"
+    storage_sharing(env)
     with file.open("a") as f:
         f.write("COPY missing-file /failure\n")
     failed = make(env, "run-runkl", recipe, expected=2)

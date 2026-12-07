@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 
 from manager import (CACHE, CACHE_MOUNT, HERE, PUBLISHED, ROOT, STAGE_MOUNT, WORK,
-                     current, digest, paths, prepare_cache, remote, sync_directory, write_json)
+                     current, digest, paths, prepare_cache, progress, remote, sync_directory, write_json)
 
 
 def tag(image_id):
@@ -80,6 +80,7 @@ def container_image(vm, reference):
 
 
 def save(vm, image_id, index, log):
+    progress("Saving the workload image to the host cache...")
     path = archive(image_id)
     stage = paths(vm)[0] / "stage"
     with tempfile.NamedTemporaryFile(dir=stage, delete=False) as exported:
@@ -118,6 +119,8 @@ def save(vm, image_id, index, log):
 
 
 def resolve(vm, file, reference, index, log):
+    started = time.monotonic()
+    progress("Checking the workload image cache...")
     source = "file:" + str(file) if file else "image:" + reference
     prior = index["sources"].get(source)
     if file:
@@ -137,18 +140,27 @@ def resolve(vm, file, reference, index, log):
         env.update(IMAGE_STAMP=str(stamp), DOCKERFILE=str(file),
                    RUNKL_BUILD_IMAGE=shlex.join([sys.executable, str(Path(__file__).resolve()),
                                                 "--build", str(file), "--stamp", str(stamp)]))
+        check = subprocess.run(["make", "--question", "-f", makefile, str(stamp)],
+                               cwd=file.parent, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if check.returncode == 0:
+            progress("Using the cached workload image; build inputs are unchanged.")
+        else:
+            progress(f"Building and caching workload image from {file}... (log: {log.name})")
         subprocess.run(["make", "--no-print-directory", "-f", makefile, "image"],
                        cwd=file.parent, env=env, check=True, stdout=log, stderr=log)
         index.update(read_index())
         log.write(f"Resolved host image {index['sources'][source]}\n".encode())
         log.flush()
+        progress(f"Workload image ready ({time.monotonic() - started:.2f}s).")
         return index["sources"][source]
     if prior and valid(prior, index):
+        progress("Using the cached workload image.")
         return prior
     image_id = container_image(vm, reference)
     if image_id is None and prior:
         image_id = container_image(vm, prior)
     if image_id is None:
+        progress(f"Pulling image {reference} into the manager VM... (log: {log.name})")
         remote(vm, ["docker", "pull", "--platform=linux/amd64", "--", reference],
                stdout=log, stderr=log, check=True)
         image_id = container_image(vm, reference)
@@ -197,7 +209,10 @@ def load(vm, image_id, manager, index, log):
     if not valid(image_id, index):
         raise RuntimeError(f"Missing or corrupt host archive for {image_id}")
     def import_archive(cmd):
+        started = time.monotonic()
+        progress(f"Loading the cached image into {cmd[0]}...")
         remote(vm, cmd, check=True, stdout=log, stderr=log)
+        progress(f"Image loaded into {cmd[0]} ({time.monotonic() - started:.2f}s).")
     if manager in ("docker", "containerd") and container_image(vm, ref) != image_id:
         import_archive(["docker", "load", "-i", CACHE_MOUNT / archive(image_id).name])
         if container_image(vm, ref) != image_id:

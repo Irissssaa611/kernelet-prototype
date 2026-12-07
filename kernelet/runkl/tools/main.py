@@ -18,7 +18,7 @@ import uuid
 
 import images
 import manager
-from manager import WORK, remote, write_json
+from manager import WORK, progress, remote, write_json
 
 RUNS = WORK / "runs"
 DAEMON = WORK / "daemon"
@@ -29,9 +29,12 @@ def locked(wait=True):
     WORK.mkdir(parents=True, exist_ok=True)
     with (WORK / "lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError("Manager VM is in use by another workflow command.") from exc
+            if not wait:
+                raise RuntimeError("Manager VM is in use by another workflow command.") from exc
+            progress("Waiting for another workflow command to release the manager...")
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
@@ -99,18 +102,76 @@ def validate(cmd, env):
         raise ValueError("MANAGER_DAEMON must be 0 or 1.")
 
 
+def disk_space_recovery():
+    vm = manager.current()
+    if vm:
+        for r in records():
+            if r["state"] == "exited" and r.get("vm") == vm["name"] and r.get("resident", True):
+                return (f"To free space, remove the exited workload '{r['name']}', then retry:\n"
+                        f"  make rm-runkl RUN_ID={r['id']}")
+    return "No exited workloads are available to remove. Check disk usage inside the manager VM."
+
+
+def command_failure(error, output="", in_manager=False):
+    """Explain a failed command without exposing its transport invocation."""
+    if not output:
+        output = error.stderr or error.stdout or ""
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
+    # The guest helper's traceback repeats the command, not the daemon's cause.
+    diagnostic = output.split("Traceback (most recent call last):", 1)[0]
+    if "no space left on device" in diagnostic.lower():
+        if in_manager:
+            return "the manager VM is out of disk space.\n" + disk_space_recovery()
+        return "a filesystem is out of disk space. Check free space on the host and in the manager VM."
+    command = error.cmd
+    if isinstance(command, (list, tuple)) and command and Path(str(command[0])).name == "ssh" and error.returncode == 255:
+        return ("cannot connect to the manager VM over SSH.\n"
+                "Run `make create-manager` to check the manager, then retry.")
+    lines = [line.strip() for line in diagnostic.splitlines() if line.strip()]
+    causes = [line for line in lines if re.search(r"\b(error|fatal|failed)\b", line, re.I)
+              and not line.startswith(("Command ", "make[", "make:"))]
+    if causes:
+        return "\n".join(causes[-3:])
+    return f"the command exited with status {error.returncode}. See the log for details."
+
+
+@contextlib.contextmanager
+def logged_step(description, log, in_manager=False):
+    log.flush()
+    start = log.tell()
+    try:
+        yield
+    except subprocess.CalledProcessError as error:
+        log.flush()
+        # Read only this operation's diagnostics, bounded for large build logs.
+        with open(log.name, "rb") as source:
+            source.seek(0, os.SEEK_END)
+            source.seek(max(start, source.tell() - 16384))
+            output = source.read()
+        log.write(f"\n{error}\n".encode())
+        reason = command_failure(error, output, in_manager)
+        raise RuntimeError(f"{description} failed: {reason}") from error
+
+
 def materialize(vm, r, index, log):
     if r.get("pending_vm") == vm["name"]:
-        remote(vm, guest(r, "rm"), check=True, stdout=log, stderr=log)
+        with logged_step("Removing the incomplete container", log, in_manager=True):
+            remote(vm, guest(r, "rm"), check=True, stdout=log, stderr=log)
     r["pending_vm"] = vm["name"]
     save(r)
-    images.load(vm, r["image_id"], r["manager"], index, log)
+    with logged_step("Loading the workload image into the manager VM", log, in_manager=True):
+        images.load(vm, r["image_id"], r["manager"], index, log)
     ref = r["image_id"][7:] if r["manager"] == "podman" else images.tag(r["image_id"])
-    remote(vm, guest(r, "create", ref, r["terminal"]), check=True, stdout=log, stderr=log)
+    progress(f"Creating {r['manager']} container for '{r['name']}'...")
+    with logged_step(f"Creating the {r['manager']} container", log, in_manager=True):
+        remote(vm, guest(r, "create", ref, r["terminal"]), check=True, stdout=log, stderr=log)
     container_id = r["container"]
     if r["manager"] != "containerd":
-        result = remote(vm, [r["manager"], "inspect", "--format", "{{.Id}}", container_id],
-                        check=True, stdout=subprocess.PIPE, text=True)
+        with logged_step("Reading the created container's ID", log, in_manager=True):
+            result = remote(vm, [r["manager"], "inspect", "--format", "{{.Id}}", container_id],
+                            check=True, stdout=subprocess.PIPE, stderr=log, text=True)
         container_id = result.stdout.strip()
     r["vm"] = r.pop("pending_vm")
     r["resident"] = True
@@ -156,26 +217,33 @@ def create(env, output):
     r["container"] = "runkl-" + r["id"]
     directory(r).mkdir(parents=True)
     save(r)
+    log_path = None
     try:
         if file and not file.is_file():
             raise ValueError(f"Dockerfile does not exist: {file}")
+        log_path = WORK / "prepare.log"
         vm = prepare()
         index = images.read_index()
-        with (directory(r) / "build.log").open("wb") as log:
-            r["image_id"] = images.resolve(vm, file, reference, index, log)
+        log_path = directory(r) / "build.log"
+        with log_path.open("wb") as log:
+            with logged_step("Preparing the workload image", log):
+                r["image_id"] = images.resolve(vm, file, reference, index, log)
             materialize(vm, r, index, log)
             r["state"] = "created"
             save(r)
             retire(index, vm, log)
     except Exception as exc:
-        r.update(state="failed", error=str(exc))
+        reason = command_failure(exc) if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        r.update(state="failed", error=reason)
         save(r)
-        raise RuntimeError(f"Create failed for {name} ({r['id']}): {exc}. See {directory(r)}") from exc
+        details = f"\nLog: {log_path}" if log_path else ""
+        raise RuntimeError(f"Could not create workload '{name}'.\n{reason}{details}") from exc
     print(f"Created {name} (run ID {r['id']}, image {r['image_id']})", file=output, flush=True)
     return vm, r
 
 
 def stream(vm, r):
+    progress(f"Starting workload '{r['name']}'...")
     tty = r["terminal"] == "tty"
     command = manager.ssh_args(vm, tty) + [shlex.join(guest(r, "start", r["terminal"]))]
     with (directory(r) / "stdout.log").open("wb", buffering=0) as out, \
@@ -252,6 +320,7 @@ def reconcile():
 
 
 def finish(vm, r, status):
+    progress("Collecting workload exit status and logs...")
     state = guest_state(vm, r)
     if state.get("Error"):
         record_exit(vm, r, None, status)
@@ -291,6 +360,7 @@ def remove(r):
         raise ValueError(f"Workload {r['name']} ({r['id']}) is running.")
     if r["state"] == "removed" and "image_id" not in r:
         return
+    progress(f"Removing workload '{r['name']}'...")
     vm = manager.current()
     resident = manager.alive(vm) and vm["name"] in (r.get("vm"), r.get("pending_vm"))
     if r["state"] != "removed" and resident:
@@ -331,11 +401,14 @@ def main(cmd):
             try:
                 index = images.read_index()
                 with (WORK / "image-build.log").open("wb") as log:
-                    image_id = images.resolve(vm, file, env.get("RUNKL_SOURCE_IMAGE"), index, log)
+                    with logged_step("Preparing the workload image", log):
+                        image_id = images.resolve(vm, file, env.get("RUNKL_SOURCE_IMAGE"), index, log)
                     retire(index, vm, log)
                 print(image_id)
             except Exception as exc:
-                raise RuntimeError(f"Image build failed: {exc}. See {WORK / 'image-build.log'}") from exc
+                reason = command_failure(exc) if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+                raise RuntimeError(f"Could not prepare the workload image.\n{reason}\n"
+                                   f"Log: {WORK / 'image-build.log'}") from exc
             finally:
                 if not DAEMON.exists() and not active():
                     manager.stop()
@@ -373,5 +446,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1]))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, tarfile.TarError, EOFError) as error:
-        print(error, file=sys.stderr)
+        reason = (f"{sys.argv[1]} failed: {command_failure(error)}"
+                  if isinstance(error, subprocess.CalledProcessError) else str(error))
+        print(reason, file=sys.stderr)
         sys.exit(1)

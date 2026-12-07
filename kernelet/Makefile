@@ -14,6 +14,7 @@ build check render serve clean:
 # the next `make initramfs` with `make stage-module DIR=<dir>`.
 
 LINUX_VERSION ?= 6.12
+RUNKL_COMMANDS := build-runkl-image create-manager stop-manager create-runkl start-runkl run-runkl inspect-runkl rm-runkl
 BUILD         ?= $(CURDIR)/.build
 LINUX_DIR     ?= $(BUILD)/linux-$(LINUX_VERSION)
 LINUX_CACHE   ?= /opt/kernelet/linux/runkl-build
@@ -133,7 +134,15 @@ test-runkl-image-cache:
 	@python3 runkl/tests/image-cache.py
 
 .PHONY: test-runkl-workflow
-test-runkl-workflow: test-runkl-image-cache
+.PHONY: test-runkl-kernel-cache
+test-runkl-kernel-cache:
+	@python3 runkl/tests/manager/test-build-kernel.py
+
+.PHONY: test-runkl-workflow-errors
+test-runkl-workflow-errors:
+	@python3 runkl/tests/workflow-errors.py
+
+test-runkl-workflow: test-runkl-kernel-cache test-runkl-image-cache test-runkl-workflow-errors
 	@python3 runkl/tests/workflow.py
 
 # --- the Linux patch (the carrier hooks)---------------------------------
@@ -309,12 +318,28 @@ endif
 KLET_STACK_PAGES := 64
 KLET_LINKER_SCRIPT := endovisor/kernelet.lds
 
-image: $(CRATES_STAMP) $(KERNEL_PROPER_DEP) $(KLET_LINKER_SCRIPT) tools/check-image.py
+# Cargo owns the Rust dependency graph, including build scripts and flags.
+# Its archive's mtime changes only when compilation produces a new artifact.
+# Workflow commands use IMAGE as opaque container-reference data instead.
+ifeq ($(filter $(RUNKL_COMMANDS),$(MAKECMDGOALS)),)
+.PHONY: force-image-build
+image: $(IMAGE)
+
+$(STATICLIB): force-image-build $(CRATES_STAMP) $(KERNEL_PROPER_DEP)
 	cd $(CURDIR) && CARGO_TARGET_DIR=$(CARGO_DIR) RUSTFLAGS="$(KLET_RUSTFLAGS)" \
 	  OSTD_TASK_STACK_SIZE_IN_PAGES=$(KLET_STACK_PAGES) \
 	  $(CARGO) $(IMAGE_CARGO_CMD) --offline --profile $(IMAGE_PROFILE) $(IMAGE_BUILD_ARGS) -p $(IMAGE_PACKAGE) \
 	    --target $(RUST_TARGET) $(KLET_BUILD_STD) || \
 	  { echo "image: the build failed; it is --offline, so if a crate is missing, run make crates (once, with a network)"; exit 1; }
+
+# Switching profiles can select an archive older than the current image.
+$(IMAGE).link-inputs: force-image-build
+	@mkdir -p "$(@D)"
+	@set -eu; tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	  printf '%s\n' '$(STATICLIB)' '$(KLET_RUSTFLAGS)' '$(IMAGE_BUILD_ARGS)' '$(KLET_STACK_PAGES)' > "$$tmp"; \
+	  if ! cmp -s "$$tmp" "$@"; then mv "$$tmp" "$@"; fi
+
+$(IMAGE): $(STATICLIB) $(IMAGE).link-inputs $(KLET_LINKER_SCRIPT) tools/check-image.py $(MAKEFILE_LIST) $(shell command -v ld)
 	@set -eu; dir=$$(mktemp -d "$(BUILD)/.link-$(KLET_KERNEL).XXXXXX"); \
 	  out="$$dir/$(notdir $(IMAGE))"; trap 'rm -f "$$out"; rmdir "$$dir"' EXIT; \
 	  ld -pie --no-dynamic-linker --no-undefined --gc-sections --exclude-libs ALL \
@@ -323,6 +348,7 @@ image: $(CRATES_STAMP) $(KERNEL_PROPER_DEP) $(KLET_LINKER_SCRIPT) tools/check-im
 	    --whole-archive $(STATICLIB) --no-whole-archive; \
 	  python3 tools/check-image.py "$$out"; \
 	  mv -f "$$out" "$(IMAGE)"
+endif
 
 # One module for every kernel proper: the images are files of their own.
 endovisor-module: $(BZIMAGE)
@@ -615,8 +641,9 @@ distclean: clean-runtime
 	-$(KBUILD) mrproper
 
 # Pass workload inputs as data. IMAGE also names a kernel build artifact above.
-RUNKL_COMMANDS := build-runkl-image create-manager stop-manager create-runkl start-runkl run-runkl inspect-runkl rm-runkl
+VERBOSE ?= 0
 .PHONY: $(RUNKL_COMMANDS)
+$(RUNKL_COMMANDS): private export VERBOSE := $(VERBOSE)
 $(RUNKL_COMMANDS): private export RUNKL_SOURCE_IMAGE := $(if $(filter command line environment,$(origin IMAGE)),$(value IMAGE))
 $(RUNKL_COMMANDS): private export DOCKERFILE := $(value DOCKERFILE)
 $(RUNKL_COMMANDS): private export NAME := $(value NAME)

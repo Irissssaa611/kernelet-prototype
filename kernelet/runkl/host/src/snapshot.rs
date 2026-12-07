@@ -196,19 +196,34 @@ fn check_inode_flags(file: &File) -> io::Result<()> {
 /// Inspects a symlink itself without dereferencing its target.
 fn check_link_xattrs(path: &Path) -> io::Result<()> {
     let path = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: the path is live and the null buffer requests the attribute-list size.
-    require_no_xattrs(unsafe { libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0) })
+    require_no_xattrs(|buffer, size| {
+        // SAFETY: path is live and the caller supplies a buffer of size bytes.
+        unsafe { libc::llistxattr(path.as_ptr(), buffer, size) }
+    })
 }
 
 /// Inspects the inode pinned by an O_PATH or directory descriptor.
 fn check_file_xattrs(file: &File) -> io::Result<()> {
     let path = CString::new(handle_path(file))?;
-    // SAFETY: procfs names the pinned inode while file and path are live.
-    require_no_xattrs(unsafe { libc::listxattr(path.as_ptr(), std::ptr::null_mut(), 0) })
+    require_no_xattrs(|buffer, size| {
+        // SAFETY: procfs names the pinned inode; the buffer has size bytes.
+        unsafe { libc::listxattr(path.as_ptr(), buffer, size) }
+    })
 }
 
 /// Rejects extended attributes that the initramfs cannot preserve.
-fn require_no_xattrs(list_size_bytes: isize) -> io::Result<()> {
+fn require_no_xattrs(mut list: impl FnMut(*mut libc::c_char, usize) -> isize) -> io::Result<()> {
+    let mut list_size_bytes = list(std::ptr::null_mut(), 0);
+    if list_size_bytes > 0 {
+        // OverlayFS's size query includes private backing-store attributes that
+        // it filters out when filling the list. Inspect the actual list before
+        // rejecting the inode. Bound allocation by Linux's XATTR_LIST_MAX.
+        if list_size_bytes > 65536 {
+            return Err(invalid("filesystem extended attribute list exceeds 64 KiB"));
+        }
+        let mut names = vec![0; list_size_bytes as usize];
+        list_size_bytes = list(names.as_mut_ptr(), names.len());
+    }
     if list_size_bytes < 0 {
         let e = io::Error::last_os_error();
         if e.raw_os_error() != Some(libc::ENOTSUP) {
@@ -651,6 +666,28 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn filtered_xattrs_do_not_reject_overlay_entries() {
+        let mut calls = 0;
+        require_no_xattrs(|buffer, size| {
+            calls += 1;
+            if buffer.is_null() {
+                assert_eq!(size, 0);
+                21
+            } else {
+                assert_eq!(size, 21);
+                0
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn visible_xattrs_remain_unsupported() {
+        assert!(require_no_xattrs(|_, _| 21).is_err());
+    }
 
     fn sample_tree(root: &Path, first: &str, alias: &str) {
         fs::create_dir(root).unwrap();

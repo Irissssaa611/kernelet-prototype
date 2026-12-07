@@ -43,10 +43,8 @@ RUN printf '%s\n' '[Match]' 'Driver=virtio_net' '[Network]' 'DHCP=ipv4' \
         > /etc/tmpfiles.d/manager-dns.conf \
     && systemctl enable systemd-networkd systemd-resolved containerd docker
 
-# Podman's boot services and the guide must open the same vfs storage database.
-RUN printf '%s\n' '[storage]' 'driver = "vfs"' \
-        'graphroot = "/var/lib/containers/storage"' 'runroot = "/run/containers/storage"' \
-        > /etc/containers/storage.conf
+# Podman's boot services and the guide use the same native overlay storage.
+COPY kernelet/runkl/host/examples/podman/storage.conf /etc/containers/storage.conf
 
 # Let each boot disk acquire its own machine ID on first boot.
 RUN truncate -s 0 /etc/machine-id && ln -sf /etc/machine-id /var/lib/dbus/machine-id

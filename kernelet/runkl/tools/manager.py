@@ -10,6 +10,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -23,6 +24,13 @@ STAGE_MOUNT = Path("/mnt/runkl-stage")
 VM_STATE = WORK / "manager.json"
 PENDING = WORK / "booting.json"
 HERE = Path(__file__).resolve().parent
+# Process-local by default: image archives are verified afresh on each command.
+DIGESTS = {}
+
+
+def progress(message):
+    if os.environ.get("VERBOSE", "0") == "1":
+        print(f"[runkl] {message}", file=sys.stderr, flush=True)
 
 
 def write_json(path, value):
@@ -176,12 +184,26 @@ def mount_shares(vm):
                            f"See {paths(vm)[0] / 'mounts.log'}")
 
 
-def digest(path):
+def digest(path, cache=None):
+    if cache is None:
+        cache = DIGESTS
+    path = path.resolve()
+    def signature():
+        info = path.stat()
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    before = signature()
+    previous = cache.get(str(path))
+    if previous and previous[0] == before:
+        return previous[1]
     h = hashlib.sha256()
     with path.open("rb") as f:
         for block in iter(lambda: f.read(1024 * 1024), b""):
             h.update(block)
-    return h.hexdigest()
+    if signature() != before:
+        raise RuntimeError(f"File changed while computing its checksum: {path}")
+    checksum = h.hexdigest()
+    cache[str(path)] = [before, checksum]
+    return checksum
 
 
 def current():
@@ -216,6 +238,7 @@ def paths(vm):
 def discard(vm, graceful=False, keep_disk=False):
     _, disk, serial = paths(vm)
     if graceful and alive(vm):
+        progress("Stopping manager VM...")
         with (disk.parent / "journal.log").open("wb") as log:
             remote(vm, ["journalctl", "-b", "--no-pager", "-u", "docker", "-u", "containerd",
                         "-u", "runkl-control"], stdout=log, check=True)
@@ -251,21 +274,38 @@ def build_inputs(archive):
     install = WORK / "install"
     log = WORK / "prepare.log"
     with log.open("wb") as output:
-        for cmd in ([ROOT / "runkl/tests/manager/build-kernel.sh"],
-                    ["make", "image"],
-                    ["make", "-C", "runkl", "install", "install-profile", f"DESTDIR={install}"]):
+        for label, cmd in (
+                ("Manager kernel", [ROOT / "runkl/tests/manager/build-kernel.sh"]),
+                ("Kernelet image", ["make", "image"]),
+                ("runkl runtime", ["make", "-C", "runkl", "install", "install-profile", f"DESTDIR={install}"])):
+            started = time.monotonic()
+            progress(f"Preparing {label.lower()}... (log: {log})")
             result = subprocess.run(cmd, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT)
             if result.returncode:
                 raise RuntimeError(f"Manager preparation failed. See {log}")
+            progress(f"{label} ready ({time.monotonic() - started:.2f}s).")
+    started = time.monotonic()
     cpu = subprocess.check_output(["make", "-s", "--no-print-directory", "print-qemu-cpu"],
                                   cwd=ROOT, env=env, text=True).strip() + ",+invtsc"
     inputs = [archive, kernel / "bzImage", kernel / "endovisor.ko", Path(__file__),
               HERE / "guest.py", ROOT.parent / "tools/run_virtiofsd.sh", *sorted(x for x in install.rglob("*") if x.is_file())]
-    identity = hashlib.sha256((str(CACHE) + cpu + "".join(map(digest, inputs))).encode()).hexdigest()
+    # These are trusted host build inputs. Keep their hashes across commands;
+    # ctime and inode identity also invalidate edits with restored mtimes.
+    hash_file = WORK / "input-digests.json"
+    previous = json.loads(hash_file.read_text()) if hash_file.exists() else {}
+    hashes = dict(previous)
+    checksums = {str(path): digest(path, hashes) for path in inputs}
+    hashes = {str(path.resolve()): hashes[str(path.resolve())] for path in inputs}
+    if hashes != previous:
+        write_json(hash_file, hashes)
+    identity = hashlib.sha256((str(CACHE) + cpu + json.dumps(checksums, sort_keys=True)).encode()).hexdigest()
+    progress(f"Manager build inputs verified ({time.monotonic() - started:.2f}s).")
     return identity, cpu, install
 
 
 def make_disk(disk, archive, install):
+    started = time.monotonic()
+    progress("Creating manager VM disk...")
     with tempfile.TemporaryDirectory(dir=disk.parent) as tmp:
         root = Path(tmp)
         subprocess.run(["tar", "-xpf", archive, "-C", root], check=True)
@@ -299,6 +339,7 @@ def make_disk(disk, archive, install):
         with disk.open("xb") as image:
             image.truncate(8 * 1024**3)
         subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", root, disk], check=True)
+    progress(f"Manager VM disk created ({time.monotonic() - started:.2f}s).")
 
 
 def boot(archive, install, cpu, identity, existing=None):
@@ -312,6 +353,8 @@ def boot(archive, install, cpu, identity, existing=None):
                 serial.rename(directory / f"serial-{time.time_ns()}.log")
         else:
             make_disk(disk, archive, install)
+        started = time.monotonic()
+        progress("Starting manager VM and waiting for Docker...")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             vm["port"] = sock.getsockname()[1]
@@ -333,9 +376,12 @@ def boot(archive, install, cpu, identity, existing=None):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if status.returncode == 0:
                 mount_shares(vm)
+                progress(f"Manager VM started ({time.monotonic() - started:.2f}s).")
                 if not existing:
                     # Docker archives restore tags. Seed the demo base and the
                     # guide's short tag before publishing a fresh VM as ready.
+                    started = time.monotonic()
+                    progress("Loading base images into the manager VM...")
                     with (directory / "demo-images.log").open("wb") as output:
                         remote(vm, ["sh", "-ec", 'for image in /opt/runkl/images/*.tar; do docker load -i "$image"; done'],
                                check=True, stdout=output, stderr=output)
@@ -343,6 +389,7 @@ def boot(archive, install, cpu, identity, existing=None):
                     vm["demo_base"] = remote(vm, ["docker", "image", "inspect", "--format", "{{.Id}}",
                                                    "alpine:3.22.8"], capture_output=True, text=True,
                                              check=True).stdout.strip()
+                    progress(f"Base images loaded ({time.monotonic() - started:.2f}s).")
                 return vm
             time.sleep(1)
         raise RuntimeError(f"Manager VM failed to become ready. See {serial}")
@@ -367,16 +414,20 @@ def recover_boot():
 
 
 def prepare(active):
+    started = time.monotonic()
     recover_boot()
     virtiofs_program()
     prepare_cache()
+    progress(f"Manager prerequisites checked ({time.monotonic() - started:.2f}s).")
     archive = Path(os.environ.get("RUNKL_MANAGER_ROOTFS",
                        "/opt/kernelet/runkl/ubuntu24.04-manager-rootfs.tar.gz"))
     identity, cpu, install = build_inputs(archive)
+    started = time.monotonic()
     old = current()
     if alive(old) and old["inputs"] == identity:
         remote(old, ["sh", "-ec", "test -c /dev/endovisor && systemctl is-active --quiet docker containerd"], check=True)
         mount_shares(old)
+        progress(f"Reusing running manager VM ({time.monotonic() - started:.2f}s).")
         return old
     if active:
         names = ", ".join(f"{r['name']} (run ID {r['id']})" for r in active)
@@ -394,6 +445,7 @@ def prepare(active):
         raise
     finally:
         PENDING.unlink(missing_ok=True)
+    progress("Manager VM ready.")
     return vm
 
 
@@ -403,6 +455,7 @@ def stop():
     if vm:
         discard(vm, graceful=True)
         VM_STATE.unlink()
+        progress("Manager VM stopped.")
 
 
 if __name__ == "__main__":

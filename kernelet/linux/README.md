@@ -52,8 +52,12 @@ identities match its manifest. The cache includes `.config`, `bzImage`,
 `Module.symvers`, generated headers and build tools, so `make module` can
 compile a changed endovisor without rebuilding Linux. Restoration copies the
 tree into the workspace; the shared cache is never used as a writable build
-directory. Existing workspace trees always go through Kbuild to account for
-local source edits.
+directory. With ordinary `make linux`, existing workspace trees always go
+through Kbuild to account for local source edits. The manager workflow instead
+reuses unchanged builds based on the maintained fragments, patches and build
+inputs; it does not scan the unpacked Linux sources. After editing those sources
+directly, use `make create-manager RUNKL_REBUILD_KERNEL=1`. See
+[the manager build fixtures](../runkl/tests/manager/README.md).
 
 A miss builds normally, unpacking the local source archive before considering
 `LINUX_MIRROR`. Set `LINUX_CACHE` or `LINUX_SOURCE_CACHE` to choose other cache

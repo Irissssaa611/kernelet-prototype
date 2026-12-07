@@ -25,8 +25,7 @@ EXPECTED = "3.22.8"
 IMAGE_ARCHIVE = "/opt/runkl/images/alpine-3.22.8.tar"
 LOG = Path("/var/log/runkl")
 RUNTIME = "/usr/bin/runkl"
-PODMAN = ["podman",
-          "--storage-driver=vfs", "--hooks-dir=/opt/runkl/hooks"]
+PODMAN = ["podman", "--hooks-dir=/opt/runkl/hooks"]
 CTR = ["ctr", "--namespace", "runkl-tests"]
 
 # Each container has a private network, rootfs and process tree. These runs

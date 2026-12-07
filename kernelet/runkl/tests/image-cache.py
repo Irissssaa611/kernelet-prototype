@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -21,6 +22,165 @@ import manager
 
 
 class ImageCacheTests(unittest.TestCase):
+    def test_digest_cache_invalidation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "archive"
+            path.write_bytes(b"original")
+            cache = {}
+            with patch.object(manager.hashlib, "sha256", wraps=hashlib.sha256) as hashed:
+                original = manager.digest(path, cache)
+                self.assertEqual(manager.digest(path, cache), original)
+                self.assertEqual(hashed.call_count, 1)
+                # Persisted manager hashes retain the same invalidation rules.
+                cache = json.loads(json.dumps(cache))
+                self.assertEqual(manager.digest(path, cache), original)
+                self.assertEqual(hashed.call_count, 1)
+                timestamp = path.stat().st_mtime_ns
+                # Some filesystems update ctime only once per clock tick.
+                time.sleep(.02)
+                path.write_bytes(b"modified")
+                os.utime(path, ns=(timestamp, timestamp))
+                self.assertNotEqual(manager.digest(path, cache), original)
+                self.assertEqual(hashed.call_count, 2)
+                replacement = path.with_suffix(".new")
+                replacement.write_bytes(b"original")
+                os.utime(replacement, ns=(timestamp, timestamp))
+                replacement.replace(path)
+                self.assertEqual(manager.digest(path, cache), original)
+                self.assertEqual(hashed.call_count, 3)
+                path.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    manager.digest(path, cache)
+
+    def test_archive_checked_once_and_corruption_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image_id = "sha256:" + "c" * 64
+            path = root / (image_id[7:] + ".tar")
+            path.write_bytes(b"valid")
+            index = {"archives": {image_id: hashlib.sha256(b"valid").hexdigest()}}
+            with patch.object(images, "PUBLISHED", root), patch.object(manager, "DIGESTS", {}), \
+                    patch.object(images, "container_image", return_value=image_id), \
+                    patch.object(manager.hashlib, "sha256", wraps=hashlib.sha256) as hashed:
+                self.assertTrue(images.valid(image_id, index))
+                images.load({}, image_id, "docker", index, subprocess.DEVNULL)
+                self.assertEqual(hashed.call_count, 1)
+                timestamp = path.stat().st_mtime_ns
+                time.sleep(.02)
+                path.write_bytes(b"wrong")
+                os.utime(path, ns=(timestamp, timestamp))
+                with self.assertRaisesRegex(RuntimeError, "corrupt host archive"):
+                    images.load({}, image_id, "docker", index, subprocess.DEVNULL)
+                self.assertEqual(hashed.call_count, 2)
+
+    def test_install_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runkl"
+            root.mkdir()
+            shutil.copy2(HERE.parent / "Makefile", root / "Makefile")
+            sources = {
+                "host/containerd/containerd-shim-runkl-v2": "usr/bin/containerd-shim-runkl-v2",
+                "host/containerd/runc": "usr/libexec/runkl/containerd/runc",
+                "build/test/release/runkl": "usr/bin/runkl",
+                "build/test/release/runkl-agent": "usr/libexec/runkl/runkl-agent",
+                "build/test/release/runkl-sandbox": "usr/libexec/runkl/runkl-sandbox",
+                "build/test/release/examples/podman_profile": "opt/runkl/podman_profile",
+                "host/examples/podman/containers.conf": "etc/containers/containers.conf.d/90-runkl.conf",
+                "host/examples/podman/storage.conf": "etc/containers/storage.conf",
+                "host/examples/podman/profile-hook.json": "opt/runkl/podman-hooks/90-profile.json",
+                "kernel.image": "usr/libexec/runkl/asterinas.image",
+                "../tools/docker/manager-daemon.json": "etc/docker/daemon.json",
+            }
+            for source in sources:
+                path = root / source
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source)
+            def make(*args, success=True):
+                result = subprocess.run(["make", "-s", "-j4", "install", "install-profile", "CARGO=true",
+                                         "TARGET=test", "TARGET_DIR=build", "IMAGE=kernel.image",
+                                         "DESTDIR=" + str(root / "install"), *args], cwd=root,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+            def installed():
+                return {name: (root / "install" / name).stat().st_mtime_ns for name in sources.values()}
+            make()
+            for source, target in sources.items():
+                path = root / "install" / target
+                self.assertEqual(path.read_text(), source)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o644 if target.endswith(
+                    (".image", ".conf", ".json")) else 0o755)
+            original = installed()
+            make()
+            self.assertEqual(installed(), original)
+            (root / "build/test/release/runkl-agent").write_text("new agent")
+            make()
+            self.assertEqual((root / "install/usr/libexec/runkl/runkl-agent").read_text(), "new agent")
+            changed = installed()
+            self.assertEqual([name for name in original if original[name] != changed[name]],
+                             ["usr/libexec/runkl/runkl-agent"])
+            # Selecting an older artifact must not retain the newer installation.
+            older = root / "older.image"
+            older.write_text("older image")
+            os.utime(older, ns=(1_000_000_000, 1_000_000_000))
+            make("IMAGE=older.image")
+            self.assertEqual((root / "install/usr/libexec/runkl/asterinas.image").read_text(), "older image")
+            (root / "install/usr/bin/runkl").unlink()
+            make()
+            self.assertEqual((root / "install/usr/bin/runkl").read_text(), "build/test/release/runkl")
+            # A failed compiler must not be hidden by an existing installation.
+            make("CARGO=false", success=False)
+
+    def test_image_link_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copy2(HERE.parents[1] / "Makefile", root / "Makefile")
+            (root / "tools").mkdir()
+            (root / "tools/check-image.py").write_text("")
+            for name in ("crates.stamp", "Cargo.lock", "linker.lds"):
+                (root / name).touch()
+            (root / "library.a").write_text("first archive")
+            # The compiler is a no-op; the linker copies the selected artifact.
+            # This exercises Make's graph without compiling an entire kernel.
+            linker = root / "ld"
+            linker.write_text('#!/usr/bin/env python3\nimport pathlib, sys\n'
+                              'args = sys.argv\n'
+                              'pathlib.Path(args[args.index("-o") + 1]).write_bytes(\n'
+                              '    pathlib.Path(args[args.index("--whole-archive") + 1]).read_bytes())\n')
+            linker.chmod(0o755)
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"])
+            def make(*args, success=True):
+                result = subprocess.run(["make", "-s", "image", "CARGO=true", "STATICLIB=library.a",
+                                         "CRATES_STAMP=crates.stamp", "CRATES_LOCK=Cargo.lock",
+                                         "KLET_LINKER_SCRIPT=linker.lds", *args], cwd=root, env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+            image = root / ".build/asterinas.image"
+            make()
+            original = image.stat().st_mtime_ns
+            make()
+            self.assertEqual(image.stat().st_mtime_ns, original)
+            make("KLET_PANIC=unwind")
+            self.assertNotEqual(image.stat().st_mtime_ns, original)
+            make()
+            (root / "library.a").write_text("updated archive")
+            make()
+            self.assertEqual(image.read_text(), "updated archive")
+            original = image.stat().st_mtime_ns
+            (root / "linker.lds").touch()
+            make()
+            self.assertNotEqual(image.stat().st_mtime_ns, original)
+            older = root / "older.a"
+            older.write_text("older archive")
+            os.utime(older, ns=(1_000_000_000, 1_000_000_000))
+            make("STATICLIB=older.a")
+            self.assertEqual(image.read_text(), "older archive")
+            make()
+            self.assertEqual(image.read_text(), "updated archive")
+            image.unlink()
+            make()
+            self.assertEqual(image.read_text(), "updated archive")
+            make("CARGO=false", success=False)
+
     def test_make_dependencies(self):
         with tempfile.TemporaryDirectory(prefix="runkl cache ") as directory:
             root = Path(directory)
