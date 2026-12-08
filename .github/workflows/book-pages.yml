@@ -31,6 +31,7 @@ jobs:
           MDBOOK_MERMAID_VERSION: 0.17.0
         run: |
 <<<<<<< Updated upstream
+<<<<<<< Updated upstream
           curl -L https://github.com/rust-lang/mdBook/releases/download/v0.4.47/mdbook-v0.4.47-x86_64-unknown-linux-gnu.tar.gz | tar xz
           sudo mv mdbook /usr/local/bin/
 
@@ -41,6 +42,8 @@ jobs:
           cargo install mdbook-mermaid --version 0.17.0
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 =======
+=======
+>>>>>>> Stashed changes
           mkdir -p "$RUNNER_TEMP/book-bin"
           curl --fail --silent --show-error --location --retry 3 \
             "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
@@ -51,6 +54,9 @@ jobs:
           tar -xzf "$RUNNER_TEMP/mdbook.tar.gz" -C "$RUNNER_TEMP/book-bin"
           tar -xzf "$RUNNER_TEMP/mdbook-mermaid.tar.gz" -C "$RUNNER_TEMP/book-bin"
           echo "$RUNNER_TEMP/book-bin" >> "$GITHUB_PATH"
+<<<<<<< Updated upstream
+>>>>>>> Stashed changes
+=======
 >>>>>>> Stashed changes
 
       - name: Build the book
