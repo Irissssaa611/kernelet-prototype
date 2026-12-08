@@ -34,10 +34,13 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           source "$HOME/.cargo/env"
           cargo install mdbook-mermaid --version 0.17.0
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Build the book
         working-directory: book
-        run: mdbook build
+        run: |
+          mdbook-mermaid install
+          mdbook build
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
