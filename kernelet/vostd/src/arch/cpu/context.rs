@@ -9,11 +9,8 @@ use crate::{
     user::{ReturnReason, UserContextApi, UserContextApiInternal, UserModeHooks},
 };
 
-/// x86-64 RFLAGS bits that OSTD sets before entering user mode: the interrupt
-/// flag, so that external interrupts are taken, and the ID flag, so that the
-/// user program may use `cpuid`.
+/// The interrupt flag, required to receive external interrupts in user mode.
 const RFLAGS_IF: usize = 1 << 9;
-const RFLAGS_ID: usize = 1 << 21;
 
 /// Status flags the host can restore for an x86 user thread.
 pub const USER_MODIFIABLE_RFLAGS: usize = (1 << 0)
@@ -283,7 +280,7 @@ impl UserContext {
 
 impl UserContextApiInternal for UserContext {
     fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
-        self.user_context.general.rflags |= RFLAGS_IF | RFLAGS_ID;
+        self.user_context.general.rflags |= RFLAGS_IF;
 
         loop {
             let guard = crate::irq::disable_local();
