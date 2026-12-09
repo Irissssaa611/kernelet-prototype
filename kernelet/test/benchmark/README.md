@@ -67,8 +67,18 @@ one geometric mean, giving each workload equal weight. Select the coverage
 count to see which metrics count toward the scores.
 
 The `Kernelet benchmark trends` workflow runs nightly at 02:17 UTC on the
-default branch and supports manual dispatch. Both use the inventory from the
-tested revision. Workloads run serially on one x86-64 KVM runner.
+default branch and supports manual dispatch for any branch in this repository.
+Select the workflow branch in Actions, or set the optional `branch` input to
+benchmark a different branch using the workflow on main:
+
+```bash
+gh workflow run kernelet-benchmark-trends.yml --ref main -f branch=my-branch
+```
+
+The book deployment workflow also accepts `operation=measure` and the same
+`branch` input. With no `branch` input, CI benchmarks the workflow branch.
+Each run uses the code and benchmark inventory from the tested revision.
+Workloads run serially on one x86-64 KVM runner.
 GitHub selects an online runner with the `self-hosted`, `linux` and `x64`
 labels. The host needs Docker, KVM, jq and Python 3 with PyYAML. The run record identifies
 the runner by name. Before measuring, CI boots a gVisor KVM sandbox and
@@ -90,6 +100,19 @@ Guest-uptime boot metrics have no comparable start event on gVisor.
 The workflow appends `runs/<run_id>.json` and the dashboard to the
 `benchmark-data` branch. Open **View JSON** for settings, metric definitions,
 the inventory and individual samples. Raw logs are Actions artifacts for 14 days.
+Publication uses the dashboard generator on main and refreshes the shared Pages
+site from main. Each branch has its own summary, run selector and trends at
+`https://asterinas.github.io/kernelet-prototype/benchmarks/<branch>/`.
+Both `/benchmarks/` and `/benchmarks/main/` show only main's runs. Publishing a
+branch keeps the other branches' history available.
+
+Branch names are encoded as one URL segment: `/` becomes `~2F`, `~` becomes
+`~7E`, and other URL-escaped bytes use `~HH` instead of `%HH`. For example,
+`feature/foo` is published at `/benchmarks/feature~2Ffoo/`. Names that collide
+with dashboard files or directories also escape their first byte, so the
+branch `trends` uses `/benchmarks/~74rends/`; `/benchmarks/trends/` remains the
+main trends page.
+
 To rebuild the dashboard from the data branch using a source checkout:
 
 ```bash

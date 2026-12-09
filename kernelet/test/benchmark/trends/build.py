@@ -7,8 +7,22 @@ import json
 import shutil
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import quote
 
 from systems import SYSTEMS
+
+ASSETS = Path(__file__).with_name("site")
+
+
+def branch_path(branch):
+    """Encode a branch as one URL segment without colliding with dashboard files."""
+    if not isinstance(branch, str) or not branch:
+        raise ValueError("Expected a nonempty branch name")
+    name = quote(branch, safe="").replace("~", "~7E").replace("%", "~")
+    reserved = {path.name for path in ASSETS.iterdir()} | {"index.json", "runs", "workloads"}
+    if name in reserved or name.startswith("."):
+        name = f"~{ord(name[0]):02X}" + name[1:]
+    return name
 
 
 def fingerprint(*parts):
@@ -21,20 +35,34 @@ def write(path, data):
 
 
 def build(history, site):
-    shutil.copytree(Path(__file__).with_name("site"), site, dirs_exist_ok=True)
-    runs = []
-    timelines = defaultdict(dict)
-    catalog = {}
+    branches = defaultdict(list, {"main": []})
     for path in sorted((history / "runs").glob("*.json")):
         run = json.loads(path.read_text())
         if str(run["id"]) != path.stem or run["schema"] != 1:
             raise ValueError(f"Invalid run record: {path}")
+        branch_path(run["branch"])
+        branches[run["branch"]].append(run)
+
+    # Drop generated files from earlier builds, including the old mixed history.
+    if site.exists():
+        shutil.rmtree(site)
+    build_branch("main", branches.get("main", []), site)
+    for branch, records in sorted(branches.items()):
+        build_branch(branch, records, site / branch_path(branch))
+
+
+def build_branch(branch, records, site):
+    shutil.copytree(ASSETS, site)
+    runs = []
+    timelines = defaultdict(dict)
+    catalog = {}
+    for run in records:
         for system in set(run.get("systems", ())) - set(SYSTEMS):
             run["environment"].pop(system, None)
         run["systems"] = SYSTEMS
         for job in run["workloads"].values():
             job["systems"] = {key: job["systems"][key] for key in SYSTEMS if key in job["systems"]}
-        run_id = path.stem
+        run_id = str(run["id"])
         runs.append({key: run[key] for key in ("id", "attempt", "time", "sha", "trigger", "branch", "repository")})
         machine = run.get("machine", {})
         measured = sum("value" in metric for job in run["workloads"].values()
@@ -42,7 +70,7 @@ def build(history, site):
         runs[-1].update(measured=measured, expected=sum(len(job["metrics"]) * len(SYSTEMS) for job in run["workloads"].values()),
                         arch=run["environment"].get("arch"), cpu=run["environment"].get("cpu"),
                         boot=machine.get("boot_id_sha256"), kernel=machine.get("kernel"))
-        write(site / "runs" / path.name, run)
+        write(site / "runs" / f"{run_id}.json", run)
         env = run["environment"]
         for name, job in run["workloads"].items():
             file = fingerprint(name) + ".json"
@@ -73,7 +101,7 @@ def build(history, site):
                     item["metrics"][metric] = {**definition, "time": run["time"]}
     for file, series in timelines.items():
         write(site / "workloads" / file, series)
-    write(site / "index.json", {"runs": sorted(runs, key=lambda r: (r["time"], r["id"])), "workloads": catalog})
+    write(site / "index.json", {"branch": branch, "runs": sorted(runs, key=lambda r: (r["time"], r["id"])), "workloads": catalog})
 
 
 if __name__ == "__main__":

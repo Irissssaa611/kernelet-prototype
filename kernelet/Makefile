@@ -7,6 +7,10 @@ check: check-layout
 check-layout:
 	python3 tools/check-layout.py
 
+.PHONY: test-benchmark-trends
+test-benchmark-trends:
+	python3 -m unittest discover -s test/benchmark/trends -p 'test_*.py'
+
 build check render serve clean:
 	$(MAKE) -C book $@
 

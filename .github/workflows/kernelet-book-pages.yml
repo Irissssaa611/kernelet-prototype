@@ -15,6 +15,10 @@ on:
         type: choice
         default: deploy
         options: [deploy, measure]
+      branch:
+        description: Branch to benchmark when operation is measure (defaults to the workflow branch)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -27,6 +31,8 @@ jobs:
   measure:
     if: github.event_name == 'workflow_dispatch' && inputs.operation == 'measure'
     uses: ./.github/workflows/kernelet-benchmark-trends.yml
+    with:
+      branch: ${{ inputs.branch }}
     permissions:
       contents: write
       actions: write
@@ -64,22 +70,21 @@ jobs:
             --jq '.[] | select(.ref == "refs/heads/benchmark-data") | .object.sha')
           echo "sha=$ref" >> "$GITHUB_OUTPUT"
 
-      - name: Check out the benchmark site
+      - name: Check out the benchmark records
         if: steps.benchmarks.outputs.sha != ''
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ steps.benchmarks.outputs.sha }}
           path: benchmark-history
-          sparse-checkout: site
+          sparse-checkout: runs
           persist-credentials: false
 
       - name: Include the dashboard alongside the book
         if: steps.benchmarks.outputs.sha != ''
         run: |
-          test -f benchmark-history/site/index.html
-          cp -R benchmark-history/site kernelet/book/build/benchmarks
-          # Use the dashboard from main even when an older collector publishes a run.
-          cp -R kernelet/test/benchmark/trends/site/. kernelet/book/build/benchmarks/
+          make -C kernelet test-benchmark-trends
+          # Rebuild every branch with main's generator, including older records.
+          python3 kernelet/test/benchmark/trends/build.py benchmark-history kernelet/book/build/benchmarks
 
       - name: Upload the generated site
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
