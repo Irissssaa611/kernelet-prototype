@@ -159,21 +159,21 @@ function rawDetails(row) {
         ? "Score = system / Linux. "
         : "Score = Linux / system. ") +
         (row.shared
-          ? "Included in the averages."
-          : "Excluded from the four-system averages."),
+          ? "Included in this suite’s geometric mean."
+          : "Excluded from this suite’s four-system geometric mean."),
     ),
     explanation,
     link("View this metric in Trends →", "trends/?" + params),
   );
 }
-function coverageDetails() {
+function coverageDetails(group) {
   const groups = [element("ul"), element("ul")];
-  for (const row of rows)
+  for (const row of suites.get(group))
     groups[Number(row.shared)].append(
       element("li", row.workload + " · " + row.metric),
     );
   showDialog(
-    "Score coverage",
+    suiteLabel(group) + " score coverage",
     element("h3", "Excluded metrics"),
     groups[0],
     element("h3", "Included metrics"),
@@ -182,33 +182,47 @@ function coverageDetails() {
 }
 
 function drawScores() {
-  const total = aggregate(rows);
-  const max = Math.max(1, ...total.scores.filter((v) => v != null));
-  $("scores").replaceChildren(
-    ...systems.map((_, i) => {
-      const item = element("div", undefined, "score-row");
-      const track = element("span", undefined, "bar-track");
-      const bar = element("i");
-      bar.style.width = ((total.scores[i] ?? 0) / max) * 100 + "%";
-      bar.style.background = ["#78d5bb", "#92b5ef", "#f2c775", "#dba4da"][i];
-      track.append(bar);
-      item.append(
-        element("span", labels[i]),
-        track,
-        element("b", ratio(total.scores[i])),
-      );
-      return item;
-    }),
-  );
-  $("coverage").textContent =
-    total.workloadCount +
-    " / " +
-    new Set(rows.map((row) => row.workload)).size +
-    " workloads · " +
-    total.shared +
-    " / " +
-    rows.length +
-    " metrics shared by all four systems";
+  const table = element("table", undefined, "suite-scores");
+  table.setAttribute("aria-label", "Geometric mean performance by suite");
+  const header = table.createTHead().insertRow();
+  ["Suite / coverage", ...labels].forEach((label) => {
+    const th = element("th", label);
+    th.scope = "col";
+    header.append(th);
+  });
+  const body = table.createTBody();
+  for (const [group, metrics] of suites) {
+    const total = aggregate(metrics);
+    const row = body.insertRow();
+    const heading = element("th");
+    heading.scope = "row";
+    const coverage = element("button", suiteLabel(group));
+    coverage.title =
+      "View included and excluded " + suiteLabel(group) + " metrics";
+    coverage.onclick = () => coverageDetails(group);
+    heading.append(
+      coverage,
+      element(
+        "small",
+        total.workloadCount +
+          " / " +
+          new Set(metrics.map((metric) => metric.workload)).size +
+          " workloads · " +
+          total.shared +
+          " / " +
+          metrics.length +
+          " metrics",
+      ),
+    );
+    row.append(heading);
+    for (const score of total.scores) {
+      const cell = row.insertCell();
+      cell.textContent = ratio(score);
+      if (score == null)
+        cell.title = "No metrics shared by all four systems in this suite.";
+    }
+  }
+  $("scores").replaceChildren(table);
 }
 
 function drawPlot() {
@@ -409,7 +423,6 @@ systems.forEach(([key], i) => {
   };
   $("legend").append(toggle);
 });
-$("coverage").onclick = coverageDetails;
 $("method").onclick = () =>
   showDialog("How it’s scored", $("methodText").content.cloneNode(true));
 $("run").onchange = loadRun;

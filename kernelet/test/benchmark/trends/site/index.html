@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Kernelet · Benchmark summary</title>
     <link rel="stylesheet" href="style.css" />
-    <link rel="stylesheet" href="summary.css" />
+    <link rel="stylesheet" href="summary.css?v=suites" />
   </head>
   <body>
     <header>
@@ -26,8 +26,8 @@
         <div>
           <h1>Benchmark summary</h1>
           <p class="sub">
-            Branch: <span id="branch"></span>. All workloads in one run.
-            Linux VM = 1.00×. Higher is better.
+            Branch: <span id="branch"></span>. All workloads in one run. Linux
+            VM = 1.00×. Higher is better.
           </p>
         </div>
         <label id="selector" hidden
@@ -39,15 +39,14 @@
         <section class="overview">
           <div class="card score">
             <div class="titleRow">
-              <h2>Overall performance</h2>
+              <h2>Performance by suite</h2>
               <button id="method">How it’s scored</button>
             </div>
-            <p>Geometric mean across comparable workloads</p>
-            <div id="scores"></div>
-            <button
-              id="coverage"
-              title="View included and excluded metrics"
-            ></button>
+            <p>Separate geometric means · Linux VM = 1.00×</p>
+            <div id="scores" class="scroll"></div>
+            <p class="coverage-hint">
+              Select a suite name to inspect its score coverage.
+            </p>
           </div>
           <div class="card suites">
             <div class="titleRow">
@@ -101,8 +100,9 @@
       </p>
       <p>
         Take the geometric mean of the shared metrics within each workload, then
-        the geometric mean across those workloads. Each workload has equal
-        weight. Suite scores apply the same calculation within each suite.
+        the geometric mean across workloads in the same benchmark suite. Each
+        workload has equal weight within its suite. Suites are scored
+        separately; there is no combined score across suites.
       </p>
       <p>
         All four systems must have positive, finite results for a metric to
@@ -122,7 +122,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js");
+        await import("./summary.js?v=suites");
       }
     </script>
   </body>
