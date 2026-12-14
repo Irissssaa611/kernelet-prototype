@@ -84,14 +84,21 @@ class BuildTests(unittest.TestCase):
         self.assertFalse((self.site / "workloads/stale.json").exists())
         self.assertEqual(len(list((self.history / "runs").glob("*.json"))), 3)
 
-    def test_dashboard_omits_loopback_tcp_connect_and_keeps_raw_history(self):
+    def test_dashboard_omits_hidden_workloads_and_keeps_raw_history(self):
         visible = "lmbench/process_getppid_lat"
-        hidden = "lmbench/tcp_loopback_connect_lat"
+        hidden = (
+            "lmbench/tcp_loopback_connect_lat",
+            "boot/boot_lat",
+            "hackbench/group8_smp1",
+            "schbench/smp1",
+            "sysbench/cpu_lat",
+        )
         self.record(1, "main")
-        self.record(2, "feature", hidden)
+        self.record(2, "feature", hidden[-1])
         record_path = self.history / "runs/1.json"
         record = json.loads(record_path.read_text())
-        record["workloads"][hidden] = record["workloads"][visible]
+        for name in hidden:
+            record["workloads"][name] = record["workloads"][visible]
         record["inventory"] = {name: "eligible" for name in record["workloads"]}
         original = json.dumps(record)
         record_path.write_text(original)

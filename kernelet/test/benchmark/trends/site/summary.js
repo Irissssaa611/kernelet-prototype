@@ -3,11 +3,7 @@ import { $, systems, fmt, symbol, read } from "./shared.js";
 
 const suiteNames = new Map([
   ["lmbench", "LMbench"],
-  ["sysbench", "Sysbench"],
-  ["hackbench", "Hackbench"],
-  ["schbench", "Schbench"],
   ["sqlite", "SQLite"],
-  ["boot", "Boot"],
 ]);
 const linux = systems.findIndex(([key]) => key === "linux");
 const labels = systems.map(([key, label]) =>

@@ -16,6 +16,7 @@ ASSETS = Path(__file__).with_name("site")
 # Scheduling and accept-queue overflow dominate this benchmark's results.
 # Asterinas also excludes it from its benchmark overview (asterinas#1782).
 HIDDEN_WORKLOAD = "lmbench/tcp_loopback_connect_lat"
+HIDDEN_SUITES = {"boot", "hackbench", "schbench", "sysbench"}
 
 
 def branch_path(branch):
@@ -45,8 +46,10 @@ def build(history, site):
         if str(run["id"]) != path.stem or run["schema"] != 1:
             raise ValueError(f"Invalid run record: {path}")
         branch_path(run["branch"])
-        run["workloads"].pop(HIDDEN_WORKLOAD, None)
-        run.get("inventory", {}).pop(HIDDEN_WORKLOAD, None)
+        for workloads in (run["workloads"], run.get("inventory", {})):
+            for name in tuple(workloads):
+                if name == HIDDEN_WORKLOAD or name.partition("/")[0] in HIDDEN_SUITES:
+                    del workloads[name]
         branches[run["branch"]].append(run)
 
     # Drop generated files from earlier builds, including the old mixed history.
