@@ -183,4 +183,4 @@ On kernelet death:
 - How backends receive and complete requests:
   [Backend dispatch](backend-dispatch.md).
 - Exact signatures for `IrqLine`, `bind_irq`, `rearm_irq`, and callback
-  types: [Interface specifications](../interface-spec/).
+  types: [Interface specifications](../interface-spec/README.md).

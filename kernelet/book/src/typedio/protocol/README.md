@@ -101,5 +101,5 @@ cannot name its replacement.
 | Understand how values are captured, transferred, and validated | [Transfer and representation](transfer.md) |
 | Learn how frontends discover devices, inspect configs, and open queues | [Discovery and configuration](discovery.md) |
 
-The [interface specification](../interface-spec/) gives the exact signatures
+The [interface specification](../interface-spec/README.md) gives the exact signatures
 and contracts for every type, trait, and function described here.

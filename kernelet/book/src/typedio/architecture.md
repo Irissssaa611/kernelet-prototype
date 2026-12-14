@@ -215,12 +215,12 @@ commits publish progress.
 No control message, no queue submission, no metadata copy is needed per chunk
 of stream payload — only the reservation and commit operations.
 
-See [Byte pipes](byte-pipes/) for the full mechanism and [Vsock design](devices/)
+See [Byte pipes](byte-pipes/README.md) for the full mechanism and [Vsock design](devices/README.md)
 for how pipes carry established connections.
 
 ## What's next
 
 The following sections zoom into each mechanism.
-Start with [Protocol](protocol/) to understand how Rust types cross the boundary,
-or jump to [Request pipeline](request-pipeline/) for the exact queue, IRQ,
+Start with [Protocol](protocol/README.md) to understand how Rust types cross the boundary,
+or jump to [Request pipeline](request-pipeline/README.md) for the exact queue, IRQ,
 and completion contracts.

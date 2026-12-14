@@ -83,12 +83,12 @@ matches your need.
 |---|---|
 | Understand what TypedIO is and why it exists | You're here. Also [Overview](overview.md) |
 | See the architecture and data flow | [Architecture](architecture.md) |
-| Understand how messages cross the boundary | [Protocol](protocol/) — start with the README |
-| Learn how DMA buffers and resources are managed | [DMA and resources](dma-and-resources/) |
-| Follow a request from submission to completion | [Request pipeline](request-pipeline/) |
-| Understand byte pipes for streaming data | [Byte pipes](byte-pipes/) |
-| See the design of a specific device | [Device designs](devices/) |
-| Implement or review an interface | [Interface specifications](interface-spec/) — exact signatures and contracts |
+| Understand how messages cross the boundary | [Protocol](protocol/README.md) — start with the README |
+| Learn how DMA buffers and resources are managed | [DMA and resources](dma-and-resources/README.md) |
+| Follow a request from submission to completion | [Request pipeline](request-pipeline/README.md) |
+| Understand byte pipes for streaming data | [Byte pipes](byte-pipes/README.md) |
+| See the design of a specific device | [Device designs](devices/README.md) |
+| Implement or review an interface | [Interface specifications](interface-spec/README.md) — exact signatures and contracts |
 
 Each section's README is a map of that topic; follow the links to reach the detailed
 design or the interface specification for a particular mechanism.

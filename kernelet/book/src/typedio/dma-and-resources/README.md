@@ -31,5 +31,5 @@ the framework stands between frontend memory and backend code.
 | Understand DMA buffer types, allocation, and synchronization | [DMA buffers](dma-buffers.md) |
 | Understand how resources are retained, released, and accounted for | [Lifetime and resource bounds](lifetime-and-bounds.md) |
 
-The [interface specification](../interface-spec/) gives the exact signatures
+The [interface specification](../interface-spec/README.md) gives the exact signatures
 and contracts for every DMA type, retention hook, and bound described here.

@@ -18,6 +18,6 @@ designs begin with Vsock and Block.
 | Understand the vsock protocol: addressing, control delivery, connection setup, pipe assignment | [TypedIO Vsock](vsock.md) |
 | Understand the block protocol: read/write/flush, sequencer ordering, Linux BIO submission | [TypedIO Block](block.md) |
 
-The [interface specification](../interface-spec/) gives the exact Rust
+The [interface specification](../interface-spec/README.md) gives the exact Rust
 definitions for every protocol type, message variant, and configuration
 field described here.

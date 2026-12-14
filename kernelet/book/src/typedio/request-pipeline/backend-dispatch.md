@@ -149,4 +149,4 @@ the sequencer calls `finish_error`.
 - How interrupts notify the frontend of completed work:
   [Interrupts and draining](irq-and-draining.md).
 - Exact signatures, error variants, and the `Caller` type definition:
-  [Interface specifications](../interface-spec/).
+  [Interface specifications](../interface-spec/README.md).
