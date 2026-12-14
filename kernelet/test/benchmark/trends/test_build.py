@@ -84,6 +84,31 @@ class BuildTests(unittest.TestCase):
         self.assertFalse((self.site / "workloads/stale.json").exists())
         self.assertEqual(len(list((self.history / "runs").glob("*.json"))), 3)
 
+    def test_dashboard_omits_loopback_tcp_connect_and_keeps_raw_history(self):
+        visible = "lmbench/process_getppid_lat"
+        hidden = "lmbench/tcp_loopback_connect_lat"
+        self.record(1, "main")
+        self.record(2, "feature", hidden)
+        record_path = self.history / "runs/1.json"
+        record = json.loads(record_path.read_text())
+        record["workloads"][hidden] = record["workloads"][visible]
+        record["inventory"] = {name: "eligible" for name in record["workloads"]}
+        original = json.dumps(record)
+        record_path.write_text(original)
+
+        build(self.history, self.site)
+        for site in (self.site, self.site / "main"):
+            index = self.index(site)
+            self.assertEqual(set(index["workloads"]), {visible})
+            self.assertEqual(index["runs"][0]["measured"], len(SYSTEMS))
+            self.assertEqual(index["runs"][0]["expected"], len(SYSTEMS))
+            published = json.loads((site / "runs/1.json").read_text())
+            self.assertEqual(set(published["workloads"]), {visible})
+            self.assertEqual(set(published["inventory"]), {visible})
+            self.assertEqual(len(list((site / "workloads").glob("*.json"))), 1)
+        self.assertEqual(self.index(self.site / "feature")["workloads"], {})
+        self.assertEqual(record_path.read_text(), original)
+
     def test_feature_run_does_not_become_the_default_without_main_runs(self):
         self.record(1, "feature")
         build(self.history, self.site)
