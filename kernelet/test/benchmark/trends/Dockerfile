@@ -15,7 +15,7 @@ RUN --mount=type=bind,target=/src \
     nix-build /src/test/initramfs/nix --tarball-ttl 2592000 --no-out-link -A benchmark.package
 
 # Use the published plain Linux comparator and validate the Kernelet host configuration.
-ADD --checksum=sha256:21f7a08d8c81c1650acd36554b75f89e35d9820c65089ff94ba72ac90ae0aca3 \
-    https://raw.githubusercontent.com/asterinas/kernelet-prototype/27d734e956fc614dc4433763e57f2e41cb4100df/6.12/vmlinuz /opt/linux_binary_cache/vmlinuz
-ADD --checksum=sha256:d4f3771ed7d8c1993507f500f1be03c4467cc6f8aebf5642c1e46dee38836dd8 \
-    https://raw.githubusercontent.com/asterinas/kernelet-prototype/27d734e956fc614dc4433763e57f2e41cb4100df/6.12/kernelet.config /opt/linux_binary_cache/kernelet.config
+ADD --checksum=sha256:a0013b5fdc7aeb0a670e1662cf417b698c03362faf8e7f9280801f3ee3bf3ea6 \
+    https://raw.githubusercontent.com/asterinas/kernelet-prototype/df05073a78e44b61d3b5e0e0e4140a4dfb14a4e7/6.12/vmlinuz /opt/linux_binary_cache/vmlinuz
+ADD --checksum=sha256:7b9335cd32da37be9bf09f5d1148f057ff0e4474453d083b9ddc118ef994bfb2 \
+    https://raw.githubusercontent.com/asterinas/kernelet-prototype/df05073a78e44b61d3b5e0e0e4140a4dfb14a4e7/6.12/kernelet.config /opt/linux_binary_cache/kernelet.config
