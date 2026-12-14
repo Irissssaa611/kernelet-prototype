@@ -13,3 +13,12 @@
 .content .background { border-left: 4px solid #d99; padding: 0.4em 1em; margin: 1.2em 0; background: var(--quote-bg); }
 .content .background p:first-child { margin-top: 0; }
 .content .background p:last-child { margin-bottom: 0; }
+
+/* Show only top-level sections in the current page's sidebar outline. */
+.on-this-page > ol ol {
+    display: none;
+}
+
+.on-this-page > ol > .header-item:has(ol .current-header) > .chapter-link-wrapper > .header-in-summary {
+    color: var(--sidebar-active);
+}
