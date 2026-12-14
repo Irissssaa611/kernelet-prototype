@@ -40,7 +40,7 @@ endif
 boot_timeout = $(or $(USER_TIMEOUT),$(1))
 KERNEL_CMDLINE ?= console=ttyS0 panic=-1
 
-FRAGMENT  := $(CURDIR)/linux/config.fragment
+FRAGMENT  ?= $(CURDIR)/linux/config.fragment
 CONFIG    := $(LINUX_DIR)/.config
 BZIMAGE   := $(LINUX_DIR)/arch/x86/boot/bzImage
 STAGE     ?= $(BUILD)/stage
@@ -177,6 +177,8 @@ $(PATCH_STAMP): $(PATCH) $(LINUX_DIR)/Makefile
 LINUX_TARBALL := linux-$(LINUX_VERSION).tar.xz
 LINUX_MIRROR  ?= https://cdn.kernel.org/pub/linux/kernel/v6.x
 LINUX_URL     := $(LINUX_MIRROR)/$(LINUX_TARBALL)
+BENCHMARK_LINUX_DIR := $(BUILD)/linux-benchmark-$(LINUX_VERSION)
+BENCHMARK_LINUX_FRAGMENT := $(BUILD)/benchmark-linux.config.fragment
 MIN_FREE_GB   ?= 6
 
 .PHONY: df-guard
@@ -187,20 +189,21 @@ df-guard:
 	 test "$$free" -ge "$(MIN_FREE_GB)" || \
 	   { echo "refusing to continue with less than $(MIN_FREE_GB) GiB free"; exit 1; }
 
-$(LINUX_DIR)/Makefile:
+$(LINUX_DIR)/Makefile $(BENCHMARK_LINUX_DIR)/Makefile:
 	$(SUITE_MAKE) --no-print-directory df-guard
-	mkdir -p $(BUILD)
-	@mkdir -p "$(LINUX_DIR)"
-	@if test -f "$(LINUX_SOURCE_CACHE)/$(LINUX_TARBALL)"; then \
-	  echo "linux: unpacking local source cache"; \
-	  tar xf "$(LINUX_SOURCE_CACHE)/$(LINUX_TARBALL)" --strip-components=1 -C "$(LINUX_DIR)"; \
-	else \
-	  echo "linux: fetching $(LINUX_URL)"; \
-	  curl -fL -o "$(BUILD)/$(LINUX_TARBALL)" "$(LINUX_URL)" && \
-	  tar xf "$(BUILD)/$(LINUX_TARBALL)" --strip-components=1 -C "$(LINUX_DIR)" && \
-	  rm -f "$(BUILD)/$(LINUX_TARBALL)"; \
-	fi
-	@test -f $@ || { echo "unpack failed: no $@"; exit 1; }
+	@mkdir -p "$(@D)"
+	@set -e; \
+	 archive="$(LINUX_SOURCE_CACHE)/$(LINUX_TARBALL)"; \
+	 if test -f "$$archive"; then \
+	   echo "linux: unpacking local source cache"; \
+	 else \
+	   echo "linux: fetching $(LINUX_URL)"; \
+	   archive=$$(mktemp "$(@D)/linux-XXXXXX.tar.xz"); \
+	   trap 'rm -f "$$archive"' EXIT; \
+	   curl -fL -o "$$archive" "$(LINUX_URL)"; \
+	 fi; \
+	 tar xf "$$archive" --strip-components=1 -C "$(@D)"
+	@test -f "$@" || { echo "unpack failed: no $@"; exit 1; }
 
 .PHONY: source
 source: $(LINUX_DIR)/Makefile $(PATCH_STAMP)
@@ -250,6 +253,26 @@ linux-build: $(PATCH_STAMP) $(CONFIG)
 	$(KBUILD) -j$(JOBS) bzImage
 	$(KBUILD) -j$(JOBS) modules modules_prepare
 	@ls -l $(BZIMAGE)
+
+# The benchmark VM needs devices and IPC that the regular carrier VM does not use.
+$(BENCHMARK_LINUX_FRAGMENT): linux/config.fragment test/benchmark/trends/linux.config.fragment
+	@mkdir -p "$(@D)"
+	cat $^ > "$@"
+
+.PHONY: benchmark-linux-host benchmark-linux-baseline
+benchmark-linux-host: $(BENCHMARK_LINUX_FRAGMENT)
+	$(SUITE_MAKE) linux FRAGMENT="$(BENCHMARK_LINUX_FRAGMENT)"
+ifneq ($(BENCHMARK_LINUX_REFERENCE),)
+	diff -u "$(BENCHMARK_LINUX_REFERENCE)" "$(CONFIG)"
+endif
+
+# Refresh the cached baseline manually. The plain source tree never enters the
+# Kernelet patch target. Kconfig drops symbols supplied by those patches.
+benchmark-linux-baseline: benchmark-linux-host $(BENCHMARK_LINUX_DIR)/Makefile
+	cp "$(CONFIG)" "$(BENCHMARK_LINUX_DIR)/.config"
+	$(MAKE) -C "$(BENCHMARK_LINUX_DIR)" ARCH=$(ARCH) olddefconfig
+	"$(BENCHMARK_LINUX_DIR)/scripts/diffconfig" "$(CONFIG)" "$(BENCHMARK_LINUX_DIR)/.config"
+	$(MAKE) -C "$(BENCHMARK_LINUX_DIR)" ARCH=$(ARCH) -j$(JOBS) bzImage
 
 # --- out-of-tree modules ------------------------------------------------
 

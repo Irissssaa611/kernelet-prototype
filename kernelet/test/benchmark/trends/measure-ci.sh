@@ -16,6 +16,7 @@ options=(--rm --privileged --cgroupns=host --device /dev/kvm
     # Build the initramfs locally when a Nix binary cache is unavailable.
     -e 'NIX_CONFIG=fallback = true'
     -e CARGO_INSTALL_ROOT=/root/asterinas/kernelet/.build/benchmark-osdk
+    -e FRAGMENT=/root/asterinas/kernelet/.build/benchmark-linux.config.fragment
     -e RUNNER_NAME -e BENCH_IMAGE_ID -e RUNSC_PLATFORM -e RUNSC_PROBE_OUTCOME)
 jq -r '"Measurement plan: " + (.workloads | length | tostring) + " workloads on " + (.systems | join(", "))' evidence/run.json
 docker run "${options[@]}" "$image" bash -ec '
@@ -26,8 +27,9 @@ docker run "${options[@]}" "$image" bash -ec '
     # Give Cargo a writable copy of the revisions cached in the development image.
     install -D kernelet/test/benchmark/trends/osdk-cargo.toml target/osdk/.cargo/config.toml
     cp Cargo.lock target/osdk/Cargo.lock
-    echo "Preparing the Linux kernel for the measurements"
-    make -C kernelet linux JOBS="$(nproc)"
+    echo "Preparing the Kernelet host kernel and checking the cached Linux baseline configuration"
+    make -C kernelet benchmark-linux-host JOBS="$(nproc)" \
+        BENCHMARK_LINUX_REFERENCE=/opt/linux_binary_cache/kernelet.config
 '
 # All groups run in this one Actions job. Restrict the whole process tree, including
 # QEMU and runsc helpers, through Docker before starting any measured process.
