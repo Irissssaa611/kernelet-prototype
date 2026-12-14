@@ -1,0 +1,312 @@
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Vsock 概念关系图</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&display=swap">
+<style>
+/* layout: single column explainer, three figures stacked, each with a claim caption; counts table closes */
+:root {
+  --bg: #f7f8fa;
+  --fg: #1a2129;
+  --muted: #5b6672;
+  --line: #c9d2db;
+  --ctrl: #1f6fb2;
+  --data: #b25e1f;
+  --font-display: "Space Grotesk", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-body: "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #14181d;
+    --fg: #e6ebf0;
+    --muted: #9aa7b4;
+    --line: #3a444f;
+    --ctrl: #6fb1e8;
+    --data: #e0955c;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #14181d;
+  --fg: #e6ebf0;
+  --muted: #9aa7b4;
+  --line: #3a444f;
+  --ctrl: #6fb1e8;
+  --data: #e0955c;
+  color-scheme: dark;
+}
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 1.75;
+  padding-block: 32px 72px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.wrap { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 40px; }
+header { display: flex; flex-direction: column; gap: 8px; }
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+h1 {
+  font-family: var(--font-display);
+  font-size: clamp(26px, 4.5vw, 38px);
+  font-weight: 700;
+  line-height: 1.25;
+  text-wrap: balance;
+  margin: 0;
+}
+.lede { margin: 0; color: var(--muted); max-width: 62ch; }
+.lede strong { color: var(--fg); font-weight: 600; }
+section { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+h2 {
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 600;
+  margin: 0;
+  text-wrap: balance;
+}
+h2 .no { font-family: var(--font-mono); color: var(--muted); font-size: 14px; margin-right: 10px; }
+figure { margin: 0; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.figwrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in srgb, var(--fg) 3%, var(--bg)); }
+.figwrap svg { display: block; width: 100%; min-width: 680px; height: auto; }
+figcaption { color: var(--muted); font-size: 14px; max-width: 70ch; }
+figcaption strong { color: var(--fg); font-weight: 600; }
+svg text { font-family: var(--font-body); font-size: 12px; fill: var(--fg); }
+svg text.mut { fill: var(--muted); }
+svg text.mono { font-family: var(--font-mono); font-size: 11px; }
+svg text.ctrl { fill: var(--ctrl); }
+svg text.data { fill: var(--data); }
+svg .box { fill: color-mix(in srgb, var(--fg) 5%, var(--bg)); stroke: var(--line); stroke-width: 1; }
+svg .region { fill: none; stroke: var(--line); stroke-width: 1; stroke-dasharray: 3 4; }
+svg .attach { fill: color-mix(in srgb, var(--ctrl) 6%, transparent); stroke: var(--ctrl); stroke-width: 1.2; stroke-dasharray: 6 4; }
+svg .pipe { fill: color-mix(in srgb, var(--data) 10%, transparent); stroke: var(--data); stroke-width: 1; }
+svg .dead { fill: color-mix(in srgb, var(--fg) 4%, transparent); stroke: var(--line); stroke-width: 1; stroke-dasharray: 4 4; }
+svg .edge { stroke: var(--fg); stroke-width: 1.4; fill: none; }
+svg .edge.ctrl { stroke: var(--ctrl); }
+svg .edge.data { stroke: var(--data); }
+svg .edge.mut { stroke: var(--muted); stroke-width: 1.2; }
+.tablewrap { overflow-x: auto; min-width: 0; }
+table { border-collapse: collapse; width: 100%; min-width: 560px; font-size: 14px; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-family: var(--font-display); font-weight: 600; font-size: 13px; letter-spacing: 0.02em; color: var(--muted); }
+td:first-child { font-weight: 600; white-space: nowrap; }
+td code, p code, li code { font-family: var(--font-mono); font-size: 0.9em; background: color-mix(in srgb, var(--fg) 7%, transparent); border-radius: 4px; padding: 1px 5px; }
+.count { font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--ctrl); font-weight: 600; }
+.oneline {
+  border-left: 3px solid var(--ctrl);
+  padding: 12px 18px;
+  background: color-mix(in srgb, var(--ctrl) 7%, transparent);
+  border-radius: 0 8px 8px 0;
+  font-size: 15px;
+}
+.oneline strong { font-weight: 600; }
+ul.read { margin: 0; padding-left: 20px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+ul.read strong { color: var(--fg); font-weight: 600; }
+</style>
+
+<div class="wrap">
+<header>
+  <div class="eyebrow">TypedIO Vsock · 概念关系</div>
+  <h1>一条 attachment，N 条 flow，2N 条管道</h1>
+  <p class="lede">三张图分开看：<strong>图 1</strong> 看每个概念住在哪里、谁包含谁；<strong>图 2</strong> 看控制消息怎么共用队列；<strong>图 3</strong> 看数据为什么不走队列。蓝色是控制路径，橙色是数据路径。</p>
+</header>
+
+<section>
+<h2><span class="no">图 1</span>住在哪里，谁包含谁</h2>
+<figure>
+<div class="figwrap">
+<svg viewBox="0 0 920 470" role="img" aria-label="attachment 包含一组请求队列和 host 侧能力记录；socket 表在 guest 前端；管道缓冲在 host 内存；一个 attachment 对应 N 条 flow 和 2N 条管道">
+  <defs>
+    <marker id="f1a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg)"/></marker>
+    <marker id="f1m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/></marker>
+  </defs>
+  <rect class="region" x="16" y="40" width="250" height="414" rx="10"/>
+  <text x="32" y="62" class="mut">guest（kernelet）</text>
+  <rect class="region" x="600" y="40" width="304" height="414" rx="10"/>
+  <text x="616" y="62" class="mut">host</text>
+  <text x="300" y="30" class="mut">共享内存（guest 与 host 都可见）</text>
+
+  <rect class="attach" x="292" y="52" width="612" height="176" rx="10"/>
+  <text x="308" y="74" class="ctrl">attachment：一条设备连接，配置 CID=3</text>
+  <text x="860" y="74" class="mono ctrl" text-anchor="end">×1</text>
+
+  <rect class="box" x="36" y="86" width="210" height="52" rx="8"/>
+  <text x="141" y="108" text-anchor="middle">前端驱动</text>
+  <text x="141" y="126" text-anchor="middle" class="mut">safe Rust，socket 逻辑</text>
+
+  <rect class="box" x="36" y="164" width="210" height="124" rx="8"/>
+  <text x="52" y="186">socket 表</text>
+  <text x="230" y="186" class="mono ctrl" text-anchor="end">×N</text>
+  <rect class="box" x="52" y="198" width="178" height="36" rx="6"/>
+  <text x="64" y="220">socket A = flow 1</text>
+  <rect class="box" x="52" y="242" width="178" height="36" rx="6"/>
+  <text x="64" y="264">socket B = flow 2</text>
+  <text x="36" y="316" class="mut">flow = 一条 socket 连接</text>
+  <text x="36" y="336" class="mut">地址 = CID + 端口，每条 flow 两个地址</text>
+  <text x="36" y="356" class="mono mut">flow 1: (3,1000) → (2,1234)</text>
+  <text x="36" y="376" class="mono mut">flow 2: (3,1001) → (2,5678)</text>
+
+  <rect class="box" x="312" y="92" width="230" height="50" rx="8"/>
+  <text x="427" y="113" text-anchor="middle">控制发送队列</text>
+  <text x="427" y="131" text-anchor="middle" class="mut">SendControl 提交到这里</text>
+  <rect class="box" x="312" y="156" width="230" height="50" rx="8"/>
+  <text x="427" y="177" text-anchor="middle">事件接收队列</text>
+  <text x="427" y="195" text-anchor="middle" class="mut">ReceiveEvent 槽在这里等</text>
+  <text x="548" y="116" class="mono ctrl">×1 组</text>
+
+  <rect class="box" x="620" y="92" width="264" height="114" rx="8"/>
+  <text x="636" y="116">host framework</text>
+  <text x="636" y="138">能力记录 / lease</text>
+  <text x="636" y="160" class="mut">校验调用方身份与配额</text>
+  <text x="636" y="180" class="mut">记录住在 host，不在 guest</text>
+
+  <rect class="box" x="620" y="248" width="264" height="50" rx="8"/>
+  <text x="752" y="269" text-anchor="middle">安全后端</text>
+  <text x="752" y="287" text-anchor="middle" class="mut">路由控制、安排管道</text>
+
+  <text x="620" y="330" class="mut">管道缓冲（host 内存）</text>
+  <text x="884" y="330" class="mono data" text-anchor="end">每 flow ×2</text>
+  <rect class="pipe" x="620" y="340" width="264" height="22" rx="5"/>
+  <text x="632" y="355" class="data">flow 1 管道：guest → host</text>
+  <rect class="pipe" x="620" y="368" width="264" height="22" rx="5"/>
+  <text x="632" y="383" class="data">flow 1 管道：host → guest</text>
+  <rect class="pipe" x="620" y="396" width="264" height="22" rx="5"/>
+  <text x="632" y="411" class="data">flow 2 管道：guest → host</text>
+  <rect class="pipe" x="620" y="424" width="264" height="22" rx="5"/>
+  <text x="632" y="439" class="data">flow 2 管道：host → guest</text>
+
+  <path class="edge" d="M246,104 L306,104" marker-end="url(#f1a)"/>
+  <text x="252" y="96" class="mut">提交</text>
+  <path class="edge" d="M312,182 L252,182 L252,132 L246,132" marker-end="url(#f1a)"/>
+  <text x="258" y="172" class="mut">完成</text>
+  <path class="edge mut" d="M752,248 L752,212" marker-end="url(#f1m)"/>
+  <text x="760" y="234" class="mut">读记录</text>
+</svg>
+</div>
+<figcaption><strong>包含关系：</strong>attachment 是一个容器，装着一组请求队列（共享内存里）和 host 侧能力记录，并配一个 CID。socket 表在 guest 前端，不属于 attachment。管道缓冲在 host 内存，每条 flow 两条。数量关系：1 个 attachment : N 条 flow : 2N 条管道。</figcaption>
+</figure>
+</section>
+
+<section>
+<h2><span class="no">图 2</span>控制路径：N 条 flow 共用一组队列</h2>
+<figure>
+<div class="figwrap">
+<svg viewBox="0 0 920 300" role="img" aria-label="两条 flow 的控制消息进入同一个控制发送队列，经后端路由后由同一个事件接收队列送回前端，按地址分发到对应 socket">
+  <defs>
+    <marker id="f2c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ctrl)"/></marker>
+  </defs>
+  <rect class="box" x="20" y="52" width="180" height="120" rx="8"/>
+  <text x="36" y="76">前端 socket 表</text>
+  <rect class="box" x="36" y="88" width="148" height="32" rx="6"/>
+  <text x="48" y="108">socket A（flow 1）</text>
+  <rect class="box" x="36" y="128" width="148" height="32" rx="6"/>
+  <text x="48" y="148">socket B（flow 2）</text>
+
+  <rect class="box" x="300" y="60" width="200" height="56" rx="8"/>
+  <text x="400" y="84" text-anchor="middle">控制发送队列</text>
+  <text x="400" y="102" text-anchor="middle" class="mut">两条 flow 的包混排</text>
+  <rect class="box" x="300" y="200" width="200" height="56" rx="8"/>
+  <text x="400" y="224" text-anchor="middle">事件接收队列</text>
+  <text x="400" y="242" text-anchor="middle" class="mut">有界的 ReceiveEvent 槽</text>
+
+  <rect class="box" x="600" y="60" width="290" height="56" rx="8"/>
+  <text x="745" y="84" text-anchor="middle">后端：校验源 CID，按 flow 地址路由</text>
+  <text x="745" y="102" text-anchor="middle" class="mut">host worker 上下文</text>
+  <rect class="box" x="20" y="200" width="180" height="56" rx="8"/>
+  <text x="110" y="224" text-anchor="middle">前端事件分发器</text>
+  <text x="110" y="242" text-anchor="middle" class="mut">IRQ 回调排空</text>
+
+  <path class="edge ctrl" d="M200,104 L294,84" marker-end="url(#f2c)"/>
+  <text x="212" y="86" class="ctrl">1 SendControl（带 flow 1 地址）</text>
+  <path class="edge ctrl" d="M200,144 L294,96" marker-end="url(#f2c)"/>
+  <text x="212" y="160" class="ctrl">1 SendControl（带 flow 2 地址）</text>
+  <path class="edge ctrl" d="M500,88 L594,88" marker-end="url(#f2c)"/>
+  <text x="508" y="78" class="ctrl">2 准入后交给 worker</text>
+  <path class="edge ctrl" d="M745,116 L745,228 L506,228" marker-end="url(#f2c)"/>
+  <text x="560" y="218" class="ctrl">3 用 Event 完成一个接收槽</text>
+  <path class="edge ctrl" d="M300,228 L206,228" marker-end="url(#f2c)"/>
+  <text x="214" y="218" class="ctrl">4 排空</text>
+  <path class="edge ctrl" d="M110,200 L110,178" marker-end="url(#f2c)"/>
+  <text x="120" y="192" class="ctrl">5 按地址交给对应 socket</text>
+</svg>
+</div>
+<figcaption><strong>复用发生在这一层：</strong>两条 flow 的控制消息进同一个发送队列，靠消息里的 flow 地址区分；回程也共用同一个接收队列。开新 flow 不需要新队列，关 flow 也不动队列。接收槽占满不会耗尽发送额度，两队列额度独立。</figcaption>
+</figure>
+</section>
+
+<section>
+<h2><span class="no">图 3</span>数据路径：每 flow 两条专用管道</h2>
+<figure>
+<div class="figwrap">
+<svg viewBox="0 0 920 300" role="img" aria-label="连接建立后每条 flow 有两条方向相反的字节管道，数据直接在 guest 与对端之间走管道，不经过共享队列和后端">
+  <defs>
+    <marker id="f3d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--data)"/></marker>
+  </defs>
+  <rect class="box" x="20" y="44" width="170" height="64" rx="8"/>
+  <text x="105" y="70" text-anchor="middle">socket A</text>
+  <text x="105" y="88" text-anchor="middle" class="mut">持 tx / rx 端点</text>
+  <rect class="box" x="20" y="204" width="170" height="64" rx="8"/>
+  <text x="105" y="230" text-anchor="middle">socket B</text>
+  <text x="105" y="248" text-anchor="middle" class="mut">持 tx / rx 端点</text>
+
+  <rect class="pipe" x="300" y="48" width="300" height="26" rx="6"/>
+  <text x="450" y="66" text-anchor="middle" class="data">flow 1 管道（guest → host）</text>
+  <rect class="pipe" x="300" y="82" width="300" height="26" rx="6"/>
+  <text x="450" y="100" text-anchor="middle" class="data">flow 1 管道（host → guest）</text>
+  <rect class="pipe" x="300" y="208" width="300" height="26" rx="6"/>
+  <text x="450" y="226" text-anchor="middle" class="data">flow 2 管道（guest → host）</text>
+  <rect class="pipe" x="300" y="242" width="300" height="26" rx="6"/>
+  <text x="450" y="260" text-anchor="middle" class="data">flow 2 管道（host → guest）</text>
+
+  <rect class="box" x="700" y="44" width="200" height="64" rx="8"/>
+  <text x="800" y="70" text-anchor="middle">host 侧 socket A</text>
+  <text x="800" y="88" text-anchor="middle" class="mut">端点形态待定，见 7.8</text>
+  <rect class="box" x="700" y="204" width="200" height="64" rx="8"/>
+  <text x="800" y="230" text-anchor="middle">host 侧 socket B</text>
+  <text x="800" y="248" text-anchor="middle" class="mut">端点形态待定，见 7.8</text>
+
+  <path class="edge data" d="M190,61 L294,61" marker-end="url(#f3d)"/>
+  <path class="edge data" d="M600,61 L694,61" marker-end="url(#f3d)"/>
+  <path class="edge data" d="M700,95 L606,95" marker-end="url(#f3d)"/>
+  <path class="edge data" d="M300,95 L196,95" marker-end="url(#f3d)"/>
+  <path class="edge data" d="M190,221 L294,221" marker-end="url(#f3d)"/>
+  <path class="edge data" d="M600,221 L694,221" marker-end="url(#f3d)"/>
+  <path class="edge data" d="M700,255 L606,255" marker-end="url(#f3d)"/>
+  <path class="edge data" d="M300,255 L196,255" marker-end="url(#f3d)"/>
+  <text x="212" y="52" class="data">produce / commit</text>
+  <text x="212" y="112" class="data">consume / commit</text>
+
+  <rect class="dead" x="300" y="140" width="300" height="40" rx="8"/>
+  <line x1="300" y1="180" x2="600" y2="140" stroke="var(--muted)" stroke-width="1.2"/>
+  <text x="450" y="165" text-anchor="middle" class="mut">共享队列 + 后端：不在数据路径上</text>
+</svg>
+</div>
+<figcaption><strong>数据不走图 2 的路：</strong>握手完成后后端为每条 flow 分配两条管道，每方向一条，把端点交给双方。字节从 guest 应用内存拷进管道缓冲，再拷到对端内存。管道满时 <code>try_reserve</code> 返回 <code>WouldBlock</code>，这就是流控；空间释放靠 commit 通知，不需要 virtio 那种逐包 credit 通告。</figcaption>
+</figure>
+</section>
+
+<section>
+<h2>数量与归属一览</h2>
+<div class="tablewrap">
+<table>
+<thead><tr><th>概念</th><th>住在哪里</th><th>数量关系</th><th>谁持有 / 谁操作</th></tr></thead>
+<tbody>
+<tr><td>attachment</td><td>队列在共享内存，能力记录在 host framework</td><td><span class="count">1</span> / 设备连接，配 1 个 CID</td><td>前端提交，framework 准入，后端处理</td></tr>
+<tr><td>flow</td><td>socket 表项在 guest 前端，流记录在后端</td><td><span class="count">N</span> / attachment</td><td>前端拥有 socket 状态机，后端拥有路由与握手状态</td></tr>
+<tr><td>地址</td><td>消息字段里</td><td><span class="count">2</span> / flow（源、目的），各 = CID + 端口</td><td>控制消息携带，用于分拣</td></tr>
+<tr><td>请求队列</td><td>共享内存</td><td><span class="count">1 组</span> / attachment（发送 + 接收）</td><td>所有 flow 共用，额度独立</td></tr>
+<tr><td>字节管道</td><td>host 内存</td><td><span class="count">2</span> / flow，每方向一条</td><td>双方前端持端点直接读写，后端只持 PipeControl 用于关闭</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<div class="oneline"><strong>一句话：</strong>attachment 是装着一组队列和 host 记录的设备通道；flow 是带四元组地址的 socket 连接；N 条 flow 的控制消息共用这组队列（复用），数据各走自己的两条管道（分离）。</div>
+</div>

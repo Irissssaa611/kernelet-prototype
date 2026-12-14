@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="300" viewBox="0 0 920 300" role="img" aria-labelledby="title desc">
+  <title id="title">Vsock data path: two dedicated pipes per flow</title>
+  <desc id="desc">After the handshake each flow owns two byte pipes, one per direction. Bytes travel from guest application memory through the pipe buffer to the peer, and back through the second pipe. The shared queues and the backend are not on the data path. A full pipe makes try_reserve return WouldBlock, which is the flow control.</desc>
+  <defs>
+    <marker id="arrow-data" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L8 4L0 8Z" fill="#b26a1f"/>
+    </marker>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #1b3041; font-size: 13px; }
+      .note { font-size: 12px; fill: #40576a; }
+      .mid { text-anchor: middle; }
+      .data { fill: #b26a1f; font-size: 12px; }
+      .box { fill: #fff; stroke: #a8b5c1; }
+      .pipe { fill: #ffedce; stroke: #cb9e57; }
+      .dead { fill: #fff; stroke: #a8b5c1; stroke-dasharray: 4 4; }
+      .edge { fill: none; stroke: #b26a1f; stroke-width: 1.6; marker-end: url(#arrow-data); }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="918" height="298" rx="14" fill="#fff" stroke="#a8b5c1"/>
+
+  <rect class="box" x="20" y="44" width="170" height="64" rx="8"/>
+  <text class="mid" x="105" y="70">socket A</text>
+  <text class="mid note" x="105" y="88">holds tx / rx endpoints</text>
+  <rect class="box" x="20" y="204" width="170" height="64" rx="8"/>
+  <text class="mid" x="105" y="230">socket B</text>
+  <text class="mid note" x="105" y="248">holds tx / rx endpoints</text>
+
+  <rect class="pipe" x="300" y="48" width="300" height="26" rx="6"/>
+  <text class="mid data" x="450" y="66">flow 1 pipe: guest → host</text>
+  <rect class="pipe" x="300" y="82" width="300" height="26" rx="6"/>
+  <text class="mid data" x="450" y="100">flow 1 pipe: host → guest</text>
+  <rect class="pipe" x="300" y="208" width="300" height="26" rx="6"/>
+  <text class="mid data" x="450" y="226">flow 2 pipe: guest → host</text>
+  <rect class="pipe" x="300" y="242" width="300" height="26" rx="6"/>
+  <text class="mid data" x="450" y="260">flow 2 pipe: host → guest</text>
+
+  <rect class="box" x="700" y="44" width="200" height="64" rx="8"/>
+  <text class="mid" x="800" y="70">host-side socket A</text>
+  <text class="mid note" x="800" y="88">endpoint form open, see 7.8</text>
+  <rect class="box" x="700" y="204" width="200" height="64" rx="8"/>
+  <text class="mid" x="800" y="230">host-side socket B</text>
+  <text class="mid note" x="800" y="248">endpoint form open, see 7.8</text>
+
+  <path class="edge" d="M190 61H294"/>
+  <path class="edge" d="M600 61H694"/>
+  <path class="edge" d="M700 95H606"/>
+  <path class="edge" d="M300 95H196"/>
+  <path class="edge" d="M190 221H294"/>
+  <path class="edge" d="M600 221H694"/>
+  <path class="edge" d="M700 255H606"/>
+  <path class="edge" d="M300 255H196"/>
+  <text class="data" x="205" y="40">produce / commit</text>
+  <text class="data" x="205" y="124">consume / commit</text>
+
+  <rect class="dead" x="300" y="140" width="300" height="40" rx="8"/>
+  <line x1="300" y1="180" x2="600" y2="140" stroke="#a8b5c1" stroke-width="1.2"/>
+  <text class="mid note" x="450" y="196">shared queues + backend: not on the data path</text>
+</svg>

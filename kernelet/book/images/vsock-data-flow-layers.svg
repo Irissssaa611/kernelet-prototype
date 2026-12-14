@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="380" viewBox="0 0 920 380" role="img" aria-labelledby="title desc">
+  <title id="title">Data path across layers: reserve, transfer, commit, notify</title>
+  <desc id="desc">The sender frontend reserves a range on the pipe buffer owned by the host framework, produces bytes from application memory, and commits to publish. The framework delivers an interest event to the receiver, which reserves, consumes into its application memory, and commits to release space. The released space raises a space-available event back to the sender. No queue submission and no backend hop appear on this path.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L8 4L0 8Z" fill="#b26a1f"/>
+    </marker>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #1b3041; font-size: 12px; }
+      .lane { font-size: 14px; font-weight: 600; text-anchor: middle; }
+      .mut { fill: #40576a; }
+      .num { fill: #b26a1f; font-weight: 600; }
+      .box { fill: #ffedce; stroke: #cb9e57; }
+      .life { stroke: #a8b5c1; stroke-dasharray: 4 4; }
+      .edge { fill: none; stroke: #b26a1f; stroke-width: 1.5; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="918" height="378" rx="14" fill="#fff" stroke="#a8b5c1"/>
+  <rect class="box" x="40" y="20" width="180" height="34" rx="8"/>
+  <text class="lane" x="130" y="42">sender frontend (guest)</text>
+  <rect class="box" x="360" y="20" width="200" height="34" rx="8"/>
+  <text class="lane" x="460" y="42">pipe buffer (host memory)</text>
+  <rect class="box" x="700" y="20" width="180" height="34" rx="8"/>
+  <text class="lane" x="790" y="42">receiver (peer)</text>
+  <line class="life" x1="130" y1="54" x2="130" y2="360"/>
+  <line class="life" x1="460" y1="54" x2="460" y2="360"/>
+  <line class="life" x1="790" y1="54" x2="790" y2="360"/>
+
+  <path class="edge" d="M130 90H454"/>
+  <text x="140" y="84"><tspan class="num">1</tspan> tx.try_reserve(limit): claim range, WouldBlock if full</text>
+  <path class="edge" d="M130 130H454"/>
+  <text x="140" y="124"><tspan class="num">2</tspan> produce(reader): copy app bytes into range</text>
+  <path class="edge" d="M130 170H454"/>
+  <text x="140" y="164"><tspan class="num">3</tspan> commit(n): publish prefix, release remainder</text>
+  <path class="edge" d="M460 210H784"/>
+  <text x="470" y="204"><tspan class="num">4</tspan> interest event: data available (VIRQ)</text>
+  <path class="edge" d="M790 250H466"/>
+  <text x="480" y="244"><tspan class="num">5</tspan> rx.try_reserve: Ok(None) = EOF</text>
+  <path class="edge" d="M790 290H466"/>
+  <text x="480" y="284"><tspan class="num">6</tspan> consume(writer) + commit: release space</text>
+  <path class="edge" d="M460 330H136"/>
+  <text x="150" y="324"><tspan class="num">7</tspan> interest event: space available (VIRQ)</text>
+  <text class="mut" x="40" y="368">no queue submission, no backend hop on this path</text>
+</svg>

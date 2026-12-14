@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="560" viewBox="0 0 920 560" role="img" aria-labelledby="title desc">
+  <title id="title">Control path across layers: send half and event half</title>
+  <desc id="desc">Send half: frontend submits SendControl through vOSTD try_submit; the host framework admits and dispatches a HostRequest to the backend; route_control validates and routes; finish(ControlSent) publishes a completion back through vOSTD to the frontend drain. Event half: the backend completes a posted ReceiveEvent slot with finish(Event); the completion travels framework, vOSTD, VIRQ, to the frontend dispatcher on_control or establish.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L8 4L0 8Z" fill="#2f6db9"/>
+    </marker>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #1b3041; font-size: 12px; }
+      .lane { font-size: 14px; font-weight: 600; text-anchor: middle; }
+      .mut { fill: #40576a; }
+      .num { fill: #2f6db9; font-weight: 600; }
+      .box { fill: #e3edfc; stroke: #8ba9d1; }
+      .life { stroke: #a8b5c1; stroke-dasharray: 4 4; }
+      .edge { fill: none; stroke: #2f6db9; stroke-width: 1.5; marker-end: url(#arrow); }
+      .self { fill: none; stroke: #2f6db9; stroke-width: 1.5; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="918" height="558" rx="14" fill="#fff" stroke="#a8b5c1"/>
+  <rect class="box" x="40" y="20" width="160" height="34" rx="8"/>
+  <text class="lane" x="120" y="42">frontend (guest)</text>
+  <rect class="box" x="260" y="20" width="160" height="34" rx="8"/>
+  <text class="lane" x="340" y="42">vOSTD (guest)</text>
+  <rect class="box" x="480" y="20" width="160" height="34" rx="8"/>
+  <text class="lane" x="560" y="42">host framework</text>
+  <rect class="box" x="700" y="20" width="160" height="34" rx="8"/>
+  <text class="lane" x="780" y="42">backend (host)</text>
+  <line class="life" x1="120" y1="54" x2="120" y2="540"/>
+  <line class="life" x1="340" y1="54" x2="340" y2="540"/>
+  <line class="life" x1="560" y1="54" x2="560" y2="540"/>
+  <line class="life" x1="780" y1="54" x2="780" y2="540"/>
+
+  <text class="mut" x="40" y="80">send half</text>
+  <path class="edge" d="M120 100H334"/>
+  <text x="130" y="94"><tspan class="num">1</tspan> send_control / try_submit(SendControl)</text>
+  <path class="edge" d="M340 140H554"/>
+  <text x="350" y="134"><tspan class="num">2</tspan> admission: capability + quota checks</text>
+  <path class="edge" d="M560 180H774"/>
+  <text x="570" y="174"><tspan class="num">3</tspan> dispatch HostRequest to worker</text>
+  <path class="self" d="M780 210H860V230H786"/>
+  <text x="700" y="204"><tspan class="num">4</tspan> route_control</text>
+  <path class="edge" d="M780 260H566"/>
+  <text x="600" y="254"><tspan class="num">5</tspan> finish(ControlSent)</text>
+  <path class="edge" d="M560 300H346"/>
+  <text x="360" y="294"><tspan class="num">6</tspan> publish Completion + pending bit</text>
+  <path class="edge" d="M340 340H126"/>
+  <text x="140" y="334"><tspan class="num">7</tspan> VIRQ, drain try_pop_completion</text>
+  <path class="self" d="M120 370H200V390H126"/>
+  <text x="130" y="364"><tspan class="num">8</tspan> tag match: accepted, no state change</text>
+
+  <text class="mut" x="40" y="418">event half (slots posted at init)</text>
+  <path class="edge" d="M780 440H566"/>
+  <text x="590" y="434"><tspan class="num">9</tspan> finish(Event(Control / Established))</text>
+  <path class="edge" d="M560 480H346"/>
+  <text x="360" y="474"><tspan class="num">10</tspan> Completion + pending bit</text>
+  <path class="edge" d="M340 510H126"/>
+  <text x="140" y="504"><tspan class="num">11</tspan> VIRQ drain, replenish slot</text>
+  <path class="self" d="M120 530H200V545H126"/>
+  <text x="210" y="540"><tspan class="num">12</tspan> on_control / establish</text>
+</svg>

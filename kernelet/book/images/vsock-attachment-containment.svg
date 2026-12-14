@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="470" viewBox="0 0 920 470" role="img" aria-labelledby="title desc">
+  <title id="title">Vsock containment: one attachment, N flows, 2N pipes</title>
+  <desc id="desc">An attachment contains one control send queue and one event receive queue in shared memory, plus capability records in the host framework, and carries one CID. The socket table with N flows lives in the guest frontend, outside the attachment. Pipe buffers live in host memory, two per flow, one per direction.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L8 4L0 8Z" fill="#526579"/>
+    </marker>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #1b3041; font-size: 13px; }
+      .note { font-size: 12px; fill: #40576a; }
+      .mid { text-anchor: middle; }
+      .mono { font-family: "DejaVu Sans Mono", monospace; font-size: 12px; }
+      .ctrl { fill: #2f6db9; }
+      .data { fill: #b26a1f; }
+      .regionlabel { font-size: 14px; font-weight: 600; fill: #40576a; }
+      .box { fill: #fff; stroke: #a8b5c1; }
+      .region { fill: #f2f6fb; }
+      .attach { fill: #e3edfc; stroke: #8ba9d1; stroke-dasharray: 6 4; }
+      .pipe { fill: #ffedce; stroke: #cb9e57; }
+      .edge { fill: none; stroke: #526579; stroke-width: 1.6; marker-end: url(#arrow); }
+      .alt { stroke-dasharray: 5 4; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="918" height="468" rx="14" fill="#fff" stroke="#a8b5c1"/>
+  <rect class="region" x="16" y="40" width="250" height="414" rx="10"/>
+  <text class="regionlabel" x="32" y="62">guest (kernelet)</text>
+  <rect class="region" x="600" y="40" width="304" height="414" rx="10"/>
+  <text class="regionlabel" x="616" y="62">host</text>
+  <text class="note" x="300" y="30">shared memory (visible to guest and host)</text>
+
+  <rect class="attach" x="292" y="52" width="612" height="176" rx="10"/>
+  <text class="ctrl" x="308" y="74">attachment: one device connection, CID=3</text>
+  <text class="mono ctrl" x="888" y="74" text-anchor="end">×1</text>
+
+  <rect class="box" x="36" y="86" width="210" height="52" rx="8"/>
+  <text class="mid" x="141" y="108">frontend driver</text>
+  <text class="mid note" x="141" y="126">safe Rust, socket logic</text>
+
+  <rect class="box" x="36" y="164" width="210" height="124" rx="8"/>
+  <text x="52" y="186">socket table</text>
+  <text class="mono ctrl" x="230" y="186" text-anchor="end">×N</text>
+  <rect class="box" x="52" y="198" width="178" height="36" rx="6"/>
+  <text x="64" y="220">socket A = flow 1</text>
+  <rect class="box" x="52" y="242" width="178" height="36" rx="6"/>
+  <text x="64" y="264">socket B = flow 2</text>
+  <text class="note" x="36" y="316">flow = one socket connection</text>
+  <text class="note" x="36" y="336">address = CID + port, two per flow</text>
+  <text class="mono note" x="36" y="356">flow 1: (3,1000) → (2,1234)</text>
+  <text class="mono note" x="36" y="376">flow 2: (3,1001) → (2,5678)</text>
+
+  <rect class="box" x="312" y="92" width="230" height="50" rx="8"/>
+  <text class="mid" x="427" y="113">control send queue</text>
+  <text class="mid note" x="427" y="131">SendControl submits here</text>
+  <rect class="box" x="312" y="156" width="230" height="50" rx="8"/>
+  <text class="mid" x="427" y="177">event receive queue</text>
+  <text class="mid note" x="427" y="195">ReceiveEvent slots wait here</text>
+  <text class="mono ctrl" x="548" y="116">1 set</text>
+
+  <rect class="box" x="620" y="92" width="264" height="114" rx="8"/>
+  <text x="636" y="116">host framework</text>
+  <text x="636" y="138">capability records / leases</text>
+  <text class="note" x="636" y="160">validates caller identity and quotas</text>
+  <text class="note" x="636" y="180">records live in host, not guest</text>
+
+  <rect class="box" x="620" y="248" width="264" height="50" rx="8"/>
+  <text class="mid" x="752" y="269">safe backend</text>
+  <text class="mid note" x="752" y="287">routes control, arranges pipes</text>
+
+  <text class="note" x="620" y="330">pipe buffers (host memory)</text>
+  <text class="mono data" x="884" y="330" text-anchor="end">2 per flow</text>
+  <rect class="pipe" x="620" y="340" width="264" height="22" rx="5"/>
+  <text class="data" x="632" y="355">flow 1 pipe: guest → host</text>
+  <rect class="pipe" x="620" y="368" width="264" height="22" rx="5"/>
+  <text class="data" x="632" y="383">flow 1 pipe: host → guest</text>
+  <rect class="pipe" x="620" y="396" width="264" height="22" rx="5"/>
+  <text class="data" x="632" y="411">flow 2 pipe: guest → host</text>
+  <rect class="pipe" x="620" y="424" width="264" height="22" rx="5"/>
+  <text class="data" x="632" y="439">flow 2 pipe: host → guest</text>
+
+  <path class="edge" d="M246 104H306"/>
+  <text class="note" x="252" y="96">submit</text>
+  <path class="edge" d="M312 182H252V132H246"/>
+  <text class="note" x="254" y="152">complete</text>
+  <path class="edge" d="M752 248V212"/>
+  <text class="note" x="760" y="234">reads records</text>
+  <path class="edge alt" d="M246 264H280V430H614"/>
+  <text class="note" x="320" y="422">holds endpoints; reads &amp; writes bytes</text>
+</svg>

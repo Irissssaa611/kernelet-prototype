@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="320" viewBox="0 0 920 320" role="img" aria-labelledby="title desc">
+  <title id="title">Vsock control path: N flows share one queue pair</title>
+  <desc id="desc">Control messages of flow 1 and flow 2 enter the same control send queue, each carrying its flow address. The framework admits them and a backend worker validates the source CID and routes by flow address. The backend completes a posted receive slot with an Event on the shared event receive queue. The frontend IRQ callback drains it and the dispatcher delivers to the matching socket by address.</desc>
+  <defs>
+    <marker id="arrow-ctrl" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L8 4L0 8Z" fill="#2f6db9"/>
+    </marker>
+    <style>
+      text { font-family: "DejaVu Sans", sans-serif; fill: #1b3041; font-size: 13px; }
+      .note { font-size: 12px; fill: #40576a; }
+      .mid { text-anchor: middle; }
+      .ctrl { fill: #2f6db9; font-size: 12px; }
+      .box { fill: #fff; stroke: #a8b5c1; }
+      .edge { fill: none; stroke: #2f6db9; stroke-width: 1.6; marker-end: url(#arrow-ctrl); }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="918" height="318" rx="14" fill="#fff" stroke="#a8b5c1"/>
+
+  <rect class="box" x="20" y="70" width="180" height="50" rx="8"/>
+  <text class="mid" x="110" y="100">socket A (flow 1)</text>
+  <rect class="box" x="20" y="140" width="180" height="50" rx="8"/>
+  <text class="mid" x="110" y="170">socket B (flow 2)</text>
+
+  <rect class="box" x="340" y="70" width="200" height="56" rx="8"/>
+  <text class="mid" x="440" y="92">control send queue</text>
+  <text class="mid note" x="440" y="110">packets of both flows mixed</text>
+  <rect class="box" x="340" y="210" width="200" height="56" rx="8"/>
+  <text class="mid" x="440" y="232">event receive queue</text>
+  <text class="mid note" x="440" y="250">bounded ReceiveEvent slots</text>
+
+  <rect class="box" x="640" y="70" width="260" height="56" rx="8"/>
+  <text class="mid" x="770" y="92">backend: validate source CID,</text>
+  <text class="mid" x="770" y="110">route by flow address</text>
+  <rect class="box" x="20" y="210" width="180" height="56" rx="8"/>
+  <text class="mid" x="110" y="232">frontend event dispatcher</text>
+  <text class="mid note" x="110" y="250">drains in IRQ callback</text>
+
+  <path class="edge" d="M200 95L334 92"/>
+  <text class="ctrl" x="210" y="84">1 submit</text>
+  <path class="edge" d="M200 165L334 104"/>
+  <text class="ctrl" x="210" y="182">1 submit</text>
+  <path class="edge" d="M540 98H634"/>
+  <text class="ctrl" x="552" y="88">2 admit</text>
+  <path class="edge" d="M770 126V238H546"/>
+  <text class="ctrl" x="600" y="228">3 Event</text>
+  <path class="edge" d="M340 238H206"/>
+  <text class="ctrl" x="240" y="228">4 drain</text>
+  <path class="edge" d="M110 210V196"/>
+  <text class="ctrl" x="120" y="204">5 dispatch</text>
+</svg>
