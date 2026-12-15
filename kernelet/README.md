@@ -1,15 +1,15 @@
 # Kernelet
 
-[![Test](https://github.com/asterinas/kernelet-prototype/actions/workflows/test_kernelet.yml/badge.svg?branch=main)](https://github.com/asterinas/kernelet-prototype/actions/workflows/test_kernelet.yml)
-[![Benchmark](https://github.com/asterinas/kernelet-prototype/actions/workflows/kernelet-benchmark-trends.yml/badge.svg?branch=main)](https://asterinas.github.io/kernelet-prototype/benchmarks/)
+[![Test](https://github.com/TongmingLAIC/kernelet/actions/workflows/test_kernelet.yml/badge.svg?branch=main)](https://github.com/TongmingLAIC/kernelet/actions/workflows/test_kernelet.yml)
+[![Benchmark](https://github.com/TongmingLAIC/kernelet/actions/workflows/kernelet-benchmark-trends.yml/badge.svg?branch=main)](https://tongminglaic.github.io/kernelet/benchmarks/)
 
 Kernelet runs kernels written in safe Rust inside Linux. A kernel uses the Rust APIs in [vOSTD](/kernelet/vostd/README.md). The [endovisor](/kernelet/endovisor/README.md) loads the kernel image, and a [host program](/kernelet/endovisor/userspace/README.md) creates and runs each sandbox.
 
 The guest kernel adaptations for running Asterinas as a kernelet are in [asterinas/](/kernelet/asterinas/README.md).
 
-[Read the book online](https://asterinas.github.io/kernelet-prototype/) for the design and a walkthrough of the Hello World kernel.
+[Read the book online](https://tongminglaic.github.io/kernelet/) for the design and a walkthrough of the Hello World kernel.
 
-[View the benchmark summary](https://asterinas.github.io/kernelet-prototype/benchmarks/) for all workloads in one CI run, or [explore performance trends](https://asterinas.github.io/kernelet-prototype/benchmarks/trends/) across runs on Kernelet, standalone Asterinas, Linux and gVisor.
+[View the benchmark summary](https://tongminglaic.github.io/kernelet/benchmarks/) for all workloads in one CI run, or [explore performance trends](https://tongminglaic.github.io/kernelet/benchmarks/trends/) across runs on Kernelet, standalone Asterinas, Linux and gVisor.
 
 ## Building and running
 

@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   measure:
-    if: github.repository == 'asterinas/kernelet-prototype'
+    if: github.repository == 'TongmingLAIC/kernelet'
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 355
     env:
@@ -118,7 +118,7 @@ jobs:
 
   publish:
     needs: measure
-    if: ${{ !cancelled() && github.repository == 'asterinas/kernelet-prototype' }}
+    if: ${{ !cancelled() && github.repository == 'TongmingLAIC/kernelet' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   check-release:
-    if: github.repository == 'asterinas/kernelet-prototype'
+    if: github.repository == 'TongmingLAIC/kernelet'
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: read

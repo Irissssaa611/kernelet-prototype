@@ -58,13 +58,13 @@ and pending samples and displays a median once all three samples are available.
 
 ## CI performance trends
 
-The [Trends page](https://asterinas.github.io/kernelet-prototype/benchmarks/trends/) plots
+The [Trends page](https://tongminglaic.github.io/kernelet/benchmarks/trends/) plots
 one observation per workload and system per Actions run. Select a workload,
 metric and run to inspect the output, source revision and hardware. Click a
 system in the legend to toggle its curve. The comparison table retains all measured
 systems, including missing measurements and their reasons.
 
-The [run summary](https://asterinas.github.io/kernelet-prototype/benchmarks/)
+The [run summary](https://tongminglaic.github.io/kernelet/benchmarks/)
 shows every metric from one run, grouped by benchmark suite. A score above 1×
 means faster than the Linux VM in that run. Throughput uses system / Linux,
 and latency uses Linux / system. Geometric means are shown separately for each
@@ -110,7 +110,7 @@ The workflow appends `runs/<run_id>.json` and the dashboard to the
 the inventory and individual samples. Raw logs are Actions artifacts for 14 days.
 Publication uses the dashboard generator on main and refreshes the shared Pages
 site from main. Each branch has its own summary, run selector and trends at
-`https://asterinas.github.io/kernelet-prototype/benchmarks/<branch>/`.
+`https://tongminglaic.github.io/kernelet/benchmarks/<branch>/`.
 Both `/benchmarks/` and `/benchmarks/main/` show only main's runs. Publishing a
 branch keeps the other branches' history available.
 

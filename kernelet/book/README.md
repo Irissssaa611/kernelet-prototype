@@ -36,10 +36,10 @@ here. `make clean` removes generated HTML and renderer output.
 
 ## Publishing
 
-The book is published at <https://asterinas.github.io/kernelet-prototype/>.
+The book is published at <https://tongminglaic.github.io/kernelet/>.
 The workflow in [`../../.github/workflows/kernelet-book-pages.yml`](../../.github/workflows/kernelet-book-pages.yml) checks and builds the book
 when a push to `main` changes `kernelet/**` or the workflow, then deploys
-`kernelet/book/build/` to the `asterinas/kernelet-prototype` repository's GitHub Pages site.
+`kernelet/book/build/` to the `TongmingLAIC/kernelet` repository's GitHub Pages site.
 It can also be started manually from the repository's Actions tab on `main`.
 
 The repository's **Settings → Pages → Build and deployment → Source** must be
@@ -50,5 +50,5 @@ access token or generated-site branch is needed. This follows GitHub's
 
 The workflow pins mdBook and Mermaid to the versions documented in `kernelet/README.md`.
 It sets the site's base path from Pages metadata when building, so the
-generated 404 page can load assets under `/kernelet-prototype/`. A failed check or build
+generated 404 page can load assets under `/kernelet/`. A failed check or build
 prevents deployment and leaves the previous published site in place.

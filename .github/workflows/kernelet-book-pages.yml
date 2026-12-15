@@ -38,7 +38,7 @@ jobs:
       actions: write
 
   build:
-    if: github.repository == 'asterinas/kernelet-prototype' && github.ref == 'refs/heads/main' && inputs.operation != 'measure'
+    if: github.repository == 'TongmingLAIC/kernelet' && github.ref == 'refs/heads/main' && inputs.operation != 'measure'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

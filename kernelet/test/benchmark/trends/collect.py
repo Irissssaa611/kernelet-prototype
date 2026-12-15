@@ -90,7 +90,7 @@ def plan(destination, selection):
     record = {"schema": 1, "id": os.getenv("GITHUB_RUN_ID", started.strftime("%Y%m%d%H%M%S")),
               "attempt": int(os.getenv("GITHUB_RUN_ATTEMPT", "1")), "time": started.isoformat(),
               "sha": output("git", "rev-parse", "HEAD"), "branch": os.getenv("GITHUB_REF_NAME", output("git", "branch", "--show-current")),
-              "repository": os.getenv("GITHUB_REPOSITORY", "asterinas/kernelet-prototype"),
+              "repository": os.getenv("GITHUB_REPOSITORY", "TongmingLAIC/kernelet"),
               "trigger": os.getenv("GITHUB_EVENT_NAME", "local"), "inventory": inventory,
               "machine": host, "environment": {}, "systems": SYSTEMS, "workloads": jobs}
     save(destination, record)
