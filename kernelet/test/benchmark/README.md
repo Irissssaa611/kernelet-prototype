@@ -4,7 +4,8 @@
 
 Setting `BENCHMARK` to a workload selects the workspace's `release-lto`
 profile (full LTO and one codegen unit) for both the Asterinas kernelet and
-standalone Asterinas. For a ThinLTO comparison, pass `RELEASE_LTO=0` to
+standalone Asterinas. Both builds enable `+ermsb` on x86-64.
+For a ThinLTO comparison, pass `RELEASE_LTO=0` to
 `make -C kernelet asterinas`, or `RELEASE=1 RELEASE_LTO=0` to the
 standalone `make run_kernel`.
 
@@ -13,6 +14,26 @@ from the comparator at `/opt/linux_binary_cache/vmlinuz`. Both local and CI
 runs enable `CONFIG_KERNELET` and disable `CONFIG_X86_VSYSCALL_EMULATION`.
 The build checks for other changes after Kconfig resolves dependencies.
 Run `make -C kernelet benchmark-linux-host` to build the host in advance.
+
+The local comparison and CI collectors use the same QEMU CPU for the
+Asterinas kernelet, standalone Asterinas and Linux.
+The default is `Icelake-Server,-pcid,+x2apic,-la57,+invtsc`.
+Disabling LA57 keeps Linux on four-level page tables.
+The invariant TSC provides the stable counter that vOSTD requires.
+The collectors pass the CPU selected by the Kernelet Makefile to both
+baselines through `BENCHMARK_QEMU_CPU`.
+An explicit `QEMU_CPU` override applies to all three VMs.
+Running the standalone benchmark script directly retains its original defaults.
+
+The three benchmark VMs use `q35,kernel-irqchip=split`, 8 GiB of RAM and the
+workload's vCPU count.
+For a single-vCPU workload, the outer Linux kernel and the Asterinas kernelet
+share one vCPU.
+The endovisor reserves no separate CPU.
+The outer Linux kernel preallocates 4 GiB of the VM's RAM for the Asterinas
+kernelet, the maximum supported grant.
+The remaining memory is available to Linux and the endovisor.
+Each Kernelet result records both the grant and the outer VM settings.
 
 Run the three-system comparison from the repository root on a quiet x86-64 KVM
 host in the project development container. The collection tool needs Python

@@ -4,7 +4,7 @@ From the repository root, run `python3 kernelet/test/benchmark/trends/collect.py
 
 `collect.py`, `machine.py` and `systems.py` define the records and measured systems. `measure-ci.sh` collects measurements using the benchmark `Dockerfile`, `osdk-cargo.toml` and `run-gvisor.sh`. `publish.py` appends records to `benchmark-data`; `build.py` generates the site from those records, grouping them by branch. The site root contains main's dashboard, and each encoded branch directory contains its own dashboard. The output directory is replaced on each build and must be separate from the input records.
 
-`site/` contains the dashboard assets. `test_build.py` checks branch isolation, migration from mixed history, and branch URL collisions. From `kernelet/`, run `make test-benchmark-trends`. See the [benchmark guide](../README.md) for CI dispatch and URL examples.
+`site/` contains the dashboard assets. `test_build.py` checks branch isolation, migration from mixed history, and branch URL collisions. `test_collect.py` checks that recorded VM settings match the QEMU launch arguments. From `kernelet/`, run `make test-benchmark-trends`. See the [benchmark guide](../README.md) for CI dispatch and URL examples.
 
 The CI image inherits the Linux 6.16.0 binary from the Asterinas development image.
 Run `make -C kernelet benchmark-linux-host` with that image at

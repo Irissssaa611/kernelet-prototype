@@ -42,6 +42,16 @@ boot_timeout = $(or $(USER_TIMEOUT),$(1))
 BENCHMARK_LINUX_IMAGE ?= /opt/linux_binary_cache/vmlinuz
 BENCHMARK_LINUX_FRAGMENT := $(BUILD)/benchmark-linux.config.fragment
 ifneq ($(filter-out none,$(BENCHMARK)),)
+# Both collectors pass this CPU to all three VMs. Ice Lake has no AMX,
+# and vOSTD needs four-level paging and a stable TSC.
+ifndef QEMU_CPU
+ASTER_QEMU_CPU := Icelake-Server,-pcid,+x2apic,-la57,+invtsc
+endif
+ASTER_QEMU_MACHINE := q35,kernel-irqchip=split
+ASTER_HOST_CPUS := $(or $(SMP),1)
+ASTER_HOST_MEMORY ?= 8G
+# The outer Linux kernel shares the VM's RAM with the preallocated grant.
+ASTER_MEMORY_MIB ?= 4096
 # Match the comparator's boot options. The guest has no IBT landing pads.
 KERNEL_CMDLINE ?= console=ttyS0 panic=-1 ibt=off mitigations=off hugepages=0 transparent_hugepage=never
 FRAGMENT ?= $(BENCHMARK_LINUX_FRAGMENT)
@@ -92,6 +102,8 @@ endif
 KLET_RUSTFLAGS := -C relocation-model=pic -C code-model=small \
                   -C no-redzone=y -C panic=$(KLET_PANIC) -C force-unwind-tables=yes
 ifeq ($(KLET_KERNEL),asterinas)
+# Match the x86_64 memory-copy optimization enabled by OSDK.
+KLET_RUSTFLAGS += -C target-feature=+ermsb
 # The guest component registry matches workspace-relative package directories.
 KLET_RUSTFLAGS += --remap-path-prefix=$(abspath ..)/kernel=kernel
 endif
@@ -541,6 +553,7 @@ ASTER_MEMORY_MIB ?= 1024
 ASTER_HOST_MEMORY ?= 3G
 endif
 endif
+ASTER_HOST_CPUS ?= $(or $(filter-out 1,$(SMP)),2)
 ASTER_MEMORY_MIB ?= 256
 ASTER_HOST_MEMORY ?= 2G
 ASTER_NATIVE_CONFIG := $(ASTER_NATIVE_STAGE)/asterinas.conf
@@ -580,7 +593,8 @@ asterinas:
 
 run-asterinas: stage-asterinas-workload
 	python3 tools/asterinas/run-asterinas.py run "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_SERIAL)" \
-	  $(call boot_timeout,1800) $(QEMU) -enable-kvm -cpu $(KLET_QEMU_CPU),+invtsc -smp $(if $(filter-out 1,$(SMP)),$(SMP),2) -m $(ASTER_HOST_MEMORY) \
+	  $(call boot_timeout,1800) $(QEMU) -enable-kvm -cpu $(ASTER_QEMU_CPU) \
+	  $(if $(ASTER_QEMU_MACHINE),-machine $(ASTER_QEMU_MACHINE)) -smp $(ASTER_HOST_CPUS) -m $(ASTER_HOST_MEMORY) \
 	  -display none -no-reboot -monitor none -kernel $(BZIMAGE) -initrd "$(ASTER_NATIVE_RUN)/host.cpio.gz" \
 	  -append "$(KERNEL_CMDLINE)" $(QEMU_EXTRA)
 
@@ -655,10 +669,16 @@ $(BZIMAGE): $(PATCH_STAMP) $(CONFIG)
 KLET_QEMU_CPU_EXCLUSIONS = ,-la57,-amx-tile,-amx-int8,-amx-bf16
 QEMU_CPU ?= host
 KLET_QEMU_CPU = $(QEMU_CPU)$(KLET_QEMU_CPU_EXCLUSIONS)
+ASTER_QEMU_CPU ?= $(KLET_QEMU_CPU),+invtsc
 
-.PHONY: print-qemu-cpu
+.PHONY: print-qemu-cpu print-asterinas-config
 print-qemu-cpu:
 	@printf '%s\n' '$(KLET_QEMU_CPU)'
+
+# Both benchmark collectors record the settings used by run-asterinas.
+print-asterinas-config:
+	@printf '%s\n' '$(ASTER_QEMU_CPU)' '$(ASTER_QEMU_MACHINE)' '$(ASTER_HOST_CPUS)' \
+	  '$(ASTER_HOST_MEMORY)' '$(ASTER_MEMORY_MIB)'
 
 run: $(BZIMAGE) $(INITRAMFS)
 	rm -f $(SERIAL)
