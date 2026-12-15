@@ -42,15 +42,16 @@ def capture_environment(source, revision, started, guest_sample):
     args = shlex.split(qemu["args"])
     # The launcher's staged payloads are the exact images for this guest boot.
     stage = guest_sample / "stage"
-    bzimage = subprocess.check_output(
+    # Older --source checkouts used a fixed 4 GiB VM and at least two vCPUs.
+    sample = json.loads((guest_sample / "result.json").read_text())
+    bzimage, profile, base_cpu = subprocess.check_output(
         ["make", "-s", "--no-print-directory", "-C", source / "kernelet",
-         "--eval=print-comparison-bzimage: ; @echo $(abspath $(BZIMAGE))", "print-comparison-bzimage"],
+         f"BENCHMARK={sample['workload']}",
+         "--eval=print-comparison-build: ; @printf '%s\\n' '$(abspath $(BZIMAGE))' "
+         "'$(IMAGE_PROFILE)' '$(KLET_QEMU_CPU)'",
+         "print-comparison-build"],
         text=True,
-    ).strip()
-    kernelet_cpu = subprocess.check_output(
-        ["make", "-s", "--no-print-directory", "-C", source / "kernelet", "print-qemu-cpu"],
-        text=True,
-    ).strip()
+    ).splitlines()
     linux = Path("/opt/linux_binary_cache/vmlinuz")
     return {
         "started_utc": started,
@@ -64,13 +65,15 @@ def capture_environment(source, revision, started, guest_sample):
                                 if line.startswith("MemTotal:")),
         "qemu": subprocess.check_output([qemu["path"], "--version"], text=True).splitlines()[0],
         "kernelet": {
-            "profile": "release",
+            "profile": profile,
             "image_sha256": digest(stage / "asterinas.image"),
             "endovisor_module_sha256": digest(stage / "modules/endovisor.ko"),
             "enclosing_linux_bzimage_sha256": digest(Path(bzimage)),
-            "enclosing_vm_memory_mib": 4096,
-            "enclosing_vm_cpu": kernelet_cpu + ",+invtsc",
-            "enclosing_vm_vcpus": "2 for a single guest vCPU, otherwise the guest vCPU count",
+            "enclosing_vm_memory_mib": sample.get("outer_memory_mib", 4096),
+            "enclosing_vm_cpu": sample.get("outer_cpu", base_cpu + ",+invtsc"),
+            "enclosing_vm_machine": sample.get("outer_machine", "QEMU default"),
+            "enclosing_vm_vcpus": ("guest vCPU count" if "outer_vcpus" in sample else
+                                   "2 for a single guest vCPU, otherwise the guest vCPU count"),
         },
         "asterinas": {
             "profile": bundle["config"]["run"]["build"]["profile"],

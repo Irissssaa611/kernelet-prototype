@@ -96,15 +96,16 @@ def plan(destination, selection):
     save(destination, record)
 
 
-def environment():
+def environment(workload):
     cpu = dict(line.split(":", 1) for line in output("lscpu").splitlines() if ":" in line)
+    vm = NATIVE["benchmark_settings"](workload, 1)
     runsc = shutil.which("runsc")
     return {"arch": platform.machine(), "cpu": cpu["Model name"].strip(), "host_kernel": platform.release(),
             "affinity": sorted(os.sched_getaffinity(0)), "runner": os.getenv("RUNNER_NAME", "local"),
             "image": os.getenv("BENCH_IMAGE_ID"), "toolchain": output("rustc", "--version"),
             "host_memory_mib": int(Path("/proc/meminfo").read_text().splitlines()[0].split()[1]) // 1024,
             "threads_per_core": cpu.get("Thread(s) per core", "").strip(), "qemu": output("qemu-system-x86_64", "--version").splitlines()[0],
-            "qemu_cpu": output("make", "-s", "--no-print-directory", "-C", "kernelet", "print-qemu-cpu"),
+            "qemu_cpu": vm["outer_cpu"], "qemu_machine": vm["outer_machine"],
             "runsc": output(runsc, "--version").splitlines()[0] if runsc else None,
             "platform": os.getenv("RUNSC_PLATFORM", "kvm"),
             "linux_sha256": digest(Path("/opt/linux_binary_cache/vmlinuz")) if Path("/opt/linux_binary_cache/vmlinuz").exists() else None}
@@ -141,13 +142,10 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
     if system == "gvisor" and name.startswith("boot/"):
         return {"status": "unsupported", "reason": "Guest uptime has no equivalent start event in runsc."}
     if system == "kernelet":
-        grant = NATIVE["COPY_GRANT_MIB"].get(name, NATIVE["DEFAULT_GRANT_MIB"])
-        settings.update(memory_mib=grant, outer_memory_mib=4096, outer_vcpus=max(cpus, 2))
+        settings.update(NATIVE["benchmark_settings"](name, cpus))
         serial = log.with_name("serial.log")
         serial.unlink(missing_ok=True)
-        cmd = ["make", "-s", "-C", "kernelet", "asterinas", "AUTO_TEST=none", "ASTER_COMMAND=",
-               f"BENCHMARK={name}", f"SMP={cpus}", f"ASTER_MEMORY_MIB={grant}", "ASTER_HOST_MEMORY=4G",
-               f"ASTER_NATIVE_RUN={scratch}", f"ASTER_NATIVE_SERIAL={serial}"]
+        cmd = NATIVE["benchmark_command"](name, cpus, scratch, serial)
     elif system == "gvisor":
         if os.getenv("RUNSC_PROBE_OUTCOME") == "failure":
             return {"status": "failed", "settings": settings,
@@ -191,7 +189,7 @@ def collect(path, logs, group):
         raise ValueError("Checkpoint belongs to a different runner boot")
     if group and set(group) != os.sched_getaffinity(0):
         raise ValueError("Effective container CPU mask differs from the frozen budget")
-    env = environment()
+    env = environment(next(iter(run["workloads"])))
     env["affinity"] = host["allowed_cpus"]
     if run["environment"] and run["environment"] != env:
         raise ValueError("Runner environment changed during this collection")
