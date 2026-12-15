@@ -104,15 +104,12 @@ static void klet_enter(struct klet_carrier *c, u64 run_ret)
 	c->run_ret = run_ret;                   /* what user_run will return, if that is where it stopped */
 	c->state = KLET_RUNNING;
 	c->depth = 0;
-	klet_mirror_in(c);                      /* note Linux's preemption count, for the mirror built later */
-	klet_watch_arm(c);                      /* the watch timer on this processor, built later */
 	klet_switch(&c->linux_sp, c->coro_sp);  /* returns when the kernelet leaves */
 }
 
 /* On a kernelet stack: give control back to Linux. */
 static void klet_leave(struct klet_carrier *c, enum klet_cstate state)
 {
-	klet_mirror_out(c, state == KLET_DEAD); /* what the kernelet lent Linux's preemption count, taken back */
 	c->state = state;
 	klet_switch(&c->coro_sp, c->linux_sp);  /* returns when the kernelet is next entered */
 }
