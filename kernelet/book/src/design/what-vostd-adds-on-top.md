@@ -236,7 +236,9 @@ A tenant access to a withheld page faults as an absent page does, and the kernel
 
 ## A space that is dropped at the wrong moment
 
-The last reference to a `VmSpace` can be dropped with virtual interrupts off, where `Drop` may do nothing that may sleep, yet `vm_destroy` sleeps. The drop can come from `activate`, which keeps one reference per virtual CPU to the space active there and drops the previous one's when a new space is activated. A full kernel proper, such as Asterinas's, activates with virtual interrupts off, from the handler it runs right after a task switch, so that drop can be the last; the test kernels of this book activate from `main`, but vOSTD is not written for them alone.
+Each vCPU owns one `Arc<VmSpace>` for its active space. With local virtual interrupts masked, `activate` records the new space in the endovisor before replacing that reference. A task switch or a virtual interrupt can therefore drop the last reference with interrupts off, where `Drop` cannot sleep. Yet `vm_destroy` sleeps.
+
+To check whether a user-copy fault belongs to the active space, vOSTD briefly masks local virtual interrupts while reading the space id and its page-table root. The check borrows no pointer from the vCPU's `Arc` and ends before the fault handler runs.
 
 A helper task to do the work later is not available. A task spawned before the kernel proper calls `inject_scheduler` would make OSTD install its default scheduler, and the injection would then fail. A task spawned afterwards is never run by a kernel proper like Asterinas's, whose scheduler enqueues only its own threads; a kernel proper that did accept it would still schedule it by its own policy, at no moment vOSTD can choose, so a busy higher-priority task could hold the frames and the Linux address space indefinitely.
 

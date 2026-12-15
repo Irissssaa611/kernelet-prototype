@@ -920,6 +920,13 @@ s64 klet_do_vm_flush(struct klet_carrier *c, u64 id, u64 va, u64 len)
 {
 	struct klet_space *sp;
 
+	// No guest upcall can change this carrier's selection inside a service.
+	// Its Linux `mm` may still reflect the last `user_run`.
+	if (id == KLET_SPACE_CURRENT) {
+		id = READ_ONCE(c->vrec.space);
+		if (!id)
+			return 0;
+	}
 	sp = klet_space_get(c->inst, id);
 	if (!sp)
 		return -KLET_INVALID;

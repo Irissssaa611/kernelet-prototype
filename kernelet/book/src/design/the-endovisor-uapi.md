@@ -441,7 +441,8 @@ The image declares its vCPU limit and boot requirements in the entry table.
 Registration rejects a zero CPU limit or unknown requirement bits.
 For an image declaring eight vCPUs, `KLET_CREATE` accepts eight and rejects nine with `EINVAL`.
 vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT`; the endovisor checks the host paging mode before entering the image.
-Images using the extended service table set `KLET_BOOT_AGENT_XFER`. Asterinas also sets `KLET_BOOT_STABLE_TSC`.
+Images using the extended service table set `KLET_BOOT_AGENT_XFER`. Images using `KLET_SPACE_CURRENT` with `vm_flush` set `KLET_BOOT_FLUSH_CURRENT`.
+Asterinas also sets `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated, constant-rate, nonstop TSC that Linux considers stable, and reports `EOPNOTSUPP` if any check fails.
 
 ### On the sandbox descriptor

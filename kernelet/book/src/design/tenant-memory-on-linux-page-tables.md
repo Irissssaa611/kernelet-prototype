@@ -225,6 +225,8 @@ The rewrite is one store, so a lockless reader on another virtual CPU never sees
 
 **`vm_flush(space, va, len)`** is [`flush_tlb_mm_range()`](https://elixir.bootlin.com/linux/v6.12/source/arch/x86/mm/tlb.c#L995) over the range, or over the whole space, on every processor where the address space is loaded, which `switch_mm_irqs_off()` keeps track of. It is not exported in a stock kernel, which is why the patch exports it. It never sleeps, and so may be called while the kernel proper still holds a cursor.
 
+A cursor names its own space, even if another space is active. `TlbFlushOp::perform_on_current()` passes `KLET_SPACE_CURRENT` instead. Selecting the space inside the service keeps the target valid even if an interrupt changes the active space before the call. The endovisor reads the calling vCPU's selection and takes a reference inside the service, where a guest interrupt cannot intervene. If no space is active, the call succeeds without flushing.
+
 Two more services complete the set.
 
 **`vm_activate(space)`** only records the space in the virtual CPU's record, where the [hooks](into-user-mode-and-back.md#putting-the-registers-where-linux-will-find-them) find it, and never sleeps, because a full kernel proper, such as Asterinas's, calls `activate` from the handler it runs right after a task switch, with interrupts off, and vOSTD must allow for that.

@@ -96,13 +96,14 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     vcpu_entry: crate::vcpu_entry,
     virq_entry: crate::vcpu::klet_virq_entry,
     max_vcpus: crate::cpu::MAX_CPUS as u32,
-    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
+    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
 
 The endovisor checks `abi_version` at registration and reports `EPROTO` on a mismatch.
 Registration fails with `ENOEXEC` if `max_vcpus` is zero or `boot_requirements` contains unknown bits.
 All vOSTD images set bit 1, `KLET_BOOT_FOUR_LEVEL_PT`, because their guest page walker uses four levels.
+They set bit 3, `KLET_BOOT_FLUSH_CURRENT`, to require [flushing the active space](tenant-memory-on-linux-page-tables.md) through `vm_flush`.
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.
 If any check fails, exec reports `EOPNOTSUPP`.

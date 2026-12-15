@@ -40,8 +40,12 @@
 #define KLET_BOOT_STABLE_TSC BIT(0)
 #define KLET_BOOT_FOUR_LEVEL_PT BIT(1)
 #define KLET_BOOT_AGENT_XFER BIT(2)
+#define KLET_BOOT_FLUSH_CURRENT BIT(3)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT)
+
+// Only `vm_flush` accepts this in place of a space id.
+#define KLET_SPACE_CURRENT U64_MAX
 
 /* Errors of the vm_* services, returned negated. */
 #define KLET_INVALID \

@@ -33,6 +33,10 @@ pub const KLET_ABI_VERSION: u64 = 9;
 const KLET_BOOT_STABLE_TSC: u32 = 1 << 0;
 const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;
 const KLET_BOOT_AGENT_XFER: u32 = 1 << 2;
+const KLET_BOOT_FLUSH_CURRENT: u32 = 1 << 3;
+
+/// Only for vm_flush. No active space means there is nothing to flush.
+pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
 
 // Return values of the user_run service.
 pub(crate) const KLET_RUN_SYSCALL: u64 = 0;
@@ -339,6 +343,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     max_vcpus: crate::cpu::MAX_CPUS as u32,
     boot_requirements: KLET_BOOT_FOUR_LEVEL_PT
         | KLET_BOOT_AGENT_XFER
+        | KLET_BOOT_FLUSH_CURRENT
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

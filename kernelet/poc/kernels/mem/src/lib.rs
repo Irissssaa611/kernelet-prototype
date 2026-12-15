@@ -678,9 +678,11 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     }
 
     static PENDING: SpinLock<Option<(Arc<VmSpace>, UFrame)>> = SpinLock::new(None);
+    static FAULT_CALLS: AtomicUsize = AtomicUsize::new(0);
     const PAGE: usize = REGION_F;
 
     ostd::mm::fault::inject_user_page_fault_handler(|exception| {
+        FAULT_CALLS.fetch_add(1, Ordering::Relaxed);
         let CpuException::PageFault(fault) = exception else {
             return Err(());
         };
@@ -745,6 +747,13 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     let other = Arc::new(VmSpace::new());
     map_frames(&other, PAGE, &new_frames(1), rw());
     other.activate(&ostd::irq::disable_local());
+    // The unfinished reader still names the first space's missing page.
+    // Its fault must not reach the handler for the newly active space.
+    let calls = FAULT_CALLS.load(Ordering::Relaxed);
+    let result = reader.read_fallible(&mut VmWriter::from(&mut data[..]));
+    assert_eq!(result, Err((ostd::Error::PageFault, 0)));
+    assert_eq!(FAULT_CALLS.load(Ordering::Relaxed), calls);
+
     let (other_reader, other_writer) = other.reader_writer(PAGE, 4).unwrap();
     assert_eq!(
         other_writer.atomic_compare_exchange(&first_reader, 0u32, 1),
@@ -770,6 +779,19 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
 
 /// The functional tests of tenant memory, in one tenant process.
 fn func_main() {
+    // No space is active yet. Only the cursor has a target to flush.
+    {
+        let space = VmSpace::new();
+        let pin = disable_preempt();
+        let range = REGION_A..REGION_A + PAGE_SIZE;
+        let mut cursor = space.cursor_mut(&pin, &range).unwrap();
+        let before = stats();
+        TlbFlushOp::for_all().perform_on_current();
+        assert_eq!(stats().flush_alls, before.flush_alls);
+        cursor.flusher().issue_tlb_flush(TlbFlushOp::for_all());
+        cursor.flusher().dispatch_tlb_flush();
+        assert_eq!(stats().flush_alls, before.flush_alls + 1);
+    }
     let mut t = new_tenant();
 
     // E2a: map 2 MiB eagerly, then the tenant touches every page.
