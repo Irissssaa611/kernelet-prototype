@@ -77,10 +77,8 @@ ADD --checksum=sha256:1a4be2fe6b5246aa4ac8987a8a4af34c42a8dd7d08b46ab48516bcc1be
 ENV LINUX_MIRROR=file:///opt/kernelet/linux
 
 COPY kernelet/Makefile /opt/kernelet-build/Makefile
-# Stage the next host kernel without changing the checkout's offline build.
-COPY kernelet/linux/*.py kernelet/linux/*.fragment /opt/kernelet-build/linux/
-COPY kernelet/linux/patches-6.16/ /opt/kernelet-build/linux/patches/
-RUN make -C /opt/kernelet-build cache-linux LINUX_VERSION=6.16 BUILD=/tmp/kernelet-linux \
+COPY kernelet/linux/ /opt/kernelet-build/linux/
+RUN make -C /opt/kernelet-build cache-linux BUILD=/tmp/kernelet-linux \
         FRAGMENT=/opt/kernelet-build/linux/runkl.config.fragment \
     && rm -rf /tmp/kernelet-linux /opt/kernelet-build
 

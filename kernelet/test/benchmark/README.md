@@ -8,6 +8,12 @@ standalone Asterinas. For a ThinLTO comparison, pass `RELEASE_LTO=0` to
 `make -C kernelet asterinas`, or `RELEASE=1 RELEASE_LTO=0` to the
 standalone `make run_kernel`.
 
+Setting `BENCHMARK` also selects the Linux 6.16 host configuration derived
+from the comparator at `/opt/linux_binary_cache/vmlinuz`. Both local and CI
+runs enable `CONFIG_KERNELET` and disable `CONFIG_X86_VSYSCALL_EMULATION`.
+The build checks for other changes after Kconfig resolves dependencies.
+Run `make -C kernelet benchmark-linux-host` to build the host in advance.
+
 Run the three-system comparison from the repository root on a quiet x86-64 KVM
 host in the project development container. The collection tool needs Python
 3.11 or later, PyYAML, the project build dependencies, and the native benchmark

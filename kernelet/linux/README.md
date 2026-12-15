@@ -2,9 +2,13 @@
 
 The guest uses `config.fragment` and the carrier hooks in `patches/`.
 
+The host, runkl manager and benchmark use the release in `version`.
+The benchmark takes its full configuration from the [Asterinas Linux image](../test/benchmark/trends/README.md).
+The smaller development and manager configurations below use the same sources.
+
 ## The configuration
 
-`config.fragment` is what Kernelet needs of Linux v6.12 beyond
+`config.fragment` is what Kernelet needs of Linux v6.16 beyond
 `tinyconfig`. `make config` (run by `make linux` once) starts from
 `tinyconfig`, merges the fragment with the tree's own `merge_config.sh`, and
 lets `olddefconfig` settle the rest. Editing the fragment makes the next
@@ -70,6 +74,7 @@ does not remove the development image's caches.
 
 | file | what it is |
 |---|---|
+| `version` | Linux release used by the build and manager |
 | `config.fragment` | the configuration fragment |
 | `runkl.config.fragment` | self-contained host configuration for runkl’s container managers |
 | `patches/` | the [carrier hooks](../book/src/design/carrier-hooks.md), `0001-carrier-hooks.patch` |

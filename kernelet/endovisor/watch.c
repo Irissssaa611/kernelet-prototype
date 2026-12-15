@@ -357,12 +357,13 @@ void klet_watch_arm(struct klet_carrier *c)
 	if (!klet_watch || !klet_watch_ready)
 		return;
 
-	timer = this_cpu_ptr(&klet_watch_timer);
+	timer = get_cpu_ptr(&klet_watch_timer);
 	if (!hrtimer_active(timer)) {
 		this_cpu_write(klet_watch_last_tick, 0);
 		hrtimer_start(timer, ns_to_ktime(KLET_WATCH_INTERVAL_NS),
 			      HRTIMER_MODE_REL_PINNED_HARD);
 	}
+	put_cpu_ptr(&klet_watch_timer);
 }
 
 int klet_watch_init(void)
@@ -373,8 +374,8 @@ int klet_watch_init(void)
 	{
 		struct hrtimer *timer = per_cpu_ptr(&klet_watch_timer, cpu);
 
-		hrtimer_init(timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
-		timer->function = klet_watch_fn;
+		hrtimer_setup(timer, klet_watch_fn, CLOCK_MONOTONIC,
+			      HRTIMER_MODE_REL_HARD);
 	}
 	klet_watch_ready = true;
 	return 0;
