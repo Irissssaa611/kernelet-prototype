@@ -34,7 +34,8 @@ endovisor refuses to load on a kernel built with it):
 - swap on virtio, `LRU_GEN`, compaction and transparent huge pages, so that
   `make -C poc mem-pressure` drives the reclaim paths a distribution kernel has.
 
-The book explains the hooks and this configuration in chapter 7.
+[Carrier hooks and patch overview](../book/src/design/carrier-hooks.md)
+explains the hooks and this configuration.
 
 `runkl.config.fragment` is the self-contained host configuration for Docker,
 Podman and containerd. Its marked base section must stay identical to
@@ -71,4 +72,4 @@ does not remove the development image's caches.
 |---|---|
 | `config.fragment` | the configuration fragment |
 | `runkl.config.fragment` | self-contained host configuration for runkl’s container managers |
-| `patches/` | the carrier hooks, `0001-carrier-hooks.patch` (chapter 7) |
+| `patches/` | the [carrier hooks](../book/src/design/carrier-hooks.md), `0001-carrier-hooks.patch` |

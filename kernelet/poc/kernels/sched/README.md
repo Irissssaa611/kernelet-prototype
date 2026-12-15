@@ -16,8 +16,9 @@ sandbox's command line picks one with `mode=`:
 | `fair` | `make -C poc sched-fair` (measurement) | a sibling control group's share of the processors does not depend on how many tasks the sandbox runs |
 | `perf` | `make -C poc sched-perf` (measurement) | the cost of a kernelet task switch, a wake-up on the same and on the other vCPU, and a round trip between two tenant processes on one vCPU (timed in user mode, like the native one), beside native Linux's |
 
-The book explains the task layer and virtual CPUs in chapter 11, the mirror,
-the yield stubs and the bound in chapter 13, and the numbers in chapter 17.
+The book explains [tasks and virtual CPUs](../../../book/src/design/tasks-and-virtual-cpus.md),
+[the mirror, yield stubs and preemption bound](../../../book/src/design/sharing-a-processor-politely.md)
+and [the measurements](../../../book/src/design/what-it-costs.md#tasks).
 
 ## Files
 

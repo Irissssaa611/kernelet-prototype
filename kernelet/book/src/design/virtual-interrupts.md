@@ -4,7 +4,7 @@ The kernelet's scheduler needs interrupts, and Linux leaves it none; this chapte
 
 ## Bits in a record
 
-A virtual interrupt is a bit in the `pending` word of a virtual CPU's record (chapter 11). The endovisor sets it from interrupt context or from another processor. The kernelet's handler for it runs as kernelet code on that virtual CPU's carrier, never in Linux's interrupt context, soon after. The endovisor raises the bits below. The LINES bit is reserved for devices.
+A virtual interrupt is a bit in the `pending` word of a [virtual CPU's record](tasks-and-virtual-cpus.md#the-virtual-cpu-record). The endovisor sets it from interrupt context or from another processor. The kernelet's handler for it runs as kernelet code on that virtual CPU's carrier, never in Linux's interrupt context, soon after. The endovisor raises the bits below. The LINES bit is reserved for devices.
 
 | bit | meaning | set by |
 |---|---|---|
@@ -94,7 +94,7 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 
 The callback's two tests keep it from redirecting anything but kernelet code. `klet_in_image_text` asks whether the interrupted instruction lies in the kernelet image's code; Linux's code and the endovisor's never do. `klet_in_kernelet` asks whether the carrier is running kernelet code and not a service: state `RUNNING`, depth 0, not asleep in `vcpu_idle`, and not *evicted*, that is, not already being forced out of kernelet code by the endovisor, as happens when the sandbox is being stopped. A carrier inside a service call is never redirected, because it may hold Linux's locks.
 
-`klet_virq_raise` sets the bit and does the two cheap things that get it noticed. It wakes the carrier if it is asleep in `vcpu_idle`. It flags the carrier (chapter 8) if it is in user mode, so that it comes back through the resume hook and `user_run` returns 2.
+`klet_virq_raise` sets the bit and does the two cheap things that get it noticed. It wakes the carrier if it is asleep in `vcpu_idle`. It [flags the carrier](carriers.md#a-carrier-is-born-by-fork-and-exec) if it is in user mode, so that it comes back through the resume hook and `user_run` returns 2.
 
 When the carrier is in kernelet code outside a critical section, the endovisor delivers at once, as a machine would, by changing one saved register:
 
@@ -128,7 +128,7 @@ The stub, in vOSTD's assembly, saves everything on the *current task's* kernelet
 
 Two build settings keep the stub short. The kernelet is built without vector instructions, so there is no vector state to save. The kernelet, like Linux, is compiled without a red zone, the 128 bytes below the stack pointer that user-mode code may use without moving it, so the stub may push below the interrupted `rsp`.
 
-The excerpt is in Intel syntax, destination first, as Rust's `global_asm!` has it; chapter 9's switch was in AT&T syntax, the GNU assembler's default, source first.
+The excerpt is in Intel syntax, destination first, as Rust's `global_asm!` has it; the [stack switch](two-stacks.md#the-switch) was in AT&T syntax, the GNU assembler's default, source first.
 
 *Simplified from `vostd/src/vcpu.rs`: `klet_virq_entry`, `klet_virq_body`.*
 
@@ -248,7 +248,7 @@ When the watch interrupts guest userspace, the endovisor saves the tenant's regi
 
 vOSTD then calls the kernel's `on_user_interrupt` hook with interrupts unmasked. Asterinas checks for preemption here. Its switch hooks preserve the interrupted thread's register state, so a CPU-bound application can yield its slice and receive a timer signal even if it issues no system calls. Small kernelets that maintain their own floating-point state can keep the default empty hook and choose their own switch points.
 
-Neither the flag nor the bit can be lost in a race. A flag set while the hook is already running is not lost, as chapter 7 arranged. `user_run` publishes `KLET_USER` and then reads `pending`, while `klet_virq_raise` sets the bit and then reads the state; as with idling, one of the two always sees the other, so a bit raised just as the carrier leaves is never stranded.
+Neither the flag nor the bit can be lost in a race. The [exit loop](carrier-hooks.md#the-patch-hunk-by-hunk) preserves a flag set while the hook is already running. `user_run` publishes `KLET_USER` and then reads `pending`, while `klet_virq_raise` sets the bit and then reads the state; as with idling, one of the two always sees the other, so a bit raised just as the carrier leaves is never stranded.
 
 ## The kick's interrupt
 

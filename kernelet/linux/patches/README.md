@@ -45,9 +45,9 @@ needs; everything else is the endovisor module. It adds, behind
 It adds 223 lines (202 of them not blank) and removes none, counted with
 `git apply --numstat`.
 
-The book explains the patch in chapter 7 (carrier hooks), `kernel_clone` in
-chapter 8 (carriers), the two address-space helpers in chapter 15, and the
-image loader's exports in chapter 5.
+The book explains the [carrier hooks and the image loader's exports](../../book/src/design/carrier-hooks.md#the-patch-hunk-by-hunk),
+[`kernel_clone`](../../book/src/design/carriers.md#a-carrier-is-born-by-fork-and-exec)
+and the [two address-space helpers](../../book/src/design/tenant-memory-on-linux-page-tables.md).
 
 ## How it is applied
 
