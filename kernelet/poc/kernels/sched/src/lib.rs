@@ -44,7 +44,7 @@ use ostd::{
     },
     power::{poweroff, ExitCode},
     prelude::*,
-    sync::{SpinLock, WaitQueue},
+    sync::{SpinLock, WaitQueue, Waiter},
     task::{
         disable_preempt,
         scheduler::{
@@ -239,6 +239,7 @@ fn now_ms() -> u64 {
 
 struct PrioScheduler {
     rq: Vec<SpinLock<PrioRunQueue>>,
+    test_preempt: bool,
 }
 
 struct PrioRunQueue {
@@ -282,7 +283,10 @@ impl PrioScheduler {
         for i in 0..nr_cpus {
             rq.push(SpinLock::new(PrioRunQueue::new(i as u32)));
         }
-        Self { rq }
+        Self {
+            rq,
+            test_preempt: mode() == "preempt",
+        }
     }
 }
 
@@ -356,10 +360,22 @@ impl Scheduler<Task> for PrioScheduler {
 
     fn mut_local_rq_with(&self, f: &mut dyn FnMut(&mut dyn LocalRunQueue<Task>)) {
         let preempt_guard = disable_preempt();
-        let mut rq = self.rq[preempt_guard.current_cpu().as_usize()]
-            .disable_irq()
-            .lock();
+        let cpu = preempt_guard.current_cpu().as_usize();
+        let test_pick = self.test_preempt && ostd::irq::InterruptLevel::current().is_task_context();
+        if !test_pick {
+            f(&mut *self.rq[cpu].disable_irq().lock());
+            return;
+        }
+
+        // The test controls when IRQs are restored around the real queue lock.
+        let irq = ostd::irq::disable_local();
+        scheduling_tests::before_pick(cpu);
+        let mut rq = self.rq[cpu].disable_irq().lock();
         f(&mut *rq);
+        if cpu == 1 && rq.current.is_none() {
+            drop(rq);
+            scheduling_tests::after_empty_pick(irq);
+        }
     }
 }
 
@@ -861,12 +877,147 @@ fn scenario_policy() {
 // Scenario 2: host preemption, guest scheduling and virtual interrupts
 // ---------------------------------------------------------------------------
 
+/// Control the ordering of remote enqueues, queue decisions and IRQ delivery.
+/// Only the preemption test installs these hooks.
+mod scheduling_tests {
+    use super::*;
+
+    const PATHS: [&str; 2] = ["bootstrap", "retry"];
+    static PICKS_READY: AtomicU64 = AtomicU64::new(0);
+    static ENQUEUES_DONE: AtomicU64 = AtomicU64::new(0);
+
+    const DELAYED_PICK: u64 = PATHS.len() as u64 + 1;
+    static CANCEL_PARK: WaitQueue = WaitQueue::new();
+    static DELAY_KICK: AtomicBool = AtomicBool::new(false);
+    static LOW_RAN: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn check_completion() {
+        assert!(LOW_RAN.load(Ordering::Relaxed));
+    }
+
+    // A user tick wakes a worker on the same vCPU, just as a process
+    // timer wakes the worker that queues a signal in Asterinas.
+    pub(super) fn check_user_interrupt() {
+        use ostd::{cpu::PrivilegeLevel, irq::InterruptLevel};
+
+        static WORK: WaitQueue = WaitQueue::new();
+        static TICKED: AtomicBool = AtomicBool::new(false);
+        static PENDING: AtomicBool = AtomicBool::new(false);
+
+        struct Hooks;
+        impl UserModeHooks for Hooks {
+            fn pre_user_run(&self, _guard: &DisabledLocalIrqGuard) {
+                assert!(!PENDING.load(Ordering::Relaxed), "missed kernel event");
+                assert!(!past_deadline(), "no user timer event");
+            }
+
+            fn on_user_interrupt(&self) {
+                ostd::task::scheduler::might_preempt();
+            }
+
+            fn has_kernel_event(&self) -> bool {
+                PENDING.load(Ordering::Relaxed)
+            }
+        }
+
+        kernel_task(12, 0, Some(0), || {
+            WORK.wait_until(|| TICKED.load(Ordering::Relaxed).then_some(()));
+            PENDING.store(true, Ordering::Relaxed);
+        })
+        .start();
+        ostd::timer::register_callback_on_cpu(|| {
+            if InterruptLevel::current() == InterruptLevel::L1(PrivilegeLevel::User) {
+                TICKED.store(true, Ordering::Relaxed);
+                WORK.wake_one();
+            }
+        });
+
+        let space = new_vm_space(include_bytes!("../sched"));
+        space.activate(&ostd::irq::disable_local());
+        let mut ctx = UserContext::default();
+        ctx.set_instruction_pointer(ENTRY_POINT);
+        ctx.set_rdi(0);
+        assert_eq!(
+            UserMode::new(ctx).execute(&Hooks),
+            ReturnReason::KernelEvent
+        );
+        println!("SCHED-EVENT handled before user reentry");
+    }
+
+    pub(super) fn before_pick(cpu: usize) {
+        if cpu == 0 {
+            // Wake the waiter between entering park and checking its predicate.
+            CANCEL_PARK.wake_one();
+        } else if DELAY_KICK.swap(false, Ordering::Relaxed) {
+            // Hold the IRQ mask across both remote enqueues and the pick.
+            // The KICK for the high-priority task arrives only after we pick it.
+            PICKS_READY.store(DELAYED_PICK, Ordering::Release);
+            wait_for(&ENQUEUES_DONE, DELAYED_PICK);
+        }
+    }
+
+    pub(super) fn cancel_park() {
+        let (waiter, waker) = Waiter::new_pair();
+        CANCEL_PARK.enqueue(waker);
+        waiter.wait();
+        assert!(Task::need_yield());
+    }
+
+    fn wait_for(counter: &AtomicU64, expected: u64) {
+        while counter.load(Ordering::Acquire) < expected {
+            assert!(!past_deadline(), "timed out coordinating remote enqueues");
+            core::hint::spin_loop();
+        }
+    }
+
+    pub(super) fn after_empty_pick(irq: DisabledLocalIrqGuard) {
+        let sent = ENQUEUES_DONE.load(Ordering::Acquire);
+        if sent >= PATHS.len() as u64 || ostd::klet::idle_calls() != sent {
+            return;
+        }
+        PICKS_READY.store(sent + 1, Ordering::Release);
+        wait_for(&ENQUEUES_DONE, sent + 1);
+        drop(irq);
+        assert!(Task::need_yield());
+    }
+
+    pub(super) fn run() {
+        for (round, path) in PATHS.into_iter().enumerate() {
+            let expected_calls = round as u64;
+            let peer = kernel_task(20 + round as u32, 1, Some(1), move || {
+                assert_eq!(ostd::klet::idle_calls(), expected_calls);
+                println!("SCHED-IDLE {} ok calls={}", path, expected_calls);
+                if round + 1 == PATHS.len() {
+                    DELAY_KICK.store(true, Ordering::Relaxed);
+                }
+            });
+            wait_for(&PICKS_READY, expected_calls + 1);
+            peer.start();
+            ENQUEUES_DONE.store(expected_calls + 1, Ordering::Release);
+        }
+
+        let high = kernel_task(22, 0, Some(1), || {
+            assert!(Task::need_yield());
+            ostd::task::scheduler::might_preempt();
+            assert!(!LOW_RAN.load(Ordering::Relaxed));
+            println!("SCHED-KICK high priority ran first");
+        });
+        let low = kernel_task(23, 2, Some(1), || LOW_RAN.store(true, Ordering::Relaxed));
+        wait_for(&PICKS_READY, DELAYED_PICK);
+        high.start();
+        low.start();
+        ENQUEUES_DONE.store(DELAYED_PICK, Ordering::Release);
+    }
+}
+
 fn scenario_preempt() {
     static TICKS: AtomicU64 = AtomicU64::new(0);
     static TEST_HANDLER: AtomicBool = AtomicBool::new(false);
     static HANDLER_STOLEN_NS: AtomicU64 = AtomicU64::new(0);
     static PEER_RAN: AtomicBool = AtomicBool::new(false);
     static LOCK: SpinLock<()> = SpinLock::new(());
+
+    scheduling_tests::run();
 
     kernel_task(10, 1, Some(0), || {
         ostd::timer::register_callback_on_cpu(|| {
@@ -920,9 +1071,11 @@ fn scenario_preempt() {
             core::hint::spin_loop();
         }
         assert!(Task::need_yield());
+        scheduling_tests::cancel_park();
         assert!(!PEER_RAN.load(Ordering::Relaxed));
         ostd::task::scheduler::might_preempt();
         assert!(PEER_RAN.load(Ordering::Relaxed));
+        scheduling_tests::check_user_interrupt();
         println!(
             "SCHED-RESULT preempt masked_stolen_ns={} lock_stolen_ns={} handler_stolen_ns={} ticks={}",
             masked_stolen_ns, lock_stolen_ns, handler_stolen_ns, ticks
@@ -930,7 +1083,7 @@ fn scenario_preempt() {
     })
     .start();
 
-    reaper(|| {});
+    reaper(scheduling_tests::check_completion);
 }
 
 // ---------------------------------------------------------------------------

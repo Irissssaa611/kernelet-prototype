@@ -359,7 +359,9 @@ check-sched-preempt:
 	    } \
 	    print "  ok      competitor rounds during guest contention:", last0-first0, last1-first1; \
 	  }' $(SERIAL) || rc=1; \
-	for pat in 'SCHED-RESULT preempt' 'SCHED-DONE' 'kernelet: stopped, exit code 0' \
+	for pat in 'SCHED-IDLE bootstrap ok calls=0' 'SCHED-IDLE retry ok calls=1' \
+	           'SCHED-KICK high priority ran first' 'SCHED-EVENT handled before user reentry' \
+	           'SCHED-RESULT preempt' 'SCHED-DONE' 'kernelet: stopped, exit code 0' \
 	           '^RUN-SCHED: the holder \(pid [0-9]+\) exited 0[[:space:]]*$$' \
 	           '^INIT: /tests/10-sched exited 0[[:space:]]*$$' \
 	           'competitor 0 cpus=0-0 rounds=[1-9]' 'competitor 1 cpus=1-1 rounds=[1-9]'; do \

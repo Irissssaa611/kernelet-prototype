@@ -10,6 +10,18 @@ use core::sync::atomic::Ordering;
 
 use crate::mm::{frame, rcu, vm_space};
 
+#[cfg(feature = "track-idle-calls")]
+crate::cpu_local_cell! {
+    pub(crate) static IDLE_CALLS: u64 = 0;
+}
+
+/// Counts entries into the host idle service on this vCPU, including calls
+/// that returned immediately. Only the scheduler test kernel tracks them.
+#[cfg(feature = "track-idle-calls")]
+pub fn idle_calls() -> u64 {
+    IDLE_CALLS.load()
+}
+
 /// A snapshot of the host's counters of the memory paths (the endovisor's
 /// `struct klet_mem_stats`), plus vOSTD's own.
 #[derive(Clone, Copy, Debug, Default)]

@@ -310,6 +310,8 @@ pub(crate) fn idle(deadline_ns: u64) {
         if cpu_local::need_preempt() {
             return;
         }
+        #[cfg(feature = "track-idle-calls")]
+        crate::klet::IDLE_CALLS.store(crate::klet::idle_calls() + 1);
         // SAFETY: the host checks pending events independently of the mask.
         unsafe { (svc().vcpu_idle)(deadline_ns) }
     });
