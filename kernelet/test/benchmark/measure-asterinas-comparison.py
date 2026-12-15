@@ -25,6 +25,18 @@ def write_json(path, value):
     tmp.replace(path)
 
 
+def kernelet_build(source, workload):
+    # Older --source checkouts have no ASTER_QEMU_CPU and use their own defaults.
+    return subprocess.check_output(
+        ["make", "-s", "--no-print-directory", "-C", source / "kernelet",
+         f"BENCHMARK={workload}",
+         "--eval=print-comparison-build: ; @printf '%s\\n' '$(abspath $(BZIMAGE))' "
+         "'$(IMAGE_PROFILE)' '$(KLET_QEMU_CPU)' '$(ASTER_QEMU_CPU)'",
+         "print-comparison-build"],
+        text=True,
+    ).splitlines()
+
+
 def capture_environment(source, revision, started, guest_sample):
     """Read the binaries and OSDK settings produced by the actual runs."""
     def digest(path):
@@ -44,14 +56,7 @@ def capture_environment(source, revision, started, guest_sample):
     stage = guest_sample / "stage"
     # Older --source checkouts used a fixed 4 GiB VM and at least two vCPUs.
     sample = json.loads((guest_sample / "result.json").read_text())
-    bzimage, profile, base_cpu = subprocess.check_output(
-        ["make", "-s", "--no-print-directory", "-C", source / "kernelet",
-         f"BENCHMARK={sample['workload']}",
-         "--eval=print-comparison-build: ; @printf '%s\\n' '$(abspath $(BZIMAGE))' "
-         "'$(IMAGE_PROFILE)' '$(KLET_QEMU_CPU)'",
-         "print-comparison-build"],
-        text=True,
-    ).splitlines()
+    bzimage, profile, base_cpu, cpu = kernelet_build(source, sample["workload"])
     linux = Path("/opt/linux_binary_cache/vmlinuz")
     return {
         "started_utc": started,
@@ -84,7 +89,7 @@ def capture_environment(source, revision, started, guest_sample):
         "linux": {
             "kernel": subprocess.check_output(["file", "-b", linux], text=True).strip(),
             "sha256": digest(linux),
-            "cpu": "Icelake-Server,-pcid,+x2apic",
+            "cpu": cpu or "Icelake-Server,-pcid,+x2apic",
         },
         "workload_configuration": "pass-N/{kernelet,asterinas,linux}/<suite>/<job>/result.json records each guest's vcpus and memory_mib",
     }
@@ -109,9 +114,11 @@ def collect_baselines(source, output, workload, revision):
         run = output / system / workload
         run.mkdir(parents=True, exist_ok=True)
         (run / "result.json").unlink(missing_ok=True)
+    _, _, _, cpu = kernelet_build(source, workload)
     with combined.open("wb") as log:
         subprocess.run(
             ["timeout", "-k", "15", "1800", "bash", bench / "bench_linux_and_aster.sh", workload],
+            env={**os.environ, "BENCHMARK_QEMU_CPU": cpu},
             stdout=log,
             stderr=subprocess.STDOUT,
             cwd=source,
@@ -169,6 +176,7 @@ def collect_baselines(source, output, workload, revision):
             "revision": revision,
             "vcpus": int(config.get("smp", 1)),
             "memory_mib": int(memory[:-1]) * (1024 if memory.endswith("G") else 1),
+            **({"qemu_cpu": cpu} if cpu else {}),
             "metrics": metrics[system],
         })
 

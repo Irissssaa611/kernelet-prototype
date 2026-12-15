@@ -42,8 +42,8 @@ boot_timeout = $(or $(USER_TIMEOUT),$(1))
 BENCHMARK_LINUX_IMAGE ?= /opt/linux_binary_cache/vmlinuz
 BENCHMARK_LINUX_FRAGMENT := $(BUILD)/benchmark-linux.config.fragment
 ifneq ($(filter-out none,$(BENCHMARK)),)
-# Match the Linux comparator. Ice Lake has no AMX, and vOSTD needs
-# four-level paging and a stable TSC.
+# Both collectors pass this CPU to all three VMs. Ice Lake has no AMX,
+# and vOSTD needs four-level paging and a stable TSC.
 ifndef QEMU_CPU
 ASTER_QEMU_CPU := Icelake-Server,-pcid,+x2apic,-la57,+invtsc
 endif

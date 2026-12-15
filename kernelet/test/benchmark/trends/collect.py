@@ -141,6 +141,7 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
     settings = {"vcpus": cpus, "memory_mib": mib, "host_cpus": host_cpus}
     if system == "gvisor" and name.startswith("boot/"):
         return {"status": "unsupported", "reason": "Guest uptime has no equivalent start event in runsc."}
+    env = None
     if system == "kernelet":
         settings.update(NATIVE["benchmark_settings"](name, cpus))
         serial = log.with_name("serial.log")
@@ -156,11 +157,13 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
                     "reason": f"Requires {cpus} CPUs, more than the runner permits."}
         cmd = [HERE / "run-gvisor.sh", name, str(cpus), str(mib)]
     else:
+        settings["qemu_cpu"] = NATIVE["benchmark_settings"](name, cpus)["outer_cpu"]
+        env = {**os.environ, "BENCHMARK_QEMU_CPU": settings["qemu_cpu"]}
         cmd = ["bash", BENCH / "bench_linux_and_aster.sh", name, "x86-64", system]
     try:
         with log.open("wb") as transcript:
             mask = ",".join(map(str, host_cpus))
-            rc = subprocess.run(["taskset", "-c", mask, "timeout", "-k", "15", "1800", *cmd], cwd=ROOT, stdin=subprocess.DEVNULL,
+            rc = subprocess.run(["taskset", "-c", mask, "timeout", "-k", "15", "1800", *cmd], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                 stdout=transcript, stderr=subprocess.STDOUT).returncode
         if rc:
             if rc in (124, 137):
