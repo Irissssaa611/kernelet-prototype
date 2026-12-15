@@ -1161,7 +1161,8 @@ fn percentiles(name: &str, samples: &mut [u64]) {
 fn scenario_perf() {
     let program = include_bytes!("../sched");
 
-    // (a) two kernel tasks yielding to each other on one virtual CPU.
+    // (a) Time a rotation on vCPU 0. While phase 0 lasts, task 33
+    // also yields at priority 1, so the usual order is 30 -> 31 -> 33 -> 30.
     kernel_task(30, 1, Some(0), || {
         let mut n = 0usize;
         while n < PERF_ROUNDS {
@@ -1184,10 +1185,8 @@ fn scenario_perf() {
     })
     .start();
 
-    // (b) wake-up-to-run latency, on the same virtual CPU and across. The wakers
-    //     are at the same level as the yield pair, so they wait for it to finish
-    //     rather than share its round robin, which would make its round trip mean
-    //     something else.
+    // (b) Task 32 blocks until a waker posts a timestamp. The remote
+    // waker can overwrite it if several notifications arrive before 32 runs.
     kernel_task(32, 0, Some(0), || {
         let mut n = 0usize;
         while n < 2 * PERF_ROUNDS && !past_deadline() {
