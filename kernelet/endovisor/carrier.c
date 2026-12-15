@@ -86,6 +86,7 @@
 
 #include <asm/asm.h>
 #include <asm/cpufeature.h>
+#include <asm/cpuid/types.h>
 #include <asm/fpu/api.h>
 #include <asm/fpu/xstate.h>
 #include <asm/fsgsbase.h>
@@ -1882,7 +1883,8 @@ int __init klet_fpu_init(void)
 	{
 		u32 size, offset, flags, unused;
 
-		cpuid_count(XSTATE_CPUID, bit, &size, &offset, &flags, &unused);
+		cpuid_count(CPUID_LEAF_XSTATE, bit, &size, &offset, &flags,
+			    &unused);
 		if (!size || offset < sizeof(struct xregs_state) ||
 		    offset > PAGE_SIZE || size > PAGE_SIZE - offset) {
 			pr_err("kernelet: xfeature %d does not fit the FPU staging page\n",

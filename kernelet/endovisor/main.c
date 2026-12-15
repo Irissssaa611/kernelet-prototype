@@ -152,14 +152,13 @@ struct file *klet_lifeline_create(struct klet_carrier *c)
  */
 int klet_publish_host_offsets(struct klet_inst *inst)
 {
-	unsigned long gsbase, hot, off_cur, off_pc;
+	unsigned long gsbase, off_cur, off_pc;
 	struct task_struct *seen;
 
 	preempt_disable();
 	rdmsrl(MSR_GS_BASE, gsbase);
-	hot = (unsigned long)this_cpu_ptr(&pcpu_hot);
-	off_cur = hot - gsbase + offsetof(struct pcpu_hot, current_task);
-	off_pc = hot - gsbase + offsetof(struct pcpu_hot, preempt_count);
+	off_cur = (unsigned long)this_cpu_ptr(&current_task) - gsbase;
+	off_pc = (unsigned long)this_cpu_ptr(&__preempt_count) - gsbase;
 	seen = *(struct task_struct **)(gsbase + off_cur);
 	preempt_enable();
 
@@ -608,6 +607,12 @@ static int __init klet_init(void)
 	if (!klet_wq)
 		return -ENOMEM;
 
+	err = klet_space_fs_init();
+	if (err) {
+		destroy_workqueue(klet_wq);
+		return err;
+	}
+
 	klet_evict_init();
 	klet_watch_init();
 	klet_sched_init();
@@ -618,6 +623,7 @@ static int __init klet_init(void)
 		klet_sched_exit();
 		klet_watch_exit();
 		klet_evict_exit();
+		klet_space_fs_exit();
 		destroy_workqueue(klet_wq);
 		return err;
 	}
@@ -641,6 +647,7 @@ static void __exit klet_exit(void)
 	klet_watch_exit();
 	klet_evict_exit();
 	klet_sched_exit();
+	klet_space_fs_exit();
 
 	for (i = 0; i < KLET_MAX_SANDBOXES; i++)
 		if (klet_sandboxes[i])

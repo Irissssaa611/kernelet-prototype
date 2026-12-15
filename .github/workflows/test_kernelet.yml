@@ -29,7 +29,12 @@ jobs:
         run: |
           docker run --rm --privileged --pull never --network none \
             --volume "$GITHUB_WORKSPACE:/asterinas" --workdir /asterinas/kernelet \
-            "$IMAGE" sh -ec 'make check-layout && make -C poc test && make test'
+            "$IMAGE" sh -ec '
+              make check-layout
+              make benchmark-linux-config
+              make -C poc test
+              make test
+            '
       - name: Make container-created log directories readable
         if: always()
         run: |

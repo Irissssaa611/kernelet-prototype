@@ -46,7 +46,7 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 {
 	sp = a free slot in inst->spaces[];                       /* pool sized for the sandbox task limit */
 	sp->mm = kernelet_mm_alloc(inst->owner);                  /* an empty address space; owner: the holder's main thread */
-	sp->file = anon_inode_create_getfile("[kernelet-space]", &klet_space_fops, sp, O_RDWR, NULL);
+	sp->file = klet_space_file(sp);
 	klet_space_make_area(sp);
 	WRITE_ONCE(sp->rec->root_paddr, __pa(sp->mm->pgd));       /* so that vOSTD can read the table */
 	sp->live = true;
@@ -79,7 +79,7 @@ Four choices in this code each close a hole.
 
 **The owner.** Each space's owner is the holder's main thread, never the carrier that created it. Linux records in each address space an *owner* task, through which the memory controller finds the control group to charge faults and reclaim to. The function Linux uses to make an address space would store the *creating* task there, without a reference, and that task is a carrier that may die while the space lives on; every later fault would then read a freed task. So the patch's `kernelet_mm_alloc()` takes the owner as an argument, and the endovisor passes the main thread of the holder, the process that created the sandbox, which the endovisor pins with a task reference from the sandbox's creation to its exit, after it is cleared from every space.
 
-**The file's inode.** Each space gets an inode of its own. The plain anonymous-inode helper hands every caller one shared inode, and Linux keeps, per inode, the list of areas that map it, so every space's area would sit in one list, and an operation on one space's file could reach the others'.
+**The file's inode.** Each space gets an inode of its own. Tenant program text requires executable mappings, which Linux 6.16 prohibits on its anonymous-inode filesystem. The endovisor uses a private mount and still asks Linux to apply its security hooks to each inode. The plain anonymous-inode helper hands every caller one shared inode, and Linux keeps, per inode, the list of areas that map it, so every space's area would sit in one list, and an operation on one space's file could reach the others'.
 
 **The area's flags.** Two of the area's flags are there for the host's sake. `VM_SHARED`, which the `MAP_SHARED` in the `vm_mmap` call sets, is required for the host's sake: inserting a raw frame number into a private, copy-on-write area is a `BUG_ON` in Linux, an assertion whose failure (an *oops*) kills the calling task with the address-space lock held, and halts the machine if the host is configured to panic on an oops, rather than returning an error. `VM_DONTCOPY` keeps a `fork` of a carrier while it is in a tenant's space, which never happens but could, from copying entries that belong to the kernelet.
 

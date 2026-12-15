@@ -27,7 +27,7 @@ exported to modules, bar the one prototype it repeats for `flush_tlb_mm_range`.
 ## How it is built
 
 `make endovisor-module` from the top level: an ordinary out-of-tree module
-build against the patched tree in `.build/linux-6.12` (`make module
+build against the patched tree in `.build/linux-6.16` (`make module
 DIR=endovisor`). `Makefile` in this directory is the Kbuild file. The
 images are built apart, by `make image` (`.build/<kernel>.image`), and one
 module serves every kernel proper.
