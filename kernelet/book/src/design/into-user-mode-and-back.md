@@ -66,7 +66,6 @@ static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
 		WRITE_ONCE(c->state, KLET_RUNNING);
 		return KLET_RUN_KERNEL_EVENT;
 	}
-	klet_mirror_out(c, false);                  /* give Linux its preemption count back: the mirror, built later */
 	klet_switch(&c->coro_sp, c->linux_sp);      /* to the Linux stack, inside whichever hook entered us */
 	return c->run_ret;                          /* ... much later, with the reason the hook recorded */
 }
@@ -296,49 +295,50 @@ Page faults on tenant memory take a shorter path through the endovisor's own fau
 
 ## Hello, world
 
-`make -C poc hello` boots Linux in QEMU, loads the module, runs the holder, and this appears in the serial log (the run is `.build/serial-hello.log`; one line of Linux's own about an out-of-tree module, the lines of a self-test of the interface that the test runs first, and the counters printed at unload are left out):
+`make -C poc hello` boots Linux in QEMU, loads the module, runs the holder, and writes the serial log to `.build/serial-hello.log`. This excerpt omits unrelated Linux messages, the interface self-test and the counters printed at unload.
 
 ```
 INIT: loading endovisor.ko
-kernelet: endovisor loaded: /dev/endovisor, API 2, image ABI 6, watch on, mirror on, fpu area 1088 B, tsc 3791992 kHz
+kernelet: endovisor loaded: /dev/endovisor, API 2, image ABI 10, fpu area 2432 B, tsc 2993050 kHz
 INIT: running /tests/10-hello
 RUN-TEST: running /holder register hello /hello.image
-kernelet: PIE image loaded: 155648 bytes, 94208 shared, 61440 private per instance, 358 relative relocations
-kernelet: kind 0 "hello" registered: an image of 144984 bytes, PIE text offsets [0x0, 0xec05), 94208 bytes shared
+kernelet: PIE image loaded: 167936 bytes, 155648 shared, 12288 private per instance, 557 relative relocations
+kernelet: kind 0 "hello" registered: an image of 232328 bytes, PIE text offsets [0x0, 0x172a0), 155648 bytes shared
 holder: kind 0 registered: hello from /hello.image
 RUN-TEST: /holder register hello /hello.image exited 0
 RUN-TEST: running /holder run -c /sys/fs/cgroup/sandbox --console /hello.console --log /hello.log hello 1
 kernelet: sandbox 0 created: kind 0 "hello", 1 vcpu(s), memory 4096 KiB (max 65536 KiB), max_tasks 256, cmdline ""
 holder: sandbox 0 created: kind hello, 1 vcpu(s), cmdline ""
-kernelet: sandbox 0: vcpu 0 carrier (pid 50) arrived as kernelet/0/0: address space emptied, every signal ignored, dumpable 1 -> 0
-kernelet: sandbox 0: PIE mapping [0xffffac31c009b000, 0xffffac31c00c1000), shared 94208 bytes, private 61440 bytes
-kernelet: sandbox 0: host offsets: gs:current 0x1fac0, gs:preempt_count 0x1fac8, task->carrier_hooks +1968, hooks->vrec +16
-kernelet: sandbox 0 started: kind "hello" loaded as its instance (61440 bytes of private data), grant 4096 KiB at 0xc00000, charged to its control group
+kernelet: sandbox 0: vcpu 0 carrier (pid 53) arrived as kernelet/0/0: address space emptied, every signal ignored, dumpable 1 -> 0
+kernelet: sandbox 0: PIE mapping [0xffffbaf8000b3000, 0xffffbaf8000dc000), shared 155648 bytes, private 12288 bytes
+kernelet: sandbox 0: host offsets: gs:current 0x1fac0, task->carrier_hooks +1968, hooks->vrec +16
+kernelet: sandbox 0 prepared: kind "hello" loaded as its instance (12288 bytes of private data), grant 4096 KiB, charged to its control group
 kernelet: sandbox 0: every virtual CPU's carrier has arrived (1); booting the kernelet
-kernelet: service stub: 71 cycles through the stack switch, 42 for the service body alone (least of 7 rounds of 2000, rdtsc, interrupts off)
-kernelet: space 1 created: root 0x7c9000, area [0x10000, 0x7ffffffff000), its own inode, mm owner a task
+kernelet: service stub: 8 cycles through the stack switch, 0 for the service body alone (least of 7 rounds of 2000, rdtsc, interrupts off)
+kernelet: space 1 created: root 0x7ca000, area [0x10000, 0x7ffffffff000), its own inode, mm owner a task
 kernelet: stopped, exit code 0
 kernelet: arming the eviction sweep every 1000 us on 2 cpu(s)
-kernelet: sandbox 0: vcpu 0 carrier (pid 50) dying
-kernelet: sandbox 0: vcpu 0 carrier (pid 50) lifeline closed, the last one
-kernelet: sandbox 0 is gone: 7 heap block(s) the kernelet still held freed (752 bytes), 2 kernelet stack(s) returned to vmalloc (1 still in use)
+kernelet: sandbox 0: vcpu 0 carrier (pid 53) dying
+kernelet: sandbox 0: vcpu 0 carrier (pid 53) lifeline closed, the last one
+kernelet: sandbox 0 is gone: 9 heap block(s) the kernelet still held freed (33504 bytes), 2 kernelet stack(s) returned to vmalloc (1 still in use)
 kernelet: sandbox 0 exited: the kernel proper powered off, exit code 0
-holder: sandbox 0 at its end: state 5 (exited), 1 vcpu(s), 4096 KiB granted, 14022 service call(s), 0 virtual interrupt(s), 0 line(s) dropped
-holder: sandbox 0 at its end: vcpu 0 pid 50 state 3 (gone), ran 34 ms, waited 0 ms runnable
+holder: sandbox 0 at its end: state 5 (exited), 1 vcpu(s), 4096 KiB granted, 14024 service call(s), 0 virtual interrupt(s), 0 line(s) dropped
+holder: sandbox 0 at its end: vcpu 0 pid 53 state 3 (gone), ran 3 ms, waited 0 ms runnable
 kernelet: sandbox 0 destroyed
 holder: sandbox 0 exited: the kernel proper powered off, exit code 0
 holder: no carrier left (module references: 0)
 RUN-TEST: /holder run -c /sys/fs/cgroup/sandbox --console /hello.console --log /hello.log hello 1 exited 0
 RUN-TEST: /hello.console: Hello, world
-RUN-TEST: /hello.console: 
+RUN-TEST: /hello.console:
 RUN-TEST: /hello.console: 2 line(s)
-RUN-TEST: /hello.log: vOSTD up: grant 0xc00000..0x1000000, linear map 0xffff93d1c0000000, 1 vCPU(s), tsc 3791992 kHz, fpu area 1088 B
-RUN-TEST: /hello.log: vOSTD: heap: a 64-byte allocation and its free, 748 cycles the pair (least of 7 rounds of 1000, rdtsc)
+RUN-TEST: /hello.log: vOSTD up: grant 4096 KiB, linear map 0xffff9efe80000000, 1 vCPU(s), tsc 2993050 kHz, fpu area 2432 B
+RUN-TEST: /hello.log: vOSTD: heap: a 64-byte allocation and its free, 277 cycles the pair (least of 7 rounds of 1000, rdtsc)
 RUN-TEST: /hello.log: 2 line(s)
 RUN-TEST: done
 INIT: /tests/10-hello exited 0
 INIT: unloading endovisor
 kernelet: endovisor unloaded
+INIT: unloaded endovisor
 INIT: done
 ```
 

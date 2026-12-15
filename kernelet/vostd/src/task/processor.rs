@@ -7,10 +7,7 @@
 //! 1. A task switch reports a quiescent state to the shared OSTD RCU monitor.
 //! 2. "Local IRQs" are this virtual CPU's virtual interrupts, so the guard that
 //!    `switch_to_task` forgets and `after_switching_to` releases is the vCPU's
-//!    mask depth. It is also, through the mirror, the host's preemption count,
-//!    which means the context switch itself is protected from the host
-//!    descheduling the carrier halfway through — for free, and for the same
-//!    reason OSTD wanted interrupts off there.
+//!    mask depth. Linux may switch the carrier out at any instruction.
 //! 3. `after_switching_to` also tells the endovisor which kernelet stack an
 //!    upcall may now be pushed onto.
 

@@ -44,9 +44,6 @@ pub struct MemStats {
     /// vOSTD: dropped spaces pushed on the retire list, and drained from it.
     pub retired: u64,
     pub drained: u64,
-    /// The host: vm_* services entered with the kernelet's mirrored preemption
-    /// count raised, which the prologue lifted.
-    pub lifted: u64,
     /// vOSTD: pages moved into and out of the withheld set.
     pub withheld_in: u64,
     pub withheld_out: u64,
@@ -83,7 +80,6 @@ impl MemStats {
             owner_checks,
             retired,
             drained,
-            lifted,
             withheld_in,
             withheld_out
         )
@@ -110,7 +106,6 @@ pub fn mem_stats() -> MemStats {
         m.wait_sleeps = r(&h.wait_sleeps);
         m.wakes = r(&h.wakes);
         m.spaces = r(&h.spaces);
-        m.lifted = r(&h.lifted);
     }
     let l = |a: &core::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
     m.lock_cas_retries = l(&vm_space::LOCK_CAS_RETRIES);
@@ -130,4 +125,16 @@ pub fn mem_stats() -> MemStats {
 /// `klet_test_sleep_ms` (needs the endovisor loaded with `klet_test_hooks=1`).
 pub fn set_map_test_sleep(on: bool) {
     vm_space::MAP_TEST_SLEEP.store(on, Ordering::Relaxed);
+}
+
+/// Returns the time Linux kept the current carrier off CPU in guest kernel code.
+/// Hold a guest guard when comparing two samples from the same vCPU.
+pub fn stolen_ns() -> u64 {
+    if !crate::vcpu::is_up() {
+        return 0;
+    }
+    let _pin = crate::task::disable_preempt();
+    // SAFETY: The pin keeps this task on the same vCPU during the lookup.
+    // Linux updates the aligned counter before resuming its carrier.
+    unsafe { core::ptr::read_volatile(crate::vcpu::vrec().stolen_ns.get()) }
 }

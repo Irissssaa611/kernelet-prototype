@@ -787,10 +787,9 @@ pub(crate) mod retire {
     }
 
     /// Whether the caller may sleep here: a virtual CPU's task (or bootstrap)
-    /// context, no guard, no spin lock, interrupts on, not in an upcall.
+    /// context, no guard, no spin lock, virtual interrupts enabled.
     fn safe() -> bool {
         crate::vcpu::is_up()
-            && !crate::vcpu::in_upcall()
             && crate::task::preempt::cpu_local::get_guard_count() == 0
             && !crate::task::preempt::cpu_local::irq_is_off()
             && crate::sync::r2::held() == 0

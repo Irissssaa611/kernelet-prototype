@@ -13,8 +13,8 @@
 //!
 //! - `func`: mapped pages need no Linux fault (E2), one tenant fault maps a
 //!   whole fault-around window (E2), a protection change leaves the entries
-//!   present (E3), a map under a preemption guard is legal because the service
-//!   lifts the mirror (E4), and a page without read permission goes through
+//!   present (E3), a map under a guest guard preserves the current task
+//!   (E4), and a page without read permission goes through
 //!   the withheld set and back (E10);
 //! - `r2`: a host memory service sleeps under a guest spin lock without
 //!   switching guest tasks (E5);
@@ -777,7 +777,6 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     );
 }
 
-/// The functional tests of tenant memory, in one tenant process.
 fn func_main() {
     // No space is active yet. Only the cursor has a target to flush.
     {
@@ -896,21 +895,15 @@ fn func_main() {
     let d = stats().since(&s0);
     let bad = t.run(CMD_CHECK, REGION_Q, 1, 0x4040, 0);
     println!(
-        "MEM-RESULT e4 maps={} lifted={} switches_in_section={} mismatches={}",
+        "MEM-RESULT e4 maps={} switches_in_section={} mismatches={}",
         d.maps,
-        d.lifted,
         sw_in - sw0,
         bad
     );
     expect(
-        "E4: map under a preempt guard, mirror lifted, mapping correct, no kernelet switch",
-        d.maps == 1 && d.lifted == 1 && sw_in == sw0 && bad == 0,
-        format_args!(
-            "(lifted {}, switches {}, mismatches {})",
-            d.lifted,
-            sw_in - sw0,
-            bad
-        ),
+        "E4: map under a preempt guard, mapping correct, no kernelet switch",
+        d.maps == 1 && sw_in == sw0 && bad == 0,
+        format_args!("(switches {}, mismatches {})", sw_in - sw0, bad),
     );
     unmap_pages(&t.space, REGION_Q, 1);
     drop(f);
@@ -1024,11 +1017,10 @@ fn r2_main() {
     let unmapped = unmap_pages(&space, REGION_Q, 1);
     expect(
         "E5: host sleep while holding a guest spin lock",
-        d.maps == 1 && d.lifted == 1 && sw0 == sw1 && unmapped == 1,
+        d.maps == 1 && sw0 == sw1 && unmapped == 1,
         format_args!(
-            "maps={} lifted={} switches={} unmapped={}",
+            "maps={} switches={} unmapped={}",
             d.maps,
-            d.lifted,
             sw1 - sw0,
             unmapped
         ),

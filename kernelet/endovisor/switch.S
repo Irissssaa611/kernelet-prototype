@@ -96,33 +96,10 @@ SYM_CODE_START(klet_exit_stub)
 	int3
 SYM_CODE_END(klet_exit_stub)
 
-/*
- * The yield stub.
- *
- * The watch timer points the interrupted regs->ip here when kernelet code
- * has been running long enough that Linux wants the CPU back and the kernel it is
- * running on will not take it: so this is entered by the interrupt's own `iret`,
- * on the kernelet stack, at an arbitrary instruction boundary in kernelet code,
- * and it has to look like nothing happened.
- *
- * That means every general register *and* RFLAGS must come back untouched, which
- * is why the flags are pushed first and the return address is a slot reserved
- * before them: the last two instructions are `popfq; ret`, and neither touches a
- * register or a flag that the interrupted code can see. The slot is reserved
- * with `leaq`, which writes no flag; a `subq` there would change the arithmetic
- * flags before `pushfq` saves them, and kernelet code interrupted between a
- * compare and the branch that reads it would resume with the wrong result.
- *
- * Kernel code has no red zone, so pushing below the interrupted rsp is safe, and
- * the alignment of that rsp is unknown, so rsp is aligned for the call out of
- * %rbp (already saved) and restored from it afterwards.
- *
- * Stack, with S the rsp the interrupt returned with:
- *
- *   S-8    return address slot, filled in with the saved ip
- *   S-16   RFLAGS
- *   S-24 .. S-136   rax rcx rdx rbx rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15
- */
+// Entered by interrupt return at an arbitrary guest instruction. Preserve
+// all GPRs and flags. Reserve the return slot with LEA before saving flags
+// because SUB would change them. The image is built without a red zone.
+// RBP holds the guest frame across both calls and the Linux stack switch.
 SYM_CODE_START(klet_yield_stub)
 	UNWIND_HINT_END_OF_STACK
 	ENDBR
@@ -147,11 +124,14 @@ SYM_CODE_START(klet_yield_stub)
 
 	movq	%rsp, %rbp		/* rbp is saved above, so it is scratch now */
 	andq	$-16, %rsp
+	call	klet_yield_linux_sp
+	movq	%rax, %rsp
+	andq	$-16, %rsp
 	call	klet_yield_body		/* 0: leave for good; else the ip to resume */
 	movq	%rbp, %rsp
 
 	testq	%rax, %rax
-	jz	.Lklet_yield_leave
+	jz	klet_exit_stub
 	movq	%rax, 128(%rsp)		/* the return address slot at S-8 */
 
 	popq	%r15
@@ -171,10 +151,4 @@ SYM_CODE_START(klet_yield_stub)
 	popq	%rax
 	popfq
 	RET
-
-.Lklet_yield_leave:
-	andq	$-16, %rsp
-	/* The kernelet died while we were away. Do not go back. */
-	call	klet_evict_leave
-	int3
 SYM_CODE_END(klet_yield_stub)

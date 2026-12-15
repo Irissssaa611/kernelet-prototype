@@ -23,9 +23,10 @@ endovisor refuses to load on a kernel built with it):
   modules, `/proc`, `/sys`, `devtmpfs`, and the system calls the runtimes use;
 - seccomp filters, because the syscall hook offers a carrier's system calls to the
   kernelet after seccomp;
-- full preemption with `PREEMPT_DYNAMIC`, so that `preempt=none` on the command
-  line gives `make -C poc yield` a kernel that does not preempt kernel code;
-- control groups and group scheduling, for the fairness and cooperation tests;
+- `PREEMPT_DYNAMIC` with full preemption by default. The scheduler and yield
+  tests also boot `preempt=none` and `preempt=voluntary` to exercise the
+  endovisor's host scheduling point.
+- control groups and group scheduling for the CPU contention and fairness tests.
 - `CONFIG_KERNELET`, the carrier hooks (`patches/`), which selects
   `PREEMPT_NOTIFIERS`;
 - `RSEQ`, so that the concurrency-id brackets of `kernelet_switch_mm()` are

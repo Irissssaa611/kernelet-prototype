@@ -521,16 +521,6 @@ fn burn_us(us: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Statistics
-// ---------------------------------------------------------------------------
-
-static LOCK_OPS: AtomicU64 = AtomicU64::new(0);
-static LOCK_MAX_WAIT: AtomicU64 = AtomicU64::new(0);
-static SHARED: SpinLock<u64> = SpinLock::new(0);
-static OVERSTAYS: AtomicU64 = AtomicU64::new(0);
-static OVERSTAY_MAX: AtomicU64 = AtomicU64::new(0);
-
-// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -557,8 +547,6 @@ pub fn main() {
 
     match m {
         "policy" => scenario_policy(),
-        "coop" => scenario_coop(false),
-        "coop-over" => scenario_coop(true),
         "fair" => scenario_fair(arg_u64("tasks", 1) as usize, arg_u64("over", 0) != 0),
         "perf" => scenario_perf(),
         "fpu" => scenario_fpu(),
@@ -868,66 +856,6 @@ fn scenario_policy() {
             "SCHED-RESULT policy wakes={} max_wake_latency_cycles={}",
             WAKES.load(Ordering::Relaxed),
             WAKE_LATENCY_MAX.load(Ordering::Relaxed)
-        );
-    });
-}
-
-// ---------------------------------------------------------------------------
-// Scenario 2: cooperative — spin locks while Linux preempts the carriers
-// ---------------------------------------------------------------------------
-
-/// Nothing is pinned here, on purpose: a task that migrates between virtual CPUs
-/// is also a carrier that Linux may move between processors, and the question the
-/// experiment asks — is a carrier ever descheduled in the middle of a critical
-/// section — has to be asked of a carrier that has been preempted and moved.
-fn scenario_coop(overstayer: bool) {
-    for i in 0..4u32 {
-        kernel_task(10 + i, 1, None, move || {
-            while !past_deadline() {
-                for _ in 0..200 {
-                    let t0 = read_tsc();
-                    let mut g = SHARED.lock();
-                    *g += 1;
-                    // A short critical section: a handful of memory operations.
-                    let mut x = *g;
-                    for _ in 0..16 {
-                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    }
-                    *g ^= x & 1;
-                    drop(g);
-                    let waited = read_tsc() - t0;
-                    LOCK_OPS.fetch_add(1, Ordering::Relaxed);
-                    LOCK_MAX_WAIT.fetch_max(waited, Ordering::Relaxed);
-                }
-                ostd::task::scheduler::might_preempt();
-            }
-        })
-        .start();
-    }
-
-    if overstayer {
-        kernel_task(20, 1, None, || {
-            while !past_deadline() {
-                let t0 = read_tsc();
-                {
-                    let _guard = disable_preempt();
-                    burn_us(10_000);
-                }
-                OVERSTAYS.fetch_add(1, Ordering::Relaxed);
-                OVERSTAY_MAX.fetch_max(read_tsc() - t0, Ordering::Relaxed);
-                ostd::task::scheduler::might_preempt();
-            }
-        })
-        .start();
-    }
-
-    reaper(|| {
-        println!(
-            "SCHED-RESULT coop lock_ops={} max_lock_wait_cycles={} overstays={} max_overstay_cycles={}",
-            LOCK_OPS.load(Ordering::Relaxed),
-            LOCK_MAX_WAIT.load(Ordering::Relaxed),
-            OVERSTAYS.load(Ordering::Relaxed),
-            OVERSTAY_MAX.load(Ordering::Relaxed)
         );
     });
 }

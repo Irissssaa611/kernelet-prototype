@@ -132,13 +132,18 @@ The **eviction sweep** is one `hrtimer` per processor, pinned and hard like the 
 static enum hrtimer_restart klet_sweep(struct hrtimer *timer)
 {
 	struct pt_regs *regs = get_irq_regs();
+	struct klet_inst *inst;
+	struct klet_carrier *c;
 
 	if (atomic_read(&klet_sweeping) == 0)           /* no dying sandbox has a carrier left */
 		return HRTIMER_NORESTART;
-	if (!regs || user_mode(regs) || !klet_in_image_text(regs->ip) || !current->carrier_hooks)
+	if (!regs || user_mode(regs) || !current->carrier_hooks)
 		goto again;
 	c = klet_current_carrier();
-	if (!inst->dying || c->depth != 0 || c->evicted || c->state != KLET_RUNNING)
+	inst = c->inst;
+	if (!klet_in_image_text(inst, regs->ip) || !READ_ONCE(inst->dying))
+		goto again;
+	if (c->depth != 0 || c->evicted || c->state != KLET_RUNNING)
 		goto again;
 
 	c->evicted = true;
@@ -155,6 +160,7 @@ The interrupt then returns to the stub instead of the loop. The stub realigns th
 
 ```asm
 klet_exit_stub:
+	cld
 	andq	$-16, %rsp
 	call	klet_evict_leave
 	ud2                        /* never reached */
@@ -178,9 +184,9 @@ flowchart TB
     d --> e["the hook on the Linux stack:<br/>klet_carrier_die, SIGKILL"]
 ```
 
-Why this is safe to do at an arbitrary instruction: at depth 0, in kernelet text, a carrier holds nothing of Linux's. It cannot hold a Linux lock, because kernelet code cannot call Linux; the only thing it may hold is the [one increment of Linux's preemption count](sharing-a-processor-politely.md#problem-2-a-lock-holder-loses-its-processor), and `klet_leave` with the state `DEAD` runs `klet_mirror_out` with `forever` set, which measures and removes it. The kernelet's own half-finished state, its locks and its data, does not matter: the kernelet is dying, and no kernelet code runs afterwards. Kernelet code never masks hardware interrupts: the kernel proper is safe Rust, and vOSTD, the only code beneath it, has no interface that would; so there is no state in which the timer cannot land.
+Why this is safe to do at an arbitrary instruction: at depth 0, in kernelet text, a carrier holds nothing of Linux's. It cannot hold a Linux lock, because kernelet code cannot call Linux. The kernelet's own half-finished state, its locks and its data, does not matter: the kernelet is dying, and no kernelet code runs afterwards. Kernelet code never masks hardware interrupts: the kernel proper is safe Rust, and vOSTD, the only code beneath it, has no interface that would; so there is no state in which the timer cannot land.
 
-The sweep is needed only for a carrier that was in kernelet code; every other carrier is caught on another path. A carrier that is not on a processor at that instant is interrupted by nothing; it is caught by the sweep when it next runs, since the sweep is on every processor. A carrier inside a service call is left alone by the depth test, and finishes the service; by then the `SIGKILL` the mark sent is pending on it, so the service body dooms it and the stub leaves for good, as the previous section said.
+The sweep is needed only for a carrier that was in kernelet code; every other carrier is caught on another path. A carrier that is not on a processor at that instant is interrupted by nothing; the sweep can catch it when it next runs kernelet code. If the carrier resumes in the [yield stub](sharing-a-processor-politely.md), the stub checks for a stop or fatal signal before returning to the kernelet. A carrier inside a service call is left alone by the depth test, and finishes the service; by then the `SIGKILL` the mark sent is pending on it, so the service body dooms it and the stub leaves for good, as the previous section said.
 
 ## The test
 
