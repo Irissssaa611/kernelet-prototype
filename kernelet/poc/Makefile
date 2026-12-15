@@ -22,7 +22,7 @@ KERNEL_PROPER_DEP := $(CURDIR)/poc/kernels/mem/mem
 else ifeq ($(filter $(KLET_KERNEL),piecheck paniccheck),)
 $(error unknown PoC kernel $(KLET_KERNEL))
 endif
-TESTS := hello pie probe yield sched-policy sched-fpu \
+TESTS := hello pie probe yield sched-policy sched-preempt sched-fpu \
          mem-func mem-r2 mem-conc mem-kill mem-pressure panic-test
 
 STAGE = $(BUILD)/stage-poc
@@ -252,9 +252,9 @@ SCHED_FAIR50     := $(BUILD)/serial-sched-fair50.log
 SCHED_FAIR50O    := $(BUILD)/serial-sched-fair50o.log
 SCHED_PERF_LOG   := $(BUILD)/serial-sched-perf-
 
-.PHONY: sched-policy sched-fair sched-perf sched-fpu sched
+.PHONY: sched-policy sched-preempt sched-fair sched-perf sched-fpu sched
 # The sched tests; sched-fair and sched-perf are measurements, run by `bench`.
-sched: sched-policy sched-fpu
+sched: sched-policy sched-preempt sched-fpu
 
 # 1. The policy is obeyed, and it preempts.
 sched-policy:
@@ -281,6 +281,12 @@ define run_preemption_modes
 	  $(SUITE_MAKE) --no-print-directory $(2) SERIAL=$$log; \
 	done
 endef
+
+# 2. Guest guards and host preemption under CPU contention.
+sched-preempt:
+	$(SUITE_MAKE) KLET_KERNEL=schedk linux
+	$(SUITE_MAKE) KLET_KERNEL=schedk SCHED_MODE=preempt SCHED_RUNMODE=preempt stage-sched initramfs
+	$(call run_preemption_modes,sched-preempt,check-sched-preempt)
 
 # 3. Fair: the sandbox's share of the processors, with 1, 50 and 50+overstayer.
 sched-fair:
@@ -334,6 +340,36 @@ check-sched-fpu:
 	done; \
 	$(call CHECK_UNLOAD,$(SERIAL)); \
 	if [ $$rc -eq 0 ]; then echo "make sched-fpu: PASS"; else echo "make sched-fpu: FAIL"; fi; \
+	exit $$rc
+
+# The first snapshot logged after "begin" may have been read before it.
+# Use the second as the baseline and require both counters to advance before "end".
+check-sched-preempt:
+	@rc=0; \
+	awk ' \
+	  /SCHED-CONTENTION begin/ { active = 1 } \
+	  active && /^RUN-SCHED: progress [0-9]+ [0-9]+[[:space:]]*$$/ { \
+	    last0 = $$3 + 0; last1 = $$4 + 0; \
+	    if (++samples == 2) { first0 = last0; first1 = last1 } \
+	  } \
+	  active && /SCHED-CONTENTION end/ { active = 0; done = 1 } \
+	  END { \
+	    if (!done || samples < 3 || last0 <= first0 || last1 <= first1) { \
+	      print "  BAD     missing competitor progress during guest contention"; exit 1; \
+	    } \
+	    print "  ok      competitor rounds during guest contention:", last0-first0, last1-first1; \
+	  }' $(SERIAL) || rc=1; \
+	for pat in 'SCHED-RESULT preempt' 'SCHED-DONE' 'kernelet: stopped, exit code 0' \
+	           '^RUN-SCHED: the holder \(pid [0-9]+\) exited 0[[:space:]]*$$' \
+	           '^INIT: /tests/10-sched exited 0[[:space:]]*$$' \
+	           'competitor 0 cpus=0-0 rounds=[1-9]' 'competitor 1 cpus=1-1 rounds=[1-9]'; do \
+	  grep -E "$$pat" $(SERIAL) || { echo "  MISSING $$pat"; rc=1; }; \
+	done; \
+	for pat in $(CHECK_BAD) 'SCHED: the reaper gave up waiting'; do \
+	  if grep -qF "$$pat" $(SERIAL); then echo "  BAD     the log contains $$pat"; rc=1; fi; \
+	done; \
+	$(call CHECK_UNLOAD,$(SERIAL)); \
+	if [ $$rc -eq 0 ]; then echo "make sched-preempt: PASS"; else echo "make sched-preempt: FAIL"; fi; \
 	exit $$rc
 
 check-sched-fair:
@@ -448,6 +484,7 @@ check-mem-log:
 # preemption guard is legal, and PROT_NONE goes through the withheld set.
 mem-func:
 	$(SUITE_MAKE) mem-boot MEM_ARGS="mode=func" MEM_LOG=func
+	@grep -qF 'MEM-CHECK ok IRQ replaces the active space under a preemption guard' $(MEM_LOGDIR)/func.log
 	@$(SUITE_MAKE) --no-print-directory check-mem-log MEM_LOG=func
 
 # E5: Linux sleeps during vm_map while the guest task retains its spin lock.

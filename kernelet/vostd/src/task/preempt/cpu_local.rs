@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Guest guards defer virtual IRQs without disabling Linux preemption.
+//! Guest scheduling and virtual interrupt delivery are independent.
 //! Bits 0..30 of `preempt_info` count guards and bit 31 is `!need_preempt`.
-//! Single-instruction updates preserve pending scheduling requests.
+//! A tick can request a switch under a guard. Single-instruction updates
+//! preserve the request until the guest scheduler can act on it.
 
 use core::arch::asm;
 
@@ -96,14 +97,12 @@ pub(crate) fn inc_guard_count() {
     add_assign(1);
 }
 
-/// Deliver pending events when the last guard drops with IRQs enabled.
+/// Dropping a guard leaves any reschedule request for the next guest
+/// scheduling point. Interrupt delivery does not depend on this count.
 #[inline(always)]
 pub(crate) fn dec_guard_count() {
     debug_assert!(get_guard_count() > 0);
     sub_assign(1);
-    if get_guard_count() == 0 && !irq_is_off() {
-        vcpu::deliver_pending_no_switch();
-    }
 }
 
 /// Masks this vCPU's interrupts. Called only when they were unmasked.
@@ -135,11 +134,9 @@ pub(crate) fn with_irqs_masked<R>(operation_fn: impl FnOnce() -> R) -> R {
     operation_fn()
 }
 
-/// Unmask virtual IRQs. A guest guard still defers pending events.
+/// Drains pending events even when a guest preemption guard is still held.
 #[inline(always)]
 pub(crate) fn irq_unmask() {
-    if get_guard_count() == 0 {
-        vcpu::deliver_pending_no_switch();
-    }
+    vcpu::deliver_pending_no_switch();
     unmask_without_delivery();
 }

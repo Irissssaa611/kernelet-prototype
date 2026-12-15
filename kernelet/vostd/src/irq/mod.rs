@@ -5,7 +5,8 @@
 //! A kernelet cannot disable the host processor's interrupts, and must not: the
 //! host's timer, its IPIs and its device interrupts are none of the sandbox's
 //! business. A separate flag in the vCPU record masks virtual interrupt
-//! delivery. Both guards pin the guest task to its vCPU and defer IRQs.
+//! delivery. Both kinds of guard pin a guest task to its vCPU. Only an
+//! IRQ guard excludes virtual interrupt handlers.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 

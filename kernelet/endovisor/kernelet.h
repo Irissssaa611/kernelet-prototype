@@ -197,8 +197,6 @@ struct klet_vcpu_rec {
  */
 #define KLET_UPCALL_HEADROOM (32 * 1024)
 
-#define KLET_PREEMPT_GUARD_MASK 0x7fffffffu
-
 /* Virtual interrupt lines. */
 #define KLET_VIRQ_TICK (1u << 0)
 #define KLET_VIRQ_KICK (1u << 1)
@@ -674,25 +672,9 @@ static inline struct klet_carrier *klet_current_carrier(void)
 	return klet_carrier_of(current->carrier_hooks);
 }
 
-/*
- * What the kernelet says about itself. Believed only for "deliver the upcall now
- * or leave it pending": nothing the kernelet writes decides how much the endovisor
- * changes Linux's own state.
- */
-static inline u32 klet_guards(struct klet_carrier *c)
-{
-	return READ_ONCE(c->vrec.preempt_info) & KLET_PREEMPT_GUARD_MASK;
-}
-
 static inline bool klet_irq_off(struct klet_carrier *c)
 {
 	return READ_ONCE(c->vrec.irq_off) != 0;
-}
-
-/* The kernelet is in a critical section. */
-static inline bool klet_critical(struct klet_carrier *c)
-{
-	return klet_guards(c) != 0 || klet_irq_off(c);
 }
 
 /*

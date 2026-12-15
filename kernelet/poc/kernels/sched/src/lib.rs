@@ -2,13 +2,9 @@
 
 //! The sched kernel: a kernel proper with **its own task scheduler**.
 //!
-//! Everything below is safe Rust written against real OSTD's scheduler-injection
-//! interface — [`ostd::task::scheduler::inject_scheduler`], the [`Scheduler`] and
-//! [`LocalRunQueue`] traits, [`UpdateFlags`], [`EnqueueFlags`] — so it would
-//! compile against Asterinas's OSTD unchanged. What it proves is that the
-//! *kernelet's* scheduler is what decides which kernelet task runs, on a Linux
-//! host, on virtual CPUs that Linux schedules and knows nothing about.
-//!
+//! This kernel uses OSTD's scheduler-injection interface. The preemption
+//! scenario also samples carrier time through vOSTD's diagnostic API.
+
 //! # The policy
 //!
 //! Strict priority, round-robin within a priority level with a 5 ms slice,
@@ -547,6 +543,7 @@ pub fn main() {
 
     match m {
         "policy" => scenario_policy(),
+        "preempt" => scenario_preempt(),
         "fair" => scenario_fair(arg_u64("tasks", 1) as usize, arg_u64("over", 0) != 0),
         "perf" => scenario_perf(),
         "fpu" => scenario_fpu(),
@@ -581,7 +578,7 @@ where
     Arc::new(
         TaskOptions::new(move || {
             func();
-            LIVE.fetch_sub(1, Ordering::Relaxed);
+            LIVE.fetch_sub(1, Ordering::Release);
         })
         .data(TaskInfo {
             id,
@@ -640,7 +637,7 @@ fn user_task(
     Arc::new(
         TaskOptions::new(move || {
             run_user_thread();
-            LIVE.fetch_sub(1, Ordering::Relaxed);
+            LIVE.fetch_sub(1, Ordering::Release);
         })
         .data(TaskInfo {
             id,
@@ -858,6 +855,82 @@ fn scenario_policy() {
             WAKE_LATENCY_MAX.load(Ordering::Relaxed)
         );
     });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2: host preemption, guest scheduling and virtual interrupts
+// ---------------------------------------------------------------------------
+
+fn scenario_preempt() {
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    static TEST_HANDLER: AtomicBool = AtomicBool::new(false);
+    static HANDLER_STOLEN_NS: AtomicU64 = AtomicU64::new(0);
+    static PEER_RAN: AtomicBool = AtomicBool::new(false);
+    static LOCK: SpinLock<()> = SpinLock::new(());
+
+    kernel_task(10, 1, Some(0), || {
+        ostd::timer::register_callback_on_cpu(|| {
+            TICKS.fetch_add(1, Ordering::Relaxed);
+            if TEST_HANDLER.swap(false, Ordering::Relaxed) {
+                let start_ns = ostd::klet::stolen_ns();
+                burn_us(100_000);
+                HANDLER_STOLEN_NS.store(ostd::klet::stolen_ns() - start_ns, Ordering::Relaxed);
+            }
+        });
+        let peer = kernel_task(11, 1, Some(0), || {
+            PEER_RAN.store(true, Ordering::Relaxed);
+        });
+        // Queue the peer under the lock so it cannot win an earlier slice.
+        let lock = LOCK.lock();
+        peer.start();
+        println!("SCHED-CONTENTION begin");
+
+        let irq = ostd::irq::disable_local();
+        let ticks_before_mask = TICKS.load(Ordering::Relaxed);
+        let start_ns = ostd::klet::stolen_ns();
+        burn_us(100_000);
+        let masked_stolen_ns = ostd::klet::stolen_ns() - start_ns;
+        assert_eq!(TICKS.load(Ordering::Relaxed), ticks_before_mask);
+        // Stretch one pending callback to observe Linux switching the
+        // carrier out inside the handler as well as under each guard.
+        TEST_HANDLER.store(true, Ordering::Relaxed);
+        drop(irq);
+        let handler_stolen_ns = HANDLER_STOLEN_NS.load(Ordering::Relaxed);
+        assert!(handler_stolen_ns > 0);
+        let ticks_at_unmask = TICKS.load(Ordering::Relaxed);
+        assert!(ticks_at_unmask > ticks_before_mask);
+
+        let start_ns = ostd::klet::stolen_ns();
+        burn_us(200_000);
+        let lock_stolen_ns = ostd::klet::stolen_ns() - start_ns;
+        let ticks = TICKS.load(Ordering::Relaxed) - ticks_at_unmask;
+        println!("SCHED-CONTENTION end");
+        assert!(masked_stolen_ns > 0 && lock_stolen_ns > 0);
+        assert!(ticks >= SLICE_TICKS as u64);
+        assert!(!PEER_RAN.load(Ordering::Relaxed));
+        assert!(Task::need_yield());
+        ostd::task::scheduler::might_preempt();
+        assert!(!PEER_RAN.load(Ordering::Relaxed));
+        drop(lock);
+
+        // Even without a guard, a kernel IRQ must return to this task.
+        let ticks_after_unlock = TICKS.load(Ordering::Relaxed);
+        while TICKS.load(Ordering::Relaxed) == ticks_after_unlock {
+            assert!(!past_deadline(), "no unguarded kernel tick");
+            core::hint::spin_loop();
+        }
+        assert!(Task::need_yield());
+        assert!(!PEER_RAN.load(Ordering::Relaxed));
+        ostd::task::scheduler::might_preempt();
+        assert!(PEER_RAN.load(Ordering::Relaxed));
+        println!(
+            "SCHED-RESULT preempt masked_stolen_ns={} lock_stolen_ns={} handler_stolen_ns={} ticks={}",
+            masked_stolen_ns, lock_stolen_ns, handler_stolen_ns, ticks
+        );
+    })
+    .start();
+
+    reaper(|| {});
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,13 +1157,13 @@ where
     F: FnOnce() + Send + 'static,
 {
     kernel_task(999, (NR_LEVELS - 1) as u8, Some(0), move || {
-        while LIVE.load(Ordering::Relaxed) > 1 {
+        while LIVE.load(Ordering::Acquire) > 1 {
             if now_ms() > DEADLINE_MS.load(Ordering::Relaxed) + 4000 {
                 println!(
                     "SCHED: the reaper gave up waiting; {} task(s) still live",
                     LIVE.load(Ordering::Relaxed) - 1
                 );
-                break;
+                poweroff(ExitCode::Failure);
             }
             Task::yield_now();
         }

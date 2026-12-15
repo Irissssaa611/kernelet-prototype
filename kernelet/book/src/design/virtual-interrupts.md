@@ -18,7 +18,7 @@ Several watch ticks can arrive while a vCPU has virtual interrupts masked. The e
 
 vOSTD computes the kernelet's *jiffies*, its count of ticks since boot, from the cycle counter rather than by counting ticks, because a virtual CPU that Linux has not scheduled gets none.
 
-A guest preemption guard and a virtual IRQ mask both defer delivery. Neither affects Linux scheduling.
+A virtual interrupt may run while the interrupted task holds a preemption guard. The guard delays the guest task switch that a handler may request. Only the virtual IRQ mask blocks interrupt delivery on an otherwise eligible guest stack. The chapter's closing section lists the paths by which a bit reaches its handler; each path has a section of its own first.
 
 ## The watch timer
 
@@ -74,7 +74,7 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 		klet_virq_raise(c, KLET_VIRQ_TICK);     /* 1. the tick */
 
 	if (regs && !user_mode(regs) && klet_in_image_text(c->inst, regs->ip) &&
-	    klet_in_kernelet(c) && !klet_critical(c))
+	    klet_in_kernelet(c) && !klet_irq_off(c))
 		klet_virq_redirect(c, regs);
 
 	if (!tick) {                                /* a requested firing goes back to its period's own expiry */
@@ -92,7 +92,7 @@ The callback's two tests keep it from redirecting anything but kernelet code. `k
 
 `klet_virq_raise` sets the bit and does the two cheap things that get it noticed. It wakes the carrier if it is asleep in `vcpu_idle`. It flags the carrier if it is in state `KLET_USER`, so that the resume hook checks for pending events. The return value of `user_run` depends on whether the tenant has entered user mode.
 
-When the carrier is in kernelet code with no guard held, virtual IRQs enabled and enough stack space, the endovisor redirects the saved instruction pointer.
+When the carrier is in kernelet code with virtual IRQs enabled and enough stack space, the endovisor redirects the saved instruction pointer.
 
 *Simplified from `endovisor/watch.c`: `klet_virq_redirect`.*
 
@@ -188,7 +188,29 @@ The scheduler drains pending interrupts before inspecting the run queue. It clea
 
 ## Interrupts off, and guards
 
-The endovisor checks the guard count and `irq_off` before redirecting execution. When the last guard drops with virtual interrupts enabled, or a task unmasks them with no guard held, vOSTD drains pending events. The handlers can request a switch at the next guest scheduling point.
+Two separate fields in the record stand for the two ways a kernel defers work. As on a machine, masking interrupts holds off the handler, and a preemption guard holds off only the task switch.
+
+- `irq_off` is the virtual interrupt flag, inverted. vOSTD sets it where OSTD's interrupts-off guard, `irq::disable_local()`, would clear the processor's flag, and clears it when the guard drops; the endovisor sets it when it redirects into the upcall, and the upcall clears it at the end. While it is set, the endovisor cannot redirect another upcall.
+- The **guard count**, the low bits of `preempt_info`, is how many preemption guards are held, counting spin locks that disable preemption; a lock that disables interrupts sets `irq_off` instead. What a guard *means* is that no task switch happens on this virtual CPU while it is held. An explicit `might_preempt` check sees the guard count and leaves the request pending. Dropping the guard does not schedule.
+
+`irq_off` has two writers, both on the same virtual CPU. The endovisor writes a 1 only when it finds a 0, only from an interrupt on the carrier's own processor, so the two writers never run at once, and the upcall it diverts into always clears that 1 again before the interrupted code resumes.
+
+The guard word is updated only by its own virtual CPU, with single read-modify-write instructions (`add`, `sub`, `and`, `or`), because the guard count shares its word with the need-preempt bit, which the upcall's handlers set. If a guard's increment compiled to a load, an add and a store, an upcall could land between the load and the store, and the store would erase the need-preempt bit the upcall had just set; a single `add` to memory cannot be split by an interrupt.
+
+For example, an ordinary spin lock keeps the current task on this vCPU, but its timer callback can still run. If both use the same lock, the interrupted task cannot unlock until the callback returns, and the callback cannot return until the task unlocks. Use `lock.disable_irq().lock()` on the interrupted path for data shared with a local interrupt handler. vOSTD also masks IRQs around multi-instruction CPU-local copies to avoid torn reads.
+
+## Delivery when interrupts are unmasked
+
+When the outermost interrupts-off guard drops, vOSTD runs the handlers for pending bits before clearing the mask, even if a preemption guard is still held. Only the upcall checks the stack's headroom. This path runs the same handlers as a function call on whatever stack the task is on. A bit raised after the last check stays pending for the next delivery opportunity.
+
+*Simplified from `vostd/src/task/preempt/cpu_local.rs`: `irq_unmask`.*
+
+```rust
+pub(crate) fn irq_unmask() {
+    vcpu::deliver_pending_no_switch();
+    unmask_without_delivery();
+}
+```
 
 ## Delivery on the return from user mode
 
@@ -228,7 +250,7 @@ A kick whose bit is already set does nothing at all, so a thousand kicks before 
 
 ## When a bit is delivered
 
-vOSTD handles pending bits in an upcall, at guard release or IRQ unmask, on return from user mode or `vcpu_idle`, and at the start of a scheduling decision. The first of these paths to run takes the bit. Even when a pending KICK prevents sleep, `vcpu_idle` returns with a TICK so that timer callbacks can check their deadlines.
+vOSTD handles pending bits in an upcall, when it unmasks virtual interrupts, on return from user mode or `vcpu_idle`, and at the start of a scheduling decision. The first of these paths to run takes the bit. Even when a pending KICK prevents sleep, `vcpu_idle` returns with a TICK so that timer callbacks can check their deadlines.
 
 The watch period is a polling interval. Linux can delay the timer interrupt or keep the carrier off the processor, so the period gives no upper bound on delivery time.
 
@@ -237,16 +259,16 @@ flowchart TB
     t["watch timer fires<br/>(interrupt context)"] --> raise["set TICK in the record<br/>(unless a kick's firing);<br/>flag the carrier if in user mode"]
     raise --> where{"what was interrupted?"}
     where -- "user mode" --> flag["resume hook saves user context,<br/>vOSTD handles events,<br/>vOSTD checks before user entry"]
-    where -- "kernelet code, no guard, virtual IRQs enabled,<br/>stack to spare" --> redir["saved ip := virq_entry<br/>irq_off := 1"]
-    where -- "guard held, virtual IRQs masked, too little stack,<br/>a service, Linux, or no registers" --> pend["leave the bit pending"]
+    where -- "kernelet code, virtual IRQs enabled,<br/>stack to spare" --> redir["saved ip := virq_entry<br/>irq_off := 1"]
+    where -- "virtual IRQs masked, too little stack,<br/>a service, Linux, or no registers" --> pend["leave the bit pending"]
     redir --> stub["virq_entry: push all,<br/>klet_virq_body"]
     stub --> h["TICK: timer callbacks;<br/>KICK: set need-preempt"]
     h --> ret["irq_off := 0<br/>restore registers and resume the same kernel task"]
-    pend --> later["delivered at unmask or guard drop,<br/>return from user mode or idle,<br/>the next decision or firing"]
+    pend --> later["delivered at unmask,<br/>return from user mode or idle,<br/>the next decision or firing"]
 ```
 
 <div class="recap">
 
-**Recap.** The watch timer raises TICK and `vcpu_kick` raises KICK. The endovisor can redirect guest kernel code to an upcall when no guest guard is held, virtual interrupts are enabled and the stack has room. The upcall runs the handlers and resumes the interrupted task. A request to switch tasks waits for a guest scheduling point, including the next entry into user mode. Linux schedules the carrier independently.
+**Recap.** The watch timer raises TICK and `vcpu_kick` raises KICK. The endovisor can redirect guest kernel code to an upcall when virtual interrupts are enabled and the stack has room. The upcall runs the handlers and resumes the interrupted task. A request to switch tasks waits for a guest scheduling point, including the next entry into user mode. Linux schedules the carrier independently.
 
 </div>

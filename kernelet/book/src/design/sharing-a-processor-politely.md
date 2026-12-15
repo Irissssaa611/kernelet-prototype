@@ -83,13 +83,15 @@ Linux schedules one carrier per vCPU. The guest scheduler chooses which guest ta
 |---|---|---|---|
 | Guest user code | Yes, via a return to vOSTD | Before reentering user mode | Yes |
 | Ordinary guest kernel code | Yes | Only at explicit scheduling points | Yes |
-| Guest preemption guard, including an ordinary spin lock | No | No | Yes |
+| Guest preemption guard, including an ordinary spin lock | Yes | No | Yes |
 | Local virtual IRQs masked, with or without a preemption guard | No | No | Yes |
 | Inside a virtual IRQ handler | No nested handler | No | Yes |
 
 Here “Yes” in the last column means the guest places no restriction on Linux. Under `none` and `voluntary` the stub in Problem 1 supplies the scheduling point when the watch can redirect the carrier.
 
 A timer interrupt can end a user thread's slice even when it never makes a system call. In guest kernel code the same interrupt runs its callbacks and returns to the interrupted task. This follows OSTD's scheduling model. A kernel loop without scheduling points can delay its peers on the same vCPU, even while Linux continues to schedule other carriers.
+
+`make -C poc sched-preempt` queues a peer on the lock holder's vCPU and runs one Linux competitor on each CPU. It checks that Linux takes the carrier off CPU with virtual IRQs masked, inside a deliberately long timer callback and while only the lock is held. The guest peer stays queued through unlock and another timer tick. It runs at the next explicit preemption check.
 
 ## The backstop: do not spin on an absent lock holder
 

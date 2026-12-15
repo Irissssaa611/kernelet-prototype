@@ -30,7 +30,7 @@ impl Drop for DisabledPreemptGuard {
     }
 }
 
-/// Prevents guest task switches and defers virtual interrupts.
+/// Prevents guest task switches while allowing unmasked virtual interrupts.
 /// Linux may still preempt or migrate the carrier.
 pub fn disable_preempt() -> DisabledPreemptGuard {
     super::cpu_local::inc_guard_count();

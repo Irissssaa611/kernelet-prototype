@@ -3,6 +3,7 @@
  * The kernelet runtime for the scheduler experiments.
  *
  *   run-sched policy   just create the sandbox and wait
+ *   run-sched preempt  plus one competitor pinned to each CPU
  *   run-sched fair     plus one competitor, and measure its share of the CPUs
  *   run-sched perf     plus the same measurements on native Linux threads
  *
@@ -155,6 +156,7 @@ static void pin_to(int lo, int hi)
 
 #define MAX_COMPETITORS 2
 #define COMPETITOR_START_TIMEOUT_MS 2000
+#define PROGRESS_INTERVAL_MS 50
 
 struct competitor {
 	int lo, hi;
@@ -414,6 +416,7 @@ int main(void)
 	int n = 0;
 	pid_t holder, waited;
 	uint64_t t_start, sib_usec0 = 0;
+	long long next_progress = 0;
 	int status, i, max_running = 0;
 	unsigned int nr_vcpus;
 
@@ -430,7 +433,11 @@ int main(void)
 	setup_cgroups();
 	pin_to(0, 1);
 
-	if (!strcmp(mode, "fair")) {
+	if (!strcmp(mode, "preempt")) {
+		// Keep both CPUs contended even if Linux migrates the carrier.
+		comp[n++] = (struct competitor){ .lo = 0, .hi = 0 };
+		comp[n++] = (struct competitor){ .lo = 1, .hi = 1 };
+	} else if (!strcmp(mode, "fair")) {
 		comp[n++] = (struct competitor){ .lo = 0, .hi = 1 };
 	}
 
@@ -475,6 +482,13 @@ int main(void)
 
 		if (r > max_running)
 			max_running = r;
+		// Use the same kernel log as the guest's contention markers.
+		if (!strcmp(mode, "preempt") && now_ms() >= next_progress) {
+			say("progress %llu %llu",
+			    (unsigned long long)shm->rounds[0],
+			    (unsigned long long)shm->rounds[1]);
+			next_progress = now_ms() + PROGRESS_INTERVAL_MS;
+		}
 		usleep(5000);
 	}
 

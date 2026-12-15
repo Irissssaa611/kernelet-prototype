@@ -163,6 +163,8 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 	if (!regs)
 		goto again;
 
+	// A guest preemption guard only prevents a guest task switch.
+	// Only the virtual interrupt mask blocks delivery to a ready stack.
 	if (user_mode(regs) || !klet_in_image_text(inst, regs->ip) ||
 	    !klet_in_kernelet(c)) {
 		if (!tick)
@@ -170,7 +172,7 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 		goto again;
 	}
 
-	if (klet_critical(c)) {
+	if (klet_irq_off(c)) {
 		if (!tick)
 			atomic_inc(&inst->n.fires_masked);
 	} else {
