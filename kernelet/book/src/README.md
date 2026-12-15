@@ -6,7 +6,7 @@ The book is organized around an introduction, system design, and the interfaces 
 
 | Part | What it covers |
 |---|---|
-| [Introduction](introduction/README.md) | Motivation, terminology, and the Hello World kernel |
+| [Introduction](introduction/README.md) | Motivation, terminology, the threat model, and the Hello World kernel |
 | [Design](design/README.md) | The accepted design and implementation, including mechanisms that require several components to cooperate |
 | [Endovisor](endovisor/README.md) | The UAPI exposed to host programs and the host services exposed to vOSTD |
 | [runkl](runkl/README.md) | The command-line interface exposed to users |
@@ -14,7 +14,7 @@ The book is organized around an introduction, system design, and the interfaces 
 
 [Design proposals](design/proposals/README.md) live within Design. They develop and review optimizations, alternatives, and new material. A proposal is not a promise about the accepted design or the implementation's behavior. Accepted proposals are incorporated into the relevant chapters and, where applicable, the implementation. Declined or withdrawn proposals remain available with the reasons for the decision.
 
-Start with [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md) for the motivation, then read [The first kernel we will run](introduction/the-first-kernel-we-will-run.md) before moving on to [System design](design/README.md). To suggest a change, read [Contributing a design proposal](design/proposals/README.md) and use the [proposal template](design/proposals/template.md). Each proposal's title and filename begin with its original submission date, such as `2026-10-27 Improve syscall performance` and `2026-10-27-improve-syscall-performance.md`.
+Start with [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md) for the motivation. [Threat model and trust boundaries](introduction/threat-model.md) explains which parts of a kernelet the host trusts. Read [The first kernel we will run](introduction/the-first-kernel-we-will-run.md) before moving on to [System design](design/README.md). To suggest a change, read [Contributing a design proposal](design/proposals/README.md) and use the [proposal template](design/proposals/template.md). Each proposal's title and filename begin with its original submission date, such as `2026-10-27 Improve syscall performance` and `2026-10-27-improve-syscall-performance.md`.
 
 To build and boot the example kernel, follow [Building and running](https://github.com/asterinas/kernelet-prototype/blob/main/kernelet/README.md#building-and-running).
 
