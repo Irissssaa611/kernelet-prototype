@@ -58,7 +58,7 @@ The context switch is OSTD's `switch.S`, byte for byte: save eight words (the st
 
 The kernel proper chooses the policy. It implements OSTD's `Scheduler` trait, a run queue per CPU with `enqueue`, `pick_next` and `update_current`, and registers it with `inject_scheduler` before it creates any task; OSTD calls those functions without knowing the type, which is how a scheduler written for a bare-metal kernel runs unchanged in a kernelet. If the kernel proper registers none, OSTD's own first-in-first-out scheduler is used, which is what the hundred-line kernel gets.
 
-A test shows that the policy is the kernelet's and not Linux's. The test kernel in `poc/kernels/sched/src/lib.rs` injects a strict-priority scheduler with round-robin inside each level, a policy that Linux's fair scheduler, under which every carrier runs, would never produce, and the test `make -C poc sched-policy` checks every one of its switches against a model of the policy.
+A test shows that the policy is the kernelet's and not Linux's. The test kernel in `poc/kernels/sched/src/lib.rs` injects a strict-priority scheduler with round-robin inside each level, a policy that Linux's fair scheduler, under which every carrier runs, would never produce, and the test `make -C poc sched-policy` checks every one of its switches against a model of the policy. Two user threads on the same vCPU loop without system calls. The test requires a tick-driven switch in each direction.
 
 ## The virtual CPU record
 
@@ -122,6 +122,8 @@ A sibling can queue a task on an application processor while its bootstrap callb
 
 A virtual CPU with nothing to run calls `vcpu_idle`, and its carrier sleeps in Linux until something is pending. Spinning would burn the sandbox's share of a real processor for nothing. The sleep is *killable*, so that `SIGKILL` ends it, which is how a sandbox is stopped.
 
+Before calling the host, vOSTD masks local virtual interrupt delivery and checks `need_preempt`. A KICK already handled by the guest sets that bit, so the vCPU skips the call and checks the run queue again. A later KICK stays pending until the host has checked for it or woken the carrier. The mask affects only guest delivery. Linux interrupts and wakeups remain enabled.
+
 *Simplified from `endovisor/carrier.c`: `klet_do_vcpu_idle`.*
 
 ```c
@@ -155,14 +157,21 @@ fn set_need_preempt(cpu_id: CpuId) {
 }
 
 fn reschedule<F>(mut f: F)                       // the heart of every scheduling decision
-where F: FnMut(&mut LocalRunQueue) -> ReschedAction {
-    open_resched_window();                       // clears need-preempt; the next chapter says what else it does
+where F: FnMut(&mut dyn LocalRunQueue) -> ReschedAction {
+    let mut spins = 0;
     let next_task = loop {
-        match f(local_run_queue) {
-            ReschedAction::DoNothing => return,
+        crate::vcpu::deliver_pending_no_switch();
+        let mut action = ReschedAction::DoNothing;
+        scheduler_singleton().mut_local_rq_with(&mut |rq| {
+            action = f(rq);
+            if !matches!(action, ReschedAction::CancelPark) {
+                cpu_local::clear_need_preempt();
+            }
+        });
+        match action {
+            ReschedAction::DoNothing | ReschedAction::CancelPark => return,
             ReschedAction::Retry => {            // nothing runnable here
-                spins += 1;
-                if spins >= IDLE_SPINS { crate::vcpu::idle(0); } else { spin_loop(); }
+                if spins < IDLE_SPINS { spins += 1; spin_loop(); } else { crate::vcpu::idle(0); }
             }
             ReschedAction::SwitchTo(next) => break next,
         }

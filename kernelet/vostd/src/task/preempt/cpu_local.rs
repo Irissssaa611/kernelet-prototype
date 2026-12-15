@@ -216,3 +216,9 @@ pub(crate) fn irq_unmask() {
         vcpu::deliver_if_pending();
     }
 }
+
+/// Excludes local virtual interrupts for the duration of an operation.
+pub(crate) fn with_irqs_masked<R>(operation_fn: impl FnOnce() -> R) -> R {
+    let _guard = crate::irq::disable_local();
+    operation_fn()
+}

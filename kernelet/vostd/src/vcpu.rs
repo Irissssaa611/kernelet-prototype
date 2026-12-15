@@ -238,10 +238,6 @@ pub(crate) fn has_pending() -> bool {
 // pushing below the interrupted `rsp` is safe, and its alignment is unknown,
 // so `rsp` is realigned for the call out of `rbp` (already saved).
 //
-// Because the interrupted instruction pointer ends up on the *task's* stack,
-// `handle_virq` may switch OSTD tasks and this frame resumes later, on any
-// vCPU. That is kernel-mode preemption.
-//
 // Stack, with S the `rsp` the interrupt returned with:
 //
 // ```text
@@ -254,7 +250,9 @@ global_asm!(
     // the code that references it. The loader takes executable bounds from
     // the final `PT_LOAD` segment, which includes this section.
     ".pushsection .text.klet_virq_entry, \"ax\", @progbits",
-    ".globl klet_virq_entry",
+    ".code64",
+    "",
+    ".global klet_virq_entry",
     ".type klet_virq_entry, @function",
     "klet_virq_entry:",
     "  lea rsp, [rsp - 8]",
@@ -309,14 +307,8 @@ extern "C" {
 
 /// The Rust half of the upcall. Returns the instruction pointer to resume at.
 ///
-/// The endovisor has already set this vCPU's `irq_off`, as hardware clears IF when
-/// it takes an interrupt, so nothing nests inside this. Clearing it at the end is
-/// the `iret`.
-///
-/// Two things make the frame safe across a task switch: the interrupted
-/// instruction pointer is copied onto *this task's* stack before anything else,
-/// and the record this frame acts on is the one it was entered on, not whichever
-/// vCPU it happens to be on when it returns.
+/// The host masks virtual IRQs before redirecting execution. Handlers may
+/// request rescheduling, but we always resume the interrupted kernel code.
 #[no_mangle]
 extern "C" fn klet_virq_body() -> u64 {
     let rec = vrec();
@@ -349,13 +341,6 @@ extern "C" fn klet_virq_body() -> u64 {
     unsafe { core::ptr::write_volatile(rec.irq_off.get(), 0) };
     if host_wants_cpu {
         host_yield();
-    }
-
-    // Kernel-mode preemption: the interrupted instruction pointer is on this
-    // task's stack, so the task may be switched away here and resume later on any
-    // vCPU. Only if it holds no guard, which is OSTD's own rule.
-    if crate::task::preempt::cpu_local::get_guard_count() == 0 {
-        crate::task::scheduler::might_preempt();
     }
 
     ip as u64
@@ -403,36 +388,13 @@ fn run_handlers(rec: &VcpuRec, interrupted: crate::cpu::PrivilegeLevel) {
 }
 
 crate::cpu_local_cell! {
-    /// Whether this vCPU is inside `handle_virq`. Stops the guard-drop delivery
+    /// Whether this vCPU is inside `deliver_no_switch`. Stops the guard-drop delivery
     /// path from recursing into the handler it is running under.
     static IN_VIRQ: bool = false;
 }
 
-/// Delivers pending virtual interrupts from ordinary kernelet code, which is what
-/// a guard drop does when it finds one that arrived while interrupts were masked.
-pub(crate) fn handle_virq() {
-    if IN_VIRQ.load() {
-        return;
-    }
-    IN_VIRQ.store(true);
-
-    {
-        // Masking while the handlers run is what the upcall gets from the
-        // endovisor; here vOSTD does it itself, and dropping the guard hands the
-        // mirror back and asks the host to reschedule if it wanted to.
-        let _guard = crate::irq::disable_local();
-        run_handlers(vrec(), crate::cpu::PrivilegeLevel::Kernel);
-    }
-
-    // Cleared before the switch below, because the switch may not come back on
-    // this vCPU.
-    IN_VIRQ.store(false);
-    crate::task::scheduler::might_preempt();
-}
-
-/// Drains pending interrupts within the caller's scheduling or user-context
-/// update. On return from guest userspace, the kernel's user-interrupt hook
-/// can schedule after vOSTD has published the saved registers and unmasked.
+/// Drains pending interrupts without changing the caller's IRQ mask or
+/// switching tasks. Callers include the scheduler and the user return path.
 pub(crate) fn deliver_no_switch(privilege: crate::cpu::PrivilegeLevel) {
     if !is_up() || IN_VIRQ.load() {
         return;
@@ -445,8 +407,7 @@ pub(crate) fn deliver_no_switch(privilege: crate::cpu::PrivilegeLevel) {
     IN_VIRQ.store(false);
 }
 
-/// Runs the pending virtual interrupts, if there are any, without switching
-/// tasks: what the scheduler does before it decides (`open_resched_window`).
+/// Delivers pending virtual interrupts in guest kernel context.
 #[inline]
 pub(crate) fn deliver_pending_no_switch() {
     if has_pending() {
@@ -464,7 +425,7 @@ pub(crate) fn in_upcall() -> bool {
 #[inline]
 pub(crate) fn deliver_if_pending() {
     if has_pending() {
-        handle_virq();
+        deliver_no_switch(crate::cpu::PrivilegeLevel::Kernel);
     }
 }
 
@@ -496,9 +457,11 @@ pub fn boot(id: u32) {
     unsafe { (svc().vcpu_boot)(id as u64) }
 }
 
-/// Sleeps until something happens. OSTD's idle, for a virtual CPU.
+/// Sleeps only if the vCPU still has no scheduling request.
 pub(crate) fn idle(deadline_ns: u64) {
-    if !is_up() {
+    use crate::task::preempt::cpu_local;
+
+    if !is_up() || cpu_local::need_preempt() {
         return;
     }
     // vcpu_idle counts as a sleeping service, and is a drain point for
@@ -506,8 +469,17 @@ pub(crate) fn idle(deadline_ns: u64) {
     crate::sync::r2::assert_no_spin_lock("vcpu_idle");
     crate::sync::r2::assert_irqs_enabled("vcpu_idle");
     crate::mm::vm_space::retire::drain_if_safe();
-    // SAFETY: the service sleeps on the current kernelet stack and returns.
-    unsafe { (svc().vcpu_idle)(deadline_ns) }
+
+    // An IRQ can consume a KICK and set need_preempt even during the
+    // retire drain. Mask delivery from the final check through host entry.
+    // Later kicks stay pending, so the host sees them or wakes the carrier.
+    cpu_local::with_irqs_masked(|| {
+        if cpu_local::need_preempt() {
+            return;
+        }
+        // SAFETY: the host checks pending events independently of the mask.
+        unsafe { (svc().vcpu_idle)(deadline_ns) }
+    });
     // An idle return raises a timer interrupt, including when a pending kick
     // prevented sleep. Service it before the idle task tests for preemption.
     deliver_pending_no_switch();

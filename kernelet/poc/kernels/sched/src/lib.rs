@@ -50,7 +50,7 @@ use ostd::{
     prelude::*,
     sync::{SpinLock, WaitQueue},
     task::{
-        disable_preempt, inject_post_schedule_handler, inject_pre_schedule_handler,
+        disable_preempt,
         scheduler::{
             enable_preemption_on_cpu, info::CommonSchedInfo, inject_scheduler, EnqueueFlags,
             LocalRunQueue, Scheduler, UpdateFlags,
@@ -58,7 +58,7 @@ use ostd::{
         Task, TaskOptions,
     },
     timer::{Jiffies, TIMER_FREQ},
-    user::{DummyUserHooks, ReturnReason, UserContextApi, UserMode},
+    user::{ReturnReason, UserContextApi, UserMode, UserModeHooks},
     util::id_set::Id,
 };
 
@@ -101,10 +101,22 @@ struct UserSide {
     vm_space: Arc<VmSpace>,
     /// What goes in `rdi` on the first entry to user mode.
     role: u64,
-    /// This tenant thread's floating-point state. The kernel proper swaps it
-    /// around every task switch, through OSTD's pre- and post-schedule handlers,
-    /// which is where Asterinas does it too.
+    /// Saved on each return from `UserMode::execute`.
     fpu: SpinLock<FpuContext>,
+}
+
+impl UserModeHooks for UserSide {
+    fn pre_user_run(&self, guard: &DisabledLocalIrqGuard) {
+        // The entry check can switch tasks before this hook runs.
+        self.vm_space.activate(guard);
+        self.fpu.disable_irq().lock().load();
+    }
+
+    fn has_kernel_event(&self) -> bool {
+        // Return to the test kernel to save the registers and check the
+        // deadline even when a CPU-bound tenant makes no system calls.
+        true
+    }
 }
 
 fn info_of(task: &Task) -> Option<&TaskInfo> {
@@ -400,6 +412,32 @@ impl LocalRunQueue<Task> for PrioRunQueue {
 
     fn try_pick_next(&mut self) -> Option<&Arc<Task>> {
         let level = self.best_level()?;
+        // A delayed KICK can refer to the task we already picked.
+        // An explicit yield goes through `pick_next` directly.
+        if let Some(current) = &self.current {
+            let priority = prio_of(current) as usize;
+            if level > priority || (level == priority && self.slice_left != 0) {
+                return None;
+            }
+        }
+        Some(self.take_next(level))
+    }
+
+    fn pick_next(&mut self) -> &Arc<Task> {
+        self.take_next(self.best_level().unwrap())
+    }
+
+    fn dequeue_current(&mut self) -> Option<Arc<Task>> {
+        let out = self.current.take().inspect(|task| task.cpu().set_to_none());
+        if let Some(t) = out.as_ref() {
+            self.dequeued = id_of(t);
+        }
+        out
+    }
+}
+
+impl PrioRunQueue {
+    fn take_next(&mut self, level: usize) -> &Arc<Task> {
         let next = self.levels[level].remove(0);
         let next_id = id_of(&next);
         let prev_id = self
@@ -430,43 +468,9 @@ impl LocalRunQueue<Task> for PrioRunQueue {
         }));
         self.reason = 4;
 
-        self.current.as_ref()
-    }
-
-    fn dequeue_current(&mut self) -> Option<Arc<Task>> {
-        let out = self.current.take().inspect(|task| task.cpu().set_to_none());
-        if let Some(t) = out.as_ref() {
-            self.dequeued = id_of(t);
-        }
-        out
+        self.current.as_ref().unwrap()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Floating-point state
-// ---------------------------------------------------------------------------
-
-/*
- * Where the swap has to go, and why it is not where it first looks like it should
- * be.
- *
- * The obvious place is the task switch, through OSTD's pre- and post-schedule
- * handlers, and that is wrong. Kernel code uses the vector registers: `memcpy`,
- * `memset` and anything the compiler decides to vectorise all live in xmm, and a
- * kernelet runs in kernel mode *on the tenant's live floating-point state*, because
- * the host defers loading and saving it until the return to user mode. So by the
- * time a task switch happens, the live registers are no longer the tenant's, and
- * saving them there saves rubbish over the good copy.
- *
- * The right boundary is the user/kernel one, which is where Asterinas puts it too:
- * save the moment the kernel gets control back from user mode, load the moment
- * before giving it back. These two handlers are still registered, to show that a
- * kernel proper may have them, and they deliberately do nothing to the
- * floating-point state.
- */
-fn pre_schedule(_guard: &DisabledLocalIrqGuard) {}
-
-fn post_schedule(_guard: &DisabledLocalIrqGuard) {}
 
 // ---------------------------------------------------------------------------
 // The command line
@@ -533,8 +537,6 @@ static OVERSTAY_MAX: AtomicU64 = AtomicU64::new(0);
 #[ostd::main]
 pub fn main() {
     inject_scheduler(Box::leak(Box::new(PrioScheduler::new(num_cpus()))) as &dyn Scheduler<Task>);
-    inject_pre_schedule_handler(pre_schedule);
-    inject_post_schedule_handler(post_schedule);
     TRACE.disable_irq().lock().reserve(TRACE_CAP);
 
     let m = mode();
@@ -566,15 +568,6 @@ pub fn main() {
         }
     }
 
-    /*
-     * Last, and it has to be last. This is what registers the tick callback that
-     * sets `need_preempt`, and `Task::run` ends in `might_preempt()`: with the
-     * callback already registered, the first task created here would take the
-     * processor and the bootstrap context — which has no task to come back to —
-     * would be abandoned with the rest of the scenario uncreated. Real OSTD has
-     * the same shape; its own documentation puts `enable_preemption_on_cpu` after
-     * initialization for this reason.
-     */
     enable_preemption_on_cpu();
 }
 
@@ -677,10 +670,7 @@ fn user_task(
     )
 }
 
-/// What every tenant thread's task runs. The loop is the one from the 100-line
-/// kernel; what is new is that the address space is activated on each trip, so
-/// that a virtual CPU that ran another tenant's thread a moment ago ends up in
-/// the right one.
+/// Saves the tenant's registers before the next scheduling point.
 fn run_user_thread() {
     let current = Task::current().unwrap();
     let info = info_of(&current).unwrap();
@@ -694,11 +684,7 @@ fn run_user_thread() {
     };
 
     loop {
-        user.vm_space.activate(&ostd::irq::disable_local());
-        // This thread's own floating-point state, live for the trip to user mode.
-        user.fpu.disable_irq().lock().load();
-        let reason = user_mode.execute(&DummyUserHooks);
-        // And back into its own area before any kernelet code touches xmm.
+        let reason = user_mode.execute(user);
         user.fpu.disable_irq().lock().save();
         let ctx = user_mode.context_mut();
         match reason {
@@ -711,7 +697,11 @@ fn run_user_thread() {
                 println!("SCHED: t{} unexpected exception, giving up", info.id);
                 poweroff(ExitCode::Failure);
             }
-            ReturnReason::KernelEvent => (),
+            ReturnReason::KernelEvent => {
+                if past_deadline() || now_ms() >= info.deadline_ms {
+                    return;
+                }
+            }
         }
     }
 }
@@ -782,7 +772,7 @@ static WAKE_STAMP_P: AtomicU64 = AtomicU64::new(0);
 static WAKES: AtomicU64 = AtomicU64::new(0);
 static WAKE_LATENCY_MAX: AtomicU64 = AtomicU64::new(0);
 
-/// Several kernel tasks and two tenant threads at three priority levels, some
+/// Several kernel tasks and three tenant threads at three priority levels, some
 /// CPU-bound, one asleep and being woken from the *other* virtual CPU.
 ///
 /// The level-1 tasks stop half way through, because strict priority means level 2
@@ -825,13 +815,10 @@ fn scenario_policy() {
     })
     .start();
 
-    // Level 1: CPU-bound, one per virtual CPU, until half way.
-    kernel_task(2, 1, Some(0), move || {
-        while !past_deadline() && now_ms() < half {
-            burn_us(200);
-        }
-    })
-    .start();
+    // Two equal-priority tenants spin entirely in user mode. Only a tick
+    // or an urgent wake can end a slice before the deadline.
+    user_task(2, 1, Some(0), vm.clone(), 0, half).start();
+    user_task(6, 1, Some(0), vm.clone(), 0, half).start();
 
     // Level 1 on the other virtual CPU, and the one that wakes the urgent task —
     // from across, so the wake goes through the endovisor's kick.
@@ -839,6 +826,7 @@ fn scenario_policy() {
         let mut next = now_ms() + 30;
         while !past_deadline() && now_ms() < half {
             burn_us(200);
+            ostd::task::scheduler::might_preempt();
             if now_ms() >= next {
                 next = now_ms() + 30;
                 WAKE_STAMP_P.store(read_tsc(), Ordering::Release);
@@ -859,18 +847,19 @@ fn scenario_policy() {
     kernel_task(4, 2, Some(0), || {
         while !past_deadline() {
             burn_us(200);
+            ostd::task::scheduler::might_preempt();
         }
     })
     .start();
     kernel_task(5, 2, Some(1), || {
         while !past_deadline() {
             burn_us(200);
+            ostd::task::scheduler::might_preempt();
         }
     })
     .start();
 
-    // Two tenant threads at two different levels, sharing one address space.
-    user_task(6, 1, Some(0), vm.clone(), 0, half).start();
+    // Share the second vCPU with a kernel task in the second half.
     user_task(7, 2, Some(1), vm.clone(), 0, u64::MAX).start();
 
     reaper(|| {
@@ -910,6 +899,7 @@ fn scenario_coop(overstayer: bool) {
                     LOCK_OPS.fetch_add(1, Ordering::Relaxed);
                     LOCK_MAX_WAIT.fetch_max(waited, Ordering::Relaxed);
                 }
+                ostd::task::scheduler::might_preempt();
             }
         })
         .start();
@@ -925,6 +915,7 @@ fn scenario_coop(overstayer: bool) {
                 }
                 OVERSTAYS.fetch_add(1, Ordering::Relaxed);
                 OVERSTAY_MAX.fetch_max(read_tsc() - t0, Ordering::Relaxed);
+                ostd::task::scheduler::might_preempt();
             }
         })
         .start();
@@ -952,6 +943,7 @@ fn scenario_fair(tasks: usize, overstayer: bool) {
         kernel_task(100 + i, prio, Some(vcpu), || {
             while !past_deadline() {
                 burn_us(500);
+                ostd::task::scheduler::might_preempt();
             }
         })
         .start();
@@ -960,8 +952,10 @@ fn scenario_fair(tasks: usize, overstayer: bool) {
     if overstayer {
         kernel_task(200, 0, Some(0), || {
             while !past_deadline() {
-                let _guard = disable_preempt();
+                let guard = disable_preempt();
                 burn_us(10_000);
+                drop(guard);
+                ostd::task::scheduler::might_preempt();
             }
         })
         .start();
@@ -1137,8 +1131,7 @@ fn scenario_fpu() {
 
     // Two tenant threads on the *same* virtual CPU, in two different address
     // spaces, each keeping four distinct values in xmm0..xmm3 across every trip
-    // through the kernel. The kernel proper swaps their FpuContexts around the
-    // task switch; if it did not, one would see the other's values.
+    // through the kernel. Each tenant must recover its own floating-point state.
     user_task(50, 1, Some(0), vm_a, 0x1122_3344_5566_7788, u64::MAX).start();
     user_task(51, 1, Some(0), vm_b, 0x99aa_bbcc_ddee_ff00, u64::MAX).start();
 

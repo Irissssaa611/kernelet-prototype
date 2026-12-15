@@ -10,7 +10,7 @@ sandbox's command line picks one with `mode=`:
 
 | mode | test | what it shows |
 |---|---|---|
-| `policy` | `make -C poc sched-policy` | the policy is obeyed and it preempts; the trace is checked against a reference model (`poc/tests/sched/sched-model.py`) |
+| `policy` | `make -C poc sched-policy` | two CPU-bound user threads rotate on timer ticks without system calls; the trace is checked against a reference model (`poc/tests/sched/sched-model.py`) |
 | `coop`, `coop-over` | `make -C poc sched-coop` | with the mirror on, Linux never deschedules a carrier inside a kernelet critical section; with it off it does; an overstayer is forced to yield at the first tick at least a millisecond after the first strike, about 2 ms on the machine the book was measured on (the check allows 4000 us, because a late tick lengthens it) |
 | `fpu` | `make -C poc sched-fpu` | two tenant threads in two address spaces on one vCPU keep their floating-point registers across every switch |
 | `fair` | `make -C poc sched-fair` (measurement) | a sibling control group's share of the processors does not depend on how many tasks the sandbox runs |
@@ -25,5 +25,5 @@ and [the measurements](../../../book/src/design/what-it-costs.md#tasks).
 | file | what it is |
 |---|---|
 | `src/lib.rs` | the scheduler and the scenarios |
-| `sched.S` | the tenant program: CPU-bound yields, or the floating-point check-ins |
+| `sched.S` | the tenant program: a CPU-bound loop, floating-point check-ins or timed yields |
 | `Cargo.toml` | the crate (`schedk`) |

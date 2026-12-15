@@ -10,8 +10,9 @@ Everything is now in place for the hundred-line kernel to run its program. The k
 
 ```rust
 fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
-    self.user_context.general.rflags |= RFLAGS_IF | RFLAGS_ID;
+    self.user_context.general.rflags |= RFLAGS_IF;
     loop {
+        crate::task::scheduler::might_preempt();
         let guard = crate::irq::disable_local();
         hooks.pre_user_run(&guard);
         // Copy the active FS and GS selectors and bases into the context before user_run,
@@ -38,6 +39,8 @@ fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
     }
 }
 ```
+
+Before each entry into user mode, vOSTD checks for a pending scheduling request. This covers both a timer interrupt in a CPU-bound application and a request raised during a system call. The check comes before `pre_user_run` so the task that resumes can restore its own user state.
 
 `user_run` returns `0` for a system call and `1` for an exception.
 A virtual interrupt that interrupted guest user execution returns `2`.

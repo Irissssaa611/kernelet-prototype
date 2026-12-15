@@ -37,7 +37,7 @@ The Linux `sched_yield` row is a scale for it, not a baseline: the Linux pair ma
 
 The tenant-thread row is the honest comparison with it: both are a user thread entering the kernel and another user thread, in another address space, leaving it, timed from the same point in user mode, and the kernelet's costs between two and three times as much. The difference is what each thread pays per trip: the two hooks, in and out, the kernelet's own switch, the adoption of the other address space through [`kernelet_switch_mm`](tenant-memory-on-linux-page-tables.md#the-address-space-switch), and the kernel proper's [save and load of the floating-point registers](tasks-and-virtual-cpus.md#one-carrier-many-threads).
 
-The wake-up across virtual CPUs takes about a microsecond and a half when the kick's interrupt finds the other carrier running kernelet code, of which roughly half a microsecond is the [reschedule window](virtual-interrupts.md#preemption-inside-a-scheduling-decision) (measured on an earlier build by taking the window's note away: the median fell to about 3,500 cycles): the kick usually lands after the woken virtual CPU has already picked the task, and the note it leaves costs one reschedule that finds nothing to do. Its tail is the widest of any row relative to its median, because the kick may instead find that carrier asleep in `vcpu_idle`, where waking it is a [Linux wake-up](tasks-and-virtual-cpus.md#idling) with Linux's own latency.
+The kick can interrupt a running carrier or wake one asleep in [`vcpu_idle`](tasks-and-virtual-cpus.md#idling). The measurement runs from the waker's timestamp until the woken task runs, so it includes any wait for Linux to schedule the carrier.
 
 ## Fairness
 
