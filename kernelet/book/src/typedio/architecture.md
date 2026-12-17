@@ -55,7 +55,7 @@ it sees buffers and pipes, not sectors or port numbers.
 
 **Safe Linux device backends** implement device behavior in safe Rust using the
 framework's typed APIs.
-A block backend receives `HostRequest<host::BlockRequest>`, validates the sector
+A block backend receives `HostRequest<BlockProtocol>`, validates the sector
 range, and submits the operation through a trusted Linux adapter.
 A vsock backend routes control messages between contexts and arranges byte pipes
 for established flows.

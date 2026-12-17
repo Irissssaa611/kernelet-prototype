@@ -10,18 +10,17 @@ requests, and how they publish results.
 Before a kernelet starts, the host registers a backend for each device
 attachment.
 The registration binds the attachment's protocol and configuration to a
-handler — an implementation of the `Backend` trait for the protocol's
-host-local request type.
+handler — an implementation of the `Backend` trait for that protocol.
 
 ```rust
-pub trait Backend<R>: Send + Sync {
-    fn handle(&self, request: HostRequest<R>);
+pub trait Backend<P: Protocol>: Send + Sync {
+    fn handle(&self, request: HostRequest<P>);
 }
 ```
 
-The type parameter `R` is the host-local request type generated from the
-shared protocol definition — `host::BlockRequest`, `host::VsockRequest`,
-and so on.
+The protocol parameter `P` determines the generated Host request and reply
+types. For example, `HostRequest<BlockProtocol>` gives the backend a
+`host::BlockRequest` and accepts a `host::BlockReply`.
 
 Registration returns a handle retained by the host setup code.
 The framework uses this handle to dispatch requests.
@@ -39,7 +38,7 @@ The framework queues the request and returns; the carrier resumes kernelet
 execution.
 
 A handler's `handle` method is called once per accepted request.
-The handler receives an owned `HostRequest<R>` and can:
+The handler receives an owned `HostRequest<P>` and can:
 
 - **Complete the request synchronously** by calling `finish` or
   `finish_error` within `handle`.
@@ -56,18 +55,18 @@ before death was detected; it must still terminate them eventually.
 
 ## The `HostRequest` handle
 
-`HostRequest<R>` is the framework object that owns an accepted operation
+`HostRequest<P>` is the framework object that owns an accepted operation
 and its right to produce exactly one completion.
 
 ```rust
-pub struct HostRequest<R> { /* private message and framework record */ }
+pub struct HostRequest<P: Protocol> { /* private message and framework record */ }
 
-impl<R> HostRequest<R> {
+impl<P: Protocol> HostRequest<P> {
     /// Returns the identity established by the framework during admission.
     pub fn caller(&self) -> Caller;
 
     /// Borrows the captured message and its bounded host resource handles.
-    pub fn message(&self) -> &R;
+    pub fn message(&self) -> &HostRequestOf<P>;
 }
 ```
 
@@ -85,12 +84,12 @@ how to proceed.
 
 ## Completing a request
 
-Two methods publish a result, both consuming the `HostRequest`:
+These methods publish a single result and consume the `HostRequest`:
 
 ```rust
-impl<R> HostRequest<R> {
+impl<P: Protocol> HostRequest<P> {
     /// Publishes a successful result carrying the protocol reply.
-    pub fn finish(self, reply: R);
+    pub fn finish(self, reply: HostReplyOf<P>);
 
     /// Publishes a framework-level error.
     pub fn finish_error(self, error: RequestError);
@@ -101,6 +100,11 @@ A `HostRequest` cannot be cloned and cannot be completed twice.
 The framework publishes the completion only after all registered buffer
 accesses have ended — not when `finish` is called, if asynchronous I/O
 is still in flight.
+
+To publish two completions at the same commit point, a backend uses
+[`HostRequest::try_finish_pair`](../interface-spec/backend-api.md#hostrequesttry_finish_pair).
+It supplies both request handles and both replies. A failed call returns all
+four values to the caller.
 
 **Dropping without completing.**
 If a backend drops a `HostRequest` before passing it to an asynchronous
@@ -122,8 +126,8 @@ struct BlockBackend {
     sequencer: BlockSequencer,
 }
 
-impl Backend<host::BlockRequest> for BlockBackend {
-    fn handle(&self, request: HostRequest<host::BlockRequest>) {
+impl Backend<BlockProtocol> for BlockBackend {
+    fn handle(&self, request: HostRequest<BlockProtocol>) {
         self.sequencer.enqueue(request);
     }
 }

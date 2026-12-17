@@ -1,348 +1,233 @@
 # TypedIO-vsock
 
-TypedIO-vsock carries bidirectional byte streams between applications in two kernelets on the same Linux host.
-The host framework and backend authorize access, route control messages, establish connections, and manage resources.
-The applications exchange bytes through pipe endpoints held by the two kernelets.
-The [Vsock protocol specification](../interface-spec/vsock-protocol.md) defines the proposed message types.
+TypedIO-vsock provides bidirectional communication between two kernelets on the same Linux host. A service in one kernelet listens on a vsock address, and a client in another kernelet connects to it. The two sides exchange connection requests and replies through their device message queues. Once the connection is established, they transfer data through its shared buffers.
+
+This chapter describes the proposed design. See the [Vsock protocol specification](../interface-spec/vsock-protocol.md) for message and configuration types.
+
+> **Interfaces used in this chapter**
+>
+> - **Address family and socket type.** Applications pass `AF_VSOCK` as the first argument to `socket()` to address sockets by CID and port. The CID identifies a communication context, such as a kernelet, and the port identifies a socket within that context. The second argument selects the transfer semantics. `SOCK_STREAM` provides an ordered byte stream. `SOCK_SEQPACKET` delivers ordered messages and preserves the boundaries of individual sends. Both types use the same address format.
+> - **Application calls.** `socket()` creates a socket. A server calls `bind()` to bind an address, `listen()` to start listening, and `accept()` to retrieve an established connection. A client calls `connect()` to initiate a connection. Once connected, both sides use `send()` and `recv()` to transfer data and `shutdown()` to close a direction.
+> - **Connection setup messages.** `ConnectOffer` is the initiator's request. `ConnectAccept` indicates that the listening frontend agrees to the connection. `Established` delivers the pipe endpoints to both frontends.
+> - **Pipes.** `Producer` is the write endpoint and `Consumer` is the read endpoint. The backend holds `PipeControl` to close or reset a pipe.
+> - **Framework.** The backend uses `HostRequest::caller()` to inspect the request origin verified by the framework. The frontend calls `rearm_irq()` to re-enable interrupt delivery once the framework has checked for pending events.
 
 ## 1. Design overview
 
-**Each vsock attachment has one local CID and one device-level TX/RX queue pair.**
-The host grants a kernelet access to the device through an attachment and configures its CID, permitted peers, and resource quotas.
-All socket connections, or flows, using that CID share the queue pair and may connect to different peers.
-The local and peer `(CID, port)` pairs identify a connection.
-A kernelet with multiple local CIDs uses the attachment associated with each CID.
+The host configures a vsock device attachment for a kernelet and assigns its local CID, permitted peers, and resource limits. The CID and port form the vsock address `(CID, port)`.
 
-**Control messages use queues, and stream data uses byte pipes.**
-A and B each have a device-level TX/RX pair. The directions are relative to each frontend.
-A submits `SendControl` on its TX queue, and the host backend can deliver that message on B's RX queue.
-B's replies travel through B's TX and A's RX.
-Each frontend posts `ReceiveEvent` requests in advance, and each attachment reserves TX and RX credits independently.
-An established flow has two independent unidirectional byte pipes.
-For A→B, A holds the `Producer` and B holds the `Consumer` for the same framework-managed buffer.
-The B→A pipe reverses those roles and has its own buffer and read and write positions.
+> **Device-level queues in VirtIO-vsock**
+>
+> Each VirtIO-vsock device has three queues. TX and RX carry control packets and data packets for multiple connections. The third is a device-level event queue through which the device reports a transport reset to the driver. A transport reset affects all established connections on the device.
 
-**The listener agrees to the connection before either frontend installs its endpoints.**
-A submits `ConnectOffer`. B's frontend finds a listener, reserves a backlog slot, and replies with `ConnectAccept`.
-B's application can call `accept()` later.
-The backend then asks the framework to create two pipes and arranges `Established` delivery on both RX queues.
-Once the frontends install their endpoints, A completes `connect()` and B puts the established connection in its accept queue.
-`ControlSent` acknowledges that the backend accepted a control message.
-`Established` delivers the data endpoints.
-If the listener declines or pipe creation or delivery preparation fails, the backend ends the attempt with `Reset`.
-The listener releases any backlog slot it reserved for the attempt.
+**TypedIO-vsock gives each device attachment two message queues, TX and RX, shared by multiple connections.** When an attachment is removed, the framework sets `QueueEvents::REMOVED` and notifies the frontend through a virtual interrupt. The flag is independent of message queue slots and covers device removal without a dedicated device event queue. See [directional shutdown, reset, and teardown](#43-directional-shutdown-reset-and-teardown) for the removal procedure.
 
-**Pipe capacity provides flow control.**
-The sender reserves space, copies bytes into the buffer, and publishes them with `commit()`.
-The receiver reserves published bytes, copies them out, and returns the space with `commit()`.
-A full or temporarily empty pipe can cause an I/O call to return partial progress.
-If no bytes were transferred, a nonblocking call returns `EAGAIN`, and a blocking call waits for readiness and retries.
-The framework delivers pipe events to the frontend through a virtual interrupt (VIRQ), and the frontend wakes local tasks.
+The device tracks whether it is ready and can accept new requests. Each connection tracks whether it is established and whether data can still flow in either direction. Connection A and Connection B in the figure are two connections on the same device. Each has its own send and receive buffers.
 
-**Each direction can close independently.**
-When A calls `shutdown(SHUT_WR)`, the backend closes the producer for A→B.
-B sees EOF after it reads the remaining published bytes and can still send a response through B→A.
-A reset aborts both pipes and discards unconsumed data. The backend then notifies the peer so its waiters can exit.
+![Two connections share the device's TX and RX message queues. Each connection has its own data buffers and state.](typedio-vsock-device.svg)
 
-TypedIO-vsock reuses Asterinas socket addressing, port binding, listening, connection state, and task waiting.
+TX and RX in the figure are relative to the local frontend. Within a connection, the local send buffer is the peer's receive buffer. A separate pipe carries data in the reverse direction.
 
-| Mechanism | VirtIO-vsock | TypedIO-vsock |
-|---|---|---|
-| Control and data | The device's TX/RX virtqueues carry both control and data packets. | TX/RX carry control messages and connection events. Two byte pipes per flow carry stream data. |
-| Connection completion | The initiator completes the connection on receipt of `RESPONSE`. | After the listener agrees, both frontends install the endpoints arranged by the backend. |
-| Flow control | Peers exchange receive-buffer credit information. | Pipe reservations and consumer commits manage available space. |
+**Why separate message queues from data buffers?**
 
-The current design covers stream communication between kernelets.
-Future work will adapt VirtIO to kernelets so the two transports can be measured separately in the same kernelet environment.
-Section 7 describes an additional scenario in which a Linux userspace application connects through native `AF_VSOCK`.
+**1. Sharing TX and RX between control packets and data packets would require framework and backend dispatch for each batch of application data.**
+
+In the Linux VirtIO-vsock receive path, the receiver uses the packet header to find the socket, then places the data in that connection's receive queue. All connections can reuse the device's TX and RX queues. If TypedIO used the same scheme, each batch of data would go through the framework to the backend for dispatch to the connection. This would leave the kernelets' ability to share a connection buffer unused on the data path.
+
+**2. Why do control messages and application data use separate mechanisms?**
+
+A shared buffer can carry control messages and application data, but connection setup still needs a way to reach the intended peer. If a deployment names A and B in advance, the host can preconfigure a shared region for them. In a general vsock connection, the host learns the peer from the destination `(CID, port)` in the connection request. The framework can determine which two instances should receive access to the connection buffer only after it receives that request.
+
+Another option is for A and B each to share a region with the host. A writes the request to its region. The host checks permissions and quotas, copies the request into B's region, and notifies B to check for a local listener. B's reply follows the reverse path through the host. This arrangement copies the setup messages and uses device-level buffers. Once B agrees, the framework still needs to allocate a shared buffer for the connection.
+
+**Benefits of separation.** Routine data transfer avoids submitting each batch to a device queue, looking up its connection in the backend, and forwarding it. The sender uses the free space in its pipe to determine how much it can write. The receiver makes space available again as it consumes data. A full buffer on one connection leaves other connections free to use their own buffers. Application data also leaves the device message queue slots available for control traffic.
+
+**Buffer allocation and reclamation.** The framework allocates two unidirectional pipes for an approved connection. The buffers may come from a common host memory pool. Each connection is charged for the capacity actually allocated, so idle connections can still occupy memory. A failed connection attempt releases provisional resources. When a connection ends, the framework reclaims the buffers after existing accesses finish.
+
+**How are control events ordered with data?**
+
+- **Connection setup.** The framework commits both `Established` deliveries before either side can observe success and start sending.
+- **Normal half-close.** Suppose A calls `send()` and then `shutdown(SHUT_WR)`. A close message on a separate queue could reach B before B gets to read the pipe. One option would be to carry the final write position in the message, so B could read up to that position before returning EOF. The proposed design uses the pipe's own closure state. A commits its final bytes or complete message, then closes the write end of the A→B pipe. B returns 0 from `recv()` once the write end is closed and it has drained all committed data.
+- **Abortive reset.** A reset can stop reads and writes and discard unread data. It must also work when the data buffer is full.
+
+**Both socket types use byte pipes, with one pipe per direction.** The host framework manages each pipe's buffer. The sender holds the `Producer` and the receiver holds the `Consumer`. See [Byte Pipes](../byte-pipes/README.md#pipe-structure) for the common design.
 
 ## 2. Asterinas frontend
 
-The frontend maps Asterinas socket operations onto TypedIO and manages local ports, listeners, connection state, and task waiting.
-It opens and closes connections through the control queues and reads and writes established streams directly through the pipe endpoints.
+The frontend maintains local socket and connection state. It wakes waiting tasks when a connection is established, I/O becomes ready, or the connection closes.
 
-### 2.1 Device state by local CID
+### 2.1 Device and socket state
 
-The frontend discovers devices with `discover::<VsockProtocol>()`.
-For each attachment it tracks the device handle, local CID, TX/RX queues, IRQ bindings, granted queue depths, and RX slot state.
-A socket selects the attachment for its local address and uses that queue pair for subsequent control messages.
-Removing an attachment invalidates its device state while the other local CIDs remain usable.
+The frontend uses [TypedIO device discovery](../protocol/discovery.md#discovery) to obtain a device handle. It reads the local CID and resource limits, opens the TX and RX message queues, and binds an interrupt. On an incoming connection request, it looks up a local listener by the destination address. To find an existing connection, it uses both the local and peer addresses. See the [host vsock backend](#4-host-vsock-backend) for how it distinguishes attempts on the same address pair.
 
-The frontend can reuse the port and listener organization in `VsockSpace`, `PortTable`, and `ListenerInner`.
-In a shared listener table, the lookup key includes the local CID and port.
-The attachment that receives an incoming `ConnectOffer` identifies the local CID for the listener lookup.
-The frontend uses the full local and peer addresses to look up an existing connection.
-The current protocol draft also carries an `AttemptId` to distinguish repeated connections between the same addresses. Section 8 describes the open decision.
+> **`VsockSpace` in Asterinas**
+>
+> `VsockSpace` is the kernel object that manages local vsock ports and sockets. It holds the port allocation, listener, and connection tables, as well as the VirtIO device. The existing `bind()` path reads the device's CID through `VsockSpace`, checks that the address is local, and then checks port availability. The port allocation and listener tables are indexed by port number, which is sufficient for the current single-device implementation.
 
-The proposed `VsockTransport` abstraction connects control submission and incoming event processing to the socket state machine.
-The TypedIO implementation uses `Queue<VsockProtocol>`. Each established connection holds its own `Producer` and `Consumer`.
-The existing VirtIO implementation continues to handle `REQUEST`, `RESPONSE`, packet queues, and credits.
-Both transports share the socket state for binding, listening, connecting, and waiting. Each interprets events according to its own protocol.
+**Both transports share Asterinas's port allocation, accept queue, and task waiting logic.** Initialization selects the transport for that run. The common socket layer manages port usage, accept queues, retries for blocking calls, and `poll()` wakeups. Each local CID has its own port and listener tables, so different devices can listen on the same port number. The VirtIO transport handles protocol packets, receive credits, and handshakes. The TypedIO transport handles device messages and pipe endpoints. For `connect()`, the common layer binds a local port and registers the wait. The VirtIO path sends a connection request packet, while the TypedIO path submits a `ConnectOffer`. Once TypedIO receives `Established` and installs the endpoints, it reports success to the common layer, which updates socket state and wakes the application. Readiness, directional shutdown, and connection errors are reported across the same interface.
 
-### 2.2 Control submission and incoming events
+Asterinas currently routes `socket(AF_VSOCK, SOCK_STREAM, 0)` to the VirtIO-vsock frontend only when the `kernelet` feature is disabled at build time. The TypedIO frontend adds both socket types to `socket()` in kernelets. It uses the initiating socket's type for `connect()` and gives the child socket returned by `accept()` the listener's type.
 
-| Path | Frontend action | Completion handling |
+A device serves requests after initialization succeeds. During removal, the frontend stops accepting new connections and ends affected connections before releasing device resources. If initialization fails, it can clean up immediately. A connection can be connecting, established, closing, or terminated. Setup failure or reset can move it directly to the terminated state. A listener maintains its own state and can accept multiple connections. Each connection also tracks which directions are closed and which error to report to the application. For example, an application that closes its write end can still read from its peer, and the connection remains established. A timeout and a reset can both end a connection and report different errors to the application.
+
+### 2.2 Message submission and reception
+
+| Queue | What the frontend submits | What the frontend gets on completion |
 |---|---|---|
-| TX | Set up local state and register a request tag, then submit `SendControl` with `Queue::try_submit()`. | `ControlSent` records backend acceptance. An error completion identifies the original operation by its tag, so the frontend can handle the connection or control-send failure. |
-| RX | Post `ReceiveEvent` requests up to the granted depth during initialization and replenish a slot after consuming its completion. | Dispatch `Control` or `Established` by attachment and by local and peer address. Verify that the event belongs to the current connection or attempt. |
+| TX message queue | A connection request, reply, or other control message | Confirmation that the backend accepted the message, or a reason for failure |
+| RX message queue | A receive request. The frontend posts another after taking a result. | A peer message or the connection's pipe endpoints |
 
-A completion may arrive before the submission call returns, so the frontend registers the request tag first.
-If submission fails immediately, the frontend rolls back the local state it reserved.
-An accepted submission can still receive an error completion, which requires its own rollback.
-For example, rejection of `ConnectOffer` ends the initiator's `Connecting` state and wakes `connect()`, while failure of `ConnectAccept` releases the listener's backlog slot.
-The frontend cleans up each local record once if a completion and a terminal event arrive concurrently.
+A TypedIO queue returns a result by completing a request. The frontend posts receive requests on RX in advance. When the backend has a message, it returns it as one of those requests' results. This lets a listening frontend receive connection requests and process handshakes before the application calls `accept()`. TX and RX use the same [queue submission and completion interface](../request-pipeline/queue-submission.md#the-queue-contract). The [vsock protocol specification](../interface-spec/vsock-protocol.md#vsockrequest) defines the two request types.
 
-On receipt of a valid `ConnectOffer`, the listening frontend finds the listener and reserves a backlog slot before replying with `ConnectAccept`.
-On receipt of `Established`, it installs the endpoints and converts the reservation into a child connection that the application can dequeue with `accept()`.
-The initiating socket moves from `Connecting` to `Connected` after installing its endpoints.
-Failure, reset, or timeout releases the local reservation and wakes the relevant tasks.
+The frontend records the request tag and associated pending operation before submitting, since the result can arrive before the submission call returns. If submission fails immediately, the frontend rolls back any resources reserved for that operation. If an accepted request later fails, the frontend uses the tag to locate the operation and clean up. When a handshake failure notification arrives concurrently, each resource is released exactly once.
 
-The IRQ handler or bottom half drains queues, updates connection state, and wakes waiters.
-Work that sleeps, allocates, or copies user data runs in an appropriate task context.
-A successful local `shutdown()` closes the corresponding socket direction. The backend applies the matching pipe operation and delivers the shutdown event to the peer.
-If TX is temporarily full when the frontend tries to send a terminal control message, the frontend retries when a slot becomes available, subject to the connection or shutdown timeout.
-The frontend may discard stale control messages and a `Reset` with no matching connection.
-For a stale `Established`, it returns or releases the endpoints and arranges for the backend to retire the old attempt.
+A listening socket can retain only a bounded number of connections awaiting acceptance. This limit is the backlog. The initiator includes its socket type in `ConnectOffer`. The receiving frontend locates the corresponding listener, checks that the types match, reserves a backlog slot, and replies with acceptance. After receiving `Established`, each frontend selects the data transfer mode for the agreed socket type and installs its pipe endpoints. The listening side enqueues the new connection for `accept()`, and the initiating side completes `connect()` successfully. If the connection is rejected, canceled, or times out, the initiator wakes the task waiting for the result. The listening side releases its backlog slot if it reserved one.
 
 ### 2.3 Data transfer and waiting
 
-`send()` calls `try_reserve(limit)` on the `Producer`, copies application bytes with `produce()`, and publishes them with `commit()`.
-The receive path calls `try_reserve()`, `consume()`, and `commit()` on the consumer side.
-Each reservation covers at most one contiguous range. A transfer that wraps around the ring uses a second reservation.
-If copying fails partway through, the frontend commits the successfully transferred prefix.
-If a subsequent reservation returns `WouldBlock`, the frontend returns the byte count already committed.
+> **`SOCK_STREAM` and `SOCK_SEQPACKET`**
+>
+> The second argument to `socket()` selects the transfer semantics. Both types establish a connection and deliver bytes reliably in order. Suppose a sender successfully sends `Hello` and then `World`, and both sends have arrived by the time the receiver reads.
+>
+> - **`SOCK_STREAM` (byte stream).** The receiver sees the continuous sequence `HelloWorld`. One `recv()` can read all 10 bytes, or it can read the first 3 bytes, `Hel`, and continue with `loWorld` on subsequent reads. Applications can define message boundaries using a length field or delimiter.
+> - **`SOCK_SEQPACKET` (ordered messages).** The receiver sees `Hello` and `World` as two messages. Even with a 10-byte receive buffer, the first `recv()` reads `Hello` and the second reads `World`. If the first receive provides only 3 bytes, an ordinary receive copies `Hel` and consumes the entire first message. The next receive starts at `World`.
 
-When space or data is temporarily unavailable and the call makes no progress, a nonblocking call returns `EAGAIN`.
-A blocking call reuses `block_on()` and `wait_events()`. It registers the waiter, checks readiness, and waits and retries as needed.
-On a pipe event, the frontend updates readiness and wakes local tasks through `Pollee`.
-The awakened task attempts a reservation to determine whether it can make progress.
-Once the producer has closed and the pipe has drained, the consumer reservation reports EOF and `recv()` returns zero.
-A reset sets a connection error and wakes waiters.
+For either type, the sender uses a `Producer` to reserve space, copy data, and commit the write. The receiver can read the data through its `Consumer` after commit. When the receiver commits its read, the sender can reuse the freed space. See [Reservations and Transfer](../byte-pipes/reservations-and-transfer.md) for the common rules.
 
-The control path holds table and connection locks briefly while updating state.
-The data path copies user data outside those locks and uses each pipe endpoint exclusively.
-An active reservation holds the endpoint borrow and must be committed or canceled before the caller blocks.
-The frontend serializes I/O, event processing, and release of the same endpoint.
+**`SOCK_STREAM` reads and writes bytes.** An operation may read or write a prefix using the available data or space, and returns the actual number of bytes transferred.
 
-## 3. Framework design
+**`SOCK_SEQPACKET` reads and writes messages.** A nonempty send corresponds to one record. The record header carries the payload length and flags to deliver to the peer, such as `MSG_EOR`. The sender reserves space for the header and payload, writes both, and commits once. A write failure or cancellation before commit discards the entire record. A payload above the limit for that direction returns `EMSGSIZE` immediately. A zero-length send returns 0 and writes no record.
 
-vOSTD and the host framework provide device capabilities, queues, byte pipes, and notifications.
-The host framework validates access against caller records, retains in-flight resources, accounts for quotas, and tears down instances.
-The vsock backend interprets CIDs, port permissions, and the handshake.
+The reader gets the first message's length from the record header, checks it against the directional limit and the number of committed bytes, and then delivers the payload. An ordinary receive returns the space occupied by the entire record even if the application reads only part of the message. An invalid record resets the connection as a protocol error. See the [protocol's data mode](../interface-spec/vsock-protocol.md#vsockdatamode) for truncation, peeking, and the end-of-record flag.
+
+If the connection is open and the operation temporarily cannot make progress, a nonblocking call returns `EAGAIN`. A blocking call registers the waiting task and the condition it needs, then checks the condition again. A `SOCK_SEQPACKET` socket is readable when a complete message is available. A task waiting to send wakes when there is room for its entire record. The pipe notifies the frontend through a virtual interrupt (VIRQ). Asterinas's `Pollee` tracks socket readiness and wakes tasks. The task retries after waking because another task may already have used the data or space.
+
+The frontend serializes concurrent I/O on the same endpoint and coordinates it with shutdown and release. A task commits or abandons an outstanding reservation before it sleeps. The frontend copies application data outside the connection table lock. When the peer closes its write end, the reader drains the committed data before returning EOF. See the [directional shutdown rules](#43-directional-shutdown-reset-and-teardown) for details.
+
+## 3. vOSTD and host framework
+
+vOSTD provides device handles, queues, byte pipes, and interrupt notifications to kernelet frontends. The host framework checks whether callers can access the resources a request uses, enforces resource limits, and retains resources until operations finish. It also cleans up resources when a kernelet stops. The backend handles vsock rules such as CID and port permissions and handshake validity. This division lets the framework apply the same security checks to queues and pipes for different devices. See [TypedIO responsibilities](../architecture.md#responsibilities) and the [trust boundary](../architecture.md#trust-boundary).
 
 ### 3.1 Device discovery, queues, and credits
 
-Each attachment opens TX and RX separately.
-The framework reserves capacity independently for each queue, so outstanding RX receive slots cannot consume TX credits.
-Accepting a request also reserves capacity for its completion.
-The frontend posts RX requests up to the depth granted by `Device::open_queue()`.
-If replenishment fails temporarily, the frontend retries when the queue recovers or on a later processing pass.
-The common interfaces are defined in [Device discovery](../interface-spec/device-discovery.md) and [Queue API](../interface-spec/queue-api.md).
+The frontend opens TX and RX message queues separately for each attachment. The framework binds the role when opening each queue, and the host checks requests against that role. TX accepts only `SendControl`, and RX accepts only `ReceiveEvent`. The queues have separate request limits. A pending RX request can wait for a long time without consuming a TX credit. The frontend posts receive requests up to the depth actually granted. The framework reserves a completion slot for each request it accepts. To deliver a message, the backend also needs a receive request posted on the peer's RX queue. See [opening a queue](../protocol/discovery.md#opening-a-queue) and the [Queue API](../interface-spec/queue-api.md).
 
-Queue completion, cancellation, and removal follow the framework contracts.
-Every accepted request has one terminal completion.
-Once cancellation is recorded and host access ends, the framework still completes the request. A live frontend continues draining those completions.
-Detaching an attachment invalidates its device and queue handles for future submissions and keeps old completions separate from any new attachment.
-If the instance has already stopped, the framework finishes reclamation on the host.
+When a device attachment is removed, the framework rejects new requests through old handles, sets `QueueEvents::REMOVED`, and notifies the frontend through the bound VIRQ. The flag is stored in the queue event state, so `take_events()` can report it even when the queue is full. A running frontend stops submitting requests, drains the remaining completions, and unbinds the interrupt. The host performs cleanup if the kernelet has already stopped. After reattachment, the frontend uses discovery to obtain handles for the new generation. See [queue events](../request-pipeline/irq-and-draining.md#event-flags-and-draining) and [attachment generations](../protocol/discovery.md#reconfiguration-and-generations).
 
 ### 3.2 Pipe creation, endpoint delivery, and quotas
 
-After the listener agrees, the backend asks the framework to create two unidirectional pipes of fixed capacity.
-The proposed `create_pipe_pair()` operation returns four data endpoints and two `PipeControl` handles, or fails and releases any provisionally held resources.
-The buffers can come from a common memory pool. Each pipe has its own storage range, read and write positions, and closure state.
-Each frontend receives the producer for its outgoing pipe and the consumer for its incoming pipe.
-The backend retains both control handles.
+Once the listening frontend agrees, the backend asks the framework to create two unidirectional pipes. The framework checks resource quotas and prepares one write endpoint and one read endpoint for each side. The backend retains a `PipeControl` for each pipe to close or reset it. The framework delivers the endpoints through the [TypedIO resource transfer mechanism](../protocol/transfer.md#what-crosses-the-boundary). An endpoint is transferable only after its outstanding reservation ends. See [Endpoint transfer and drop](../byte-pipes/lifecycle-and-notifications.md#endpoint-transfer-and-drop).
 
-Before publishing a connection, the framework prepares `Established` delivery capacity on both RX queues.
-The publication contract covers attachment detachment after capacity is reserved.
-**When either frontend can observe successful establishment, the other endpoint delivery must already be committed.**
-The frontends can then install their endpoints in their own contexts.
-A failure before publication cancels both deliveries and releases provisional resources.
-The interface for committing both deliveries and its synchronization with detachment remain open.
+For a `SOCK_SEQPACKET` connection, the backend derives a payload limit for each direction from the pipe capacity actually allocated. The largest payload and its record header must fit together. Setup fails if either pipe cannot hold the header plus one payload byte. Each `Established` delivery carries the limits for the recipient's send and receive directions. The current [byte pipe reservation](../byte-pipes/reservations-and-transfer.md#reservation) may return a shorter contiguous span. When a complete message wraps around the end of the ring, the pipe needs to expose both spans in one reservation and commit them together. This way, the receiver can see only complete records.
 
-The framework bounds queue slots and pipe resources by attachment and accounts for aggregate usage per instance and across the host.
-The backend maintains bounded flow, handshake, pending-event, and retirement records.
-Admission for a new connection accounts for capacity to deliver setup failures and subsequent terminal events.
-Pipe buffers are charged by the amount allocated. The framework waits for all relevant access to end before reusing the storage.
+**Both `Established` deliveries are published together.** If the backend called `HostRequest::finish()` for A's receive request first, A's `connect()` could already have returned success when B's device is removed, leaving B without its endpoints. The framework stages the pipes and both completions within resource limits. The backend takes one submitted RX request from each side. If a receive request is temporarily unavailable, the backend keeps the pending delivery in a bounded list and retries once both sides can receive, up to the handshake timeout.
 
-### 3.3 Pipe readiness, interrupts, and lifetime
+The backend serializes publication with handshake cancellation. In the same commit, the framework verifies both attachment generations and the validity of both receive requests. It writes both completions before either side can retrieve one and then issues notifications. The framework orders device removal, receive request cancellation, and paired publication. The common `HostRequest::finish()` publishes one completion at a time. The backend therefore uses [`HostRequest::try_finish_pair()`](../interface-spec/backend-api.md#hostrequesttry_finish_pair) for the paired delivery. One implementation to validate prepares the buffers and endpoints first, then acquires the two RX publication locks in a fixed order. The commit and device removal share the synchronization boundary for the generation check. The framework releases the publication locks only after both results are written, so no frontend can retrieve a result between the two writes.
 
-The framework records queue completions as pending events and signals the frontend through the bound VIRQ.
-Pipe readiness follows the same delivery pattern.
-The frontend declares interest in `SPACE_AVAILABLE` or `DATA_AVAILABLE`.
-A commit records a readiness event when an interested condition changes from false to true.
-When the frontend enables interest, the framework checks current readiness under the same lock and immediately records any qualifying condition.
-A reservation on its own leaves the notification state unchanged. Closure and errors are handled as terminal events.
+| First operation to take effect | Handling |
+|---|---|
+| The backend records handshake cancellation, a receive request is canceled, or the device becomes invalid | Paired publication fails. The framework rolls back endpoint delivery. It returns valid receive requests to the pending list and completes the others under the common queue rules. The backend ends the handshake and frees provisional resources. Neither side observes success. |
+| Both deliveries are committed | The frontends may retrieve the results separately. A later cancellation or removal follows the established connection's reset path. Before installing the endpoints, the frontend verifies that its local attempt is still valid. |
 
-After draining events, the frontend calls `rearm_irq()`.
-Under the lock, the framework checks for pending events before re-enabling delivery.
-If an event is still pending, `rearm_irq()` returns `false` and the frontend continues processing.
-A return of `true` means that subsequent events can trigger another interrupt.
-Asterinas wakes application tasks through `Pollee`.
-The pipe interfaces are defined in [Byte pipes](../interface-spec/byte-pipes.md).
+The framework limits queue slots and buffer usage per attachment, per kernelet, and across the host. The backend bounds the number of pending handshakes, held messages, and records awaiting cleanup. It preserves the resources needed to terminate and clean up admitted connections even under a high load of new requests.
 
-`PipeControl::close_producer()` closes the producer of one pipe.
-It rejects new write reservations and subsequent publication. The consumer sees EOF once all published data has drained.
-`PipeControl::reset()` aborts one pipe and discards its queued data.
-Resetting a socket connection requires a reset on each of its two pipes.
-A logical close or reset can take effect before in-flight access ends. The framework retains the underlying storage for the duration of that access.
+### 3.3 Notifications and resource lifetime
 
-When an instance dies, the framework stops its execution, revokes notification and cross-boundary access, and reclaims resources using its retention records.
-Endpoint delivery uses the common `Message` resource-transfer mechanism.
-An active reservation must end before the endpoint can transfer. The right to use the endpoint passes to the recipient on transfer.
+When a queue has a new result or a pipe becomes readable or writable, the framework records the event and notifies the frontend through a VIRQ. For example, B frees space when it reads from A's full send buffer. If A only starts waiting for writable space after that read, the framework needs to check immediately whether space is already available. After processing its current events, the frontend calls `rearm_irq()`. The framework checks again for pending events. If there are any, the frontend keeps processing them. Otherwise, the framework re-enables interrupt delivery. See [pipe readiness and closure notifications](../byte-pipes/lifecycle-and-notifications.md#readiness-and-notification) and [the rearm handshake](../request-pipeline/irq-and-draining.md#the-rearm-handshake).
+
+A pipe's current writable condition is that at least one byte can be written. A `SOCK_SEQPACKET` sender may need to wait for a specific amount of space. For example, a 200-byte record becomes writable when free space increases from 100 to 200 bytes, even though the pipe already had free space. The frontend must be able to register the required byte count. The framework checks the available space at registration and notifies the frontend once it reaches the threshold. For `poll()`, writable means the shortest nonempty record fits. A blocking send waits for the size of its own record.
+
+A connection can end before the buffer is safe to release. For example, one side might be copying data out of the buffer when the backend resets the connection. The framework prevents new accesses and retains the memory still in use. It reclaims or reassigns the memory after existing accesses end, references are released, and access rights are revoked. See [Lifetime and Resource Bounds](../dma-and-resources/lifetime-and-bounds.md#death-and-teardown).
 
 ## 4. Host vsock backend
 
-The backend tracks attachment CIDs and access policies, handshake and connection records, pending events by destination, and connections whose resources are still being retired.
-It routes control messages and manages handshakes and closure.
-The frontends transfer application bytes through their pipe endpoints.
+When the host configures a vsock device, it selects the backend to handle that device's requests. The framework checks that each request satisfies the device access rules before dispatching it to the backend. The backend routes requests by address, tracks handshakes and connections, and temporarily holds messages that cannot yet be delivered. See [Backend Dispatch](../request-pipeline/backend-dispatch.md#registration).
 
 ### 4.1 Routing and connection identity
 
-The backend uses `HostRequest::caller` to identify the kernelet that submitted a control request.
-It checks that the source attachment is valid and that the message's source CID matches the attachment's configured CID.
-It looks up the destination attachment by CID, checks peer and port policy, and validates the connection state and attempt.
-CIDs and ports identify the route. The attachment authorizes the caller to use the vsock device.
-The destination frontend looks up the listener by local address.
+The backend uses [`HostRequest::caller()`](../interface-spec/backend-api.md#hostrequestcaller) to find which kernelet submitted the request and which attachment it used. It first checks that the source CID in the message matches the attachment's configured CID. It then resolves the destination CID to the peer device and checks whether the sender may access that peer and port. When the request arrives, the peer frontend checks whether an application is listening on that port.
 
-A connection record contains both complete addresses, their endpoint identities, and the current state.
-The backend looks up the same connection record for either address order and uses the message's source and destination to determine the sender and pipe direction.
-An A→B `ConnectOffer` and a B→A `ConnectAccept` therefore refer to the same handshake.
-The draft uses `AttemptId` to distinguish connection attempts between the same addresses.
-Either design must prevent events from old queues or unfinished attempts from changing a later connection.
+The backend looks up a connection by both `(CID, port)` addresses. Replies reverse the source and destination addresses, which the backend associates with the same connection. The initial design uses `AttemptId` to distinguish repeated attempts on one address pair. An earlier reply, reset notification, or endpoint delivery may still be queued at the receiver. Requiring all old messages to be consumed before reconnecting would make a new connection depend on the peer's queue progress. With `AttemptId`, both sides can validate messages against the current attempt, and a frontend can release endpoints from an old attempt. The framework tracks attachment generations separately to recognize stale handles to removed devices.
 
-### 4.2 Handshake and event delivery
+### 4.2 Handshake and message delivery
 
-| State | Trigger | Backend action |
-|---|---|---|
-| `Offered` | A `ConnectOffer` passes validation. | Create a bounded attempt record and deliver the offer to the destination. |
-| `Accepted` | The listener reserves a backlog slot and replies with `ConnectAccept`. | Validate the reply against the attempt and ask the framework to create the pipes and prepare delivery to both sides. |
-| `Established` | Both deliveries have been committed. | Retain two `PipeControl` handles for directional shutdown and reset. |
-| Failure | The listener declines, pipe creation or delivery preparation fails, or the attempt is canceled or times out. | Release unpublished resources, end the initiator's wait, and notify a listener that reserved a backlog slot. |
+| Connection setup step | Backend action |
+|---|---|
+| `ConnectOffer` (connection request) | Check addresses, permissions, the requested socket type, and resource limits. Record the attempt and its type, then forward the request to the listener. |
+| `ConnectAccept` (listener acceptance) | Confirm that the attempt is still valid, then ask the framework to create the pipes and prepare endpoints for both sides. |
+| The framework has committed both endpoint deliveries | Mark the connection established and retain the two pipe control handles. The framework delivers the endpoints to both sides through their message queues. |
+| Failure, cancellation, or timeout | End the attempt, release provisional resources, and notify any initiator still waiting or listener that needs to release a backlog slot. |
 
-The backend validates `ConnectAccept` against its pending handshake records before asking the framework to allocate pipes.
-A reply that arrives after cancellation or timeout is rejected without creating pipes.
-The host framework belongs to the trusted computing base (TCB) for memory safety.
-Keeping device-specific handshake policy in the safe backend lets new devices reuse the same trusted framework code.
+For example, if A cancels while waiting for B, B's acceptance may still arrive later. The backend records the state of the attempt and checks whether A canceled before deciding whether to establish the connection. The framework creates the pipes and delivers their endpoints at the backend's request. If a framework operation can block, the backend rechecks that the attempt is still active when the call returns, since A may have canceled in the meantime.
 
-The backend delivers an incoming event by completing a posted `ReceiveEvent` on the target kernelet's RX queue.
-When no RX slot is available, the event waits in a bounded pending queue while the backend worker can process other work.
-Reserved capacity lets admitted connections deliver terminal events even if later requests exhaust ordinary capacity.
-A failure on a valid attempt is reported through a terminal protocol event. A control request that fails validation receives an error completion that the frontend matches to its original tag.
-A terminal event changes state only when it belongs to the current attempt.
-
-Pipe creation and delivery preparation may sleep and run on a worker.
-The flow-table lock protects record operations. The backend releases it before calls into the framework or event delivery.
-After such an operation, the backend rechecks the attempt so a timeout or detachment cannot revive it as `Established`.
+To send a peer a message, the backend returns it as the result of a posted receive request on the peer's RX queue. If the peer has no available receive request, the backend holds the message within a bounded queue and continues processing other connections. If a request itself is invalid, the backend reports the error in the completion to its submitter. If an accepted handshake later fails, the backend notifies whichever sides need to clean up. The initiator ends its `connect()` wait, and the listener releases its reserved backlog slot.
 
 ### 4.3 Directional shutdown, reset, and teardown
 
-| Operation | Pipe action | Result |
-|---|---|---|
-| `Shutdown(Send)` | Call `close_producer()` on the sender's outgoing pipe. | The peer sees EOF after draining the published bytes. The reverse direction remains usable. |
-| `Shutdown(Receive)` | Call `close_consumer()` on the sender's incoming pipe. | The local endpoint stops consuming, and the peer socket updates its sending state. |
-| `Shutdown(Both)` | Apply both operations on their respective pipes. | Both directions progress through closure independently. |
-| `Reset` or peer disappearance | Call `reset()` on both pipes. | Report termination to the surviving peer and wake its waiters. |
+**On a half-close, the reader drains the data already sent before observing EOF.** For example, A writes a request and calls `shutdown(SHUT_WR)`. A commits the last bytes or complete message, then closes the write end of the A→B pipe. With `SOCK_SEQPACKET`, B receives the messages committed before closure one at a time. Any uncommitted record is discarded. Even if B receives the closure notification first, it continues reading until it has drained all committed data from the pipe. Its next `recv()` then returns 0 for EOF. B can still send a reply through B→A. The pipe's own directional state represents the half-close. B checks whether the producer has closed and whether it has read all committed data before returning EOF. See [Closing](../byte-pipes/lifecycle-and-notifications.md#closing).
 
-A closed direction stays closed.
-The backend changes pipe state before delivering the corresponding shutdown or reset event.
-A frontend receiving a terminal event ends the connection state and wakes waiters.
-During teardown, the framework revokes queues and notifications for the removed attachment.
-The backend handles outstanding requests, releases control handles, and retains bounded retirement records until old work and events have been cleaned up.
+`SHUT_WR` closes the local `Producer`, `SHUT_RD` closes the local `Consumer`, and `SHUT_RDWR` closes both. When the read end closes, the peer frontend handles `CONSUMER_CLOSED` by updating the socket's send state and waking waiters. If a write races with closing the write end, the order of commit and closure determines the outcome. Data committed before closure remains readable. A write that has yet to commit is discarded once closure takes effect.
+
+> **Transport reset in VirtIO-vsock**
+>
+> For example, after a guest migrates, the device sends `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` on the dedicated event queue. The queue has its own event buffers, allowing notification independently of the data queues. The guest driver ends established connections, rereads the device's CID, and keeps existing listeners operational with the current CID.
+
+**An abortive reset ends the entire connection.** The backend resets both pipes, stops new reads and writes, and discards unread data. A frontend that already holds the pipes must receive the reset as a terminal pipe event. This lets it wake tasks waiting for I/O and report an error even when the data buffers and device message queues are full. A side still handshaking without pipe endpoints receives `Reset` on RX. If the device is removed or the kernelet exits, the framework revokes access to the attachment and the backend ends affected connections. The framework reclaims memory after existing accesses have ended.
+
+**TypedIO-vsock uses the common device removal procedure.** The queue event state holds `REMOVED` independently of the message slots, so the procedure needs no reserved message slot or extra event queue. After observing the flag, the frontend ends handshakes, listeners, and connections on that attachment and wakes waiting tasks. It releases any stale endpoints carried by the completions it drains. Other device attachments can continue serving requests. When the host reattaches a device, the frontend resumes service with handles from its new generation. Applications recreate their listeners and connections as needed. A transport reset that preserves the device and its listeners would require CID handling and listener recovery across migration. That design is deferred until those scenarios are supported.
 
 ## 5. End-to-end example
 
-Kernelet A has CID 3 and kernelet B has CID 4.
-A service in B listens at `(4, 1234)`.
-A client in A calls `connect()`. The two frontends use their attachments for CIDs 3 and 4.
+Kernelet A has CID 3 and kernelet B has CID 4. A client in A calls `connect()` to reach a service in B listening on `(4, 1234)`.
 
 ```mermaid
 sequenceDiagram
-    participant A as Kernelet A
+    participant A as kernelet A
     participant F as TypedIO framework
     participant H as Host vsock backend
-    participant B as Kernelet B
-    A->>F: Submit ConnectOffer on A TX
+    participant B as kernelet B
+    A->>F: Submit ConnectOffer on TX
     F->>H: Dispatch ConnectOffer
-    H->>F: Validate and route ConnectOffer
-    F-->>B: Deliver ConnectOffer on B RX
-    B->>B: Find listener and reserve a backlog slot
-    B->>F: Submit ConnectAccept on B TX
+    H->>F: Validate and forward the request to B
+    F-->>B: Deliver ConnectOffer on RX
+    B->>B: Find the listener and reserve a backlog slot
+    B->>F: Submit ConnectAccept on TX
     F->>H: Dispatch ConnectAccept
-    H->>F: Validate handshake and request pipes
-    F->>F: Create two pipes and prepare endpoint delivery
-    F-->>A: Deliver Established on A RX
-    A->>A: Install endpoints and complete connect
-    F-->>B: Deliver Established on B RX
-    B->>B: Install endpoints and enqueue child connection
+    H->>F: Confirm the attempt and request the pipes
+    F->>F: Create pipes and commit both Established deliveries
+    F-->>A: Deliver Established on RX
+    F-->>B: Deliver Established on RX
+    A->>A: Install endpoints and complete connect()
+    B->>B: Install endpoints and enqueue the child socket
 ```
 
-After establishment, the applications in A and B can exchange requests and replies through the two pipes.
-
-1. The application in A sends a request. A's frontend writes the bytes through its `Producer` and commits them on the A→B pipe. B's frontend reads them through the matching `Consumer`, copies them to its application, and returns the space.
-2. The application in A calls `shutdown(SHUT_WR)`. A's frontend submits `Shutdown(Send)` on TX. The backend closes the producer of A→B and routes the shutdown event through B's RX.
-3. The application in B sees EOF after reading the remaining request bytes. It can still send an application reply through B→A, and A can read that reply.
-4. A reset at either side aborts both pipes. Any peer task waiting on I/O wakes and handles the connection termination.
+Once connected, A writes its application request into the A→B buffer and commits it. For a `SOCK_SEQPACKET` connection, A commits one complete message per send and B retrieves one per receive. When B consumes the data, A can reuse the freed space. A closes its write end after sending the request. Once B drains the data A sent, its next `recv()` returns 0. B can then send a reply through B→A, which A can still receive. If the connection is reset in mid-transfer, both pipes stop carrying data and waiting I/O tasks wake with an error.
 
 ## 6. Failure paths and implementation checks
 
-| Scenario | Expected behavior |
+| Scenario | Behavior to verify |
 |---|---|
-| Multiple local CIDs and peers | Each attachment uses its own queues, slots, and credits. Dispatch within an attachment uses both addresses. |
-| TX is temporarily full or submission is rejected | The submit call fails immediately and rolls back provisional local state. The independent RX queue continues to process events. |
-| A control request is rejected asynchronously | The error matches the original request and wakes the connecting initiator or releases the listener's reservation. |
-| Pipe creation or delivery preparation fails | Neither side observes establishment. Provisional pipes, event capacity, and backlog slots are reclaimed. |
-| A destination is removed before publication | Its delivery is canceled and the surviving side receives a failure. Neither side observes a one-sided success. |
-| A transfer wraps around the ring or a user copy faults | The committed prefix is preserved, and subsequent reservations can cover the remaining range. |
-| Interest is enabled after data arrives, or an event arrives between draining and rearming | The current condition is checked and pending events are serviced. |
-| Half-close or reset | A half-closed direction delivers EOF after draining, and the reverse direction remains usable. Reset ends waits on both sides while outstanding access retires safely. |
-| Either kernelet initiates the connection | Either side can use its TX to connect. The peer receives `ConnectOffer` on RX, and both sides install endpoints after receiving `Established` on their own RX queues. |
-| Attachment removal or instance death | Old handles are rejected, in-flight requests are cleaned up, and the surviving side is notified. Storage becomes reusable after retained access retires. |
+| Two connections on the same device transfer data and one stops reading | The full buffer on one connection leaves the other connection free to use its own buffer. |
+| Posted receive requests fill the RX message queue | The frontend can still submit a send request if TX has space. |
+| The queue rejects a submission, the backend later reports an error, or the listener refuses the connection | The initiator stops waiting. If the listener reserved a backlog slot, it releases the slot exactly once. |
+| The listener agrees, but only one side has an available RX receive request | Neither side can retrieve `Established`. Setup can resume when the other side posts a receive request. On handshake timeout, reclaim the provisional resources and backlog slot. |
+| The listener agrees, then the backend records cancellation or a device is removed before the framework commits `Established` | Neither side observes successful establishment. The framework rolls back endpoint delivery and frees provisional resources. A late message cannot revive the canceled connection. |
+| A device is removed immediately after both `Established` deliveries are committed | Handle the removal as a reset after establishment. Endpoints that have yet to be installed can still be released safely. |
+| A connection is retried on the same address pair and an endpoint delivery or reset from the previous attempt arrives | The new connection continues independently, and the stale endpoints can be reclaimed safely. |
+| A `SOCK_STREAM` initiator connects to a `SOCK_SEQPACKET` listener, or vice versa | Reject the connection before reserving a listener backlog slot or allocating pipes. |
+| Two `SOCK_SEQPACKET` messages are sent. The first wraps around the ring, and the receive buffer is smaller than that message. | The first message becomes readable only after publication. A short receive reports truncation and consumes the entire first message. The next read starts at the second message. |
+| The pipe has some space but cannot hold the pending `SOCK_SEQPACKET` message, or the payload exceeds the limit | For a temporary shortage, a nonblocking send returns `EAGAIN` and a blocking sender wakes once sufficient space is available. A send over the limit returns `EMSGSIZE`. |
+| The sender commits the last bytes or complete message and closes the write end | The receiver drains committed data before EOF. Only committed records are readable, and the reverse direction can still send. |
+| A single connection is reset while its data buffer is full | The pipes can be reset and waiting tasks can exit. The memory becomes reusable after active accesses end. |
+| A device is removed while the message queues are full | The frontend still receives `REMOVED`, wakes waiting tasks, and drains the remaining completions. Other attachments continue to work. |
+| A pipe becomes readable or writable before a task waits, or a new event arrives while the frontend rearms interrupts | The frontend still handles the events and wakes the waiting tasks. |
+| Many idle connections are established | Measure the buffer and state usage per connection, and verify that quotas account for actual usage. |
 
-Implement the framework queues, pipes, endpoint delivery, and VIRQ first.
-Then integrate the Asterinas frontend and host backend and verify communication between two kernelets.
-The frontend can reuse the socket structure under `kernel/core/src/net/socket/vsock/`.
-Place the framework changes in the corresponding vOSTD and host framework modules.
-Tests also cover the existing VirtIO path in regular Asterinas.
+First verify that two kernelets can connect and transfer data in both directions. Then run the same application workload over TypedIO and VirtIO. Use the same total buffer capacity, notification configuration, and threading setup, and compare throughput, latency, and memory usage for idle connections.
 
-## 7. Additional scenario for Linux userspace `AF_VSOCK`
+## 7. Open details
 
-This scenario connects a kernelet application to a userspace application on the Linux host.
-The host application uses native `socket(AF_VSOCK, SOCK_STREAM, 0)` with the host CID `VMADDR_CID_HOST` (2).
-For example, a kernelet with CID 3 can connect to a host service at `(2, 1234)`.
-A kernelet CID exposed to Linux userspace must be representable in a Linux socket address.
-
-### 7.1 Linux socket integration
-
-A host kernel vsock transport adapter connects native socket operations to the TypedIO backend and framework pipes.
-The Linux vsock core continues to manage host-side listening, connections, and waiting.
-The adapter holds one `Producer` and one `Consumer` for each connected host socket and maps I/O, shutdown, and reset to pipe and backend operations.
-The adapter installs the host-side endpoints. The kernelet frontend continues to receive `Established` on RX.
-
-Linux's `struct vsock_transport` provides an integration point.
-The exact hooks, their relationship to existing host-to-guest transport registration, and the method for creating inbound child sockets require validation against the target kernel version.
-
-### 7.2 Connection setup, I/O, and wakeups
-
-| Initiator | Listener path | Completion |
-|---|---|---|
-| Kernelet application | `ConnectOffer` reaches the backend through the kernelet TX. The host adapter finds the Linux listener and reserves a slot. | The backend commits the kernelet's `Established` delivery and host-side endpoint installation. The Linux child socket enters the accept queue once ready. |
-| Linux host application | Linux `connect()` reaches the backend through the adapter. The backend finds the destination attachment by CID and delivers `ConnectOffer` on RX. The kernelet listener reserves a backlog slot and replies on TX. | The host completes `connect()` after installing its endpoints. The kernelet enqueues the child connection after installing its endpoints. |
-
-The backend validates a host request using the adapter's identity and the associated Linux socket, then applies the destination attachment's admission policy.
-Host-side `send()` and `recv()` access the framework pipes through the adapter.
-The adapter passes pipe readiness and terminal events to Linux socket waiters, while the kernelet frontend continues to use VIRQ and `Pollee`.
-
-## 8. Open decisions
-
-- **Connection attempt identity.** The draft carries an `AttemptId`. An alternative is to permit reuse of the same address pair only after old control and RX events have been processed or explicitly invalidated. The design must cover cancellation, timeout, and events delivered but still pending at the receiver.
-- **Attachment generations.** The framework can use generations or revocable device objects to invalidate old handles. Vsock control messages use the device identity for validation and carry no separate attachment generation.
-- **Delivery to both endpoints.** The design must cover pipe-pair creation, publication on both kernelet RX queues, and races with detachment. The framework interface and the ordering of commit and cleanup still need to be defined.
-- **Linux transport integration for the additional scenario.** Validate the integration points on the target Linux version, including readiness notification, listener child sockets, and interaction with host-to-guest transport registration.
-- **Implementation parameters and extensions.** Implementation and experiments will determine backlog limits, queue depths, pipe capacities, handshake timeouts, and host-wide quotas. The first iteration covers stream sockets. Transport reset events, live migration, datagram sockets, seqpacket sockets, and busy polling can be evaluated separately.
-
-## References
-
-- [VirtIO 1.2, Section 5.10, Socket Device](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
-- [Linux v6.12 `struct vsock_transport`](https://elixir.bootlin.com/linux/v6.12/source/include/net/af_vsock.h)
-- [Linux v6.12 `AF_VSOCK` core](https://elixir.bootlin.com/linux/v6.12/source/net/vmw_vsock/af_vsock.c)
+- **Frontend and framework interfaces.** Derive the Rust declarations for transport integration and queue role parameters from their call sites. Validate the lock order during paired delivery, including concurrent dequeue, receive request cancellation, and device removal.
+- **Reconnection and connection termination.** Verify how `AttemptId` is assigned and validated when both sides initiate at once or an attachment is replaced. Verify synchronization between endpoint release and concurrent I/O. The current pipe event definitions describe directional closure. Add a distinct reset cause and define how it maps to socket errors.
+- **Message data interfaces.** Define the `SOCK_SEQPACKET` record header encoding, reservation and commit across ring wraparound, and the interface for registering notification for a required amount of writable space.
+- **Parameters and future work.** Use experiments to set pipe capacities, allocation policy, message size limits, queue depths, and handshake timeouts. Evaluate datagram sockets (`SOCK_DGRAM`), live migration, and busy polling separately.

@@ -1,14 +1,18 @@
 # Backend API
 
-## `Backend<R>` trait
+## `Backend<P>` trait
 
 ```rust
+/// Host-local views generated from the protocol's shared message types.
+pub type HostRequestOf<P> = <<P as Protocol>::Request as Message>::Host;
+pub type HostReplyOf<P> = <<P as Protocol>::Reply as Message>::Host;
+
 /// Handles accepted operations for a registered device.
 /// One implementation per device attachment.
-pub trait Backend<R>: Send + Sync {
+pub trait Backend<P: Protocol>: Send + Sync {
     /// Called once per accepted request on a host worker thread.
     ///
-    /// The handler receives an owned `HostRequest<R>` and may:
+    /// The handler receives an owned `HostRequest<P>` and may:
     /// - Complete it synchronously by calling `finish` or `finish_error`
     ///   within `handle`.
     /// - Pass it to an asynchronous adapter and return without completing.
@@ -22,35 +26,36 @@ pub trait Backend<R>: Send + Sync {
     /// The handler MUST NOT wait for the frontend to make progress
     /// (no blocking on frontend-side locks, no sleeping for frontend
     /// actions).  The kernelet may have died.
-    fn handle(&self, request: HostRequest<R>);
+    fn handle(&self, request: HostRequest<P>);
 }
 ```
 
 **Input.**
-- `request: HostRequest<R>` — owns the accepted operation and the right
+- `request: HostRequest<P>` — owns the accepted operation and the right
   to produce exactly one completion.
 
 **Relationships.**
 - Registered per-attachment before the kernelet starts.
-- `HostRequest::finish` and `finish_error` consume the request.
+- `HostRequest::finish` and `finish_error` consume one request. A successful
+  `HostRequest::try_finish_pair` consumes both requests.
 
 ---
 
-## `HostRequest<R>`
+## `HostRequest<P>`
 
 ```rust
 /// Owns an accepted operation and its right to complete.
 /// Cannot be cloned and cannot be completed twice.
-pub struct HostRequest<R> { /* private */ }
+pub struct HostRequest<P: Protocol> { /* private */ }
 
-impl<R> HostRequest<R> {
+impl<P: Protocol> HostRequest<P> {
     /// Returns the authenticated identity of the submitting kernelet
     /// instance and attachment.
     pub fn caller(&self) -> Caller;
 
     /// Borrows the captured message and its bounded host resource
     /// handles.
-    pub fn message(&self) -> &R;
+    pub fn message(&self) -> &HostRequestOf<P>;
 
     /// Publishes a successful result carrying the protocol reply.
     /// Consumes this `HostRequest`.
@@ -59,7 +64,7 @@ impl<R> HostRequest<R> {
     /// framework publishes the completion only after all registered
     /// buffer accesses have ended — not necessarily when `finish`
     /// is called.
-    pub fn finish(self, reply: R);
+    pub fn finish(self, reply: HostReplyOf<P>);
 
     /// Publishes a framework-level error.
     /// Consumes this `HostRequest`.
@@ -95,7 +100,7 @@ the caller's authorized limits.
 ## `HostRequest::message`
 
 ```rust
-pub fn message(&self) -> &R;
+pub fn message(&self) -> &HostRequestOf<P>;
 ```
 
 **What it does.**
@@ -104,11 +109,11 @@ Buffer fields are `HostBuffer` handles — not DMA owners, not raw pointers,
 not Rust slices into kernelet memory.
 
 **Output.**
-`&R` — the host-local request type generated from the shared protocol
+`&HostRequestOf<P>` — the host-local request type generated from the shared protocol
 definition.  For block: `host::BlockRequest`.  For vsock: `host::VsockRequest`.
 
 **Relationships.**
-- The type `R` is the host-local companion of `P::Request`.
+- The protocol defines `P::Request` and `P::Reply` independently.
 - The borrow's lifetime is tied to `&self` — the backend cannot retain
   a reference to the message after the request is consumed.
 
@@ -117,7 +122,7 @@ definition.  For block: `host::BlockRequest`.  For vsock: `host::VsockRequest`.
 ## `HostRequest::finish`
 
 ```rust
-pub fn finish(self, reply: R);
+pub fn finish(self, reply: HostReplyOf<P>);
 ```
 
 **What it does.**
@@ -125,7 +130,7 @@ Publishes a successful completion carrying the protocol reply.
 Consumes `self`; the `HostRequest` cannot be used afterward.
 
 **Input.**
-- `reply: R` — the protocol reply value.
+- `reply: HostReplyOf<P>` — the host-local value transferred as `P::Reply`.
 
 **Completion timing.**
 If the backend passed this request to an asynchronous adapter (such as
@@ -133,9 +138,84 @@ If the backend passed this request to an asynchronous adapter (such as
 all registered buffer accesses have ended — not when `finish` is called.
 
 **Relationships.**
-- Each `HostRequest` must produce exactly one completion via `finish` or
-  `finish_error`.  Calling neither leaves the request charged against
-  outstanding work and prevents retirement.
+- Each `HostRequest` must produce exactly one completion. A backend may
+  complete it with `finish`, `finish_error`, or a successful `try_finish_pair`.
+
+---
+
+## `HostRequest::try_finish_pair`
+
+Proposed Host framework interface for publishing two successful completions.
+
+```rust
+impl<P: Protocol> HostRequest<P> {
+    /// Publishes two replies at one commit point. Neither completion is
+    /// visible to its frontend before both have been published.
+    ///
+    /// Each input owns a pending request and the reply for that request.
+    /// The requests must target distinct queues in the same Host framework.
+    /// All registered Host accesses for both requests must have ended.
+    ///
+    /// On success, the framework consumes both requests and replies.
+    /// On failure, it publishes neither completion, rolls back staged
+    /// transfers, and returns both intact input pairs.
+    ///
+    /// # Context
+    /// Sleepable Host worker context. Preparing transfers may allocate.
+    /// The call never waits for a frontend action or ongoing I/O.
+    pub fn try_finish_pair(
+        first: (Self, HostReplyOf<P>),
+        second: (Self, HostReplyOf<P>),
+    ) -> Result<(), FinishPairError<P>>;
+}
+
+/// Rejected pair and the reason the framework could not publish it.
+pub struct FinishPairError<P: Protocol> {
+    pub first: (HostRequest<P>, HostReplyOf<P>),
+    pub second: (HostRequest<P>, HostReplyOf<P>),
+    pub reason: FinishPairFailure,
+}
+
+pub enum FinishPairFailure {
+    /// Both requests target one queue, or belong to different Host frameworks.
+    InvalidPair,
+
+    /// At least one request still has a registered Host buffer access.
+    AccessInFlight,
+
+    /// A request was cancelled or its attachment was removed before commit.
+    /// The reported reason for each affected request is `Cancelled` or `Removed`.
+    /// `None` means that request had no such error at the time of the check.
+    RequestUnavailable {
+        first: Option<RequestError>,
+        second: Option<RequestError>,
+    },
+
+    /// Preparing a reply's transfer failed, for example because a resource
+    /// could not be granted to its recipient or staging exceeded a quota.
+    TransferFailed(ErrorCode),
+}
+```
+
+The two accepted requests already own completion slots. The framework stages
+both replies and validates any transferred resource against its intended
+recipient. Preparation reserves any destination capabilities provisionally
+while the Host reply retains ownership of its resources. Commit moves those
+resources only after the fallible checks have succeeded. At the commit point
+the framework verifies both queue and attachment generations,
+cancellation state, and the validity of the staged transfers. The commit
+shares a synchronization boundary with `Queue::cancel`, attachment removal,
+and completion dequeue. Both results and resource transfers become visible
+before either completion can be taken. The framework records notification
+causes for both queues and requests interrupt delivery after publication.
+
+On failure, the caller still owns both completion rights. It finishes an
+unavailable request with its terminal error and may return a live request to
+its pending list. Availability can change after the failure is returned, so a
+later publication checks it again. Rejected replies retain their resources
+until the caller drops or reuses them. On success each queue reports the ID
+and tag of its original request. The frontends may drain the results at
+different times, and later removal still follows normal teardown.
 
 ---
 
@@ -177,15 +257,15 @@ pub struct Caller {
 
 ---
 
-## `Rejected<R>`
+## `Rejected<P>`
 
 ```rust
 /// Returned when `BlockTarget::submit` fails before taking ownership
 /// of the request's buffers.
-pub struct Rejected<R> {
+pub struct Rejected<P: Protocol> {
     /// The intact `HostRequest`, which can still be completed with
     /// `finish_error`.
-    pub request: HostRequest<R>,
+    pub request: HostRequest<P>,
 
     /// Why the submission was rejected.
     pub reason: RejectionReason,
@@ -241,13 +321,13 @@ impl BlockTarget {
     /// submission may complete asynchronously.
     pub fn submit(
         &self,
-        request: HostRequest<host::BlockRequest>,
-    ) -> Result<(), Rejected<host::BlockRequest>>;
+        request: HostRequest<BlockProtocol>,
+    ) -> Result<(), Rejected<BlockProtocol>>;
 }
 ```
 
 **Input.**
-- `request: HostRequest<host::BlockRequest>` — the request to submit.
+- `request: HostRequest<BlockProtocol>` — the request to submit.
   Consumed on success.
 
 **Output.**
@@ -287,7 +367,7 @@ impl Registry {
     pub fn attach<P: Protocol>(
         &self,
         attachment: &Attachment,
-        backend: Arc<dyn Backend<HostRequestOf<P>>>,
+        backend: Arc<dyn Backend<P>>,
     ) -> Result<Registration, RegistrationError>;
 }
 ```
@@ -295,9 +375,9 @@ impl Registry {
 **Input.**
 - `attachment: &Attachment` — an authorized device attachment configured
   by the holder.
-- `backend: Arc<dyn Backend<...>>` — the handler implementation.
-  `HostRequestOf<P>` resolves to the host-local request type generated
-  for `P::Request`.
+- `backend: Arc<dyn Backend<P>>` — the handler for the attachment's protocol.
+  Its `HostRequest<P>` carries the generated host message and accepts replies
+  of type `HostReplyOf<P>`.
 
 **Output.**
 - `Ok(Registration)`: the backend is registered.  The framework will

@@ -76,8 +76,8 @@ Frontend code never calls these functions directly.
 // Backend trait, HostRequest, BlockTarget, Rejected, RejectionReason
 
 // 6. The registered block backend receives the request.
-impl Backend<host::BlockRequest> for BlockBackend {
-    fn handle(&self, request: HostRequest<host::BlockRequest>) {
+impl Backend<BlockProtocol> for BlockBackend {
+    fn handle(&self, request: HostRequest<BlockProtocol>) {
         self.sequencer.enqueue(request);          // applies block ordering
     }
 }

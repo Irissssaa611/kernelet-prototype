@@ -108,8 +108,8 @@ The block backend hands accepted requests to a `BlockTarget`:
 impl BlockTarget {
     pub fn submit(
         &self,
-        request: HostRequest<host::BlockRequest>,
-    ) -> Result<(), Rejected<host::BlockRequest>>;
+        request: HostRequest<BlockProtocol>,
+    ) -> Result<(), Rejected<BlockProtocol>>;
 }
 ```
 

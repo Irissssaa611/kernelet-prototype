@@ -1,0 +1,249 @@
+{
+  "main": {
+    "id": "c1ca041de084c3cf",
+    "type": "split",
+    "children": [
+      {
+        "id": "b3be0ae499e31dba",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "4eb5ace663c39956",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "kernelet/book/src/typedio/interface-spec/backend-api.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "backend-api"
+            }
+          },
+          {
+            "id": "c203b0a650d8f8d1",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "kernelet/book/src/typedio/interface-spec/vsock-protocol-zh.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "vsock-protocol-zh"
+            }
+          },
+          {
+            "id": "602be5417a6a9a94",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "kernelet/book/src/typedio/devices/TypedIO-vsock 设计决策记录.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "TypedIO-vsock 设计决策记录"
+            }
+          },
+          {
+            "id": "4a5cd194d4bc54b9",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "kernelet/book/src/typedio/devices/vsock-zh.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "vsock-zh"
+            }
+          }
+        ],
+        "currentTab": 1
+      }
+    ],
+    "direction": "vertical"
+  },
+  "left": {
+    "id": "6b4f72253d59aba2",
+    "type": "split",
+    "children": [
+      {
+        "id": "cec2fda9640bc791",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "175e384470b48dfd",
+            "type": "leaf",
+            "state": {
+              "type": "file-explorer",
+              "state": {
+                "sortOrder": "alphabetical",
+                "autoReveal": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-folder-closed",
+              "title": "文件列表"
+            }
+          },
+          {
+            "id": "0c52c5ee0eac7db7",
+            "type": "leaf",
+            "state": {
+              "type": "search",
+              "state": {
+                "query": "",
+                "matchingCase": false,
+                "explainSearch": false,
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical"
+              },
+              "icon": "lucide-search",
+              "title": "搜索"
+            }
+          },
+          {
+            "id": "34f71c36701301b1",
+            "type": "leaf",
+            "state": {
+              "type": "bookmarks",
+              "state": {
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-bookmark",
+              "title": "书签"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 300,
+    "collapsed": true
+  },
+  "right": {
+    "id": "1be0d45f4ed361fc",
+    "type": "split",
+    "children": [
+      {
+        "id": "31c0b2494c43300a",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "279df5c03424549f",
+            "type": "leaf",
+            "state": {
+              "type": "backlink",
+              "state": {
+                "file": "kernelet/book/src/typedio/interface-spec/vsock-protocol-zh.md",
+                "collapseAll": true,
+                "extraContext": false,
+                "sortOrder": "alphabetical",
+                "showSearch": false,
+                "searchQuery": "",
+                "backlinkCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-coming-in",
+              "title": "反向链接"
+            }
+          },
+          {
+            "id": "ececf3252814cef0",
+            "type": "leaf",
+            "state": {
+              "type": "outgoing-link",
+              "state": {
+                "file": "kernelet/book/src/typedio/interface-spec/vsock-protocol-zh.md",
+                "linksCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-going-out",
+              "title": "出链"
+            }
+          },
+          {
+            "id": "700884a9c4a1da0c",
+            "type": "leaf",
+            "state": {
+              "type": "tag",
+              "state": {
+                "sortOrder": "frequency",
+                "useHierarchy": true,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-tags",
+              "title": "标签"
+            }
+          },
+          {
+            "id": "0bb9c00d0c84421e",
+            "type": "leaf",
+            "state": {
+              "type": "all-properties",
+              "state": {
+                "sortOrder": "frequency",
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-archive",
+              "title": "添加笔记属性"
+            }
+          },
+          {
+            "id": "81ad473303609880",
+            "type": "leaf",
+            "state": {
+              "type": "outline",
+              "state": {
+                "file": "kernelet/book/src/typedio/interface-spec/vsock-protocol-zh.md",
+                "followCursor": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-list",
+              "title": "大纲"
+            }
+          }
+        ],
+        "currentTab": 4
+      }
+    ],
+    "direction": "horizontal",
+    "width": 300,
+    "collapsed": true
+  },
+  "left-ribbon": {
+    "hiddenItems": {
+      "switcher:打开快速切换": false,
+      "graph:查看关系图谱": false,
+      "canvas:新建白板": false,
+      "daily-notes:打开/创建今天的日记": false,
+      "templates:插入模板": false,
+      "command-palette:打开命令面板": false,
+      "bases:新建数据库": false
+    }
+  },
+  "active": "c203b0a650d8f8d1",
+  "lastOpenFiles": [
+    "kernelet/book/src/typedio/devices/TypedIO-vsock 设计决策记录.md",
+    "kernelet/book/src/typedio/devices/vsock-zh.md",
+    "kernelet/book/src/typedio/interface-spec/backend-api.md",
+    "kernelet/book/src/typedio/interface-spec/vsock-protocol-zh.md",
+    "kernelet/book/src/typedio/interface-spec/vsock-interface-flow.svg",
+    "kernelet/book/src/typedio/protocol/transfer.md",
+    "kernelet/book/src/typedio/interface-spec/message-and-protocol.md",
+    "kernelet/book/src/typedio/interface-spec/device-discovery.md",
+    "kernelet/book/src/typedio/devices/vsock-zh~.md",
+    "kernelet/book/src/typedio/devices/typedio-vsock-device.svg"
+  ]
+}

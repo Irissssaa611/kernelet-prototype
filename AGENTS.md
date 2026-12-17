@@ -53,6 +53,9 @@ Set `TARGET_ARCH` to `x86_64` (default), `riscv64`, or `loongarch64`.
 
 ## Coding Guidelines
 
+When discussing, reviewing, or documenting Kernelet designs, read the project’s
+[design and documentation notes](MEMORY.md) before proposing or recording a decision.
+
 The coding guidelines are the authoritative standard
 for both **writing** and **reviewing** code.
 The guidelines are organized by **persona**:
