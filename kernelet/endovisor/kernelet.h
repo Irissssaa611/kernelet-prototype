@@ -36,7 +36,9 @@
 /* The image ABI. Mirrors vostd/src/abi.rs; keep the two in step.     */
 /* ------------------------------------------------------------------ */
 
-#define KLET_ABI_VERSION 10ULL
+#define KLET_ABI_VERSION 11ULL
+#define KLET_CPU_LOCAL_MAX (1UL << 20)
+#define KLET_IRQ_EXPLICIT BIT(31)
 #define KLET_BOOT_STABLE_TSC BIT(0)
 #define KLET_BOOT_FOUR_LEVEL_PT BIT(1)
 #define KLET_BOOT_AGENT_XFER BIT(2)
@@ -121,10 +123,8 @@ struct klet_boot_args {
 	u64 grant_len;
 	u64 linear_map_base;
 	u64 nr_vcpus;
-	// Offsets for looking up the current carrier and its vCPU record.
-	u64 gs_current_task;
-	u64 task_hooks_off;
-	u64 hooks_vrec_off;
+	// Linux GS displacement of the pointer to the running vCPU record.
+	u64 gs_vrec;
 	u64 fpu_area_size;
 	u64 fpu_area_align;
 	u64 tsc_khz;
@@ -161,10 +161,10 @@ struct klet_user_ctx {
 struct klet_vcpu_rec {
 	u32 vcpu_id;
 	u32 nr_vcpus;
-	atomic_t pending;
+	u32 reserved;
 	// Guest scheduling state. Linux never uses it to decide preemption.
 	u32 preempt_info;
-	// Only guest IRQ masking and upcall entry set this flag.
+	// Bit 31 masks delivery explicitly. Bits 0..30 count guest IRQ guards.
 	// The vCPU starts masked until vOSTD is ready to handle interrupts.
 	u32 irq_off;
 	u64 virq_ip;
@@ -184,6 +184,9 @@ struct klet_vcpu_rec {
 	/* How long the host has kept this vCPU off a processor while it was
 	 * running kernelet code. Written by the endovisor, read by the kernelet. */
 	u64 stolen_ns;
+	u64 last_irq_mask; // Guest diagnostic, opaque to the host.
+	// Keep remote writes off the cache line containing both local counters.
+	atomic_t pending __aligned(64);
 	/* Timer samples since the guest last consumed them, split by interrupted mode. */
 	atomic64_t kernel_ticks;
 	atomic64_t user_ticks;
@@ -245,6 +248,7 @@ struct klet_entry_table {
 	void (*virq_entry)(void);
 	u32 max_vcpus;
 	u32 boot_requirements;
+	const void *cpu_local_start, *cpu_local_end;
 };
 
 /* Return values of the user_run service. */
@@ -353,12 +357,8 @@ struct klet_tls {
 };
 
 struct klet_carrier {
-	/* Must be first: the published hooks->vrec offset assumes nothing, but
-	 * keeping the hooks first makes the two offsets easy to read. */
 	struct carrier_event_hooks hooks;
-	/* The shared record. Its offset from `hooks` is in the boot arguments. */
-	struct klet_vcpu_rec vrec;
-
+	void *allocation; // Original pointer, before any alignment padding.
 	struct klet_inst *inst; /* a reference, for as long as the record lives */
 	struct task_struct *task;
 	enum klet_cstate state;
@@ -434,7 +434,18 @@ struct klet_carrier {
 
 	refcount_t refs;
 	struct list_head link;
+
+	// The guest locates each cell relative to the record, independent of
+	// the size of the host-only prefix.
+	struct klet_vcpu_rec vrec;
+	u8 cpu_local[] __aligned(64);
 };
+
+static_assert(offsetof(struct klet_vcpu_rec, pending) == 64);
+static_assert(sizeof(struct klet_vcpu_rec) == 128);
+static_assert(offsetof(struct klet_carrier, cpu_local) -
+		      offsetof(struct klet_carrier, vrec) ==
+	      sizeof(struct klet_vcpu_rec));
 
 /*
  * Counters, per sandbox, and added into the module's totals (klet_totals) when
@@ -487,6 +498,8 @@ struct klet_kind {
 	struct klet_image_segment segments[KLET_IMAGE_SEGMENTS];
 	struct klet_image_reloc *relocs;
 	u64 entry_offset;
+	size_t cpu_local_offset, cpu_local_size;
+	u32 cpu_local_align;
 	u32 max_vcpus;
 	u32 boot_requirements;
 	size_t text_size, data_size; // Shared and private mapped bytes.
@@ -774,7 +787,6 @@ extern const struct carrier_event_hooks klet_carrier_hooks;
 
 /* main.c */
 struct file *klet_lifeline_create(struct klet_carrier *c);
-int klet_publish_host_offsets(struct klet_inst *inst);
 int klet_fpu_init(void);
 u64 klet_fpu_area_size(void);
 extern struct workqueue_struct *klet_wq;
@@ -850,6 +862,7 @@ void klet_heap_init(struct klet_inst *inst);
 unsigned long klet_heap_destroy(struct klet_inst *inst, unsigned long *bytes);
 
 /* sched.c */
+int klet_publish_vrec_offset(struct klet_inst *inst);
 void klet_sched_init(void);
 void klet_sched_exit(void);
 void klet_sched_attach(struct klet_carrier *c);

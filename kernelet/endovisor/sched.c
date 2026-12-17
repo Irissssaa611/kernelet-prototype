@@ -19,6 +19,7 @@
 
 #include <linux/kernel.h>
 #include <linux/kernelet.h>
+#include <linux/percpu.h>
 #include <linux/preempt.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
@@ -26,9 +27,41 @@
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 
+#include <asm/msr.h>
 #include <asm/ptrace.h>
 
 #include "kernelet.h"
+
+// Linux owns GS. Only the record pointer changes when carriers take turns.
+static DEFINE_PER_CPU(struct klet_vcpu_rec *, klet_current_vrec);
+
+int klet_publish_vrec_offset(struct klet_inst *inst)
+{
+	unsigned long gsbase, offset;
+
+	preempt_disable();
+	rdmsrl(MSR_GS_BASE, gsbase);
+	offset = (unsigned long)this_cpu_ptr(&klet_current_vrec) - gsbase;
+	preempt_enable();
+
+	// vOSTD uses zero until it has received the boot arguments.
+	if (!offset || offset != (unsigned long)&klet_current_vrec)
+		return -ELIBBAD;
+	inst->boot.gs_vrec = offset;
+	return 0;
+}
+
+static void klet_publish_vrec(struct klet_carrier *c)
+{
+	WARN_ON_ONCE(this_cpu_read(klet_current_vrec));
+	this_cpu_write(klet_current_vrec, &c->vrec);
+}
+
+static void klet_clear_vrec(struct klet_carrier *c)
+{
+	WARN_ON_ONCE(this_cpu_read(klet_current_vrec) != &c->vrec);
+	this_cpu_write(klet_current_vrec, NULL);
+}
 
 /*
  * "Is this task on a processor right now?"
@@ -55,6 +88,7 @@ static void klet_sched_in(struct preempt_notifier *pn, int cpu)
 		container_of(pn, struct klet_carrier, pnotifier);
 
 	(void)cpu;
+	klet_publish_vrec(c);
 
 	if (c->off_cpu_ns) {
 		u64 now = ktime_get_mono_fast_ns();
@@ -79,6 +113,7 @@ static void klet_sched_out(struct preempt_notifier *pn,
 		container_of(pn, struct klet_carrier, pnotifier);
 
 	(void)next;
+	klet_clear_vrec(c);
 
 	/* Only time spent off a processor *while running kernelet code* is stolen. */
 	if (klet_in_kernelet(c))
@@ -111,6 +146,7 @@ void klet_sched_attach(struct klet_carrier *c)
 	preempt_disable();
 	preempt_notifier_register(&c->pnotifier);
 	c->pnotifier_on = true;
+	klet_publish_vrec(c);
 	klet_watch_arm();
 	preempt_enable();
 }
@@ -119,8 +155,11 @@ void klet_sched_detach(struct klet_carrier *c)
 {
 	if (!c->pnotifier_on)
 		return;
+	preempt_disable();
 	c->pnotifier_on = false;
 	preempt_notifier_unregister(&c->pnotifier);
+	klet_clear_vrec(c);
+	preempt_enable();
 }
 
 /* ------------------------------------------------------------------ */

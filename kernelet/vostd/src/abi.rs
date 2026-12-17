@@ -9,13 +9,13 @@
 //! - [`Services`], the host functions the kernelet may call;
 //! - [`EntryTable`], the kernelet functions the host may call, exported as the
 //!   single symbol `kernelet_entry_table`;
-//! - [`VcpuRec`], the one page per virtual CPU that both sides write;
+//! - [`VcpuRec`], the record per virtual CPU that both sides write;
 //! - [`SpaceRec`], one per address space: its root and its range-lock words;
 //! - [`MemStats`], counters of the host's memory paths, for the tests.
 //!
-//! vOSTD calls no Linux symbol. Everything it needs from the host arrives
-//! through [`Services`] and the boot arguments. Three offsets in [`BootArgs`]
-//! let vOSTD find its [`VcpuRec`] through the current carrier without a call.
+//! vOSTD calls no Linux symbol.
+//! Everything it needs from the host arrives through [`Services`] and the boot arguments.
+//! A GS displacement in [`BootArgs`] lets vOSTD find its [`VcpuRec`] without a service call.
 
 use core::{
     cell::UnsafeCell,
@@ -25,7 +25,7 @@ use core::{
 use crate::arch::trap::RawUserContext;
 
 /// The base image ABI. An image declares required table extensions in its boot requirements.
-pub const KLET_ABI_VERSION: u64 = 10;
+pub const KLET_ABI_VERSION: u64 = 11;
 
 const KLET_BOOT_STABLE_TSC: u32 = 1 << 0;
 const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;
@@ -55,12 +55,8 @@ pub struct BootArgs {
     pub linear_map_base: u64,
     /// The number of virtual CPUs the sandbox has.
     pub nr_vcpus: u64,
-    /// The `gs:`-relative offset of the host's current-task pointer.
-    pub gs_current_task: u64,
-    /// The byte offset of the hooks pointer inside the host's task structure.
-    pub task_hooks_off: u64,
-    /// The byte offset of the vCPU record from the hooks pointer.
-    pub hooks_vrec_off: u64,
+    /// Displacement of the current vCPU record pointer from Linux's kernel GS base.
+    pub gs_vrec: u64,
     /// The size in bytes of a floating-point save area.
     pub fpu_area_size: u64,
     /// The alignment a floating-point save area must have.
@@ -243,36 +239,35 @@ pub struct EntryTable {
     pub max_vcpus: u32,
     /// Host facilities required by this image. Bit zero requests a stable TSC.
     pub boot_requirements: u32,
+    /// Bounds of the relocated template copied into each carrier.
+    pub cpu_local_start: *const u8,
+    /// The template ends here, followed by its alignment as a little-endian `u32`.
+    pub cpu_local_end: *const u8,
 }
 
 // SAFETY: the table is read-only after link time and contains only function
-// pointers and an integer.
+// pointers, template bounds and integers.
 unsafe impl Sync for EntryTable {}
 
 /// One virtual CPU's record, embedded in its carrier.
 ///
 /// Any host CPU can post a pending interrupt. Only the guest running on
 /// this vCPU updates its preemption word after initialization.
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct VcpuRec {
     /// This vCPU's index.
     pub vcpu_id: u32,
     /// How many vCPUs the sandbox has.
     pub nr_vcpus: u32,
-    /// Virtual interrupts the endovisor has raised and vOSTD has not taken.
-    pub pending: AtomicU32,
+    reserved: u32,
     /// OSTD's preemption word: bits 0..30 are the guard count, including spin
     /// locks, bit 31 is `!need_preempt`. A guard does *not* mask this vCPU's
     /// interrupts, exactly as a preemption guard on bare metal does not mask the
     /// processor's: it only forbids the task switch.
     pub preempt_info: UnsafeCell<u32>,
-    /// The virtual interrupt flag, inverted: non-zero means this vCPU's
-    /// interrupts are masked. vOSTD's [`crate::irq::DisabledLocalIrqGuard`] sets
-    /// it, and so does the endovisor at the moment it redirects into the upcall
-    /// stub — which is what hardware does to IF when it takes an interrupt. The
-    /// stub clears it at the end, as `iret` would. It starts set, as a processor
-    /// comes out of reset with IF clear: vOSTD clears it once it can take an
-    /// interrupt, which is once the record can be found.
+    /// Bit 31 masks delivery explicitly at startup and during upcalls.
+    /// Bits 0..30 count outstanding local IRQ guards.
+    /// Any nonzero value keeps virtual interrupts masked on this vCPU.
     pub irq_off: UnsafeCell<u32>,
     /// Where the endovisor interrupted the kernelet, for `virq_entry`.
     pub virq_ip: UnsafeCell<u64>,
@@ -287,6 +282,10 @@ pub struct VcpuRec {
     /// How long the host has kept this vCPU off a processor while it was running
     /// kernelet code. Written by the endovisor.
     pub stolen_ns: UnsafeCell<u64>,
+    /// Where an IRQ guard last changed this vCPU from unmasked to masked.
+    pub(crate) last_irq_mask: core::sync::atomic::AtomicPtr<core::panic::Location<'static>>,
+    /// Remote senders post interrupts on a separate cache line.
+    pub pending: AtomicU32,
     /// Undelivered hardware timer samples taken outside guest userspace.
     pub kernel_ticks: AtomicU64,
     /// Undelivered hardware timer samples that interrupted guest userspace.
@@ -299,6 +298,11 @@ pub struct VcpuRec {
 // `repr(transparent)`, so the layout the endovisor's C mirror describes is
 // unchanged.
 unsafe impl Sync for VcpuRec {}
+
+const _: () = {
+    assert!(core::mem::offset_of!(VcpuRec, pending) == 64);
+    assert!(core::mem::size_of::<VcpuRec>() == 128);
+};
 
 /// Virtual interrupt lines.
 pub const VIRQ_TICK: u32 = 1 << 0;
@@ -316,6 +320,8 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     vcpu_entry: crate::vcpu_entry,
     virq_entry: crate::vcpu::klet_virq_entry,
     max_vcpus: crate::cpu::MAX_CPUS as u32,
+    cpu_local_start: core::ptr::addr_of!(crate::cpu::local::__cpu_local_start),
+    cpu_local_end: core::ptr::addr_of!(crate::cpu::local::__cpu_local_end),
     boot_requirements: KLET_BOOT_FOUR_LEVEL_PT
         | KLET_BOOT_AGENT_XFER
         | KLET_BOOT_FLUSH_CURRENT

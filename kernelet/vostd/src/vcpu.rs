@@ -9,19 +9,12 @@
 //!
 //! # Finding the record without a service call
 //!
-//! `CpuId::current()` is on the hottest path there is, so it cannot be a service
-//! call. The endovisor publishes three numbers in the boot arguments:
-//!
-//! - the `gs:`-relative offset of the host's current-task pointer,
-//! - the offset of the hooks pointer inside the host's task structure,
-//! - the offset of the vCPU record from the hooks pointer.
-//!
-//! Two dependent loads then give the record. The sequence is safe at any
-//! instruction boundary: whichever processor the carrier is on, the host's
-//! current-task pointer names *this* task, and this task's hooks name this
-//! vCPU's record. Linux migration preserves the carrier, and virtual IRQs
-//! resume the interrupted kernel task on the same vCPU. Only an explicit
-//! guest scheduling point can change which vCPU a task runs on.
+//! Linux publishes a pointer to the running carrier's embedded record on
+//! each host CPU.
+//! On migration, Linux publishes the same record in the new CPU's slot
+//! before the carrier resumes.
+//! A kernel upcall returns to this vCPU.
+//! Discard the pointer before a guest scheduling point.
 
 use core::{
     arch::{asm, global_asm},
@@ -30,73 +23,91 @@ use core::{
 
 use crate::abi::{svc, BootArgs, VcpuRec, VIRQ_CONSOLE, VIRQ_KICK, VIRQ_LINES, VIRQ_TICK};
 
-static GS_CURRENT_TASK: AtomicUsize = AtomicUsize::new(0);
-static TASK_HOOKS_OFF: AtomicUsize = AtomicUsize::new(0);
-static HOOKS_VREC_OFF: AtomicUsize = AtomicUsize::new(0);
+static GS_VREC: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_TEXT_LO: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_TEXT_HI: AtomicUsize = AtomicUsize::new(0);
 
-/// Records the host offsets. Called once, from `kernelet_entry`.
+/// Records the GS displacement and text bounds.
+/// Called once, from `kernelet_entry`.
 pub(crate) fn init_host_offsets(boot: &BootArgs) {
-    TASK_HOOKS_OFF.store(boot.task_hooks_off as usize, Ordering::Relaxed);
-    HOOKS_VREC_OFF.store(boot.hooks_vrec_off as usize, Ordering::Relaxed);
     IMAGE_TEXT_LO.store(boot.image_text_lo as usize, Ordering::Relaxed);
     IMAGE_TEXT_HI.store(boot.image_text_hi as usize, Ordering::Relaxed);
     // Published last: it is what `is_up` tests.
-    GS_CURRENT_TASK.store(boot.gs_current_task as usize, Ordering::Release);
+    GS_VREC.store(boot.gs_vrec as usize, Ordering::Release);
 }
 
 /// Whether the record can be found yet.
 #[inline]
 pub(crate) fn is_up() -> bool {
-    GS_CURRENT_TASK.load(Ordering::Acquire) != 0
+    GS_VREC.load(Ordering::Acquire) != 0
 }
 
 /// This vCPU's record.
 ///
-/// # Panics
-///
-/// Reads nonsense if called before `kernelet_entry`.
+/// Only valid after the boot CPU has published the offset.
+/// Never retain the result across a guest scheduling point.
 #[inline(always)]
 pub(crate) fn vrec() -> &'static VcpuRec {
-    let off_task = GS_CURRENT_TASK.load(Ordering::Relaxed);
-    let task: usize;
-    // SAFETY: the offset was published by the host and names its per-processor
-    // current-task pointer, which is a valid task pointer at every instruction.
-    unsafe {
-        asm!(
-            "mov {t}, gs:[{o}]",
-            t = out(reg) task,
-            o = in(reg) off_task,
-            options(nostack, readonly, preserves_flags),
-        );
+    // SAFETY: the carrier owns a live record throughout guest execution.
+    unsafe { &*vrec_ptr() }
+}
+
+/// Returns a raw pointer to the running carrier's vCPU record.
+///
+/// Use the original allocation pointer to address the trailing cells.
+/// A reference to the record covers only the fixed-size prefix.
+#[inline]
+pub(crate) fn vrec_ptr() -> *mut VcpuRec {
+    // SAFETY: the boot CPU publishes the displacement before guest cell access.
+    unsafe { vrec_at(GS_VREC.load(Ordering::Relaxed)) }
+}
+
+/// Returns the current record once the boot CPU has published the GS offset.
+///
+/// As with `vrec`, discard the result before a guest scheduling point.
+#[inline]
+pub(crate) fn try_vrec() -> Option<&'static VcpuRec> {
+    // One acquire load both checks publication and supplies the displacement.
+    let offset = GS_VREC.load(Ordering::Acquire);
+    if offset == 0 {
+        return None;
     }
-    let hooks_slot = task + TASK_HOOKS_OFF.load(Ordering::Relaxed);
-    // SAFETY: a carrier's task always has a non-null hooks pointer, and the vCPU
-    // record is embedded in the carrier record the hooks belong to.
-    let hooks = unsafe { core::ptr::read(hooks_slot as *const usize) };
-    // SAFETY: as above.
-    unsafe { &*((hooks + HOOKS_VREC_OFF.load(Ordering::Relaxed)) as *const VcpuRec) }
+    // SAFETY: the published displacement selects the running carrier's record.
+    Some(unsafe { &*vrec_at(offset) })
+}
+
+/// Loads the running carrier's record from the host per-CPU area.
+///
+/// # Safety
+///
+/// `offset` must be the GS displacement published by the endovisor.
+#[inline]
+unsafe fn vrec_at(offset: usize) -> *mut VcpuRec {
+    let rec: *mut VcpuRec;
+    // SAFETY: the endovisor installs the pointer before guest entry and on
+    // every switch-in. The carrier keeps this allocation alive while running.
+    unsafe {
+        asm!("mov {rec}, gs:[{offset}]", rec = out(reg) rec, offset = in(reg) offset,
+             options(nostack, readonly, preserves_flags));
+    }
+    rec
 }
 
 /// Tells the endovisor the low bound of the kernelet stack the current OSTD task
 /// is on, so that it will not push an upcall frame onto a stack with no room.
 #[inline(always)]
 pub(crate) fn publish_stack_limit(base: usize) {
-    if !is_up() {
+    let Some(rec) = try_vrec() else {
         return;
-    }
+    };
     // SAFETY: the field belongs to this vCPU's record and only vOSTD writes it.
-    unsafe { core::ptr::write_volatile(vrec().stack_limit.get(), base as u64) }
+    unsafe { core::ptr::write_volatile(rec.stack_limit.get(), base as u64) }
 }
 
 /// This vCPU's index.
 #[inline(always)]
 pub(crate) fn current_id() -> u32 {
-    if !is_up() {
-        return 0;
-    }
-    vrec().vcpu_id
+    try_vrec().map_or(0, |rec| rec.vcpu_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -106,7 +117,7 @@ pub(crate) fn current_id() -> u32 {
 /// Whether any virtual interrupt is waiting for this vCPU.
 #[inline(always)]
 pub(crate) fn has_pending() -> bool {
-    is_up() && vrec().pending.load(Ordering::Relaxed) != 0
+    try_vrec().is_some_and(|rec| rec.pending.load(Ordering::Relaxed) != 0)
 }
 
 // The assembly upcall stub. Never called: the endovisor points an interrupted

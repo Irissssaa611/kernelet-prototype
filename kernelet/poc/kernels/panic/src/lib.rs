@@ -56,6 +56,17 @@ fn raise_panic() {
 
 fn check() {
     assert!(ostd::task::Task::current().is_some());
+    if boot_info().kernel_cmdline == "irq-overflow" {
+        // Exercise the actual 31-bit limit without allocating a stack of guards.
+        const MAX_IRQ_GUARDS: u32 = (1 << 31) - 1;
+        for _ in 0..MAX_IRQ_GUARDS {
+            core::mem::forget(ostd::irq::disable_local());
+        }
+        ostd::early_println!("PANIC-CHECK IRQ guard count saturated");
+        let _overflow = ostd::irq::disable_local();
+        // A successful exit tells the checker that the extra guard was accepted.
+        poweroff(ExitCode::Success);
+    }
     assert_eq!(catch_unwind(|| 7).unwrap(), 7);
     println!("PANIC-CHECK normal-return");
     // Exercise FDE lookup and backtracing in both strategies, independently of

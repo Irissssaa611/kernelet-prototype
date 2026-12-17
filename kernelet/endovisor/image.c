@@ -325,6 +325,49 @@ done:
 	return 0;
 }
 
+// Validate the CPU-local template before allocating any per-vCPU copies.
+static int klet_image_cpu_local(struct klet_kind *kind)
+{
+	u64 start = U64_MAX, end = U64_MAX;
+	const struct klet_image_segment *seg;
+	unsigned int i;
+
+	for (i = 0; i < kind->nr_relocs; i++) {
+		const struct klet_image_reloc *r = &kind->relocs[i];
+
+		if (r->offset ==
+		    kind->entry_offset +
+			    offsetof(struct klet_entry_table, cpu_local_start))
+			start = r->addend;
+		if (r->offset ==
+		    kind->entry_offset +
+			    offsetof(struct klet_entry_table, cpu_local_end))
+			end = r->addend;
+	}
+	if (start == U64_MAX || end == U64_MAX || end < start ||
+	    !IS_ALIGNED(start, PAGE_SIZE) || end - start > KLET_CPU_LOCAL_MAX)
+		return -ENOEXEC;
+	seg = klet_image_segment(kind, start, end - start + sizeof(u32));
+	if (!seg || !(seg->flags & PF_W) ||
+	    !klet_image_range(start - seg->offset, end - start + sizeof(u32),
+			      seg->filesz))
+		return -ENOEXEC;
+	// Relocation must preserve the alignment trailer validated at registration.
+	for (i = 0; i < kind->nr_relocs; i++) {
+		u64 offset = kind->relocs[i].offset;
+
+		if (offset < end + sizeof(u32) && offset + sizeof(u64) > end)
+			return -ENOEXEC;
+	}
+	memcpy(&kind->cpu_local_align, kind->image + end, sizeof(u32));
+	if (!is_power_of_2(kind->cpu_local_align) ||
+	    kind->cpu_local_align > PAGE_SIZE)
+		return -ENOEXEC;
+	kind->cpu_local_offset = start;
+	kind->cpu_local_size = end - start;
+	return 0;
+}
+
 // Validate entry pointers before any sandbox maps or executes the image.
 static int klet_image_entry(struct klet_kind *kind)
 {
@@ -338,13 +381,19 @@ static int klet_image_entry(struct klet_kind *kind)
 	unsigned int i, j;
 	u32 unsupported;
 
-	seg = klet_image_segment(kind, kind->entry_offset, sizeof(*entry));
+	// Older ABIs can have a shorter table.
+	// Read only the common version first.
+	seg = klet_image_segment(kind, kind->entry_offset,
+				 sizeof(entry->abi_version));
 	if (!seg || !(seg->flags & PF_W) ||
 	    !IS_ALIGNED(kind->entry_offset, __alignof__(*entry)))
 		return -ENOEXEC;
 	entry = (const void *)(kind->image + kind->entry_offset);
 	if (entry->abi_version != KLET_ABI_VERSION)
 		return -EPROTO;
+	if (!klet_image_range(kind->entry_offset - seg->offset, sizeof(*entry),
+			      seg->filesz))
+		return -ENOEXEC;
 	unsupported = entry->boot_requirements &
 		      ~KLET_BOOT_PLATFORM_REQUIREMENTS;
 	unsupported &= ~(KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT);
@@ -375,7 +424,7 @@ static int klet_image_entry(struct klet_kind *kind)
 		if (!found)
 			return -ENOEXEC;
 	}
-	return 0;
+	return klet_image_cpu_local(kind);
 }
 
 // Validate a PIE and allocate immutable backing pages for the kind's lifetime.

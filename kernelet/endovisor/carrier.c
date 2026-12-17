@@ -40,12 +40,15 @@
  * nothing the kernelet held outlives the sandbox's carriers.
  */
 
+#include <linux/cgroup.h>
 #include <linux/compat.h>
+#include <linux/delay.h>
 #include <linux/entry-common.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/kernel.h>
 #include <linux/kernelet.h>
+#include <linux/memcontrol.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/preempt.h>
@@ -104,7 +107,7 @@ void klet_carrier_put(struct klet_carrier *c)
 		return;
 	if (c->task)
 		put_task_struct(c->task);
-	kfree(c);
+	kvfree(c->allocation);
 	atomic_inc(&klet_totals.carriers_freed);
 	klet_inst_put(inst);
 }
@@ -129,14 +132,75 @@ static void klet_coro_prepare(struct klet_carrier *c)
 	c->state = KLET_NEW;
 }
 
+static bool klet_test_fail_carrier;
+module_param(klet_test_fail_carrier, bool, 0600);
+MODULE_PARM_DESC(klet_test_fail_carrier,
+		 "fail carrier allocation when test hooks are enabled");
+
+static bool klet_test_pause_carrier;
+module_param(klet_test_pause_carrier, bool, 0600);
+MODULE_PARM_DESC(klet_test_pause_carrier,
+		 "pause carrier allocation after admission for the cgroup test");
+
+// Allocate the record and its static cells in the sandbox's memory cgroup.
+static struct klet_carrier *klet_carrier_alloc(struct klet_inst *inst)
+{
+	const size_t header = offsetof(struct klet_carrier, cpu_local);
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *previous;
+	struct klet_carrier *c;
+	size_t align, size, prefix;
+	u8 *raw;
+
+	if (klet_test_hooks) {
+		// Bound the wait even if the test process exits early.
+		for (int i = 0; READ_ONCE(klet_test_pause_carrier); i++) {
+			if (i == 1000)
+				return NULL;
+			msleep(5);
+		}
+		if (READ_ONCE(klet_test_fail_carrier))
+			return NULL;
+	}
+
+	// The carrier is not counted yet.
+	// Pin the effective memory controller and snapshot the layout before
+	// teardown can drop `inst->cgrp` and release the image kind.
+	spin_lock(&inst->lock);
+	if (inst->dying) {
+		spin_unlock(&inst->lock);
+		return NULL;
+	}
+	css = cgroup_get_e_css(inst->cgrp, &memory_cgrp_subsys);
+	align = max_t(size_t, __alignof__(struct klet_carrier),
+		      inst->kind->cpu_local_align);
+	size = struct_size(c, cpu_local, inst->kind->cpu_local_size);
+	spin_unlock(&inst->lock);
+
+	// Put the padding before the carrier so the cells immediately follow
+	// the vCPU record. A multiple of `align` also gives `kmalloc` the
+	// required alignment for small allocations.
+	prefix = ALIGN(header, align) - header;
+	size = ALIGN(size + prefix, align);
+	previous = set_active_memcg(mem_cgroup_from_css(css));
+	raw = size <= PAGE_SIZE ?
+		      kzalloc(size, GFP_KERNEL_ACCOUNT) :
+		      __vmalloc(size, GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+	set_active_memcg(previous);
+	css_put(css);
+	if (!raw)
+		return NULL;
+	c = (void *)(raw + prefix);
+	c->allocation = raw;
+	return c;
+}
+
 struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 {
-	struct klet_carrier *c;
+	struct klet_carrier *c = klet_carrier_alloc(inst);
 
-	c = kzalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return NULL;
-
 	c->hooks = klet_carrier_hooks;
 	c->inst = inst;
 	c->vcpu = vcpu;
@@ -151,14 +215,14 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 	/*
 	 * Masked, as a processor comes out of reset with IF clear: vOSTD unmasks
 	 * once it can take a virtual interrupt, vCPU 0 right after kernelet_entry
-	 * has published the host offsets and the others first thing in
+	 * has published the GS displacement and the others first thing in
 	 * vcpu_entry. Unmasked from the start, the watch timer could redirect a
 	 * carrier preempted in the first instructions of kernelet_entry into the
 	 * upcall stub before vOSTD can find its own record (the upcall then
 	 * reads the per-processor area at offset 0): seen once, with two
 	 * sandboxes booting at the same time.
 	 */
-	c->vrec.irq_off = 1;
+	c->vrec.irq_off = KLET_IRQ_EXPLICIT;
 	/* OSTD's preemption word starts at "no guards, no preemption wanted". */
 	c->vrec.preempt_info = 0x80000000u;
 	c->state = KLET_NEW;
@@ -177,7 +241,7 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 	if (inst->dying) {
 		spin_unlock(&inst->lock);
 		put_task_struct(c->task);
-		kfree(c);
+		kvfree(c->allocation);
 		return NULL;
 	}
 	klet_inst_get(inst); /* the record's, dropped when it is freed */
@@ -620,6 +684,10 @@ void klet_coro_main(struct klet_carrier *c)
 {
 	struct klet_inst *inst = c->inst;
 
+	// The sandbox maps and relocates its image after carriers are created.
+	// Initialize this copy once, before the vCPU can run guest code.
+	memcpy(c->cpu_local, inst->image_base + inst->kind->cpu_local_offset,
+	       inst->kind->cpu_local_size);
 	if (c->vcpu == 0)
 		inst->entry->kernelet_entry(&inst->boot, &klet_services);
 	else

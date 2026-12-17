@@ -70,42 +70,62 @@ A carrier and the kernelet need a small amount of shared state per virtual CPU, 
 struct klet_vcpu_rec {
 	u32 vcpu_id;            /* which virtual CPU this is: CpuId::current() reads it */
 	u32 nr_vcpus;
-	atomic_t pending;       /* virtual interrupts raised and not yet taken: the next chapter */
+	u32 reserved;
 	u32 preempt_info;       /* OSTD's preemption word: guard count and need-preempt bit */
-	u32 irq_off;            /* the virtual interrupt flag, inverted */
+	u32 irq_off;            // explicit mask and local IRQ guard count
 	u64 virq_ip;            /* where an upcall interrupted the kernelet: the next chapter */
 	u64 space;              /* the tenant address space this vCPU has activated: see tenant memory */
 	u64 stack_limit;        /* the bottom of the current task's kernelet stack */
 	u64 stolen_ns;          /* time off CPU during kernelet execution */
+	u64 last_irq_mask;      // last guard that masked an enabled vCPU
+	atomic_t pending __aligned(64);
 	atomic64_t kernel_ticks; /* watch samples in kernel mode awaiting delivery */
 	atomic64_t user_ticks;   /* watch samples in guest userspace awaiting delivery */
 };
 ```
 
-The record's place is what makes it fast to find: it is embedded in the endovisor's per-carrier structure, directly after the table of hooks that `task_struct` points at.
+The record occupies the last 128 bytes of the fixed part of the carrier.
+A flexible array follows it.
+The endovisor charges the carrier and its array to the memory cgroup selected at sandbox creation,
+even if Linux moves the carrier task to a different group after admission.
+Before the first guest instruction on each vCPU, the endovisor copies the instance's relocated template of static CPU-local cells into that array.
+The first cache line of the record holds the local guard counts.
+Remote senders write `pending` on the second line, so posting an interrupt does not displace the line containing those counts.
 
 <div class="background">
 
-**Linux: per-processor data and `%gs`.** Linux keeps a block of per-processor variables, and on x86-64 the segment register `%gs` points at the current processor's block, so that reading one of them is a single `mov` with a `%gs:` prefix, whichever processor the code is on. The current-task pointer in that block identifies the running carrier. The block's layout is Linux's own, so a module learns the offsets at run time.
+**Linux: per-processor data and `%gs`.** Linux keeps a block of variables per host processor.
+On x86-64 the kernel GS base selects the current processor's block.
+A GS-relative load at the same displacement therefore reads a different slot after Linux migrates a carrier.
 
 </div>
 
-When a sandbox starts, the endovisor publishes the offsets that lead from `%gs` to the record. It computes the `%gs`-relative offset of the current-task pointer, checks it by reading the pointer back and comparing it with `current`, and publishes it in the boot arguments together with the offset of the hooks pointer inside `task_struct` and the offset of the record from the hooks. vOSTD then finds its record with two dependent loads and no call:
+The endovisor publishes the displacement of one pointer in `BootArgs.gs_vrec`.
+When a carrier attaches or resumes, the endovisor writes the address of its embedded record into the local slot.
+It clears the slot on switch-out and detach.
+Linux still uses `task_struct.carrier_hooks` to find the carrier.
+The guest can go directly to its record.
 
-*Simplified from `vostd/src/vcpu.rs`: `vrec`.*
+*Simplified from `vostd/src/vcpu.rs`, function `vrec`.*
 
 ```rust
-pub(crate) fn vrec() -> &'static VcpuRec {
-    let task: usize;
-    unsafe { asm!("mov {t}, gs:[{o}]", t = out(reg) task, o = in(reg) GS_CURRENT_TASK) };
-    let hooks = unsafe { core::ptr::read((task + TASK_HOOKS_OFF) as *const usize) };
-    unsafe { &*((hooks + HOOKS_VREC_OFF) as *const VcpuRec) }
+let offset = GS_VREC.load(Ordering::Relaxed);
+let rec: *const VcpuRec;
+unsafe {
+    asm!("mov {rec}, gs:[{offset}]", rec = out(reg) rec, offset = in(reg) offset);
+    &*rec
 }
 ```
 
-The two loads are right even if the carrier moves between them: whichever processor the carrier is on, `%gs` names that processor's block, the block's current task is this carrier, and this carrier's hooks lead to this virtual CPU's record.
+A [static cell](../vostd/vcpu-local-state.md) declared by `cpu_local_cell!` lies at the record address plus 128 bytes plus its offset in the template.
+A host migration leaves that address valid.
+A guest kernel upcall also returns to the interrupted vCPU.
+A guest scheduling point can change vCPUs, so vOSTD resolves a fresh address after such a point.
 
-Everything OSTD keeps per CPU, such as the scheduler's run-queue locks and the timer callbacks, is in vOSTD an array with one slot per virtual CPU, indexed by the `vcpu_id` in the record. OSTD's preemption word (a guard count and a *need-preempt* bit meaning "switch tasks at the next chance") lives in the record itself, for a reason the next chapter gives.
+A naturally aligned integer up to eight bytes needs one instruction to read or write its value on x86-64.
+Other copies run with local virtual interrupts masked.
+Separately constructed `CpuLocalCell` values and objects declared by `cpu_local!` keep indexed storage.
+This lets a caller use `get_on_cpu` for a shareable remote object.
 
 ## Starting, idling, kicking
 
@@ -199,6 +219,11 @@ The instruction never touches the kernelet's buffer directly. `xrstor` reads a h
 
 <div class="recap">
 
-**Recap.** Linux schedules a sandbox's virtual CPUs, each carried by one Linux task; on each, the kernelet's own scheduler, injected by the kernel proper, picks which kernelet task runs. Tasks, stacks and the context switch are OSTD's own code; only the stack memory comes from the endovisor. Each virtual CPU has a record that vOSTD finds through Linux's per-processor current-task pointer in two loads. A virtual CPU is started with `vcpu_boot`, sleeps in Linux with `vcpu_idle` under a lost-wake-up-proof protocol, and is prodded with `vcpu_kick`.
+**Recap.** Linux schedules a sandbox's virtual CPUs, each carried by one Linux task.
+The kernelet's own scheduler picks the task that runs on each vCPU.
+Tasks, stacks and the context switch are OSTD's own code.
+The endovisor supplies the stack memory.
+Using the displacement in `BootArgs.gs_vrec`, vOSTD reads the running carrier's record pointer with one GS-relative load.
+A virtual CPU is started with `vcpu_boot`, sleeps in Linux with `vcpu_idle` under a lost-wake-up-proof protocol, and is prodded with `vcpu_kick`.
 
 </div>

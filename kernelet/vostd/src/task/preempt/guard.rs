@@ -25,6 +25,7 @@ impl GuardTransfer for DisabledPreemptGuard {
 }
 
 impl Drop for DisabledPreemptGuard {
+    #[inline]
     fn drop(&mut self) {
         super::cpu_local::dec_guard_count();
     }
@@ -32,6 +33,7 @@ impl Drop for DisabledPreemptGuard {
 
 /// Prevents guest task switches while allowing unmasked virtual interrupts.
 /// Linux may still preempt or migrate the carrier.
+#[inline]
 pub fn disable_preempt() -> DisabledPreemptGuard {
     super::cpu_local::inc_guard_count();
     DisabledPreemptGuard { _private: () }

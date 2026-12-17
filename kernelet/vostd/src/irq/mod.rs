@@ -8,9 +8,13 @@
 //! delivery. Both kinds of guard pin a guest task to its vCPU. Only an
 //! IRQ guard excludes virtual interrupt handlers.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 
-use crate::{sync::GuardTransfer, task::atomic_mode::InAtomicMode, util::id_set::Id};
+use crate::{
+    sync::GuardTransfer,
+    task::{atomic_mode::InAtomicMode, preempt::cpu_local},
+    vcpu,
+};
 
 /// Disables this virtual CPU's interrupts.
 ///
@@ -20,14 +24,9 @@ pub fn disable_local() -> DisabledLocalIrqGuard {
     DisabledLocalIrqGuard::new()
 }
 
-/// Diagnostics: who last masked each vCPU's interrupts.
-pub(crate) static LAST_MASK: [core::sync::atomic::AtomicPtr<core::panic::Location<'static>>;
-    crate::cpu::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; crate::cpu::MAX_CPUS];
-
+/// Returns the last location where an IRQ guard masked this vCPU, if recorded.
 pub(crate) fn last_mask() -> Option<&'static core::panic::Location<'static>> {
-    let v = crate::cpu::CpuId::current_racy().as_usize();
-    let p = LAST_MASK[v].load(Ordering::Relaxed);
+    let p = vcpu::try_vrec()?.last_irq_mask.load(Ordering::Relaxed);
     // SAFETY: only `&'static Location`s are stored.
     if p.is_null() {
         None
@@ -47,15 +46,8 @@ pub struct DisabledLocalIrqGuard {
 impl !Send for DisabledLocalIrqGuard {}
 impl !Sync for DisabledLocalIrqGuard {}
 
-// The low bit records whether the outermost guard masked an enabled vCPU.
-// The remaining bits count live guards, including guards transferred across a switch.
-const RESTORE_ENABLED: usize = 1;
-const GUARD_HOLD: usize = 1 << 1;
-static MASK_STATE: [AtomicUsize; crate::cpu::MAX_CPUS] =
-    [const { AtomicUsize::new(0) }; crate::cpu::MAX_CPUS];
-
 pub(crate) fn has_local_guard() -> bool {
-    MASK_STATE[crate::cpu::CpuId::current_racy().as_usize()].load(Ordering::Relaxed) >= GUARD_HOLD
+    cpu_local::has_irq_guard()
 }
 
 // SAFETY: every live guard contributes a hold on this vCPU's interrupt mask.
@@ -64,17 +56,13 @@ unsafe impl InAtomicMode for DisabledLocalIrqGuard {}
 impl DisabledLocalIrqGuard {
     #[track_caller]
     fn new() -> Self {
-        let enabled = crate::arch::irq::is_local_enabled();
-        if enabled {
-            crate::arch::irq::disable_local();
-        }
-        let v = crate::cpu::CpuId::current_racy().as_usize();
-        MASK_STATE[v].fetch_add(GUARD_HOLD + usize::from(enabled), Ordering::Relaxed);
-        if enabled {
-            LAST_MASK[v].store(
-                core::panic::Location::caller() as *const _ as *mut _,
-                Ordering::Relaxed,
-            );
+        if let Some(rec) = vcpu::try_vrec() {
+            if cpu_local::inc_irq_guard_count(rec) {
+                rec.last_irq_mask.store(
+                    core::ptr::from_ref(core::panic::Location::caller()).cast_mut(),
+                    Ordering::Relaxed,
+                );
+            }
         }
         Self { _private: () }
     }
@@ -97,11 +85,7 @@ impl GuardTransfer for DisabledLocalIrqGuard {
 
 impl Drop for DisabledLocalIrqGuard {
     fn drop(&mut self) {
-        let state = &MASK_STATE[crate::cpu::CpuId::current_racy().as_usize()];
-        if state.fetch_sub(GUARD_HOLD, Ordering::Relaxed) == GUARD_HOLD | RESTORE_ENABLED {
-            state.store(0, Ordering::Relaxed);
-            crate::arch::irq::enable_local();
-        }
+        cpu_local::dec_irq_guard_count();
     }
 }
 

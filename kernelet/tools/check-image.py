@@ -8,6 +8,10 @@ from pathlib import Path
 
 ENTRY_PREFIX = struct.Struct('<QQQQ')  # ABI version and three callbacks
 ENTRY_METADATA = struct.Struct('<II')
+ENTRY_LOCAL = struct.Struct('<QQ')
+LOCAL_ALIGNMENT = struct.Struct('<I')
+PAGE_SIZE = 4096
+CPU_LOCAL_MAX = 1024 * 1024
 KLET_BOOT_STABLE_TSC = 1 << 0
 KLET_BOOT_FOUR_LEVEL_PT = 1 << 1
 KLET_BOOT_AGENT_XFER = 1 << 2
@@ -39,7 +43,7 @@ def check(path):
         if kind == 2:
             dynamic.append((off, va, filesz))
             continue
-        if not memsz or perm not in (4, 5, 6) or align != 4096 or off % 4096 or va % 4096:
+        if not memsz or perm not in (4, 5, 6) or align != PAGE_SIZE or off % PAGE_SIZE or va % PAGE_SIZE:
             raise ValueError('load segment must be nonempty, page aligned, and R, RX, or RW')
         if va + memsz > 16 * 1024 * 1024:
             raise ValueError('image virtual span exceeds 16 MiB')
@@ -48,7 +52,7 @@ def check(path):
     if len(loads) != 3 or [s[4] for s in loads] != [5, 4, 6] or loads[0][0] != 0:
         raise ValueError('expected three RX/R/RW load segments starting at virtual offset zero')
     for previous, current in zip(loads, loads[1:]):
-        if (previous[1] + 4095) & ~4095 != current[0]:
+        if (previous[1] + PAGE_SIZE - 1) & -PAGE_SIZE != current[0]:
             raise ValueError('load segments overlap or leave a hole')
     def segment(va, size=1, writable=None, file_backed=False):
         for lo, hi, off, filesz, perm in loads:
@@ -57,7 +61,7 @@ def check(path):
                 return off + va - lo
         raise ValueError(f'address range {va:#x}+{size:#x} is not in an allowed load segment')
     # Entry is an object, not the initial instruction pointer: ABI + three callbacks and the CPU limit.
-    entry_offset = segment(entry, ENTRY_PREFIX.size + ENTRY_METADATA.size, writable=True, file_backed=True)
+    entry_offset = segment(entry, ENTRY_PREFIX.size + ENTRY_METADATA.size + ENTRY_LOCAL.size, writable=True, file_backed=True)
     abi_header = Path(__file__).resolve().parents[1] / 'endovisor/kernelet.h'
     abi_version = re.search(r'^#define\s+KLET_ABI_VERSION\s+([0-9]+)ULL\s*$', abi_header.read_text(), re.MULTILINE)
     if abi_version is None:
@@ -113,6 +117,19 @@ def check(path):
         target = relocations.get(entry + delta)
         if target is None or not loads[0][0] <= target < loads[0][1]:
             raise ValueError('entry callback is not relocated into executable code')
+    local_fields = entry + ENTRY_PREFIX.size + ENTRY_METADATA.size
+    start, end = (relocations.get(local_fields + i * 8) for i in range(2))
+    if start is None or end is None:
+        raise ValueError('CPU-local bounds must have relative relocations')
+    if start % PAGE_SIZE or end < start or end - start > CPU_LOCAL_MAX:
+        raise ValueError('invalid CPU-local template bounds')
+    size = end - start + LOCAL_ALIGNMENT.size
+    trailer = segment(start, size, writable=True, file_backed=True) + end - start
+    if any(target < end + LOCAL_ALIGNMENT.size and target + 8 > end for target in relocations):
+        raise ValueError('relocation overwrites CPU-local alignment')
+    align, = LOCAL_ALIGNMENT.unpack_from(data, trailer)
+    if not 0 < align <= PAGE_SIZE or align & (align - 1):
+        raise ValueError('invalid CPU-local alignment')
     print(f'image: {path}: ET_DYN, {len(loads)} load segments, {count} RELATIVE relocations, {len(data)} file bytes, {loads[-1][1]} bytes virtual span')
 
 

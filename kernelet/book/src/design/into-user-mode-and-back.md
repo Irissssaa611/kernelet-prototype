@@ -298,32 +298,32 @@ Page faults on tenant memory take a shorter path through the endovisor's own fau
 `make -C poc hello` boots Linux in QEMU, loads the module, runs the holder, and writes the serial log to `.build/serial-hello.log`. This excerpt omits unrelated Linux messages, the interface self-test and the counters printed at unload.
 
 ```
-INIT: loading endovisor.ko
-kernelet: endovisor loaded: /dev/endovisor, API 2, image ABI 10, fpu area 2432 B, tsc 2993050 kHz
+INIT: loading endovisor.ko klet_test_hooks=1
+endovisor: loading out-of-tree module taints kernel.
+kernelet: endovisor loaded: /dev/endovisor, API 2, image ABI 11, fpu area 2432 B, tsc 2993050 kHz, TEST HOOK on
 INIT: running /tests/10-hello
 RUN-TEST: running /holder register hello /hello.image
-kernelet: PIE image loaded: 167936 bytes, 155648 shared, 12288 private per instance, 557 relative relocations
-kernelet: kind 0 "hello" registered: an image of 232328 bytes, PIE text offsets [0x0, 0x172a0), 155648 bytes shared
+kernelet: PIE image loaded: 159744 bytes, 143360 shared, 16384 private per instance, 544 relative relocations
+kernelet: kind 0 "hello" registered: an image of 215928 bytes, PIE text offsets [0x0, 0x15c80), 143360 bytes shared
 holder: kind 0 registered: hello from /hello.image
 RUN-TEST: /holder register hello /hello.image exited 0
 RUN-TEST: running /holder run -c /sys/fs/cgroup/sandbox --console /hello.console --log /hello.log hello 1
 kernelet: sandbox 0 created: kind 0 "hello", 1 vcpu(s), memory 4096 KiB (max 65536 KiB), max_tasks 256, cmdline ""
 holder: sandbox 0 created: kind hello, 1 vcpu(s), cmdline ""
-kernelet: sandbox 0: vcpu 0 carrier (pid 53) arrived as kernelet/0/0: address space emptied, every signal ignored, dumpable 1 -> 0
-kernelet: sandbox 0: PIE mapping [0xffffbaf8000b3000, 0xffffbaf8000dc000), shared 155648 bytes, private 12288 bytes
-kernelet: sandbox 0: host offsets: gs:current 0x1fac0, task->carrier_hooks +1968, hooks->vrec +16
-kernelet: sandbox 0 prepared: kind "hello" loaded as its instance (12288 bytes of private data), grant 4096 KiB, charged to its control group
+kernelet: sandbox 0: vcpu 0 carrier (pid 64) arrived as kernelet/0/0: address space emptied, every signal ignored, dumpable 1 -> 0
+kernelet: sandbox 0: PIE mapping [0xffffb0c2c0351000, 0xffffb0c2c0378000), shared 143360 bytes, private 16384 bytes
+kernelet: sandbox 0 prepared: kind "hello" loaded as its instance (16384 bytes of private data), grant 4096 KiB, charged to its control group
 kernelet: sandbox 0: every virtual CPU's carrier has arrived (1); booting the kernelet
-kernelet: service stub: 8 cycles through the stack switch, 0 for the service body alone (least of 7 rounds of 2000, rdtsc, interrupts off)
-kernelet: space 1 created: root 0x7ca000, area [0x10000, 0x7ffffffff000), its own inode, mm owner a task
+kernelet: service stub: 16 cycles through the stack switch, 1 for the service body alone (least of 7 rounds of 2000, rdtsc, interrupts off)
+kernelet: space 1 created: root 0xf4c000, area [0x10000, 0x7ffffffff000), its own inode, mm owner a task
 kernelet: stopped, exit code 0
 kernelet: arming the eviction sweep every 1000 us on 2 cpu(s)
-kernelet: sandbox 0: vcpu 0 carrier (pid 53) dying
-kernelet: sandbox 0: vcpu 0 carrier (pid 53) lifeline closed, the last one
+kernelet: sandbox 0: vcpu 0 carrier (pid 64) dying
+kernelet: sandbox 0: vcpu 0 carrier (pid 64) lifeline closed, the last one
 kernelet: sandbox 0 is gone: 9 heap block(s) the kernelet still held freed (33504 bytes), 2 kernelet stack(s) returned to vmalloc (1 still in use)
 kernelet: sandbox 0 exited: the kernel proper powered off, exit code 0
 holder: sandbox 0 at its end: state 5 (exited), 1 vcpu(s), 4096 KiB granted, 14024 service call(s), 0 virtual interrupt(s), 0 line(s) dropped
-holder: sandbox 0 at its end: vcpu 0 pid 53 state 3 (gone), ran 3 ms, waited 0 ms runnable
+holder: sandbox 0 at its end: vcpu 0 pid 64 state 3 (gone), ran 6 ms, waited 0 ms runnable
 kernelet: sandbox 0 destroyed
 holder: sandbox 0 exited: the kernel proper powered off, exit code 0
 holder: no carrier left (module references: 0)
@@ -331,8 +331,8 @@ RUN-TEST: /holder run -c /sys/fs/cgroup/sandbox --console /hello.console --log /
 RUN-TEST: /hello.console: Hello, world
 RUN-TEST: /hello.console:
 RUN-TEST: /hello.console: 2 line(s)
-RUN-TEST: /hello.log: vOSTD up: grant 4096 KiB, linear map 0xffff9efe80000000, 1 vCPU(s), tsc 2993050 kHz, fpu area 2432 B
-RUN-TEST: /hello.log: vOSTD: heap: a 64-byte allocation and its free, 277 cycles the pair (least of 7 rounds of 1000, rdtsc)
+RUN-TEST: /hello.log: vOSTD up: grant 4096 KiB, linear map 0xffff954e00000000, 1 vCPU(s), tsc 2993050 kHz, fpu area 2432 B
+RUN-TEST: /hello.log: vOSTD: heap: a 64-byte allocation and its free, 500 cycles the pair (least of 7 rounds of 1000, rdtsc)
 RUN-TEST: /hello.log: 2 line(s)
 RUN-TEST: done
 INIT: /tests/10-hello exited 0
@@ -344,7 +344,10 @@ INIT: done
 
 The log follows one sandbox from registration to destruction. The holder [registers the image](the-endovisor-uapi.md#the-image-format-and-its-requirements) as a kind. The endovisor validates its PIE layout and retains its shared pages. The holder then creates the sandbox with a console file and a log file and [starts its one carrier](carriers.md#a-carrier-is-born-by-fork-and-exec) by fork and exec.
 
-The endovisor maps the shared code with private relocated data, publishes the offsets by which vOSTD will find its way around Linux, and [allocates the grant](the-kernelet-abi.md#the-grant-and-the-direct-map). Once the carrier arrives, the endovisor boots the kernelet. The kernelet times a heap allocation and its free on entry, then a service call that does nothing at its first log line. [What it costs](what-it-costs.md#the-crossing) explains the measurements.
+When the first carrier arrives, the endovisor maps the shared code with private relocated data and [allocates the grant](the-kernelet-abi.md#the-grant-and-the-direct-map).
+It passes the displacement of the [vCPU record pointer](tasks-and-virtual-cpus.md#the-virtual-cpu-record) in `BootArgs.gs_vrec`.
+With the only carrier ready, the endovisor boots the kernelet.
+The kernelet times a heap allocation and its free on entry, then a service call that does nothing at its first log line. [What it costs](what-it-costs.md#the-crossing) explains the measurements.
 
 The kernel proper creates its address space. The program's `write` arrives by the syscall hook and the kernel proper prints the message through `console_write` to the console file, followed by the message's own newline as an empty line. Its `exit` becomes the `stop` service, which arms the sweep that takes a processor back from a virtual CPU left spinning. The carrier dies and its lifeline closes. The last release returns what the kernelet held, including the stack the stopping carrier was still standing on. The holder reads the sandbox's statistics and closes its descriptor, releasing the remaining resources. The test prints the two files and the module unloads when its reference count reaches zero.
 

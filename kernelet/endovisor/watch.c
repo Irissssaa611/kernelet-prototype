@@ -58,7 +58,7 @@ static bool klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
 
 	WRITE_ONCE(c->vrec.virq_ip, regs->ip);
 	/* Order: mask first, then divert, so the stub always sees it masked. */
-	WRITE_ONCE(c->vrec.irq_off, 1);
+	WRITE_ONCE(c->vrec.irq_off, KLET_IRQ_EXPLICIT);
 	regs->ip = (unsigned long)c->inst->entry->virq_entry;
 	atomic_inc(&c->inst->n.virqs);
 	return true;

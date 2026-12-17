@@ -536,8 +536,18 @@ fn burn_us(us: u64) {
 // main
 // ---------------------------------------------------------------------------
 
+ostd::cpu_local_cell! {
+    static OWNER: u32 = u32::MAX;
+}
+
+fn init_owner() {
+    assert_eq!(OWNER.load(), u32::MAX);
+    OWNER.store(u32::from(CpuId::current_racy()));
+}
+
 #[ostd::main]
 pub fn main() {
+    init_owner();
     inject_scheduler(Box::leak(Box::new(PrioScheduler::new(num_cpus()))) as &dyn Scheduler<Task>);
     TRACE.disable_irq().lock().reserve(TRACE_CAP);
 
@@ -573,6 +583,7 @@ pub fn main() {
 }
 
 fn ap_main() {
+    init_owner();
     enable_preemption_on_cpu();
 }
 
@@ -1021,6 +1032,8 @@ fn scenario_preempt() {
 
     kernel_task(10, 1, Some(0), || {
         ostd::timer::register_callback_on_cpu(|| {
+            let _irq = ostd::irq::disable_local();
+            assert_eq!(OWNER.load(), 0);
             TICKS.fetch_add(1, Ordering::Relaxed);
             if TEST_HANDLER.swap(false, Ordering::Relaxed) {
                 let start_ns = ostd::klet::stolen_ns();
@@ -1037,7 +1050,10 @@ fn scenario_preempt() {
         println!("SCHED-CONTENTION begin");
 
         let irq = ostd::irq::disable_local();
+        let inner_irq = ostd::irq::disable_local();
         let ticks_before_mask = TICKS.load(Ordering::Relaxed);
+        // Out-of-order release must leave the inner guard in force.
+        drop(irq);
         let start_ns = ostd::klet::stolen_ns();
         burn_us(100_000);
         let masked_stolen_ns = ostd::klet::stolen_ns() - start_ns;
@@ -1045,7 +1061,8 @@ fn scenario_preempt() {
         // Stretch one pending callback to observe Linux switching the
         // carrier out inside the handler as well as under each guard.
         TEST_HANDLER.store(true, Ordering::Relaxed);
-        drop(irq);
+        drop(inner_irq);
+        assert_eq!(OWNER.load(), 0);
         let handler_stolen_ns = HANDLER_STOLEN_NS.load(Ordering::Relaxed);
         assert!(handler_stolen_ns > 0);
         let ticks_at_unmask = TICKS.load(Ordering::Relaxed);
