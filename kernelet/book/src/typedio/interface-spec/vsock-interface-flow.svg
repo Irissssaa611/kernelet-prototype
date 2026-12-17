@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 1576" width="1040" height="1576" role="img" aria-labelledby="title description">
+  <title id="title">TypedIO-vsock 接口调用流程</title>
+  <desc id="description">Kernelet A 从设备发现和队列提交开始，通过 Host 后端连接 kernelet B。双方通过 RX 的 Established 结果取得字节管道端点，随后直接通过管道收发和半关闭。</desc>
+  <defs>
+    <marker id="control-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#435db5"/>
+    </marker>
+    <marker id="data-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#147565"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #142138; }
+      .title { font-size: 37px; font-weight: 700; }
+      .section { font-size: 27px; font-weight: 700; }
+      .heading { font-size: 21px; font-weight: 700; }
+      .body { font-size: 19px; }
+      .note { font-size: 18px; fill: #40516a; }
+      .code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 17px; }
+      .label { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 16px; font-weight: 600; }
+      .control { fill: #324ea5; }
+      .data { fill: #116454; }
+      .card { fill: #ffffff; stroke: #ccd8ec; stroke-width: 1.5; }
+      .host-card { fill: #edf2ff; stroke: #c7d4f2; stroke-width: 1.5; }
+      .pipe-card { fill: #e8f6f0; stroke: #b0dacd; stroke-width: 1.5; }
+      .control-line { stroke: #435db5; stroke-width: 2.4; marker-end: url(#control-arrow); }
+      .data-line { stroke: #147565; stroke-width: 2.4; marker-end: url(#data-arrow); }
+    </style>
+  </defs>
+
+  <rect width="1040" height="1576" fill="#ffffff"/>
+  <text x="36" y="56" class="title">TypedIO-vsock 接口调用流程</text>
+  <text x="38" y="91" class="body">A（CID 3）连接 B（CID 4，端口 1234）上的服务</text>
+  <rect x="839" y="34" width="165" height="37" rx="7" fill="#edf2ff"/>
+  <text x="921.5" y="58" text-anchor="middle" class="label control">SOCK_STREAM</text>
+
+  <!-- Both frontends prepare local queues before the handshake. -->
+  <rect x="24" y="117" width="992" height="209" rx="14" fill="#f4f7fc"/>
+  <text x="42" y="153" class="section control">发现设备与准备队列</text>
+  <text x="44" y="187" class="body">A 和 B 各自执行</text>
+  <text x="224" y="187" class="code">discover::&lt;VsockProtocol&gt;() → Vec&lt;Device&lt;VsockProtocol&gt;&gt;</text>
+  <text x="224" y="214" class="code">Device::config() → VsockConfig</text>
+  <text x="224" y="241" class="code">Device::open_queue(options) → TX / RX</text>
+  <text x="663" y="241" class="note">各打开一次</text>
+  <text x="44" y="274" class="body">绑定中断并预投 RX</text>
+  <text x="224" y="274" class="code">Queue::bind_irq(&amp;line) → RX.try_submit(ReceiveEvent, tag)</text>
+  <text x="44" y="304" class="body">B 准备监听</text>
+  <text x="224" y="304" class="code">bind((4, 1234)) → listen(backlog)</text>
+  <text x="665" y="304" class="note">先登记 tag，取走 RX 结果后补投</text>
+
+  <!-- Rows in the handshake section are read from top to bottom. -->
+  <rect x="24" y="346" width="992" height="697" rx="14" fill="#f4f7fc"/>
+  <text x="42" y="384" class="section control">握手与端点交付</text>
+  <rect x="38" y="405" width="262" height="35" rx="6" fill="#e8eefc"/>
+  <rect x="342" y="405" width="356" height="35" rx="6" fill="#dfe8fa"/>
+  <rect x="740" y="405" width="262" height="35" rx="6" fill="#e8eefc"/>
+  <text x="169" y="429" text-anchor="middle" class="heading">前端 A</text>
+  <text x="520" y="429" text-anchor="middle" class="heading">Host 框架与 vsock 后端</text>
+  <text x="871" y="429" text-anchor="middle" class="heading">前端 B</text>
+
+  <rect x="38" y="451" width="262" height="100" rx="9" class="card"/>
+  <rect x="342" y="451" width="356" height="100" rx="9" class="host-card"/>
+  <text x="51" y="477" class="heading">connect() · TX tag 42</text>
+  <text x="51" y="500" class="code control">TX.try_submit(req, tag)</text>
+  <text x="51" y="522" class="code">req = SendControl(msg)</text>
+  <text x="51" y="544" class="code">msg.kind = ConnectOffer</text>
+  <text x="357" y="477" class="heading">框架派发给后端</text>
+  <text x="357" y="504" class="code control">Backend::handle(req)</text>
+  <text x="357" y="530" class="note">通过 caller() 和 message() 核对来源</text>
+  <line x1="301" y1="500" x2="338" y2="500" class="control-line"/>
+
+  <rect x="38" y="563" width="262" height="122" rx="9" class="card"/>
+  <rect x="342" y="563" width="356" height="122" rx="9" class="host-card"/>
+  <rect x="740" y="563" width="262" height="122" rx="9" class="card"/>
+  <text x="51" y="590" class="heading">取回 TX 完成结果</text>
+  <text x="51" y="616" class="code control">TX.try_pop_completion()</text>
+  <text x="51" y="642" class="code">tag 42 · ControlSent</text>
+  <text x="51" y="666" class="note">connect() 继续等待端点</text>
+  <text x="357" y="590" class="heading">后端分别完成两个队列请求</text>
+  <text x="357" y="616" class="code control">A.TX  finish(ControlSent)</text>
+  <text x="357" y="642" class="code control">B.RX  finish(Event(Control(msg)))</text>
+  <text x="357" y="666" class="note">用 B 预投的 ReceiveEvent 交付 msg</text>
+  <text x="753" y="590" class="heading">收到 ConnectOffer</text>
+  <text x="753" y="616" class="code control">RX.try_pop_completion()</text>
+  <text x="753" y="643" class="note">找到监听者并核对类型</text>
+  <text x="753" y="667" class="note">预留一个待 accept() 名额</text>
+  <line x1="341" y1="611" x2="304" y2="611" class="control-line"/>
+  <line x1="699" y1="637" x2="736" y2="637" class="control-line"/>
+
+  <rect x="342" y="697" width="356" height="100" rx="9" class="host-card"/>
+  <rect x="740" y="697" width="262" height="100" rx="9" class="card"/>
+  <text x="357" y="724" class="heading">框架派发，后端核对握手</text>
+  <text x="357" y="751" class="code control">Backend::handle(req)</text>
+  <text x="357" y="777" class="note">B 的 TX 请求也单独完成 ControlSent</text>
+  <text x="753" y="724" class="heading">确认同一次建连</text>
+  <text x="753" y="747" class="code control">TX.try_submit(req, tag)</text>
+  <text x="753" y="769" class="code">req = SendControl(msg)</text>
+  <text x="753" y="791" class="code">msg.kind = ConnectAccept</text>
+  <line x1="739" y1="746" x2="702" y2="746" class="control-line"/>
+
+  <rect x="38" y="809" width="262" height="147" rx="9" class="card"/>
+  <rect x="342" y="809" width="356" height="147" rx="9" class="host-card"/>
+  <rect x="740" y="809" width="262" height="147" rx="9" class="card"/>
+  <text x="51" y="837" class="heading">从 RX 取得本端管道端点</text>
+  <text x="51" y="864" class="code control">RX.try_pop_completion()</text>
+  <text x="51" y="891" class="code">Event(Established {…})</text>
+  <text x="51" y="918" class="note">核对握手并安装 tx / rx</text>
+  <text x="51" y="943" class="body">connect() 返回成功</text>
+  <text x="357" y="837" class="heading">框架创建两条单向管道</text>
+  <text x="357" y="864" class="body">Host 后端保留两个 PipeControl</text>
+  <text x="357" y="891" class="body">框架一起发布两个 RX 完成结果</text>
+  <text x="357" y="918" class="note">两个 RX 结果均发布后才可取出</text>
+  <text x="357" y="943" class="code control">HostRequest::try_finish_pair()</text>
+  <text x="753" y="837" class="heading">从 RX 取得本端管道端点</text>
+  <text x="753" y="864" class="code control">RX.try_pop_completion()</text>
+  <text x="753" y="891" class="code">Event(Established {…})</text>
+  <text x="753" y="918" class="note">核对握手并安装 tx / rx</text>
+  <text x="753" y="943" class="body">入队，供 accept() 取走</text>
+  <line x1="341" y1="883" x2="304" y2="883" class="control-line"/>
+  <line x1="699" y1="883" x2="736" y2="883" class="control-line"/>
+
+  <text x="43" y="991" class="code">Established { flow, attempt, data_mode, tx: Producer, rx: Consumer }</text>
+  <text x="43" y="1019" class="note">RequestTag 对应一次队列请求。AttemptId 从 ConnectOffer 沿用到 ConnectAccept 和 Established。</text>
+
+  <!-- Established endpoints cross between the two unidirectional pipes. -->
+  <rect x="24" y="1063" width="992" height="489" rx="14" fill="#f0f8f5"/>
+  <text x="42" y="1102" class="section data">通过管道收发与半关闭</text>
+  <text x="44" y="1132" class="note">A 和 B 通过已安装的端点访问共享缓冲区。应用数据直接走管道。</text>
+
+  <rect x="38" y="1150" width="262" height="143" rx="9" class="card"/>
+  <rect x="342" y="1150" width="356" height="143" rx="9" class="pipe-card"/>
+  <rect x="740" y="1150" width="262" height="143" rx="9" class="card"/>
+  <text x="51" y="1178" class="heading data">A · send()</text>
+  <text x="51" y="1205" class="code">tx.try_reserve(limit)</text>
+  <text x="51" y="1231" class="code">produce(&amp;mut src)</text>
+  <text x="51" y="1257" class="code">commit(n)</text>
+  <text x="357" y="1178" class="heading data">A → B 的共享缓冲区</text>
+  <text x="357" y="1209" class="code">A.tx (Producer) → B.rx (Consumer)</text>
+  <text x="357" y="1240" class="note">A 提交写入后，B 可以读取已发布字节。</text>
+  <text x="357" y="1268" class="note">B 提交读取后，A 可以复用释放的空间。</text>
+  <text x="753" y="1178" class="heading data">B · recv()</text>
+  <text x="753" y="1205" class="code">rx.try_reserve(limit)</text>
+  <text x="753" y="1231" class="code">consume(&amp;mut dst)</text>
+  <text x="753" y="1257" class="code">commit(m)</text>
+  <line x1="301" y1="1221" x2="338" y2="1221" class="data-line"/>
+  <line x1="699" y1="1221" x2="736" y2="1221" class="data-line"/>
+
+  <rect x="38" y="1305" width="262" height="49" rx="8" class="card"/>
+  <rect x="342" y="1305" width="356" height="49" rx="8" class="pipe-card"/>
+  <rect x="740" y="1305" width="262" height="49" rx="8" class="card"/>
+  <text x="169" y="1336" text-anchor="middle" class="code">A.rx (Consumer)</text>
+  <text x="520" y="1336" text-anchor="middle" class="body data">B → A 的独立管道</text>
+  <text x="871" y="1336" text-anchor="middle" class="code">B.tx (Producer)</text>
+  <line x1="341" y1="1330" x2="304" y2="1330" class="data-line"/>
+  <line x1="739" y1="1330" x2="702" y2="1330" class="data-line"/>
+
+  <rect x="38" y="1367" width="262" height="104" rx="9" class="card"/>
+  <rect x="342" y="1367" width="356" height="104" rx="9" class="pipe-card"/>
+  <rect x="740" y="1367" width="262" height="104" rx="9" class="card"/>
+  <text x="51" y="1396" class="heading data">A 关闭发送方向</text>
+  <text x="51" y="1424" class="code">shutdown(SHUT_WR)</text>
+  <text x="51" y="1451" class="note">前端释放本端写端 tx</text>
+  <text x="357" y="1396" class="heading data">A → B 的写端关闭</text>
+  <text x="357" y="1424" class="note">已提交的字节仍可读取。</text>
+  <text x="357" y="1451" class="note">反向管道仍可收发。</text>
+  <text x="753" y="1396" class="heading data">B 读完后看到 EOF</text>
+  <text x="753" y="1424" class="note">先消费剩余字节</text>
+  <text x="753" y="1451" class="code">recv() → 0</text>
+  <line x1="301" y1="1419" x2="338" y2="1419" class="data-line"/>
+  <line x1="699" y1="1419" x2="736" y2="1419" class="data-line"/>
+
+  <text x="43" y="1518" class="note">SOCK_SEQPACKET 使用同一套建连接口，发送时按整条记录提交长度、标志和正文。</text>
+</svg>
