@@ -157,6 +157,6 @@ operation — the disk sees writes in the order the sequencer released them.
 
 ## What's next
 
-The [interface specification](../interface-spec/) gives the exact Rust
+The [interface specification](../interface-spec/README.md) gives the exact Rust
 definitions for `BlockRequest`, `BlockReply`, `BlockConfig`, `BlockStatus`,
 `BlockTarget`, and every other type described here.

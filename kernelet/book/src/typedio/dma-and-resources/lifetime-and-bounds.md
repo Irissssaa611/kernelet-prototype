@@ -197,13 +197,13 @@ backend calls `finish_error` earlier.
 - How DMA buffers are allocated, mapped, and synchronized:
   [DMA buffers](dma-buffers.md).
 - How the queue accepts and drains requests:
-  [Request pipeline](../request-pipeline/).
+  [Request pipeline](../request-pipeline/README.md).
 - Exact signatures for retention hooks, cancel, and quota configuration:
-  [Interface specifications](../interface-spec/).
+  [Interface specifications](../interface-spec/README.md).
 
 ## What's next
 
-[Request pipeline](../request-pipeline/) follows a request from `try_submit`
+[Request pipeline](../request-pipeline/README.md) follows a request from `try_submit`
 through host admission, backend dispatch, completion publication, and
 IRQ-driven draining — the stages that use the retention and lifetime
 guarantees established here.

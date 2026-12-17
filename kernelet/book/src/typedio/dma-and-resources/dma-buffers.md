@@ -159,7 +159,7 @@ Other targets use bounce buffers.
 - How buffers are retained by the framework and retired after completion:
   [Lifetime and resource bounds](lifetime-and-bounds.md).
 - Exact type signatures and error variants for DMA allocation, mapping,
-  and synchronization: [Interface specifications](../interface-spec/).
+  and synchronization: [Interface specifications](../interface-spec/README.md).
 
 ## What's next
 

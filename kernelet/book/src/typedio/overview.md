@@ -168,22 +168,22 @@ Each section addresses a distinct part of the system:
 
 - **[Architecture](architecture.md)** lays out the layers, their responsibilities, and
   the data flow from frontend submission to backend completion.
-- **[Protocol](protocol/)** defines how Rust types cross the boundary: the `Message`
+- **[Protocol](protocol/README.md)** defines how Rust types cross the boundary: the `Message`
   trait, admissible types, transfer representation, schema agreement, and device
   discovery.
-- **[DMA and resources](dma-and-resources/)** covers DMA buffer preparation, request
+- **[DMA and resources](dma-and-resources/README.md)** covers DMA buffer preparation, request
   retention, host access, synchronization, and the lifetime state machine that
   guarantees safe reclamation.
-- **[Request pipeline](request-pipeline/)** follows a request from `try_submit`
+- **[Request pipeline](request-pipeline/README.md)** follows a request from `try_submit`
   through host admission, backend dispatch, completion publication, and IRQ-driven
   draining.
-- **[Byte pipes](byte-pipes/)** describes the circular-buffer storage, reservations,
+- **[Byte pipes](byte-pipes/README.md)** describes the circular-buffer storage, reservations,
   vectored I/O callbacks, readiness notification, and endpoint lifecycles for
   streaming data.
-- **[Device designs](devices/)** show how the common mechanisms are assembled into
+- **[Device designs](devices/README.md)** show how the common mechanisms are assembled into
   complete device protocols — starting with Vsock and Block — and how the safe
   backend integrates with Linux adapters.
-- **[Interface specifications](interface-spec/)** provide the exact Rust signatures,
+- **[Interface specifications](interface-spec/README.md)** provide the exact Rust signatures,
   contracts, error conditions, concurrency rules, and inter-interface relationships
   needed by an implementer.
 

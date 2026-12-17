@@ -173,17 +173,17 @@ different options.
 This document covers finding devices and opening queues.
 The following topics are in other sections:
 
-- Submission and completion through an open queue: [Request pipeline](../request-pipeline/).
-- How DMA buffers are prepared and retained: [DMA and resources](../dma-and-resources/).
+- Submission and completion through an open queue: [Request pipeline](../request-pipeline/README.md).
+- How DMA buffers are prepared and retained: [DMA and resources](../dma-and-resources/README.md).
 - How the host framework retains buffers and retires them after completion:
-  [DMA and resources](../dma-and-resources/).
+  [DMA and resources](../dma-and-resources/README.md).
 - Exact signatures and error variants for `discover`, `config`, and `open`:
-  [Interface specifications](../interface-spec/).
+  [Interface specifications](../interface-spec/README.md).
 
 ---
 
 ## What's next
 
-[Request pipeline](../request-pipeline/) follows a request from `try_submit`
+[Request pipeline](../request-pipeline/README.md) follows a request from `try_submit`
 through host admission, backend dispatch, completion publication, and
 IRQ-driven draining — the stages that begin where discovery ends.

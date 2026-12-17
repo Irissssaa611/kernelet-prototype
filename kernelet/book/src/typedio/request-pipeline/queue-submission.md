@@ -168,4 +168,4 @@ and the frontend drains both through `try_pop_completion`.
 - How the backend receives and processes requests:
   [Backend dispatch](backend-dispatch.md).
 - Exact signatures, error variants, and concurrency contracts:
-  [Interface specifications](../interface-spec/).
+  [Interface specifications](../interface-spec/README.md).

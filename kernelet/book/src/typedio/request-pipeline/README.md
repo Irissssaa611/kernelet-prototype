@@ -21,6 +21,6 @@ boundary:
 | Understand how backends receive requests and publish results | [Backend dispatch](backend-dispatch.md) |
 | Understand IRQ binding, the draining loop, and the rearm handshake | [Interrupts and draining](irq-and-draining.md) |
 
-The [interface specification](../interface-spec/) gives the exact signatures,
+The [interface specification](../interface-spec/README.md) gives the exact signatures,
 error variants, concurrency rules, and ordering contracts for every API
 described here.

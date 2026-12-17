@@ -162,6 +162,6 @@ host quarantines the allocation — the same lifetime rules as DMA buffers.
 - How reservations work and how bytes are transferred:
   [Reservations and transfer](reservations-and-transfer.md).
 - How the vsock backend creates pipes and delivers endpoints:
-  [Device designs](../devices/).
+  [Device designs](../devices/README.md).
 - Exact signatures, error variants, and the `PipeError` type definition:
-  [Interface specifications](../interface-spec/).
+  [Interface specifications](../interface-spec/README.md).

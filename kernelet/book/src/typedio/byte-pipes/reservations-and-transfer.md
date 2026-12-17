@@ -202,6 +202,6 @@ repeat until the application's bytes are exhausted or the pipe is full.
   behave when dropped or transferred:
   [Lifecycle and notifications](lifecycle-and-notifications.md).
 - How the vsock backend creates pipes and delivers endpoints during
-  connection setup: [Device designs](../devices/).
+  connection setup: [Device designs](../devices/README.md).
 - Exact signatures, error variants, and the `PipeError` type definition:
-  [Interface specifications](../interface-spec/).
+  [Interface specifications](../interface-spec/README.md).

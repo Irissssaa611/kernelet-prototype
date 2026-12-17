@@ -215,7 +215,7 @@ commits publish progress.
 No control message, no queue submission, no metadata copy is needed per chunk
 of stream payload — only the reservation and commit operations.
 
-See [Byte pipes](byte-pipes/) for the full mechanism and [Vsock design](devices/)
+See [Byte pipes](byte-pipes/README.md) for the full mechanism and [Vsock design](devices/README.md)
 for how pipes carry established connections.
 
 ## What's next

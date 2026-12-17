@@ -78,5 +78,5 @@ the communicating parties.
 | Understand endpoints, reservations, and how bytes are transferred | [Reservations and transfer](reservations-and-transfer.md) |
 | Understand closing, readiness notification, and endpoint lifecycles | [Lifecycle and notifications](lifecycle-and-notifications.md) |
 
-The [interface specification](../interface-spec/) gives the exact signatures
+The [interface specification](../interface-spec/README.md) gives the exact signatures
 and contracts for every type and method described here.
