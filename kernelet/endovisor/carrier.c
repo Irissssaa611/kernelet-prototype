@@ -129,10 +129,17 @@ static void klet_coro_prepare(struct klet_carrier *c)
 	c->state = KLET_NEW;
 }
 
+static bool klet_test_fail_carrier;
+module_param(klet_test_fail_carrier, bool, 0600);
+MODULE_PARM_DESC(klet_test_fail_carrier,
+		 "fail carrier allocation when test hooks are enabled");
+
 struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 {
 	struct klet_carrier *c;
 
+	if (klet_test_hooks && READ_ONCE(klet_test_fail_carrier))
+		return NULL;
 	c = kzalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return NULL;

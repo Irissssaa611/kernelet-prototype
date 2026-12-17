@@ -446,6 +446,52 @@ static _Noreturn void setup_failed(const char *operation)
 	exit(1);
 }
 
+static void set_test_hook(const char *name, int enabled)
+{
+	char path[128];
+
+	snprintf(path, sizeof(path), "/sys/module/endovisor/parameters/%s",
+		 name);
+	int fd = open(path, O_WRONLY);
+
+	if (fd < 0 || write(fd, enabled ? "1" : "0", 1) != 1)
+		setup_failed(name);
+	close(fd);
+}
+
+// Keep the sandbox descriptor open so its final close cannot mask a stalled boot.
+static void carrier_allocation_failure(int sys_fd, int kind)
+{
+	int fd = create(sys_fd, kind, 2, 4 << 20, 4 << 20, 0, 0);
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	struct klet_exit ex;
+	pid_t carriers[2];
+
+	for (int i = 0; i < 2; i++) {
+		int exec = get_exec(fd, i);
+
+		if (i == 1)
+			set_test_hook("klet_test_fail_carrier", 1);
+		if (exec < 0 || (carriers[i] = exec_child(exec, 1, NULL)) < 0)
+			setup_failed(
+				"start carrier for allocation failure test");
+		close(exec);
+		if (!i && !vcpu_state_becomes(fd, 0, KLET_VCPU_WAITING, 5000))
+			setup_failed("wait for the first carrier");
+	}
+	ok(poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN) &&
+		   read(fd, &ex, sizeof(ex)) == sizeof(ex) &&
+		   ex.how == KLET_END_KILLED &&
+		   ex.reason == KLET_KILLED_CARRIER_LOST,
+	   "second carrier allocation failure ends the sandbox",
+	   "missing or incorrect exit record");
+	set_test_hook("klet_test_fail_carrier", 0);
+	close(fd);
+	for (int i = 0; i < 2; i++)
+		if (waitpid(carriers[i], NULL, 0) != carriers[i])
+			setup_failed("reap carrier after allocation failure");
+}
+
 // Start a grant in a dedicated cgroup. With a smaller limit the
 // partial allocation must roll back. With enough room the first carrier
 // waits for the second, and the last close must release the entire grant.
@@ -796,6 +842,7 @@ int main(int argc, char **argv)
 		"KLET_CREATE refuses the root control group (EPERM)");
 	join_cgroup(CG_SELF);
 	descriptor_contract(sys_fd, kind);
+	carrier_allocation_failure(sys_fd, kind);
 	{
 		int control =
 			open("/sys/fs/cgroup/cgroup.subtree_control", O_WRONLY);

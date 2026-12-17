@@ -41,7 +41,8 @@ IRQ masks leave Linux free to schedule the carrier in all three modes.
 
 | parameter | default | what it does |
 |---|---|---|
-| `klet_test_hooks` | 0 | the test hook: a `vm_map` whose protection carries `KLET_PROT_TEST_SLEEP` sleeps in Linux; `make -C poc mem-conc` turns it on |
+| `klet_test_hooks` | 0 | enable the carrier tests and the sleep hook for `vm_map` calls with `KLET_PROT_TEST_SLEEP` |
+| `klet_test_fail_carrier` | 0 | fail carrier allocation while test hooks are enabled |
 | `klet_test_sleep_ms` | 20 | how long such a `vm_map` sleeps, in milliseconds |
 
 ## Files

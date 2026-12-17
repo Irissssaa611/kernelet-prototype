@@ -74,9 +74,8 @@ static struct linux_binfmt klet_format;
  */
 bool klet_test_hooks;
 module_param(klet_test_hooks, bool, 0444);
-MODULE_PARM_DESC(
-	klet_test_hooks,
-	"enable the test hook: test-flagged vm_map calls sleep (default off)");
+MODULE_PARM_DESC(klet_test_hooks,
+		 "enable the carrier and vm_map test hooks (default off)");
 unsigned int klet_test_sleep_ms = 20;
 module_param(klet_test_sleep_ms, uint, 0444);
 MODULE_PARM_DESC(klet_test_sleep_ms,
@@ -323,7 +322,12 @@ static int klet_load_binary(struct linux_binprm *bprm)
 
 	c = klet_carrier_new(inst, vcpu);
 	if (!c) {
+		// After `begin_new_exec` the slot cannot be retried.
+		// A failed allocation leaves no lifeline to notify the other carriers.
 		err = READ_ONCE(inst->dying) ? -ESRCH : -ENOMEM;
+		if (err == -ENOMEM)
+			klet_end(inst, KLET_END_KILLED, 0,
+				 KLET_KILLED_CARRIER_LOST);
 		goto kill;
 	}
 	err = klet_carrier_attach(c);

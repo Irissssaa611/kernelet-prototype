@@ -144,7 +144,7 @@ endef
 # The hello boot runs uapi-check, the endovisor UAPI's errors, first; then the
 # 100-line kernel with its console and log in files, which are shown after it.
 stage-hello: endovisor-module image $(HOLDER) $(BUILD)/uapi-check $(RUNTEST)
-	$(call stage_base,)
+	$(call stage_base,klet_test_hooks=1)
 	cp $(BUILD)/uapi-check $(STAGE)/uapi-check
 	$(call stage_cmd,hello)
 	printf '%s\n' \
@@ -826,7 +826,7 @@ check-probe-seccomp:
 	exit $$rc
 
 # uapi-check's checks, every one of which must pass (poc/tests/hello/uapi-check.c).
-UAPI_CHECKS := 129
+UAPI_CHECKS := 130
 # The probe ended by KLET_KILL: the sandbox is marked dying first, so the
 # watch timer stops and leaves the carrier spinning in kernelet code to the
 # eviction sweep, which the kill arms because no root carrier is left to.
