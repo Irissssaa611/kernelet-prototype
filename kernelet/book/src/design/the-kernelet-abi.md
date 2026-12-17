@@ -35,7 +35,8 @@ pub struct BootArgs {
     pub grant_len: u64,          // total bytes in the grant
     pub linear_map_base: u64,    // where Linux maps all of physical memory
     pub nr_vcpus: u64,           // how many virtual CPUs the sandbox has
-    // ... how to find the virtual CPU record, and the floating-point area's size
+    pub gs_vrec: u64,           // GS displacement of the local record pointer
+    // ... floating-point area size and alignment
     pub tsc_khz: u64,            // the cycle counter's frequency
     // ... command line and other host information
     pub initramfs_ptr: u64,      // immutable snapshot in this instance
@@ -76,6 +77,8 @@ pub struct EntryTable {
     pub virq_entry: unsafe extern "C" fn(),
     pub max_vcpus: u32,
     pub boot_requirements: u32,
+    pub cpu_local_start: *const u8,
+    pub cpu_local_end: *const u8,
 }
 ```
 
@@ -97,17 +100,35 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     vcpu_entry: crate::vcpu_entry,
     virq_entry: crate::vcpu::klet_virq_entry,
     max_vcpus: crate::cpu::MAX_CPUS as u32,
+    cpu_local_start: core::ptr::addr_of!(crate::cpu::local::__cpu_local_start),
+    cpu_local_end: core::ptr::addr_of!(crate::cpu::local::__cpu_local_end),
     boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
 
-The endovisor and vOSTD both use image ABI version 10. The endovisor checks `abi_version` at registration and reports `EPROTO` on a mismatch.
+The endovisor and vOSTD both use image ABI version 11.
+At registration the endovisor checks `abi_version` before requiring the full ABI 11 entry table.
+An older, shorter table returns `EPROTO` for the version mismatch.
+The entire 56-byte table must lie in the file-backed part of the writable segment.
+Registration returns `ENOEXEC` if any part of the table lies in the zero-filled tail, even when relocations would initialize it.
 Registration fails with `ENOEXEC` if `max_vcpus` is zero or `boot_requirements` contains unknown bits.
 All vOSTD images set bit 1, `KLET_BOOT_FOUR_LEVEL_PT`, because their guest page walker uses four levels.
 They set bit 3, `KLET_BOOT_FLUSH_CURRENT`, to require [flushing the active space](tenant-memory-on-linux-page-tables.md) through `vm_flush`.
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.
 If any check fails, exec reports `EOPNOTSUPP`.
+
+The last two entry fields delimit a half-open interval in the writable, file-backed load segment.
+Both fields require relative relocations.
+The template starts on a page boundary and spans at most 1 MiB.
+The four bytes at `cpu_local_end` encode its alignment as a little-endian power of two from 1 through 4096.
+Relocations may update pointers inside the template.
+Registration returns `ENOEXEC` for invalid bounds, invalid alignment or a relocation that would overwrite any of those four bytes.
+
+Each carrier gets an aligned copy of the relocated bytes immediately after its [virtual CPU record](tasks-and-virtual-cpus.md#the-virtual-cpu-record).
+The endovisor publishes the record pointer at the kernel GS displacement in `gs_vrec` before guest execution.
+The displacement belongs to the running host build.
+Rebuild older guest images for ABI 11.
 
 ## The grant and the direct map
 

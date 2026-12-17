@@ -26,7 +26,8 @@ pub fn poweroff(code: ExitCode) -> ! {
     stop(code)
 }
 
-fn stop(code: ExitCode) -> ! {
+/// Stops the sandbox without running guest poweroff callbacks.
+pub(crate) fn stop(code: ExitCode) -> ! {
     let code = match code {
         ExitCode::Success => 0,
         ExitCode::Failure => 1,

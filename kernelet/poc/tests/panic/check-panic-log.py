@@ -17,6 +17,8 @@ def check(log, strategy):
     assert "PANIC-CHECK explicit-abort" in log
     command = "RUN-TEST: /holder run -k -c /sys/fs/cgroup/sandbox panic 1"
     assert f"{command} abort exited 1" in log, "explicit abort did not terminate"
+    assert log.count("PANIC-CHECK IRQ guard count saturated") == 1
+    assert log.count(f"{command} irq-overflow exited 1") == 1, "IRQ overflow did not stop the sandbox"
     if strategy == "unwind":
         assert f"{command} catch exited 0" in log, "recovered task did not succeed"
         assert log.count("PANIC-CHECK handler") == 2
@@ -30,7 +32,7 @@ def check(log, strategy):
         assert "PANIC-CHECK abort" in log
     for marker in ("PANIC-CHECK FAIL", "BUG:", "Oops:", "WARNING:", "Kernel panic"):
         assert marker not in log, marker
-    assert log.count("holder: no carrier left (module references: 0)") == 2
+    assert log.count("holder: no carrier left (module references: 0)") == 3
     assert "INIT: unloaded endovisor" in log
     for resource in ("heap", "kernelet stacks", "carrier records"):
         assert re.search(rf"kernelet: {resource}: [^\n]*, 0 live", log), resource

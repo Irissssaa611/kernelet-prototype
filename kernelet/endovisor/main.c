@@ -2,8 +2,8 @@
 /*
  * Module init and exit; the device, /dev/endovisor, and its system operations
  * (the kinds: KLET_KIND_REGISTER, KLET_KIND_LIST, KLET_KIND_UNREGISTER;
- * KLET_CREATE is sandbox.c's), the carrier lifeline, the offsets for vCPU
- * lookup and the binary-format handler for carrier tasks.
+ * KLET_CREATE is sandbox.c's), the carrier lifeline, and the binary-format
+ * handler for carrier tasks.
  *
  * Also here are the memory test hooks, the refusal
  * to load on a kernel that emulates the vsyscall page, and the counters
@@ -47,7 +47,6 @@
 
 #include <asm/current.h>
 #include <asm/io.h>
-#include <asm/msr.h>
 #include <asm/processor.h>
 #include <asm/ptrace.h>
 #include <asm/tsc.h>
@@ -115,50 +114,6 @@ struct file *klet_lifeline_create(struct klet_carrier *c)
 	if (IS_ERR(file))
 		klet_carrier_put(c);
 	return file;
-}
-
-/* ------------------------------------------------------------------ */
-/* The three host offsets vOSTD needs without a service call           */
-/* ------------------------------------------------------------------ */
-
-/*
- * `CpuId::current()` is on the hottest path the kernelet has, so it cannot be a
- * service call. What vOSTD does instead is two dependent loads: the host's
- * per-processor current-task pointer through `gs:`, the hooks pointer inside that
- * task, and then the vCPU record, which is embedded in the carrier record the hooks
- * belong to.
- *
- * The gs offset is derived at run time from the segment base rather
- * than from the linkage value of the per-cpu symbol, and then checked: a wrong
- * offset here would have the kernelet reading and writing arbitrary host memory, so
- * the sandbox does not start if the check fails.
- */
-int klet_publish_host_offsets(struct klet_inst *inst)
-{
-	unsigned long gsbase, off_cur;
-	struct task_struct *seen;
-
-	preempt_disable();
-	rdmsrl(MSR_GS_BASE, gsbase);
-	off_cur = (unsigned long)this_cpu_ptr(&current_task) - gsbase;
-	seen = *(struct task_struct **)(gsbase + off_cur);
-	preempt_enable();
-
-	if (seen != current) {
-		pr_err("kernelet: the gs: offset of the current-task pointer looks wrong (%#lx gives %p, expected %p)\n",
-		       off_cur, seen, current);
-		return -ELIBBAD;
-	}
-
-	inst->boot.gs_current_task = off_cur;
-	inst->boot.task_hooks_off = offsetof(struct task_struct, carrier_hooks);
-	inst->boot.hooks_vrec_off = offsetof(struct klet_carrier, vrec) -
-				    offsetof(struct klet_carrier, hooks);
-
-	pr_info("kernelet: sandbox %d: host offsets: gs:current %#llx, task->carrier_hooks +%llu, hooks->vrec +%llu\n",
-		inst->slot, inst->boot.gs_current_task,
-		inst->boot.task_hooks_off, inst->boot.hooks_vrec_off);
-	return 0;
 }
 
 /* ------------------------------------------------------------------ */

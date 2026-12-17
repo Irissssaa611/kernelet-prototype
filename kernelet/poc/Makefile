@@ -145,10 +145,16 @@ endef
 # 100-line kernel with its console and log in files, which are shown after it.
 stage-hello: endovisor-module image $(HOLDER) $(BUILD)/uapi-check $(RUNTEST)
 	$(call stage_base,klet_test_hooks=1)
+	# Relink the same kernel with 512 KiB of extra data per carrier.
+	awk '/HIDDEN[[:space:]]*\([[:space:]]*__cpu_local_end[[:space:]]*=/ { print "        . += 512K;"; n++ } \
+	     { print } END { if (n != 1) { print "expected one __cpu_local_end definition" > "/dev/stderr"; exit 1 } }' \
+	     $(KLET_LINKER_SCRIPT) > $(BUILD)/large-local.lds
+	$(SUITE_MAKE) image IMAGE=$(BUILD)/large-local.image KLET_LINKER_SCRIPT=$(BUILD)/large-local.lds
+	cp $(BUILD)/large-local.image $(STAGE)/
 	cp $(BUILD)/uapi-check $(STAGE)/uapi-check
 	$(call stage_cmd,hello)
 	printf '%s\n' \
-	  'run /uapi-check /hello.image' \
+	  'run /uapi-check /hello.image /large-local.image' \
 	  'run /holder register hello /hello.image' \
 	  'run /holder run -c $(SANDBOX_CG) --console /hello.console --log /hello.log hello 1' \
 	  'show /hello.console' \
@@ -173,7 +179,8 @@ stage-panic: endovisor-module image $(HOLDER) $(RUNTEST)
 	printf '%s\n' \
 	  'run /holder register panic /paniccheck.image' \
 	  'run /holder run -k -c $(SANDBOX_CG) panic 1 catch' \
-	  'run /holder run -k -c $(SANDBOX_CG) panic 1 abort' > $(STAGE)/tests/10-panic.cmd
+	  'run /holder run -k -c $(SANDBOX_CG) panic 1 abort' \
+	  'run /holder run -k -c $(SANDBOX_CG) panic 1 irq-overflow' > $(STAGE)/tests/10-panic.cmd
 
 panic-test:
 	$(SUITE_MAKE) panic-test-one KLET_PANIC=abort
@@ -826,7 +833,7 @@ check-probe-seccomp:
 	exit $$rc
 
 # uapi-check's checks, every one of which must pass (poc/tests/hello/uapi-check.c).
-UAPI_CHECKS := 130
+UAPI_CHECKS := 139
 # The probe ended by KLET_KILL: the sandbox is marked dying first, so the
 # watch timer stops and leaves the carrier spinning in kernelet code to the
 # eviction sweep, which the kill arms because no root carrier is left to.

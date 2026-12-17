@@ -106,7 +106,7 @@ static bool klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
 		return false;                            /* no limit published, or not enough stack for the handler */
 
 	WRITE_ONCE(c->vrec.virq_ip, regs->ip);       /* where we interrupted the kernelet */
-	WRITE_ONCE(c->vrec.irq_off, 1);              /* mask, as hardware clears IF when it takes an interrupt */
+	WRITE_ONCE(c->vrec.irq_off, KLET_IRQ_EXPLICIT);              /* mask, as hardware clears IF when it takes an interrupt */
 	regs->ip = (unsigned long)c->inst->entry->virq_entry;   /* return there instead */
 	return true;
 }
@@ -190,27 +190,53 @@ The scheduler drains pending interrupts before inspecting the run queue. It clea
 
 Two separate fields in the record stand for the two ways a kernel defers work. As on a machine, masking interrupts holds off the handler, and a preemption guard holds off only the task switch.
 
-- `irq_off` is the virtual interrupt flag, inverted. vOSTD sets it where OSTD's interrupts-off guard, `irq::disable_local()`, would clear the processor's flag, and clears it when the guard drops; the endovisor sets it when it redirects into the upcall, and the upcall clears it at the end. While it is set, the endovisor cannot redirect another upcall.
-- The **guard count**, the low bits of `preempt_info`, is how many preemption guards are held, counting spin locks that disable preemption; a lock that disables interrupts sets `irq_off` instead. What a guard *means* is that no task switch happens on this virtual CPU while it is held. An explicit `might_preempt` check sees the guard count and leaves the request pending. Dropping the guard does not schedule.
+- In `irq_off`, bit 31 masks interrupts explicitly during startup, an upcall or a local copy.
+  Bits 0–30 count live IRQ guards.
+  The endovisor can redirect execution only when the entire word is zero.
+- The low 31 bits of `preempt_info` count preemption guards, including those held by spin locks that disable preemption.
+  A lock that disables virtual interrupts increments the guard count in `irq_off`.
+  What a guard *means* is that no task switch happens on this virtual CPU while it is held.
+  An explicit `might_preempt` check sees the guard count and leaves the request pending.
+  Dropping the guard does not schedule.
 
-`irq_off` has two writers, both on the same virtual CPU. The endovisor writes a 1 only when it finds a 0, only from an interrupt on the carrier's own processor, so the two writers never run at once, and the upcall it diverts into always clears that 1 again before the interrupted code resumes.
+The endovisor sets the explicit bit on the carrier's own processor before redirecting it.
+A guard taken by the handler increments the count without disturbing that bit.
+The matching return clears only the explicit bit.
+If two guards are released out of order, the remaining count still masks delivery.
 
-The guard word is updated only by its own virtual CPU, with single read-modify-write instructions (`add`, `sub`, `and`, `or`), because the guard count shares its word with the need-preempt bit, which the upcall's handlers set. If a guard's increment compiled to a load, an add and a store, an upcall could land between the load and the store, and the store would erase the need-preempt bit the upcall had just set; a single `add` to memory cannot be split by an interrupt.
+The `last_irq_mask` field records where a guard last changed `irq_off` from zero to nonzero.
+A guard acquired inside an upcall leaves that location unchanged because the explicit bit is already set.
+If another guard would overflow the 31-bit count, vOSTD stops the sandbox directly.
+The default panic handler would try to take another IRQ guard.
+
+Only the local vCPU updates `preempt_info`.
+An upcall can request a task switch by changing the high bit while a task is updating its guard count.
+A separate load, add and store could overwrite that request.
+vOSTD uses a single read-modify-write instruction (`add`, `sub`, `and` or `or`) for each update so an interrupt cannot split it.
 
 For example, an ordinary spin lock keeps the current task on this vCPU, but its timer callback can still run. If both use the same lock, the interrupted task cannot unlock until the callback returns, and the callback cannot return until the task unlocks. Use `lock.disable_irq().lock()` on the interrupted path for data shared with a local interrupt handler. vOSTD also masks IRQs around multi-instruction CPU-local copies to avoid torn reads.
 
 ## Delivery when interrupts are unmasked
 
-When the outermost interrupts-off guard drops, vOSTD runs the handlers for pending bits before clearing the mask, even if a preemption guard is still held. Only the upcall checks the stack's headroom. This path runs the same handlers as a function call on whatever stack the task is on. A bit raised after the last check stays pending for the next delivery opportunity.
+When the last IRQ guard drops and no explicit mask was set, vOSTD replaces the count of one with the explicit bit.
+It checks for pending events and runs their handlers before clearing that bit, even if a preemption guard remains live.
+An event raised after the final check stays pending until the next delivery opportunity.
+A handler can acquire another IRQ guard during dispatch.
+Clearing only the explicit bit preserves that guard's count.
 
-*Simplified from `vostd/src/task/preempt/cpu_local.rs`: `irq_unmask`.*
+*Simplified from `vostd/src/task/preempt/cpu_local.rs`, last release in `dec_irq_guard_count`.*
 
 ```rust
-pub(crate) fn irq_unmask() {
-    vcpu::deliver_pending_no_switch();
-    unmask_without_delivery();
+irq::replace(rec, IRQ_EXPLICIT);
+if rec.pending.load(Ordering::Relaxed) != 0 {
+    vcpu::deliver_no_switch(crate::cpu::PrivilegeLevel::Kernel);
 }
+irq::keep_bits(rec, GUARD_COUNT_MASK);
 ```
+
+A multi-instruction CPU-local copy uses a shorter path.
+If it masked interrupts, it restores the previous state with `unmask_without_delivery()`.
+This leaves pending events for the next delivery opportunity so that a copy inside a handler cannot dispatch another handler recursively.
 
 ## Delivery on the return from user mode
 
@@ -259,11 +285,11 @@ flowchart TB
     t["watch timer fires<br/>(interrupt context)"] --> raise["set TICK in the record<br/>(unless a kick's firing);<br/>flag the carrier if in user mode"]
     raise --> where{"what was interrupted?"}
     where -- "user mode" --> flag["resume hook saves user context,<br/>vOSTD handles events,<br/>vOSTD checks before user entry"]
-    where -- "kernelet code, virtual IRQs enabled,<br/>stack to spare" --> redir["saved ip := virq_entry<br/>irq_off := 1"]
+    where -- "kernelet code, virtual IRQs enabled,<br/>stack to spare" --> redir["saved ip := virq_entry<br/>irq_off := KLET_IRQ_EXPLICIT"]
     where -- "virtual IRQs masked, too little stack,<br/>a service, Linux, or no registers" --> pend["leave the bit pending"]
     redir --> stub["virq_entry: push all,<br/>klet_virq_body"]
     stub --> h["TICK: timer callbacks;<br/>KICK: set need-preempt"]
-    h --> ret["irq_off := 0<br/>restore registers and resume the same kernel task"]
+    h --> ret["irq_off &= GUARD_COUNT_MASK<br/>restore registers and resume the same kernel task"]
     pend --> later["delivered at unmask,<br/>return from user mode or idle,<br/>the next decision or firing"]
 ```
 

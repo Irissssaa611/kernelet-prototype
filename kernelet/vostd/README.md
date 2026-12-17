@@ -60,12 +60,12 @@ endovisor's pool hands out.
 | `src/arch/trap.rs` | `RawUserContext::run`, the call of `user_run` | [User mode] |
 | `src/arch/mod.rs` | the architecture module: x86-64 only, and `read_tsc` | [Virtual interrupts] |
 | `src/arch/cpu/mod.rs` | the CPU module: `context` | [User mode] |
-| `src/arch/irq.rs` | interrupt masking: the vCPU record's `irq_off` | [Virtual interrupts] |
+| `src/task/preempt/cpu_local/irq.rs` | interrupt masking: the vCPU record's `irq_off` | [Virtual interrupts] |
 | `src/arch/mm.rs` | x86-64 paging constants; what this vCPU has activated | [Tenant memory] |
 | `src/arch/task/mod.rs`, `src/arch/task/switch.S` | x86-64 task context and context-switch assembly shared with OSTD | [Two stacks], [Tasks and virtual CPUs] |
 | `src/boot/mod.rs` | the boot information: the sandbox's command line | [Kernelet ABI] |
 | `src/boot/smp.rs` | starting the other virtual CPUs with `vcpu_boot` | [Tasks and virtual CPUs] |
-| `src/cpu/mod.rs`, `src/cpu/local.rs` | `CpuId`, CPU-local storage indexed by vCPU, `cpu_local_cell!` | [Tasks and virtual CPUs] |
+| `src/cpu/mod.rs`, `src/cpu/local.rs` | `CpuId`, indexed CPU-local objects and the carrier-local `cpu_local_cell!` template | [Tasks and virtual CPUs] |
 | `src/irq/mod.rs` | `disable_local` and `DisabledLocalIrqGuard`; interrupt or task level | [Virtual interrupts] |
 | `src/sync/spin.rs` | OSTD's spin lock, telling the host after a long spin; `r2`, guest spin-lock tracking for idle, user entry and deferred teardown | [Processor sharing], [vOSTD memory management] |
 | `src/sync/wait.rs` | wait queues shared with OSTD through a relative symbolic link | [Tasks and virtual CPUs] |
@@ -73,7 +73,7 @@ endovisor's pool hands out.
 | `src/task/mod.rs`, `src/task/processor.rs` | OSTD's task layer: `Task`, `switch_to_task`, `after_switching_to` | [Tasks and virtual CPUs] |
 | `src/task/kernel_stack.rs` | `KernelStack`: kernelet stacks from the endovisor's pool | [Two stacks] |
 | `src/task/atomic_mode.rs` | `might_sleep` and atomic mode, which here is the vCPU record's two facts | [Tasks and virtual CPUs] |
-| `src/task/preempt/` | the preemption word in the vCPU record, `inc_guard_count`, `dec_guard_count`, `irq_mask`, `irq_unmask`; the guard; `halt_cpu` | [Tasks and virtual CPUs], [Processor sharing] |
+| `src/task/preempt/` | the preemption word in the vCPU record, `inc_guard_count`, `dec_guard_count`, `irq_mask`, `inc_irq_guard_count`, `dec_irq_guard_count`; the guard; `halt_cpu` | [Tasks and virtual CPUs], [Processor sharing] |
 | `src/task/scheduler/` | scheduler injection, `might_preempt`, `reschedule`, `vcpu_idle_loop`, the default FIFO scheduler, and OSTD's shared task scheduling information | [Tasks and virtual CPUs] |
 | `src/task/utils.rs` | task helper shared with OSTD | – |
 | `src/timer/mod.rs`, `src/timer/jiffies.rs` | tick callbacks, run by the TICK virtual interrupt; `Jiffies` computed from the clock | [Virtual interrupts] |

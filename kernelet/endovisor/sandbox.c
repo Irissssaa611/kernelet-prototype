@@ -784,7 +784,7 @@ int klet_sandbox_start(struct klet_inst *inst)
 	inst->boot.image_text_lo = inst->text_lo;
 	inst->boot.image_text_hi = inst->text_hi;
 	inst->boot.pgtable_levels = pgtable_l5_enabled() ? 5 : 4;
-	err = klet_publish_host_offsets(inst);
+	err = klet_publish_vrec_offset(inst);
 	if (err)
 		return err;
 	pr_info("kernelet: sandbox %d prepared: kind \"%s\" loaded as its instance (%zu bytes of private data), grant %llu KiB, charged to its control group\n",

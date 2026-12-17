@@ -3,7 +3,6 @@
 //! Architecture-specific code. vOSTD supports x86-64.
 
 pub mod cpu;
-pub(crate) mod irq;
 pub mod mm;
 pub mod task;
 pub mod trap;
