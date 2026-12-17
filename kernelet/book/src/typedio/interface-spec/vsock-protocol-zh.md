@@ -166,7 +166,7 @@ pub enum VsockReply {
 
 TX 和 RX 都使用 `Queue<VsockProtocol>`，所以两条队列的成功结果都使用 `Protocol::Reply` 指定的 `VsockReply`。TX 提交 `SendControl(msg)`，后端用 `ControlSent` 确认已接纳消息。RX 预投 `ReceiveEvent`，后端用 `Event(event)` 交付具体的 `VsockEvent`，例如 `Control(msg)` 或 `Established { … }`。
 
-接口调用失败分三个阶段处理。`try_submit()` 拒绝请求时，前端按 [`SubmitError`](queue-api.md#submiterrorr) 处理并撤销本次提交的临时记录。请求已提交但处理失败时，前端从对应 `Completion.result` 取得错误。`ConnectOffer` 已获 `ControlSent` 后若握手失败，通过 RX 上的 `Reset` 通知仍在等待或持有预留资源的一端。取消队列请求的语义见 [`Queue::cancel()`](queue-api.md#queuecancel)，握手的取消由后端的连接尝试状态记录。
+接口调用失败分三个阶段处理。`try_submit()` 拒绝请求时，前端按 [`SubmitError`](queue-api.md#submiterror) 处理并撤销本次提交的临时记录。请求已提交但处理失败时，前端从对应 `Completion.result` 取得错误。`ConnectOffer` 已获 `ControlSent` 后若握手失败，通过 RX 上的 `Reset` 通知仍在等待或持有预留资源的一端。取消队列请求的语义见 [`Queue::cancel()`](queue-api.md#queuecancel)，握手的取消由后端的连接尝试状态记录。
 
 ## 控制消息
 
