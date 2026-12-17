@@ -171,7 +171,7 @@ pub enum VsockReply {
 
 Both TX and RX use `Queue<VsockProtocol>`, so both queues use the `VsockReply` selected by `Protocol::Reply` for successful completions. TX submits `SendControl(msg)` and the backend acknowledges acceptance with `ControlSent`. RX posts `ReceiveEvent` and the backend returns `Event(event)`, which carries a concrete `VsockEvent` such as `Control(msg)` or `Established { … }`.
 
-Failures can occur at three stages. If `try_submit()` rejects the request, the frontend handles the [`SubmitError`](queue-api.md#submiterrorr) and removes its provisional record for the submission. If an accepted request fails during processing, the frontend retrieves the error from `Completion.result`. If the handshake fails after a `ConnectOffer` receives `ControlSent`, the backend sends `Reset` on RX to each side that is still waiting or holds reserved resources. See [`Queue::cancel()`](queue-api.md#queuecancel) for canceling a queue request. The backend records handshake cancellation in the connection attempt's state.
+Failures can occur at three stages. If `try_submit()` rejects the request, the frontend handles the [`SubmitError`](queue-api.md#submiterror) and removes its provisional record for the submission. If an accepted request fails during processing, the frontend retrieves the error from `Completion.result`. If the handshake fails after a `ConnectOffer` receives `ControlSent`, the backend sends `Reset` on RX to each side that is still waiting or holds reserved resources. See [`Queue::cancel()`](queue-api.md#queuecancel) for canceling a queue request. The backend records handshake cancellation in the connection attempt's state.
 
 ## Control messages
 

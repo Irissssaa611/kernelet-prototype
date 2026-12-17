@@ -221,6 +221,6 @@ for how pipes carry established connections.
 ## What's next
 
 The following sections zoom into each mechanism.
-Start with [Protocol](protocol/) to understand how Rust types cross the boundary,
-or jump to [Request pipeline](request-pipeline/) for the exact queue, IRQ,
+Start with [Protocol](protocol/README.md) to understand how Rust types cross the boundary,
+or jump to [Request pipeline](request-pipeline/README.md) for the exact queue, IRQ,
 and completion contracts.

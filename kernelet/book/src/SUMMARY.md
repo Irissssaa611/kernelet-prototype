@@ -45,6 +45,8 @@
         - [Lifecycle and notifications](typedio/byte-pipes/lifecycle-and-notifications.md)
     - [Device designs](typedio/devices/README.md)
         - [TypedIO-vsock](typedio/devices/vsock.md)
+        - [TypedIO-vsock 设计决策记录](typedio/devices/TypedIO-vsock 设计决策记录.md)
+        - [TypedIO-vsock (中文)](typedio/devices/vsock-zh.md)
         - [TypedIO Block](typedio/devices/block.md)
     - [Interface specifications](typedio/interface-spec/README.md)
         - [Message and protocol traits](typedio/interface-spec/message-and-protocol.md)
@@ -55,6 +57,7 @@
         - [Byte pipes](typedio/interface-spec/byte-pipes.md)
         - [Block protocol](typedio/interface-spec/block-protocol.md)
         - [Vsock protocol](typedio/interface-spec/vsock-protocol.md)
+        - [Vsock protocol (中文)](typedio/interface-spec/vsock-protocol-zh.md)
 
 - [Design proposals](design/proposals/README.md)
     - [Design proposal template](design/proposals/template.md)

@@ -36,35 +36,17 @@
             }
           },
           {
-            "id": "602be5417a6a9a94",
-            "type": "leaf",
-            "state": {
-              "type": "markdown",
-              "state": {
-                "file": "kernelet/book/src/typedio/devices/TypedIO-vsock 设计决策记录.md",
-                "mode": "source",
-                "source": false
-              },
-              "icon": "lucide-file",
-              "title": "TypedIO-vsock 设计决策记录"
-            }
-          },
-          {
             "id": "4a5cd194d4bc54b9",
             "type": "leaf",
             "state": {
-              "type": "markdown",
-              "state": {
-                "file": "kernelet/book/src/typedio/devices/vsock.md",
-                "mode": "source",
-                "source": false
-              },
+              "type": "empty",
+              "state": {},
               "icon": "lucide-file",
-              "title": "vsock"
+              "title": "新标签页"
             }
           }
         ],
-        "currentTab": 3
+        "currentTab": 1
       }
     ],
     "direction": "vertical"
@@ -126,8 +108,7 @@
       }
     ],
     "direction": "horizontal",
-    "width": 300,
-    "collapsed": true
+    "width": 300
   },
   "right": {
     "id": "1be0d45f4ed361fc",
@@ -143,7 +124,7 @@
             "state": {
               "type": "backlink",
               "state": {
-                "file": "kernelet/book/src/typedio/devices/vsock.md",
+                "file": "kernelet/book/src/typedio/interface-spec/vsock-protocol.md",
                 "collapseAll": true,
                 "extraContext": false,
                 "sortOrder": "alphabetical",
@@ -162,7 +143,7 @@
             "state": {
               "type": "outgoing-link",
               "state": {
-                "file": "kernelet/book/src/typedio/devices/vsock.md",
+                "file": "kernelet/book/src/typedio/interface-spec/vsock-protocol.md",
                 "linksCollapsed": false,
                 "unlinkedCollapsed": true
               },
@@ -205,7 +186,7 @@
             "state": {
               "type": "outline",
               "state": {
-                "file": "kernelet/book/src/typedio/devices/vsock.md",
+                "file": "kernelet/book/src/typedio/interface-spec/vsock-protocol.md",
                 "followCursor": false,
                 "showSearch": false,
                 "searchQuery": ""
@@ -233,13 +214,14 @@
       "bases:新建数据库": false
     }
   },
-  "active": "4a5cd194d4bc54b9",
+  "active": "c203b0a650d8f8d1",
   "lastOpenFiles": [
-    "kernelet/book/src/typedio/devices/vsock-zh.md",
-    "kernelet/book/src/typedio/interface-spec/vsock-protocol.md",
-    "kernelet/book/src/typedio/interface-spec/vsock-interface-flow.svg",
     "kernelet/book/src/typedio/interface-spec/vsock-protocol-zh.md",
+    "kernelet/book/src/typedio/interface-spec/vsock-interface-flow.svg",
+    "kernelet/book/src/typedio/devices/vsock-zh.md",
     "kernelet/book/src/typedio/devices/TypedIO-vsock 设计决策记录.md",
+    "kernelet/book/src/typedio/interface-spec/vsock-protocol.md",
+    "kernelet/book/src/typedio/devices/vsock.md",
     "kernelet/book/src/typedio/interface-spec/backend-api.md",
     "kernelet/book/src/typedio/protocol/transfer.md",
     "kernelet/book/src/typedio/interface-spec/message-and-protocol.md",
