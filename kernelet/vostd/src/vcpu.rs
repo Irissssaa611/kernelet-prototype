@@ -56,9 +56,33 @@ pub(crate) fn vrec() -> &'static VcpuRec {
 ///
 /// Use the original allocation pointer to address the trailing cells.
 /// A reference to the record covers only the fixed-size prefix.
-#[inline(always)]
+#[inline]
 pub(crate) fn vrec_ptr() -> *mut VcpuRec {
-    let offset = GS_VREC.load(Ordering::Relaxed);
+    // SAFETY: the boot CPU publishes the displacement before guest cell access.
+    unsafe { vrec_at(GS_VREC.load(Ordering::Relaxed)) }
+}
+
+/// Returns the current record once the boot CPU has published the GS offset.
+///
+/// As with `vrec`, discard the result before a guest scheduling point.
+#[inline]
+pub(crate) fn try_vrec() -> Option<&'static VcpuRec> {
+    // One acquire load both checks publication and supplies the displacement.
+    let offset = GS_VREC.load(Ordering::Acquire);
+    if offset == 0 {
+        return None;
+    }
+    // SAFETY: the published displacement selects the running carrier's record.
+    Some(unsafe { &*vrec_at(offset) })
+}
+
+/// Loads the running carrier's record from the host per-CPU area.
+///
+/// # Safety
+///
+/// `offset` must be the GS displacement published by the endovisor.
+#[inline]
+unsafe fn vrec_at(offset: usize) -> *mut VcpuRec {
     let rec: *mut VcpuRec;
     // SAFETY: the endovisor installs the pointer before guest entry and on
     // every switch-in. The carrier keeps this allocation alive while running.
@@ -73,20 +97,17 @@ pub(crate) fn vrec_ptr() -> *mut VcpuRec {
 /// is on, so that it will not push an upcall frame onto a stack with no room.
 #[inline(always)]
 pub(crate) fn publish_stack_limit(base: usize) {
-    if !is_up() {
+    let Some(rec) = try_vrec() else {
         return;
-    }
+    };
     // SAFETY: the field belongs to this vCPU's record and only vOSTD writes it.
-    unsafe { core::ptr::write_volatile(vrec().stack_limit.get(), base as u64) }
+    unsafe { core::ptr::write_volatile(rec.stack_limit.get(), base as u64) }
 }
 
 /// This vCPU's index.
 #[inline(always)]
 pub(crate) fn current_id() -> u32 {
-    if !is_up() {
-        return 0;
-    }
-    vrec().vcpu_id
+    try_vrec().map_or(0, |rec| rec.vcpu_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -96,7 +117,7 @@ pub(crate) fn current_id() -> u32 {
 /// Whether any virtual interrupt is waiting for this vCPU.
 #[inline(always)]
 pub(crate) fn has_pending() -> bool {
-    is_up() && vrec().pending.load(Ordering::Relaxed) != 0
+    try_vrec().is_some_and(|rec| rec.pending.load(Ordering::Relaxed) != 0)
 }
 
 // The assembly upcall stub. Never called: the endovisor points an interrupted

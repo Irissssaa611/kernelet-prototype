@@ -177,6 +177,7 @@ impl<T: Copy> StaticCpuLocalCell<T> {
 
     /// Reads the local copy.
     /// A kernel upcall always returns to this vCPU.
+    #[inline]
     pub fn load(&'static self) -> T {
         let ptr = self.as_ptr();
         if is_native_integer::<T>() {
@@ -192,6 +193,7 @@ impl<T: Copy> StaticCpuLocalCell<T> {
     }
 
     /// Writes the local copy, excluding upcalls for a generic copy.
+    #[inline]
     pub fn store(&'static self, value: T) {
         let ptr = self.as_ptr();
         if is_native_integer::<T>() {
@@ -244,7 +246,7 @@ impl<T: Copy> StaticCpuLocalCell<T> {
         self.store_with(&guard, update_fn(self.load_with(&guard)));
     }
 
-    #[inline(always)]
+    #[inline]
     fn as_ptr(&'static self) -> *mut T {
         crate::vcpu::vrec_ptr()
             .cast::<u8>()
@@ -252,7 +254,7 @@ impl<T: Copy> StaticCpuLocalCell<T> {
             .cast()
     }
 
-    #[inline(always)]
+    #[inline]
     fn offset(&'static self) -> usize {
         let offset = self as *const _ as usize - core::ptr::addr_of!(__cpu_local_start) as usize;
         debug_assert!(

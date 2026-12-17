@@ -21,8 +21,13 @@ pub(super) fn increment(rec: &VcpuRec) -> u32 {
     let mut old = 1u32;
     // SAFETY: XADD reads and updates this carrier's word in one instruction.
     unsafe {
-        asm!("xadd dword ptr [{p}], {v:e}",
-            p = in(reg) rec.irq_off.get(), v = inout(reg) old, options(nostack));
+        asm!(
+            "xadd dword ptr [{p} + {off}], {v:e}",
+            p = in(reg) rec,
+            off = const core::mem::offset_of!(VcpuRec, irq_off),
+            v = inout(reg) old,
+            options(nostack),
+        );
     }
     old
 }
@@ -33,8 +38,13 @@ macro_rules! local_update {
             // SAFETY: the word belongs to this vCPU. The default memory
             // clobber orders the protected accesses against the mask change.
             unsafe {
-                asm!(concat!($op, " dword ptr [{p}], {v:e}"),
-                     p = in(reg) rec.irq_off.get(), v = in(reg) value, options(nostack));
+                asm!(
+                    concat!($op, " dword ptr [{p} + {off}], {v:e}"),
+                    p = in(reg) rec,
+                    off = const core::mem::offset_of!(VcpuRec, irq_off),
+                    v = in(reg) value,
+                    options(nostack),
+                );
             }
         }
     };

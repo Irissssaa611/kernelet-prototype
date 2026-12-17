@@ -26,10 +26,7 @@ pub fn disable_local() -> DisabledLocalIrqGuard {
 
 /// Returns the last location where an IRQ guard masked this vCPU, if recorded.
 pub(crate) fn last_mask() -> Option<&'static core::panic::Location<'static>> {
-    if !vcpu::is_up() {
-        return None;
-    }
-    let p = vcpu::vrec().last_irq_mask.load(Ordering::Relaxed);
+    let p = vcpu::try_vrec()?.last_irq_mask.load(Ordering::Relaxed);
     // SAFETY: only `&'static Location`s are stored.
     if p.is_null() {
         None
@@ -59,8 +56,7 @@ unsafe impl InAtomicMode for DisabledLocalIrqGuard {}
 impl DisabledLocalIrqGuard {
     #[track_caller]
     fn new() -> Self {
-        if vcpu::is_up() {
-            let rec = vcpu::vrec();
+        if let Some(rec) = vcpu::try_vrec() {
             if cpu_local::inc_irq_guard_count(rec) {
                 rec.last_irq_mask.store(
                     core::ptr::from_ref(core::panic::Location::caller()).cast_mut(),
