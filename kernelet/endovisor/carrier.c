@@ -1853,7 +1853,8 @@ static void klet_do_fpu_load(struct klet_carrier *c, const void *area, u64 len)
 	u64 mask = klet_fpu_mask;
 
 	atomic_inc(&c->inst->n.fpu_swaps);
-	memset(stage, 0, PAGE_SIZE);
+	// `klet_fpu_size` covers every component in the restore mask.
+	// The copy initializes all bytes that validation and XRSTOR read.
 	if (area && len >= klet_fpu_size && len <= PAGE_SIZE) {
 		memcpy(stage, area, len);
 		if (klet_fpu_valid(stage))
