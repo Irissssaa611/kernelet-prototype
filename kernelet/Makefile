@@ -199,25 +199,11 @@ df-guard:
 	 test "$$free" -ge "$(MIN_FREE_GB)" || \
 	   { echo "refusing to continue with less than $(MIN_FREE_GB) GiB free"; exit 1; }
 
+# Even make -B must not unpack over a patched or locally edited tree.
 $(LINUX_DIR)/Makefile:
 	@test -f "$@" || $(SUITE_MAKE) --no-print-directory df-guard
-	@set -e; \
-	 if test -f "$@"; then exit 0; fi; \
-	 if test -d "$(@D)" && test -n "$$(find "$(@D)" -mindepth 1 -print -quit)"; then \
-	   echo "Missing $@ in a nonempty Linux tree. Save local edits and retry with a fresh Linux source tree." >&2; exit 1; \
-	 fi; \
-	 mkdir -p "$(@D)"; \
-	 archive="$(LINUX_SOURCE_CACHE)/$(LINUX_TARBALL)"; \
-	 if test -f "$$archive"; then \
-	   echo "linux: unpacking local source cache"; \
-	 else \
-	   echo "linux: fetching $(LINUX_URL)"; \
-	   archive=$$(mktemp "$(@D)/linux-XXXXXX.tar.xz"); \
-	   trap 'rm -f "$$archive"' EXIT; \
-	   curl -fL -o "$$archive" "$(LINUX_URL)"; \
-	 fi; \
-	 tar xf "$$archive" --strip-components=1 -C "$(@D)"
-	@test -f "$@" || { echo "unpack failed: no $@"; exit 1; }
+	python3 linux/cache.py extract --tree "$(LINUX_DIR)" \
+	  --archive "$(LINUX_SOURCE_CACHE)/$(LINUX_TARBALL)" --url "$(LINUX_URL)"
 
 .PHONY: source
 source: $(LINUX_DIR)/Makefile $(PATCH_STAMP)
@@ -316,6 +302,9 @@ check-benchmark-linux-config:
 # --- out-of-tree modules ------------------------------------------------
 
 # make module DIR=endovisor
+ifeq ($(abspath $(DIR)),$(abspath endovisor))
+module: $(PATCH_STAMP)
+endif
 module:
 	@test -n "$(DIR)" || { echo "usage: make module DIR=<dir>"; exit 2; }
 	$(KBUILD) -j$(JOBS) M=$(abspath $(DIR)) modules
