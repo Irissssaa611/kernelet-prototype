@@ -743,7 +743,22 @@ static bool klet_user_selector(u16 selector)
 	}
 }
 
-static bool klet_install_guest_tls(struct klet_carrier *c)
+// Remember the hardware TLS only for the lifetime of one syscall hook.
+// The guest can switch threads, so the next context may request different bases.
+struct klet_syscall_tls {
+	struct klet_tls live;
+	unsigned long switches;
+};
+
+// Count both voluntary and involuntary switches of the carrier.
+// The caller disables preemption while sampling the count and TLS together.
+static unsigned long klet_switch_count(void)
+{
+	return READ_ONCE(current->nvcsw) + READ_ONCE(current->nivcsw);
+}
+
+static bool klet_install_guest_tls(struct klet_carrier *c,
+				   const struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
 	struct klet_tls from;
@@ -776,7 +791,15 @@ static bool klet_install_guest_tls(struct klet_carrier *c)
 	}
 
 	preempt_disable();
-	from = klet_read_tls();
+	// The syscall hook keeps the user bases installed only with FSGSBASE
+	// and null selectors. Guest kernel code and host services leave those
+	// bases alone. Reread them if Linux switched the carrier out.
+	if (saved && c->guest_tls_installed &&
+	    saved->switches == klet_switch_count())
+		from = saved->live;
+	else
+		from = klet_read_tls();
+
 	if (!c->guest_tls_installed)
 		c->host_tls = from;
 	c->host_pkru = read_pkru();
@@ -788,11 +811,12 @@ static bool klet_install_guest_tls(struct klet_carrier *c)
 }
 
 static void klet_install_user_context(struct klet_carrier *c,
-				      struct pt_regs *regs)
+				      struct pt_regs *regs,
+				      const struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
 
-	if (!klet_install_guest_tls(c))
+	if (!klet_install_guest_tls(c, saved))
 		return;
 
 	regs->ax = x->rax;
@@ -821,7 +845,8 @@ static void klet_install_user_context(struct klet_carrier *c,
 	c->user_live = true;
 }
 
-static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
+static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs,
+			     struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
 	struct klet_tls guest;
@@ -829,6 +854,10 @@ static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
 	/* The system call number as issued; ax itself holds -ENOSYS by now. */
 	preempt_disable();
 	guest = klet_read_tls();
+	if (saved) {
+		saved->live = guest;
+		saved->switches = klet_switch_count();
+	}
 	x->fsindex = guest.fsindex;
 	x->gsindex = guest.gsindex;
 	x->pkru = read_pkru();
@@ -870,7 +899,7 @@ static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
 /* Copies the user's registers out without treating this as a system call. */
 static void klet_regs_snapshot(struct klet_carrier *c, struct pt_regs *regs)
 {
-	klet_regs_to_ctx(c, regs);
+	klet_regs_to_ctx(c, regs, NULL);
 	c->ctx->rax = regs->ax;
 }
 
@@ -1186,6 +1215,7 @@ static void klet_carrier_doom(struct klet_carrier *c, u64 op)
 static bool klet_on_syscall(struct pt_regs *regs)
 {
 	struct klet_carrier *c = klet_current_carrier();
+	struct klet_syscall_tls saved;
 
 	if (c->state != KLET_USER || !c->ctx)
 		return false;
@@ -1203,7 +1233,7 @@ static bool klet_on_syscall(struct pt_regs *regs)
 		return true;
 	}
 
-	klet_regs_to_ctx(c, regs);
+	klet_regs_to_ctx(c, regs, &saved);
 	c->user_live = false;
 	regs->orig_ax = -1;
 
@@ -1224,7 +1254,7 @@ static bool klet_on_syscall(struct pt_regs *regs)
 			klet_carrier_die(c);
 			return true;
 		}
-		klet_install_user_context(c, regs);
+		klet_install_user_context(c, regs, &saved);
 	} else
 		klet_carrier_die(c);
 
@@ -1355,7 +1385,7 @@ static void klet_on_resume(struct pt_regs *regs)
 			klet_carrier_die(c);
 			return;
 		}
-		klet_install_user_context(c, regs);
+		klet_install_user_context(c, regs, NULL);
 		return;
 	}
 }

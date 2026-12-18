@@ -49,11 +49,12 @@ Whoever `klet_enter` returns into now has one job: copy the context into the car
 *Simplified from `endovisor/carrier.c`: `klet_install_user_context`.*
 
 ```c
-static void klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs)
+static void klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
+				      const struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
 
-	if (!klet_install_guest_tls(c))
+	if (!klet_install_guest_tls(c, saved))
 		return;        /* invalid TLS becomes a guest exception */
 	regs->ax = x->rax; regs->bx = x->rbx; regs->cx = x->rcx; regs->dx = x->rdx;
 	regs->si = x->rsi; regs->di = x->rdi; regs->bp = x->rbp; regs->sp = x->rsp;
@@ -80,6 +81,7 @@ The tenant runs, and executes `syscall`. Linux saves its registers in `pt_regs`,
 static bool klet_on_syscall(struct pt_regs *regs)
 {
 	struct klet_carrier *c = klet_current_carrier();
+	struct klet_syscall_tls saved;
 
 	if (c->state != KLET_USER || !c->ctx)
 		return false;                           /* not a carrier in user mode: not ours */
@@ -90,7 +92,7 @@ static bool klet_on_syscall(struct pt_regs *regs)
 		return true;
 	}
 
-	klet_regs_to_ctx(c, regs);                  /* pt_regs -> the kernelet's context */
+	klet_regs_to_ctx(c, regs, &saved);          /* pt_regs -> the kernelet's context */
 	c->user_live = false;                       /* the context is now the authority on the registers */
 	regs->orig_ax = -1;
 	klet_enter(c, KLET_RUN_SYSCALL);            /* run the kernelet: user_run returns 0 there */
@@ -98,7 +100,7 @@ static bool klet_on_syscall(struct pt_regs *regs)
 	/* ... the kernelet handled the call and called user_run again ... */
 	if (c->state == KLET_USER) {
 		klet_space_adopt(c, c->vrec.space);     /* the right address space: built with tenant memory */
-		klet_install_user_context(c, regs);              /* its new registers */
+		klet_install_user_context(c, regs, &saved); /* its new registers */
 		c->user_live = true;                    /* from here on pt_regs is the authority, until the next hook */
 	} else {
 		klet_carrier_die(c);                    /* the kernelet stopped instead */
@@ -106,8 +108,10 @@ static bool klet_on_syscall(struct pt_regs *regs)
 	return true;                                /* Linux: do not dispatch this call */
 }
 
-static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
+static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs,
+			     struct klet_syscall_tls *saved)
 {
+	// Read hardware TLS into the context and, if requested, the hook snapshot.
 	x->rax = regs->orig_ax;                     /* the call number as issued; ax itself holds -ENOSYS by now */
 	x->rbx = regs->bx; /* ... every register ... */ x->rip = regs->ip; x->rflags = regs->flags;
 	x->trap_num = 0; x->error_code = 0; x->fault_addr = 0;
@@ -149,6 +153,12 @@ With FSGSBASE and null selectors on both sides, Linux preserves the user bases a
 The carrier can leave those bases installed and compare them with the next thread's values on return.
 It saves its own TLS before the first installation and restores it on detach or when leaving this fast path.
 Without FSGSBASE or with nonzero selectors, it restores its own TLS on every event.
+
+The syscall hook keeps the entry snapshot on its Linux stack.
+If the user bases remained installed and Linux did not switch the carrier out, the endovisor can compare that snapshot with the selected thread's TLS without another hardware read.
+It still validates the selected context even when the guest changes threads.
+The resume hook has no such snapshot and reads the hardware again.
+
 Linux's inactive user GS helper keeps the host kernel's per-CPU GS available throughout the exchange.
 
 ## Coming back by an exception
@@ -253,7 +263,7 @@ static void klet_on_resume(struct pt_regs *regs)
 			return;                                              /* are live in pt_regs: work of Linux's own brought us here */
 		/* KLET_USER with a context the kernelet has just handed over: it wants user mode */
 		klet_space_adopt(c, c->vrec.space);
-		klet_install_user_context(c, regs);
+		klet_install_user_context(c, regs, NULL);
 		return;
 	}
 }
