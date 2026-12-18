@@ -57,14 +57,18 @@ terminate:
 
 static bool klet_can_redirect(struct klet_carrier *c, struct pt_regs *regs)
 {
-	u64 limit;
+	u64 limit, left;
 
 	if (!atomic_read(&c->vrec.pending) || klet_irq_off(c))
 		return false;
-	// The upcall and a host interrupt must both fit on this stack.
 	limit = READ_ONCE(c->vrec.stack_limit);
-	return limit && regs->sp >= limit &&
-	       regs->sp - limit >= KLET_UPCALL_HEADROOM;
+	if (!limit || regs->sp < limit)
+		return false;
+	left = regs->sp - limit;
+	if (limit == (unsigned long)c->stack)
+		return left <= KLET_VCPU_STACK_SIZE &&
+		       left >= KLET_BOOT_UPCALL_HEADROOM;
+	return left <= KLET_TASK_STACK_SIZE && left >= KLET_UPCALL_HEADROOM;
 }
 
 /*

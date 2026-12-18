@@ -52,13 +52,18 @@ When the carrier is in kernelet code with virtual IRQs enabled and enough stack 
 ```c
 static bool klet_can_redirect(struct klet_carrier *c, struct pt_regs *regs)
 {
-	u64 limit;
+	u64 limit, left;
 
 	if (!atomic_read(&c->vrec.pending) || klet_irq_off(c))
 		return false;
 	limit = READ_ONCE(c->vrec.stack_limit);
-	return limit && regs->sp >= limit &&
-	       regs->sp - limit >= KLET_UPCALL_HEADROOM;
+	if (!limit || regs->sp < limit)
+		return false;
+	left = regs->sp - limit;
+	if (limit == (unsigned long)c->stack)
+		return left <= KLET_VCPU_STACK_SIZE &&
+		       left >= KLET_BOOT_UPCALL_HEADROOM;
+	return left <= KLET_TASK_STACK_SIZE && left >= KLET_UPCALL_HEADROOM;
 }
 
 static void klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
@@ -73,7 +78,9 @@ static void klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
 The host considers the impending dispatch when deciding whether to grant a [time slice extension](../endovisor/carrier-scheduling.md).
 It sets `dispatch` before the first upcall instruction. vOSTD clears it and returns any matching grant at the end of each batch, including an empty upcall.
 
-The redirect is refused when interrupts are masked or when the task's kernelet stack has too little room. vOSTD publishes each task's stack limit at every task switch. The endovisor requires 32 KiB below the interrupted stack pointer (`KLET_UPCALL_HEADROOM`): 16 KiB for the upcall and the callbacks it runs, and 16 KiB reserved for Linux, which runs on whatever stack it interrupts until it switches to its interrupt stack, runs its scheduler there when it preempts the carrier on the way out of an interrupt, and runs the whole handler of a kernel-mode exception there.
+At each task switch vOSTD publishes the lower bound of the new stack while virtual IRQs are masked. The endovisor checks that the interrupted stack pointer lies within the published stack and has room below it. A short stack leaves the event pending.
+
+On a task stack the threshold is Linux's `THREAD_SIZE` plus 1 KiB for the guest register save and the call into the stack switch. During bootstrap callbacks share the interrupted stack, so the allowance above `THREAD_SIZE` is 16 KiB. These are budgets for permitting an asynchronous upcall. Linux can interrupt the guest independently of this check. Although ordinary device handlers switch to a host IRQ stack, interrupt entry, return and possible host scheduling still use the interrupted stack.
 
 ## The upcall
 
@@ -112,13 +119,13 @@ extern "C" fn klet_virq_body() -> u64 {
     let ip = unsafe { read_volatile(rec.virq_ip.get()) } as usize;   // copied to this frame first: the record's field may be reused
     assert!(IMAGE_TEXT_LO <= ip && ip < IMAGE_TEXT_HI);   // never resume at an address the host made up
 
-    run_handlers(rec, PrivilegeLevel::Kernel);
+    dispatch_irqs(rec, PrivilegeLevel::Kernel);
 
     crate::task::preempt::cpu_local::unmask_without_delivery();
     ip as u64
 }
 
-fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
+extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
     loop {
         let pending = rec.pending.swap(0, Ordering::AcqRel);
         if pending == 0 {
@@ -148,6 +155,12 @@ fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
 ```
 
 The check against the image's text range catches a bug in the endovisor's bookkeeping, so that a wrong address stops the kernelet instead of being jumped to. The host is trusted, so this is not a defense against it.
+
+### Where callbacks run
+
+Both the asynchronous stub and synchronous drains call `dispatch_irqs` with virtual IRQs masked. The stack switch checks whether the current stack pointer already lies on the vCPU stack. During bootstrap it does, so the handler continues below the live frames. After the first task switch, the bootstrap context never resumes. The switch saves the task stack pointer, loads `irq_stack_top`, calls `run_handlers` and restores the task stack pointer.
+
+The original RIP and registers stay on the interrupted stack. vOSTD restores that stack **before** unmasking. Another upcall can then arrive during the old stub's final instructions without overwriting any live callback frames. A host context switch preserves the carrier's current stack pointer. A guest handler may ask for a task switch, but it must return before vOSTD switches tasks.
 
 ## Guest scheduling points
 

@@ -531,11 +531,29 @@ fn burn_us(us: u64) {
 
 ostd::cpu_local_cell! {
     static OWNER: u32 = u32::MAX;
+    static IRQ_TICKS: u64 = 0;
 }
 
 fn init_owner() {
     assert_eq!(OWNER.load(), u32::MAX);
     OWNER.store(u32::from(CpuId::current_racy()));
+    if mode() == "preempt" {
+        assert!(ostd::klet::on_irq_stack());
+        ostd::timer::register_callback_on_cpu(|| {
+            // Covers both masked drains and asynchronous kernel upcalls.
+            assert!(ostd::klet::on_irq_stack());
+            assert_eq!(OWNER.load(), u32::from(CpuId::current_racy()));
+            IRQ_TICKS.add_assign(1);
+        });
+        // No task has run yet. A switch back to the top of this same
+        // stack would overwrite the live bootstrap frames.
+        let start = now_ms();
+        let before = IRQ_TICKS.load();
+        while IRQ_TICKS.load() == before {
+            assert!(now_ms() - start < 1000, "no bootstrap IRQ");
+            core::hint::spin_loop();
+        }
+    }
 }
 
 #[ostd::main]
@@ -992,6 +1010,7 @@ mod scheduling_tests {
 
         let high = kernel_task(22, 0, Some(1), || {
             assert!(Task::need_yield());
+            check_irq_stack();
             ostd::task::scheduler::might_preempt();
             assert!(!LOW_RAN.load(Ordering::Relaxed));
             println!("SCHED-KICK high priority ran first");
@@ -1027,6 +1046,23 @@ fn scenario_stop() {
         poweroff(ExitCode::Success);
     })
     .start();
+}
+
+// Leave less than the old 32 KiB redirect threshold. Only an asynchronous
+// upcall can advance the counter inside the loop. Check that the callback
+// left the interrupted task's frames intact and returned to its stack.
+#[inline(never)]
+fn check_irq_stack() {
+    let mut canary = [0x5au8; 8192];
+    core::hint::black_box(&mut canary);
+    assert!(!ostd::klet::on_irq_stack());
+    let before = IRQ_TICKS.load();
+    while IRQ_TICKS.load() == before {
+        assert!(!past_deadline(), "no low-stack kernel tick");
+        core::hint::spin_loop();
+    }
+    assert!(!ostd::klet::on_irq_stack());
+    assert!(core::hint::black_box(&canary).iter().all(|&b| b == 0x5a));
 }
 
 fn scenario_preempt() {
@@ -1070,6 +1106,7 @@ fn scenario_preempt() {
         // carrier out inside the handler as well as under each guard.
         TEST_HANDLER.store(true, Ordering::Relaxed);
         drop(inner_irq);
+        assert!(!ostd::klet::on_irq_stack());
         assert_eq!(OWNER.load(), 0);
         let handler_stolen_ns = HANDLER_STOLEN_NS.load(Ordering::Relaxed);
         assert!(handler_stolen_ns > 0);
@@ -1090,11 +1127,7 @@ fn scenario_preempt() {
         drop(lock);
 
         // Even without a guard, a kernel IRQ must return to this task.
-        let ticks_after_unlock = TICKS.load(Ordering::Relaxed);
-        while TICKS.load(Ordering::Relaxed) == ticks_after_unlock {
-            assert!(!past_deadline(), "no unguarded kernel tick");
-            core::hint::spin_loop();
-        }
+        check_irq_stack();
         assert!(Task::need_yield());
         scheduling_tests::cancel_park();
         assert!(!PEER_RAN.load(Ordering::Relaxed));

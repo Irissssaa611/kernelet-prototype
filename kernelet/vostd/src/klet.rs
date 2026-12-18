@@ -22,6 +22,19 @@ pub fn idle_calls() -> u64 {
     IDLE_CALLS.load()
 }
 
+/// Whether this instruction runs on the local bootstrap or IRQ stack.
+pub fn on_irq_stack() -> bool {
+    let Some(rec) = crate::vcpu::try_vrec() else {
+        return false;
+    };
+    let sp: usize;
+    // SAFETY: only reads the stack pointer at this instruction.
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+    }
+    rec.irq_stack_top.wrapping_sub(sp) <= rec.irq_stack_size
+}
+
 /// A snapshot of the host's counters of the memory paths (the endovisor's
 /// `struct klet_mem_stats`), plus vOSTD's own.
 #[derive(Clone, Copy, Debug, Default)]

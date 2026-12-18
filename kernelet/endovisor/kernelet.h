@@ -51,6 +51,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_FOUR_LEVEL_PT BIT(1)
 #define KLET_BOOT_AGENT_XFER BIT(2)
 #define KLET_BOOT_FLUSH_CURRENT BIT(3)
+#define KLET_BOOT_IRQ_STACK BIT(4)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT)
 
@@ -182,12 +183,8 @@ struct klet_vcpu_rec {
 	 * Linux address space the carrier must adopt.
 	 */
 	u64 space;
-	/*
-	 * The low bound of the kernelet stack the current OSTD task is on, written
-	 * by vOSTD at every task switch. The endovisor refuses to deliver an upcall
-	 * unless there is room below the interrupted rsp for Linux's own reserve
-	 * and the upcall frame, because the upcall is pushed on *that* stack.
-	 */
+	// Lower bound of the interrupted stack. vOSTD publishes it on task switch.
+	// The asynchronous entry saves registers here before switching stacks.
 	u64 stack_limit;
 	u64 grant; // Zero if inactive. Bit 0 selects dispatch (1) or guard (0).
 	u64 last_irq_mask; // Guest diagnostic, opaque to the host.
@@ -199,15 +196,18 @@ struct klet_vcpu_rec {
 	/* How long the host has kept this vCPU off a processor while it was
 	 * running kernelet code. Written by the endovisor, read by the kernelet. */
 	u64 stolen_ns;
+	// Immutable for the lifetime of the carrier. The first task switch
+	// leaves the bootstrap stack available for interrupt callbacks.
+	u64 irq_stack_top;
+	u64 irq_stack_size;
+	u64 task_stack_size;
 };
 
-/*
- * How much of a kernelet stack must be left below the interrupted instruction
- * for an upcall to be delivered there: 16 KiB for Linux's own use on this task
- * (a hard interrupt taken on top of the kernelet stack) and 16 KiB for the
- * upcall's own frames.
- */
-#define KLET_UPCALL_HEADROOM (32 * 1024)
+// Linux interrupt entry and return can use the interrupted stack.
+// Allow space for the register save and the call into the stack switch.
+// Until the first task switch, callbacks also run on the interrupted stack.
+#define KLET_UPCALL_HEADROOM (THREAD_SIZE + 1024)
+#define KLET_BOOT_UPCALL_HEADROOM (THREAD_SIZE + 16 * 1024)
 
 /* Virtual interrupt lines. */
 #define KLET_VIRQ_TICK (1u << 0)
@@ -297,15 +297,13 @@ struct klet_exec_head {
 /* Each of the console and log rings. */
 #define KLET_OUT_RING (64 * 1024)
 
-/*
- * Every kernelet stack is this big, and they all come from one per-sandbox pool
- * that is never given back to vmalloc until the sandbox is destroyed. A kernel
- * that forks and exits churns task stacks, and vfree() of a vmalloc area costs
- * the whole machine a lazy-purge TLB flush eventually; a pool costs the sandbox
- * a few megabytes of address space and the machine nothing. The kernelet's build
- * is told the same number through OSTD_TASK_STACK_SIZE_IN_PAGES.
- */
-#define KLET_STACK_SIZE (256 * 1024)
+// Task stacks have room for guest frames and Linux interrupt entry/exit.
+// Booting the kernel needs more space. After the first switch this same
+// allocation serves all IRQ callbacks on the vCPU.
+#define KLET_TASK_STACK_SIZE (2 * THREAD_SIZE)
+#define KLET_VCPU_STACK_SIZE (64 * 1024)
+static_assert(KLET_TASK_STACK_SIZE > KLET_UPCALL_HEADROOM);
+static_assert(KLET_VCPU_STACK_SIZE > KLET_BOOT_UPCALL_HEADROOM);
 
 /*
  * The bound on the pool is the sandbox's max_tasks (KLET_CREATE) plus one
@@ -457,6 +455,7 @@ struct klet_carrier {
 
 static_assert(offsetof(struct klet_vcpu_rec, grant) == 48);
 static_assert(offsetof(struct klet_vcpu_rec, pending) == 64);
+static_assert(offsetof(struct klet_vcpu_rec, irq_stack_top) == 96);
 static_assert(sizeof(struct klet_vcpu_rec) == 128);
 static_assert(offsetof(struct klet_carrier, cpu_local) -
 		      offsetof(struct klet_carrier, vrec) ==
@@ -867,7 +866,6 @@ enum kernelet_irq_action klet_on_kernel_return(struct pt_regs *regs,
 					       unsigned long deny_mask);
 
 /* the kernelet-stack pool, in carrier.c */
-u64 klet_kstack_alloc(struct klet_inst *inst);
 void klet_kstack_put(struct klet_inst *inst, u64 base);
 unsigned int klet_kstack_pool_destroy(struct klet_inst *inst,
 				      unsigned int *busy);

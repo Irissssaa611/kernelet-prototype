@@ -49,7 +49,7 @@ impl KernelStack {
     pub(super) fn new_with_guard_page() -> Result<Self> {
         let base = unsafe { (svc().kstack_alloc)() } as Vaddr;  // from the endovisor's pool
         if base == 0 { return Err(Error::NoMemory); }
-        Ok(Self { base, size: KERNEL_STACK_SIZE })
+        Ok(Self { base, size: crate::vcpu::vrec().task_stack_size })
     }
 }
 ```
@@ -82,6 +82,9 @@ struct klet_vcpu_rec {
 	atomic64_t kernel_ticks; /* watch samples in kernel mode awaiting delivery */
 	atomic64_t user_ticks;   /* watch samples in guest userspace awaiting delivery */
 	u64 stolen_ns;          // time off CPU during kernelet execution
+	u64 irq_stack_top;      // exclusive upper bound of the bootstrap and IRQ stack
+	u64 irq_stack_size;     // bytes in the vCPU stack
+	u64 task_stack_size;    // bytes returned by kstack_alloc
 };
 ```
 

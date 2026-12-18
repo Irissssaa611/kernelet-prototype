@@ -370,10 +370,6 @@ endif
 # vOSTD and the kernel proper form one self-contained PIE (`ET_DYN`) image.
 # The linker fixes segment offsets; the endovisor maps shared code and private
 # data at those offsets and applies only relative relocations to private pages.
-#
-# The kernelet-stack size the endovisor's pool hands out (KLET_STACK_SIZE, 256 KiB)
-# and the one OSTD's task layer asks for have to be the same number.
-KLET_STACK_PAGES := 64
 KLET_LINKER_SCRIPT := endovisor/kernelet.lds
 
 # Cargo owns the Rust dependency graph, including build scripts and flags.
@@ -385,7 +381,6 @@ image: $(IMAGE)
 
 $(STATICLIB): force-image-build $(CRATES_STAMP) $(KERNEL_PROPER_DEP)
 	cd $(CURDIR) && CARGO_TARGET_DIR=$(CARGO_DIR) RUSTFLAGS="$(KLET_RUSTFLAGS)" \
-	  OSTD_TASK_STACK_SIZE_IN_PAGES=$(KLET_STACK_PAGES) \
 	  $(CARGO) $(IMAGE_CARGO_CMD) --offline --profile $(IMAGE_PROFILE) $(IMAGE_BUILD_ARGS) -p $(IMAGE_PACKAGE) \
 	    --target $(RUST_TARGET) $(KLET_BUILD_STD) || \
 	  { echo "image: the build failed; it is --offline, so if a crate is missing, run make crates (once, with a network)"; exit 1; }
@@ -394,7 +389,7 @@ $(STATICLIB): force-image-build $(CRATES_STAMP) $(KERNEL_PROPER_DEP)
 $(IMAGE).link-inputs: force-image-build
 	@mkdir -p "$(@D)"
 	@set -eu; tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
-	  printf '%s\n' '$(STATICLIB)' '$(KLET_RUSTFLAGS)' '$(IMAGE_BUILD_ARGS)' '$(KLET_STACK_PAGES)' > "$$tmp"; \
+	  printf '%s\n' '$(STATICLIB)' '$(KLET_RUSTFLAGS)' '$(IMAGE_BUILD_ARGS)' > "$$tmp"; \
 	  if ! cmp -s "$$tmp" "$@"; then mv "$$tmp" "$@"; fi
 
 $(IMAGE): $(STATICLIB) $(IMAGE).link-inputs $(KLET_LINKER_SCRIPT) tools/check-image.py $(MAKEFILE_LIST) $(shell command -v ld)

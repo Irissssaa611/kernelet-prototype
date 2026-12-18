@@ -105,7 +105,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     max_vcpus: crate::cpu::MAX_CPUS as u32,
     cpu_local_start: core::ptr::addr_of!(crate::cpu::local::__cpu_local_start),
     cpu_local_end: core::ptr::addr_of!(crate::cpu::local::__cpu_local_end),
-    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
+    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_IRQ_STACK | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
 
@@ -127,6 +127,11 @@ Registration returns `ENOEXEC` if any part of the table lies in the zero-filled 
 Registration fails with `ENOEXEC` if `max_vcpus` is zero or `boot_requirements` contains unknown bits.
 All vOSTD images set bit 1, `KLET_BOOT_FOUR_LEVEL_PT`, because their guest page walker uses four levels.
 They set bit 3, `KLET_BOOT_FLUSH_CURRENT`, to require [flushing the active space](tenant-memory-on-linux-page-tables.md) through `vm_flush`.
+Bit 4, `KLET_BOOT_IRQ_STACK`, is mandatory. The host rejects images that assume the old fixed task stack size with `ENOEXEC`.
+Before guest entry the host initializes three immutable fields in each vCPU record.
+`task_stack_size` gives the size in bytes of every successful `kstack_alloc` allocation.
+The interval from `irq_stack_top - irq_stack_size` up to but excluding `irq_stack_top` belongs to that vCPU until teardown.
+The guest may restart at the top of this stack only after abandoning the bootstrap context and while no IRQ frames are live there.
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.
 If any check fails, exec reports `EOPNOTSUPP`.

@@ -45,6 +45,7 @@ const KLET_BOOT_STABLE_TSC: u32 = 1 << 0;
 const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;
 const KLET_BOOT_AGENT_XFER: u32 = 1 << 2;
 const KLET_BOOT_FLUSH_CURRENT: u32 = 1 << 3;
+const KLET_BOOT_IRQ_STACK: u32 = 1 << 4;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -209,8 +210,7 @@ pub struct Services {
     /// Wakes every carrier waiting on the space's lock words. Never sleeps.
     pub vm_wake: unsafe extern "C" fn(space: u64, stripe: u32) -> i64,
     /// Takes a kernelet stack out of the sandbox's pool and returns its lowest
-    /// address, or 0. Every stack is the same fixed size; the kernelet's build is
-    /// told which through `OSTD_TASK_STACK_SIZE_IN_PAGES`.
+    /// address, or 0. Its size in bytes is in [`VcpuRec::task_stack_size`].
     pub kstack_alloc: unsafe extern "C" fn() -> u64,
     /// Frees a kernelet stack from [`Services::kstack_alloc`].
     pub kstack_free: unsafe extern "C" fn(base: u64),
@@ -315,6 +315,12 @@ pub struct VcpuRec {
     /// How long the host has kept this vCPU off a processor while it was running
     /// kernelet code. Written by the endovisor.
     pub stolen_ns: UnsafeCell<u64>,
+    /// Exclusive upper bound of this carrier's bootstrap and IRQ stack.
+    pub(crate) irq_stack_top: usize,
+    /// Size in bytes of the bootstrap and IRQ stack.
+    pub(crate) irq_stack_size: usize,
+    /// Size in bytes of each allocation returned by `kstack_alloc`.
+    pub(crate) task_stack_size: usize,
 }
 
 // SAFETY: every field the kernelet writes belongs to the one virtual CPU that
@@ -327,6 +333,7 @@ unsafe impl Sync for VcpuRec {}
 const _: () = {
     assert!(core::mem::offset_of!(VcpuRec, grant) == 48);
     assert!(core::mem::offset_of!(VcpuRec, pending) == 64);
+    assert!(core::mem::offset_of!(VcpuRec, irq_stack_top) == 96);
     assert!(core::mem::size_of::<VcpuRec>() == 128);
 };
 
@@ -351,6 +358,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     boot_requirements: KLET_BOOT_FOUR_LEVEL_PT
         | KLET_BOOT_AGENT_XFER
         | KLET_BOOT_FLUSH_CURRENT
+        | KLET_BOOT_IRQ_STACK
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

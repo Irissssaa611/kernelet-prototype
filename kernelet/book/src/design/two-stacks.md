@@ -22,14 +22,16 @@ flowchart TB
     end
     subgraph B[" "]
         direction TB
-        b0["<b>the virtual CPU's first kernelet stack</b>"] ~~~ b1["kernelet_entry"] --> b2["main"] --> b3["Task::run: switched away,<br/>never resumed"]
+        b0["<b>the virtual CPU's bootstrap and IRQ stack, 64 KiB</b>"] ~~~ b1["kernelet_entry"] --> b2["main"] --> b3["Task::run: switched away,<br/>never resumed"]
     end
     subgraph K[" "]
         direction TB
-        k0["<b>the task's kernelet stack, 256 KiB</b>"] ~~~ k1["user_task: the loop"] --> k2["loop_with_until()"] --> k3["user_run continuation"]
+        k0["<b>the task's kernelet stack, 32 KiB</b>"] ~~~ k1["user_task: the loop"] --> k2["loop_with_until()"] --> k3["user_run continuation"]
     end
     L -- "klet_resume_user: into the kernelet" --> B
     B -. "the kernelet's own task switch" .-> K
+    K -- "virtual interrupt callbacks" --> B
+    B -- "resume interrupted task" --> K
     K -- "klet_user_run: back to Linux" --> L
 ```
 
@@ -72,7 +74,7 @@ Each side saves RBP, RBX and R12 through R15. The guest stack also holds a conti
 ```c
 static void klet_coro_prepare(struct klet_carrier *c)
 {
-	u64 *sp = (u64 *)((char *)c->stack + KLET_STACK_SIZE);   /* the top of the stack */
+	u64 *sp = (u64 *)((char *)c->stack + KLET_VCPU_STACK_SIZE);   /* the top of the stack */
 
 	*--sp = 0;                              /* a fake return address */
 	*--sp = (u64)klet_coro_trampoline;      // First continuation.
@@ -98,7 +100,9 @@ Both the syscall hook and the resume hook call `klet_enter`. The resume hook mak
 
 </div>
 
-A kernelet stack is 256 KiB from `vmalloc`, with an unmapped page before and after it, since every `vmalloc` range is followed by one.
+The endovisor allocates guarded stacks with `vmalloc`. Each task gets twice Linux's `THREAD_SIZE`, or 32 KiB on the standard x86-64 build. This leaves room for guest frames and for Linux interrupt entry and return on the interrupted stack.
+
+Each vCPU gets one 64 KiB stack for boot, including kernel initialization and initramfs setup. Its first task switch abandons the bootstrap frames. From then on the same allocation holds [virtual interrupt callbacks](virtual-interrupts.md#the-upcall) for every task on that vCPU. A task switch never leaves a suspended callback on this stack.
 
 What the guard page buys is less than it seems. A stack that runs off its end faults with a stack pointer that is already bad; delivering a fault pushes a frame onto the very stack that has run out, so the processor cannot deliver it, and Linux halts the machine on the double fault that results. A check at every function entry of the image would catch it before the end; the endovisor has no such check, so a kernel proper with unbounded recursion would halt the host, and the test kernels are written not to recurse.
 
@@ -107,17 +111,17 @@ The endovisor keeps a **pool** of stacks per sandbox: a freed stack goes back to
 *Simplified from `endovisor/carrier.c`: `klet_kstack_alloc`, `klet_kstack_put`.*
 
 ```c
-u64 klet_kstack_alloc(struct klet_inst *inst)
+static u64 klet_kstack_alloc(struct klet_inst *inst, size_t size)
 {
 	list_for_each_entry(k, &inst->kstack_all, link)     /* a free one in the pool? */
-		if (!k->busy) { k->busy = true; return (u64)k->base; }
+		if (!k->busy && k->size == size) { k->busy = true; return (u64)k->base; }
 
 	if (inst->kstack_made >= inst->kstack_max)          /* the pool is bounded: max_tasks + nr_vcpus stacks, from KLET_CREATE */
 		return 0;                                       /* vOSTD turns 0 into an out-of-memory error */
 	inst->kstack_made++;
-	base = __vmalloc(KLET_STACK_SIZE, GFP_KERNEL_ACCOUNT);   // Charge pool growth to the sandbox.
+	base = __vmalloc(size, GFP_KERNEL_ACCOUNT);   // Charge pool growth to the sandbox.
 	k = kzalloc(sizeof(*k), GFP_KERNEL);
-	k->base = base; k->busy = true;
+	k->base = base; k->size = size; k->busy = true;
 	list_add_tail(&k->link, &inst->kstack_all);
 	return (u64)base;
 }
@@ -200,6 +204,6 @@ Two services do not simply return: `user_run`, which leaves the kernelet stack a
 
 <div class="recap">
 
-**Recap.** Linux unwinds its kernel stack on every return to user mode. The guest keeps its loop on a separate 256 KiB stack. The endovisor jumps to that loop and returns to the Linux hook on the Linux stack. Ordinary services run on the parked Linux stack through `klet_run_on_linux_stack`.
+**Recap.** Linux unwinds its kernel stack on every return to user mode. The guest keeps its loop on a task stack and runs IRQ callbacks on the vCPU stack. The endovisor jumps to that loop and returns to the Linux hook on the Linux stack. Ordinary services run on the parked Linux stack through `klet_run_on_linux_stack`.
 
 </div>

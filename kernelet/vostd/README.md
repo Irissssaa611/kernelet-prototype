@@ -36,9 +36,9 @@ kernel proper (`KLET_KERNEL=hello`, the default) for `x86_64-unknown-none`,
 with `-Zbuild-std`, a static relocation model, the kernel code model and no
 red zone, and pre-links the result into the image, `.build/<kernel>.image`, a
 file of its own, which the holder registers as a kind and the endovisor loads
-and relocates. `OSTD_TASK_STACK_SIZE_IN_PAGES` is set to 64 so
-that OSTD's task layer asks for exactly the 256 KiB kernelet stacks the
-endovisor's pool hands out.
+and relocates. The endovisor publishes the task stack size and the bounds
+of each vCPU's bootstrap stack in the vCPU record. After the first task
+switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 
 ## Files
 

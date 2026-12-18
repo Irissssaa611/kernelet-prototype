@@ -2,7 +2,7 @@
 /*
  * The coroutine switch.
  *
- * Kernelet code for a carrier runs on a kernelet stack (vmalloc'ed, 256 KiB),
+ * Kernelet code for a carrier runs on a vmalloc'ed kernelet stack,
  * not on the carrier's 16 KiB Linux stack. This saves the callee-saved
  * registers, swaps rsp, and restores the other stack's callee-saved registers:
  * Linux calls and returns on its own stack. The guest uses jumps in both

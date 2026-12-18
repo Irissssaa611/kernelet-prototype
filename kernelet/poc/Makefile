@@ -59,7 +59,7 @@ bench:
 # Clippy needs the same embedded tenant programs and target as an image build.
 clippy: $(CRATES_STAMP) $(HELLO_ELF) $(PROBE_ELF) $(YIELD_ELF) $(SCHED_ELF) $(CURDIR)/poc/kernels/mem/mem
 	CARGO_TARGET_DIR=$(CARGO_DIR) RUSTFLAGS="$(KLET_RUSTFLAGS)" \
-	OSTD_TASK_STACK_SIZE_IN_PAGES=$(KLET_STACK_PAGES) $(CARGO) clippy \
+	$(CARGO) clippy \
 	    --locked --offline --release --target $(RUST_TARGET) $(KLET_BUILD_STD) \
 	    --no-deps --workspace -- -D warnings
 
@@ -852,7 +852,7 @@ check-probe-seccomp:
 	exit $$rc
 
 # uapi-check's checks, every one of which must pass (poc/tests/hello/uapi-check.c).
-UAPI_CHECKS := 139
+UAPI_CHECKS := 140
 # The probe ended by KLET_KILL: the sandbox is marked dying first, so the
 # return hook and the eviction sweep can both catch the spinning carrier.
 check-probe-klet-kill:

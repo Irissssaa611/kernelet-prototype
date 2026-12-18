@@ -21,7 +21,10 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::abi::{self, BootArgs, GrantKind, VcpuRec};
+use crate::{
+    abi::{self, BootArgs, GrantKind, VcpuRec},
+    cpu::PrivilegeLevel,
+};
 
 static GS_VREC: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_TEXT_LO: AtomicUsize = AtomicUsize::new(0);
@@ -219,7 +222,7 @@ extern "C" fn klet_virq_body() -> u64 {
         panic!("the host tried to resume kernelet code at {:#x}", ip);
     }
 
-    run_handlers(rec, crate::cpu::PrivilegeLevel::Kernel);
+    dispatch_irqs(rec, PrivilegeLevel::Kernel);
 
     // Keep the saved IP local. Once we unmask, another upcall may reuse the slot.
     crate::task::preempt::cpu_local::unmask_without_delivery();
@@ -243,9 +246,49 @@ fn end_dispatch(rec: &VcpuRec) {
     return_slice(rec, GrantKind::Dispatch);
 }
 
+/// Runs both synchronous and asynchronous callbacks on this vCPU's stack.
+/// The caller keeps virtual IRQs masked until the original RSP is restored.
+/// Thus a new upcall can reuse the stack even during the old stub's epilogue.
+fn dispatch_irqs(rec: &VcpuRec, interrupted: PrivilegeLevel) {
+    debug_assert!(crate::task::preempt::cpu_local::irq_is_off());
+    // SAFETY: Both callers hold the local IRQ mask and pass the current
+    // carrier's record. No handler may switch guest tasks or unwind out.
+    unsafe { call_on_irq_stack(rec, interrupted) }
+}
+
+/// # Safety
+///
+/// The local vCPU must own `rec` and keep virtual interrupts masked.
+/// Its bootstrap stack must be either current or permanently abandoned.
+#[unsafe(naked)]
+unsafe extern "C" fn call_on_irq_stack(rec: &VcpuRec, interrupted: PrivilegeLevel) {
+    core::arch::naked_asm!(
+        // SysV passes the arguments in RDI and RSI. Keep them for the callee.
+        // During bootstrap or a nested drain, continue below the live frames.
+        "mov rdx, [rdi + {top}]",
+        "mov rax, rdx",
+        "sub rax, rsp",
+        "cmp rax, [rdi + {size}]",
+        "jbe 2f",
+        // The first task switch discards the bootstrap context. Its page-
+        // aligned stack top now satisfies the SysV alignment for a call.
+        "push rbp",
+        "mov rbp, rsp",
+        "mov rsp, rdx",
+        "call {handlers}",
+        "mov rsp, rbp",
+        "pop rbp",
+        "ret",
+        "2:",
+        "jmp {handlers}",
+        top = const core::mem::offset_of!(VcpuRec, irq_stack_top),
+        size = const core::mem::offset_of!(VcpuRec, irq_stack_size),
+        handlers = sym run_handlers,
+    );
+}
+
 /// Takes every pending virtual interrupt of `rec` and runs what it means.
-fn run_handlers(rec: &VcpuRec, interrupted: crate::cpu::PrivilegeLevel) {
-    use crate::cpu::PrivilegeLevel;
+extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
     loop {
         let pending = rec.pending.swap(0, Ordering::AcqRel);
         if pending == 0 {
@@ -293,18 +336,18 @@ fn run_handlers(rec: &VcpuRec, interrupted: crate::cpu::PrivilegeLevel) {
 
 /// Drains pending interrupts without changing the caller's IRQ mask or
 /// switching tasks. Callers include the scheduler and the user return path.
-pub(crate) fn deliver_no_switch(privilege: crate::cpu::PrivilegeLevel) {
+pub(crate) fn deliver_no_switch(privilege: PrivilegeLevel) {
     if !is_up() {
         return;
     }
-    crate::task::preempt::cpu_local::with_irqs_masked(|| run_handlers(vrec(), privilege));
+    crate::task::preempt::cpu_local::with_irqs_masked(|| dispatch_irqs(vrec(), privilege));
 }
 
 /// Delivers pending virtual interrupts in guest kernel context.
 #[inline]
 pub(crate) fn deliver_pending_no_switch() {
     if has_pending() {
-        deliver_no_switch(crate::cpu::PrivilegeLevel::Kernel);
+        deliver_no_switch(PrivilegeLevel::Kernel);
     }
 }
 

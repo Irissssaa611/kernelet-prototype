@@ -16,11 +16,13 @@ KLET_BOOT_STABLE_TSC = 1 << 0
 KLET_BOOT_FOUR_LEVEL_PT = 1 << 1
 KLET_BOOT_AGENT_XFER = 1 << 2
 KLET_BOOT_FLUSH_CURRENT = 1 << 3
+KLET_BOOT_IRQ_STACK = 1 << 4
 SUPPORTED_BOOT_REQUIREMENTS = (
     KLET_BOOT_STABLE_TSC
     | KLET_BOOT_FOUR_LEVEL_PT
     | KLET_BOOT_AGENT_XFER
     | KLET_BOOT_FLUSH_CURRENT
+    | KLET_BOOT_IRQ_STACK
 )
 
 
@@ -71,6 +73,8 @@ def check(path):
     max_vcpus, requirements = ENTRY_METADATA.unpack_from(data, entry_offset + ENTRY_PREFIX.size)
     if requirements & ~SUPPORTED_BOOT_REQUIREMENTS:
         raise ValueError('unsupported boot requirements')
+    if not requirements & KLET_BOOT_IRQ_STACK:
+        raise ValueError('image lacks the per-vCPU IRQ stack contract')
     if not max_vcpus:
         raise ValueError('zero vCPU limit')
     if len(dynamic) != 1:

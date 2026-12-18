@@ -129,6 +129,7 @@ static void malformed_images(int sys_fd, const char *path)
 		MISSING_PIE,
 		CLEARED_PIE,
 		ABI_RELOCATION,
+		OLD_STACK_ABI,
 		WRITABLE_RELOCATIONS,
 		BAD_LOCAL_START,
 		BAD_LOCAL_ALIGN,
@@ -157,6 +158,7 @@ static void malformed_images(int sys_fd, const char *path)
 		"missing PIE flag",
 		"cleared PIE flag",
 		"relocation over entry ABI version",
+		"image without IRQ stack support",
 		"writable relocation table",
 		"unaligned CPU-local template",
 		"invalid CPU-local alignment",
@@ -342,6 +344,14 @@ static void malformed_images(int sys_fd, const char *path)
 		case ABI_RELOCATION:
 			rel->r_offset = header->e_entry;
 			break;
+		case OLD_STACK_ABI: {
+			// Bit 4 opts into the stack sizes published by the carrier.
+			size_t entry = ph[writable].p_offset + eh->e_entry -
+				       ph[writable].p_vaddr;
+			copy[entry + ENTRY_LOCAL_START - sizeof(Elf64_Word)] &=
+				~(1U << 4);
+			break;
+		}
 		case BAD_LOCAL_START:
 			((Elf64_Rela *)(copy + local_start))->r_addend++;
 			break;

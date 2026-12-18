@@ -86,6 +86,8 @@
 /* Carrier records                                                    */
 /* ------------------------------------------------------------------ */
 
+static u64 klet_kstack_alloc(struct klet_inst *inst, size_t size);
+
 struct klet_carrier *klet_carrier_get(struct klet_carrier *c)
 {
 	refcount_inc(&c->refs);
@@ -118,7 +120,7 @@ void klet_carrier_put(struct klet_carrier *c)
  */
 static void klet_coro_prepare(struct klet_carrier *c)
 {
-	u64 *sp = (u64 *)((char *)c->stack + KLET_STACK_SIZE);
+	u64 *sp = (u64 *)((char *)c->stack + KLET_VCPU_STACK_SIZE);
 
 	*--sp = 0; /* fake return address */
 	*--sp = (u64)klet_coro_trampoline; // Initial jump target.
@@ -257,7 +259,8 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 	 * it, ends the sandbox if it is live, and frees the sandbox's holdings if
 	 * this was its last carrier.
 	 */
-	c->stack = (void *)(unsigned long)klet_kstack_alloc(inst);
+	c->stack = (void *)(unsigned long)klet_kstack_alloc(
+		inst, KLET_VCPU_STACK_SIZE);
 	if (c->stack)
 		c->fpu_stage = (void *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
 	if (!c->stack || !c->fpu_stage) {
@@ -268,9 +271,11 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 		return NULL;
 	}
 	klet_coro_prepare(c);
-	/* Until the kernelet runs its first task, the stack an upcall may be
-	 * pushed onto is this vCPU's bootstrap stack. */
+	// This stack stays with the vCPU across guest task switches.
 	c->vrec.stack_limit = (u64)(unsigned long)c->stack;
+	c->vrec.irq_stack_top = c->vrec.stack_limit + KLET_VCPU_STACK_SIZE;
+	c->vrec.irq_stack_size = KLET_VCPU_STACK_SIZE;
+	c->vrec.task_stack_size = KLET_TASK_STACK_SIZE;
 	return c;
 }
 
@@ -539,7 +544,7 @@ void klet_carrier_die(struct klet_carrier *c)
 /* ------------------------------------------------------------------ */
 
 /*
- * Every kernelet stack is KLET_STACK_SIZE and comes from a per-sandbox pool that
+ * Task and vCPU stacks come from a per-sandbox pool that
  * is not given back to vmalloc until the sandbox is destroyed, and then whole:
  * when its last carrier is gone (klet_sandbox_gone), the stacks the kernelet
  * still had in use with the rest.
@@ -553,10 +558,11 @@ void klet_carrier_die(struct klet_carrier *c)
 struct klet_kstack {
 	struct list_head link;
 	void *base;
+	size_t size;
 	bool busy;
 };
 
-u64 klet_kstack_alloc(struct klet_inst *inst)
+static u64 klet_kstack_alloc(struct klet_inst *inst, size_t size)
 {
 	struct klet_kstack *k;
 	void *base;
@@ -564,7 +570,7 @@ u64 klet_kstack_alloc(struct klet_inst *inst)
 	spin_lock(&inst->lock);
 	list_for_each_entry(k, &inst->kstack_all, link)
 	{
-		if (!k->busy) {
+		if (!k->busy && k->size == size) {
 			k->busy = true;
 			spin_unlock(&inst->lock);
 			return (u64)(unsigned long)k->base;
@@ -588,7 +594,7 @@ u64 klet_kstack_alloc(struct klet_inst *inst)
 	 * charged to the memory cgroup of the carrier that asked, which is the
 	 * sandbox's.
 	 */
-	base = __vmalloc(KLET_STACK_SIZE, GFP_KERNEL_ACCOUNT);
+	base = __vmalloc(size, GFP_KERNEL_ACCOUNT);
 	k = base ? kzalloc(sizeof(*k), GFP_KERNEL) : NULL;
 	if (!k) {
 		vfree(base);
@@ -599,6 +605,7 @@ u64 klet_kstack_alloc(struct klet_inst *inst)
 		return 0;
 	}
 	k->base = base;
+	k->size = size;
 	k->busy = true;
 	spin_lock(&inst->lock);
 	list_add_tail(&k->link, &inst->kstack_all);
@@ -2000,7 +2007,7 @@ void klet_svc_body(struct klet_svc_args *args)
 		klet_do_mem_free(c->inst, (void *)args->a0, args->a2);
 		break;
 	case KLET_SVC_KSTACK_ALLOC:
-		args->ret = klet_kstack_alloc(c->inst);
+		args->ret = klet_kstack_alloc(c->inst, KLET_TASK_STACK_SIZE);
 		break;
 	case KLET_SVC_KSTACK_FREE:
 		klet_kstack_put(c->inst, args->a0);
