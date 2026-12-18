@@ -76,6 +76,17 @@ ADD --checksum=sha256:1a4be2fe6b5246aa4ac8987a8a4af34c42a8dd7d08b46ab48516bcc1be
     --chmod=0644 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.16.tar.xz /opt/kernelet/linux/linux-6.16.tar.xz
 ENV LINUX_MIRROR=file:///opt/kernelet/linux
 
+# Keep one parent beyond the cutoff so git diff works for the first
+# commits on branches forked at or before v6.16.
+RUN url=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git \
+    && git init --bare /opt/kernelet/linux/torvalds.git \
+    && cd /opt/kernelet/linux/torvalds.git \
+    && git fetch --no-tags --shallow-exclude=refs/tags/v6.16 "$url" refs/tags/v7.3:refs/tags/v7.3 \
+    && test "$(git rev-parse 'v7.3^{commit}')" = c03c1a14507dfaf8b856c2608f9ac216021fc222 \
+    && git fetch --no-tags --deepen=1 "$url" refs/tags/v7.3:refs/tags/v7.3 \
+    && git tag v6.16 038d61fd642278bab63ee8ef722c50d10ab01e8f \
+    && git update-ref --no-deref HEAD 'v7.3^{commit}'
+
 COPY kernelet/Makefile /opt/kernelet-build/Makefile
 COPY kernelet/linux/ /opt/kernelet-build/linux/
 RUN make -C /opt/kernelet-build cache-linux BUILD=/tmp/kernelet-linux \

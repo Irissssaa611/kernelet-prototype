@@ -71,6 +71,25 @@ locations. The Dockerfile runs `make cache-linux` to build and publish a new
 cache; publishing refuses to overwrite an existing cache. Clearing `.build`
 does not remove the development image's caches.
 
+## Offline access to upstream commits
+
+The development image includes a bare repository at `/opt/kernelet/linux/torvalds.git`
+for extracting backports from [mainline Linux](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/).
+It covers commits in `v6.16..v7.3` and one extra generation of parents.
+A branch may have forked before v6.16. Without its first commit's parent,
+Git cannot reconstruct the change made by that commit.
+
+To inspect a change offline, use its full commit ID.
+
+```sh
+commit=a70e9f647f501e36a6a092888b1ea7386b7c5664
+git -C /opt/kernelet/linux/torvalds.git diff "$commit^" "$commit"
+```
+
+The build still starts from the Linux 6.16 release archive.
+Adding a backport within the cached range needs no image update.
+Commits outside that range require another source of Git objects or a refreshed image.
+
 ## Files
 
 | file | what it is |
