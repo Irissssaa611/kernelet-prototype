@@ -145,6 +145,7 @@ with_fixture /dev/vdb ./exfat/read_eof
 TEST_TMPDIR=/tmp ./link/link_unlinked
 TEST_TMPDIR=/ext2 with_fixture /dev/vda ./link/link_unlinked
 
+./mount/anonymous_bind
 ./mount/listmount
 ./mount/mount_api
 ./mount/mount_capability
