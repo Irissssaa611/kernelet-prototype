@@ -563,6 +563,7 @@ pub fn main() {
     match m {
         "policy" => scenario_policy(),
         "preempt" => scenario_preempt(),
+        "stop" => scenario_stop(),
         "fair" => scenario_fair(arg_u64("tasks", 1) as usize, arg_u64("over", 0) != 0),
         "perf" => scenario_perf(),
         "fpu" => scenario_fpu(),
@@ -1001,6 +1002,31 @@ mod scheduling_tests {
         low.start();
         ENQUEUES_DONE.store(DELAYED_PICK, Ordering::Release);
     }
+}
+
+// Power off while another carrier can leave the guest on any physical IRQ.
+fn scenario_stop() {
+    static READY: AtomicBool = AtomicBool::new(false);
+
+    assert_eq!(num_cpus(), 2);
+    kernel_task(10, 1, Some(1), || {
+        let _guard = disable_preempt();
+        let _irq = ostd::irq::disable_local();
+        READY.store(true, Ordering::Release);
+        loop {
+            core::hint::spin_loop();
+        }
+    })
+    .start();
+    kernel_task(11, 1, Some(0), || {
+        while !READY.load(Ordering::Acquire) {
+            assert!(!past_deadline(), "peer did not start");
+            core::hint::spin_loop();
+        }
+        println!("SCHED-STOP peer spinning");
+        poweroff(ExitCode::Success);
+    })
+    .start();
 }
 
 fn scenario_preempt() {

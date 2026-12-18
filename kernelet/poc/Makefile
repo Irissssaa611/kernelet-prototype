@@ -22,7 +22,7 @@ KERNEL_PROPER_DEP := $(CURDIR)/poc/kernels/mem/mem
 else ifeq ($(filter $(KLET_KERNEL),piecheck paniccheck),)
 $(error unknown PoC kernel $(KLET_KERNEL))
 endif
-TESTS := hello pie probe yield sched-policy sched-preempt sched-fpu \
+TESTS := hello pie probe yield sched-policy sched-preempt sched-stop sched-fpu \
          mem-func mem-r2 mem-conc mem-kill mem-pressure panic-test
 
 STAGE = $(BUILD)/stage-poc
@@ -259,9 +259,9 @@ SCHED_FAIR50     := $(BUILD)/serial-sched-fair50.log
 SCHED_FAIR50O    := $(BUILD)/serial-sched-fair50o.log
 SCHED_PERF_LOG   := $(BUILD)/serial-sched-perf-
 
-.PHONY: sched-policy sched-preempt sched-fair sched-perf sched-fpu sched
+.PHONY: sched-policy sched-preempt sched-stop sched-fair sched-perf sched-fpu sched
 # The sched tests; sched-fair and sched-perf are measurements, run by `bench`.
-sched: sched-policy sched-preempt sched-fpu
+sched: sched-policy sched-preempt sched-stop sched-fpu
 
 # 1. The policy is obeyed, and it preempts.
 sched-policy:
@@ -294,6 +294,23 @@ sched-preempt:
 	$(SUITE_MAKE) KLET_KERNEL=schedk linux
 	$(SUITE_MAKE) KLET_KERNEL=schedk SCHED_MODE=preempt SCHED_RUNMODE=preempt stage-sched initramfs
 	$(call run_preemption_modes,sched-preempt,check-sched-preempt)
+
+# A peer evicted on IRQ return must not replace the guest poweroff reason.
+sched-stop:
+	$(SUITE_MAKE) sched-boot SCHED_MODE=stop SCHED_VCPUS=2
+	cp $(SERIAL) $(BUILD)/serial-sched-stop.log
+	@$(SUITE_MAKE) --no-print-directory check-sched-stop
+
+.PHONY: check-sched-stop
+check-sched-stop:
+	@grep -F 'SCHED-STOP peer spinning' $(SERIAL)
+	@grep -E '^RUN-SCHED holder: sandbox [0-9]+ exited: the kernel proper powered off, exit code 0[[:space:]]*$$' $(SERIAL)
+	@grep -E '^INIT: /tests/10-sched exited 0[[:space:]]*$$' $(SERIAL)
+	@rc=0; \
+	for pat in $(CHECK_BAD); do \
+	  if grep -qF "$$pat" $(SERIAL); then echo "  BAD     the log contains $$pat"; rc=1; fi; \
+	done; \
+	$(call CHECK_UNLOAD,$(SERIAL)); exit $$rc
 
 # 3. Fair: the sandbox's share of the processors, with 1, 50 and 50+overstayer.
 sched-fair:
