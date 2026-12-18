@@ -22,7 +22,7 @@ KERNEL_PROPER_DEP := $(CURDIR)/poc/kernels/mem/mem
 else ifeq ($(filter $(KLET_KERNEL),piecheck paniccheck),)
 $(error unknown PoC kernel $(KLET_KERNEL))
 endif
-TESTS := hello pie probe yield sched-policy sched-preempt sched-stop sched-fpu \
+TESTS := hello pie probe yield sched-policy sched-preempt sched-slice sched-stop sched-fpu \
          mem-func mem-r2 mem-conc mem-kill mem-pressure panic-test
 
 STAGE = $(BUILD)/stage-poc
@@ -235,9 +235,10 @@ SCHED_MODE    ?= policy
 SCHED_DUR     ?= 3000
 SCHED_ARGS    ?=
 SCHED_RUNMODE ?= policy
+SCHED_SLICE   ?= 0
 
 stage-sched: endovisor-module image $(HOLDER) $(BUILD)/run-sched
-	$(call stage_base,)
+	$(call stage_base,slice_extension=$(SCHED_SLICE))
 	cp $(BUILD)/run-sched $(STAGE)/tests/10-sched
 	chmod +x $(STAGE)/tests/10-sched
 	printf '%s\n%s\n%s\n' '$(SCHED_RUNMODE)' '$(SCHED_VCPUS)' \
@@ -259,9 +260,9 @@ SCHED_FAIR50     := $(BUILD)/serial-sched-fair50.log
 SCHED_FAIR50O    := $(BUILD)/serial-sched-fair50o.log
 SCHED_PERF_LOG   := $(BUILD)/serial-sched-perf-
 
-.PHONY: sched-policy sched-preempt sched-stop sched-fair sched-perf sched-fpu sched
+.PHONY: sched-policy sched-preempt sched-slice sched-stop sched-fair sched-perf sched-fpu sched
 # The sched tests; sched-fair and sched-perf are measurements, run by `bench`.
-sched: sched-policy sched-preempt sched-stop sched-fpu
+sched: sched-policy sched-preempt sched-slice sched-stop sched-fpu
 
 # 1. The policy is obeyed, and it preempts.
 sched-policy:
@@ -275,10 +276,11 @@ sched-fpu:
 	cp $(SERIAL) $(BUILD)/serial-sched-fpu.log
 	@$(SUITE_MAKE) --no-print-directory check-sched-fpu
 
-# Run the same workload and checks in every Linux preemption model.
+# Run the same workload and checks under each tested Linux preemption mode.
 # Check the active mode so a silently ignored boot parameter cannot pass.
+PREEMPT_MODES := none voluntary full
 define run_preemption_modes
-	@set -e; for mode in none voluntary full; do \
+	@set -e; for mode in $(PREEMPT_MODES); do \
 	  log=$(BUILD)/serial-$(1)-$$mode.log; \
 	  $(SUITE_MAKE) run KERNEL_CMDLINE="$(KERNEL_CMDLINE) preempt=$$mode" \
 	    TIMEOUT=$(call boot_timeout,180) SERIAL=$$log; \
@@ -290,10 +292,19 @@ define run_preemption_modes
 endef
 
 # 2. Guest guards and host preemption under CPU contention.
-sched-preempt:
+sched-slice: SCHED_SLICE = 1
+sched-preempt sched-slice:
 	$(SUITE_MAKE) KLET_KERNEL=schedk linux
-	$(SUITE_MAKE) KLET_KERNEL=schedk SCHED_MODE=preempt SCHED_RUNMODE=preempt stage-sched initramfs
-	$(call run_preemption_modes,sched-preempt,check-sched-preempt)
+	$(SUITE_MAKE) KLET_KERNEL=schedk SCHED_MODE=preempt SCHED_RUNMODE=preempt SCHED_SLICE=$(SCHED_SLICE) stage-sched initramfs
+	$(call run_preemption_modes,$@,check-sched-preempt)
+	$(SUITE_MAKE) check-slice-reports SCHED_SLICE=$(SCHED_SLICE) REPORT_PREFIX=$(BUILD)/serial-$@
+
+# Each mode must grant time when enabled. Require the less frequent events
+# across the whole matrix, since the interrupt phase varies between boots.
+.PHONY: check-slice-reports
+check-slice-reports:
+	@python3 poc/tests/sched/check-slices.py --enabled $(SCHED_SLICE) \
+	  $(foreach mode,$(PREEMPT_MODES),$(REPORT_PREFIX)-$(mode).log)
 
 # A peer evicted on IRQ return must not replace the guest poweroff reason.
 sched-stop:
