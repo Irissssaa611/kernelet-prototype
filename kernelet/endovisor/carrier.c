@@ -1726,23 +1726,12 @@ static void klet_do_vcpu_idle(struct klet_carrier *c, u64 deadline_ns)
 /* Floating-point state                                               */
 /* ------------------------------------------------------------------ */
 
-/*
- * The kernelet's FpuContext::save() and ::load() are XSAVE and XRSTOR on bare
- * metal. Here the registers may not be live at all — Linux defers loading a task's
- * floating-point state until it returns to user mode — so the two operations are
- * these two services, which make the registers live first and then do the same
- * instruction.
- *
- * Two rules, both because the buffer is the *kernelet's*:
- *
- *  - XSAVE never writes into it and XRSTOR never reads out of it. Everything goes
- *    through a per-carrier staging page, and the kernelet's bytes are copied in or
- *    out around that. XRSTOR reads a header and acts on it; letting it read memory
- *    another processor may be writing is not something to reason about.
- *  - The staged header is validated before XRSTOR sees it. Linux's own validator
- *    and its notion of the permitted feature set are private to its FPU code, so
- *    the endovisor carries its own.
- */
+// Linux may defer loading a task's FPU registers until it returns
+// to user mode. Make them live before each save or restore.
+//
+// The caller owns the output exclusively during a save.
+// For restores, copy into a private page before validating the header so
+// another vCPU cannot change it between validation and XRSTOR.
 
 /*
  * The features a tenant may restore: the legacy x87 and SSE state, AVX, and
@@ -1824,6 +1813,11 @@ static void klet_do_fpu_save(struct klet_carrier *c, void *area, u64 len)
 		return;
 	atomic_inc(&c->inst->n.fpu_swaps);
 
+	// XSAVE requires 64-byte alignment.
+	// Keep the staging page for less aligned buffers.
+	// Clear bytes that the hardware may leave unwritten in either case.
+	if (IS_ALIGNED((unsigned long)area, 64))
+		stage = area;
 	memset(stage, 0, len);
 	fpregs_lock();
 	/*
@@ -1844,7 +1838,8 @@ static void klet_do_fpu_save(struct klet_carrier *c, void *area, u64 len)
 			     : "memory");
 	fpregs_unlock();
 
-	memcpy(area, stage, len);
+	if (stage != area)
+		memcpy(area, stage, len);
 }
 
 static void klet_do_fpu_load(struct klet_carrier *c, const void *area, u64 len)

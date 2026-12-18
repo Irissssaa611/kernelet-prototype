@@ -408,7 +408,7 @@ struct klet_carrier {
 	u64 off_cpu_ns;
 	/* Rate limit for vcpu_on_spin: at most once per tick. */
 	unsigned long last_on_spin;
-	/* Where fpu_save writes and fpu_load reads: never the kernelet's buffer. */
+	// Stage every FPU restore and saves to unaligned buffers.
 	void *fpu_stage;
 
 	/* address spaces */
