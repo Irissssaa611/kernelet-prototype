@@ -19,7 +19,7 @@ covers a different case, when a physical interrupt returns directly to guest ker
 
 While a task is in the kernel, its user registers sit in `pt_regs`. When a task enters the kernel from user mode, the entry code saves the user registers at the top of the task's kernel stack in a structure called [`pt_regs`](https://elixir.bootlin.com/linux/v6.12/source/arch/x86/include/asm/ptrace.h#L103), and restores them from there on the way back. To change what a task does when it returns to user mode, change its `pt_regs`.
 
-On x86-64, the architecture-specific syscall entry code passes control to Linux's **generic entry layer**. In the Linux 6.16 tree with the rseq backport, `kernel/entry/syscall-common.c` handles syscall entry. When a task has pending *syscall work*, `syscall_trace_enter()` runs Syscall User Dispatch, `ptrace` and `seccomp` in order. Any of them can intercept the call before Linux dispatches it. On return to user mode, `kernel/entry/common.c` processes work such as signals and rescheduling before restoring `pt_regs`.
+On x86-64, the architecture-specific syscall entry code passes control to Linux's **generic entry layer**. In the Linux 6.16 tree with the rseq backport, `kernel/entry/syscall-common.c` handles syscall entry. When a task has pending *syscall work* beyond the carrier bit, `syscall_trace_enter()` runs Syscall User Dispatch, `ptrace` and `seccomp` in order. Any of them can intercept the call before Linux dispatches it. On return to user mode, `kernel/entry/common.c` processes work such as signals and rescheduling before restoring `pt_regs`.
 
 </div>
 
@@ -34,11 +34,14 @@ flowchart TB
     u["user program<br/>executes syscall"] --> e["entry assembly<br/>saves pt_regs"]
     e --> w{"any syscall<br/>work bit set?"}
     w -- no --> t["Linux's<br/>system-call table"]
-    w -- yes --> s["syscall_trace_enter:<br/>dispatch, ptrace, seccomp"]
+    w -- yes --> only{"only the<br/>KERNELET bit?"}
+    only -- yes --> h{"on_syscall handled<br/>the call?"}
+    only -- no --> s["syscall_trace_enter:<br/>dispatch, ptrace, seccomp"]
     s --> g{"the KERNELET<br/>bit set?"}
     g -- no --> t
-    g -- "yes, but<br/>hooks->on_syscall(regs)<br/>returned false" --> t
-    g -- "yes, and<br/>it returned true" --> x["Linux's system-call<br/>table is skipped"]
+    g -- yes --> h
+    h -- no --> a["finish entry and audit"] --> t
+    h -- yes --> x["Linux's system-call<br/>table is skipped"]
 ```
 
 **On the way out.** A system call is the only reason a tenant *asks* for its kernel, but it is not the only reason the kernel must run before the tenant does. Three more appear in later chapters:
@@ -69,7 +72,7 @@ flowchart TB
 ```c
 /* include/linux/kernelet.h (new) */
 struct carrier_event_hooks {
-	/* Called from syscall_trace_enter(), after seccomp, for a system call
+	/* Called on syscall entry, after any seccomp checks, for a system call
 	 * issued by a carrier's user mode; regs hold the number and the
 	 * arguments. Returns true if the kernelet serviced the call: regs then
 	 * hold what the task returns to user mode with, return value included,
@@ -100,9 +103,9 @@ struct carrier_event_hooks {
 	struct carrier_event_hooks	*carrier_hooks;	/* NULL for every ordinary task */
 ```
 
-**One bit of syscall work.** The patch adds a syscall-work bit, `SYSCALL_WORK_KERNELET`, so that Linux calls `syscall_trace_enter()` for a carrier. Linux calls that function only for tasks with a bit set in their syscall-work mask, and the new bit is included in the set that triggers the call on entry. A task that is not a carrier pays nothing: the fast path does not even test the pointer.
+**One bit of syscall work.** A carrier sets `SYSCALL_WORK_KERNELET`. When it is the only bit set, `syscall_enter_from_user_mode_work()` calls `on_syscall()` directly. A handled call returns `-1` to the Linux dispatcher. If the hook declines the call, Linux passes a zero work mask to `syscall_trace_enter()` so it can reread the syscall number and run audit without invoking the hook again. See `linux/patches/kernelet/0005-carrier-only-entry.patch`.
 
-**The syscall hook.** Inside `syscall_trace_enter()`, directly after seccomp:
+**The syscall hook with other work pending.** If any other bit is set, Linux passes the original work mask to `syscall_trace_enter()`. The hook runs there after seccomp.
 
 *Simplified from `linux/patches/kernelet/0001-carrier-hooks.patch`: `SYSCALL_WORK_KERNELET`.*
 

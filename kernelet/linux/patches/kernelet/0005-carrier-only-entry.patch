@@ -1,0 +1,41 @@
+kernelet: call the carrier hook directly when it is the only syscall work
+
+Preserve the work snapshot and the full entry order for mixed work.
+If the hook declines a syscall, finish the generic entry processing
+without offering the same call to the carrier twice.
+
+--- a/include/linux/entry-common.h
++++ b/include/linux/entry-common.h
+@@ -4,4 +4,5 @@
+ 
+ #include <linux/irq-entry-common.h>
++#include <linux/kernelet.h>
+ #include <linux/livepatch.h>
+ #include <linux/ptrace.h>
+@@ -82,6 +83,16 @@
+ 	unsigned long work = READ_ONCE(current_thread_info()->syscall_work);
+ 
+-	if (work & SYSCALL_WORK_ENTER)
++	if (work & SYSCALL_WORK_ENTER) {
++#ifdef CONFIG_KERNELET
++		// Mixed work must retain the usual ptrace and seccomp ordering.
++		if (work == SYSCALL_WORK_KERNELET) {
++			if (current->carrier_hooks->on_syscall(regs))
++				return -1L;
++			// Finish entry, including audit, without calling the hook twice.
++			work = 0;
++		}
++#endif
+ 		syscall = syscall_trace_enter(regs, syscall, work);
++	}
+ 
+ 	return syscall;
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -27,5 +27,5 @@
+ struct carrier_event_hooks {
+ 	/*
+-	 * Called from syscall_trace_enter(), after seccomp, for a system call
++	 * Called on syscall entry, after any seccomp checks, for a system call
+ 	 * issued by a carrier's user mode; regs hold the number and the
+ 	 * arguments.  Returns true if the kernelet serviced the call: regs

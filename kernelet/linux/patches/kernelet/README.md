@@ -9,6 +9,10 @@ It returns a grant through the image ABI, so only native user grants need syscal
 The endovisor enables carrier grants with `slice_extension=1` at module load.
 The guest return scheduling point works with extensions disabled.
 
+`0005-carrier-only-entry.patch` calls the syscall hook directly when the carrier bit is the only syscall work.
+Mixed work follows the normal Linux entry order, including ptrace and seccomp.
+If the hook declines a call, Linux finishes entry without invoking the hook again.
+
 `0001-carrier-hooks.patch` installs the carrier hooks after the rseq backport. It uses
 `CONFIG_KERNELET` to enable the following hooks and helpers.
 
