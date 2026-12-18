@@ -2,7 +2,7 @@
 ARG DEPENDENCIES=dependencies
 FROM alpine:3.22.8 AS packages
 RUN mkdir /packages && apk --no-cache fetch --output /packages --recursive sqlite \
-    && test -f /packages/sqlite-3.49.2-r1.apk
+    && test -f /packages/sqlite-3.49.2-r2.apk
 
 FROM scratch AS dependencies
 COPY --from=packages /packages /packages

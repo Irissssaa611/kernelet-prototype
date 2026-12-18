@@ -6,7 +6,6 @@
 !Cargo.lock
 !rust-toolchain.toml
 !kernelet/examples/*/Dockerfile
-!kernelet/examples/sqlite/Dockerfile.next
 !kernelet/examples/*/package*.json
 !kernelet/examples/*/runtime-files.txt
 !kernelet/tools/docker/manager-daemon.json
