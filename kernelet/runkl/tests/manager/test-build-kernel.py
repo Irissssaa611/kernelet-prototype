@@ -30,6 +30,7 @@ class KernelBuildTests(unittest.TestCase):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
+        (self.root / "linux/patches/series").write_text("hooks.patch\n")
         (self.root / "linux/version").write_text(version + "\n")
         self.calls = []
         self.fail = None
@@ -90,8 +91,10 @@ class KernelBuildTests(unittest.TestCase):
             self.build(["linux", "module"])
         extra = self.root / "linux/patches/new.patch"
         extra.write_text("new patch")
+        self.build([])
+        (extra.parent / "series").write_text("hooks.patch\nnew.patch\n")
         self.build(["linux", "module"])
-        extra.unlink()
+        (extra.parent / "series").write_text("hooks.patch\n")
         self.build(["linux", "module"])
 
     def test_missing_outputs_and_copies_are_repaired(self):
