@@ -24,7 +24,7 @@ A virtual interrupt may run while the interrupted task holds a preemption guard.
 
 <div class="background">
 
-**Linux: high-resolution timers and preemption notifiers.** An [`hrtimer`](https://elixir.bootlin.com/linux/v6.12/source/kernel/time/hrtimer.c) is a timer whose callback runs in interrupt context, normally on the processor that armed it. A *pinned* timer is guaranteed to stay there. A *hard* one runs in the interrupt itself even on a real-time kernel, a kernel built to run most interrupt work in threads. A callback returns `HRTIMER_RESTART` to run again, after moving its expiry forward by whole periods past now with `hrtimer_forward_now()`, or `HRTIMER_NORESTART` to stop. `hrtimer_active()` says whether a timer is queued or its callback is running, `hrtimer_cb_get_time()` gives the time a callback runs at, and `hrtimer_set_expires()` sets the next expiry directly.
+**Linux: high-resolution timers and preemption notifiers.** An [`hrtimer`](https://elixir.bootlin.com/linux/v6.12/source/kernel/time/hrtimer.c) is a timer whose callback runs in interrupt context, normally on the processor that armed it. A *pinned* timer is guaranteed to stay there. A *hard* one runs in the interrupt itself even on a real-time kernel, a kernel built to run most interrupt work in threads.
 
 A timer callback can make the interrupted code resume somewhere else. The timer interrupt publishes the registers of whatever it interrupted, and a callback reads them with [`get_irq_regs()`](https://elixir.bootlin.com/linux/v6.12/source/include/asm-generic/irq_regs.h), which is how Linux's profiler samples programs; a callback that changes the saved instruction pointer makes the interrupt return somewhere else.
 
@@ -32,65 +32,19 @@ A **preemption notifier** ([`preempt_notifier_register()`](https://elixir.bootli
 
 </div>
 
-The **watch timer**, a pinned, hard, one-millisecond `hrtimer` on each processor, is armed while the task running there is the carrier of a virtual CPU, and for at most one more period after it leaves. When a carrier attaches, the endovisor registers a preemption notifier and arms the current CPU's timer while the carrier is pinned. The notifier's switch-in callback covers every subsequent CPU, including migration during a host service. The timer's own callback re-arms itself if it interrupted the carrier of a virtual CPU of a live sandbox, and stops otherwise. So a carrier that Linux migrates is watched wherever it lands, and a processor that has no carrier is soon unwatched.
+The **watch timer** raises periodic virtual timer interrupts. The endovisor arms a pinned, hard timer
+on the current processor when a carrier attaches. The carrier's preemption notifier arms the timer
+on each processor where Linux subsequently runs it. The timer stops when it fires without a live carrier.
 
-*Simplified from `endovisor/watch.c` and `endovisor/sched.c`: `klet_watch_arm`, `klet_sched_in`.*
+At each one-millisecond expiry, the endovisor calls `klet_virq_raise` to raise TICK. A [kick](#the-kicks-interrupt) can trigger an earlier firing
+to deliver a pending event without advancing the periodic deadline or charging an extra tick.
 
-```c
-static void klet_sched_in(struct preempt_notifier *pn, int cpu)   /* Linux just put this carrier on a processor */
-{
-	klet_watch_arm();
-}
+Raising a virtual interrupt sets its pending bit. It also wakes a carrier asleep in `vcpu_idle`
+or flags a carrier in `KLET_USER` so the resume hook checks for pending events.
 
-void klet_watch_arm(void)
-{
-	struct hrtimer *timer = this_cpu_ptr(&klet_watch_timer);
-	if (!hrtimer_active(timer))
-		hrtimer_start(timer, ns_to_ktime(KLET_WATCH_INTERVAL_NS), HRTIMER_MODE_REL_PINNED_HARD);
-}
-```
-
-Every time a period expires, the callback raises TICK and then decides how to deliver whatever is pending:
-
-*Simplified from `endovisor/watch.c`: `klet_watch_fn`.*
-
-```c
-static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
-{
-	struct pt_regs *regs = get_irq_regs();      /* the interrupted registers; NULL if whatever ran this callback did not publish them */
-	struct klet_carrier *c;
-	bool tick = true;
-
-	if (this_cpu_read(klet_watch_requested)) {  /* a kick asked for this firing (below): it counts as a tick only if the period it cut short has run out */
-		this_cpu_write(klet_watch_requested, false);
-		tick = !ktime_before(hrtimer_cb_get_time(timer), this_cpu_read(klet_watch_period_end));
-	}
-
-	if (!current->carrier_hooks)                     /* not a carrier any more: stop */
-		return HRTIMER_NORESTART;
-	c = klet_current_carrier();
-
-	if (tick)
-		klet_virq_raise(c, KLET_VIRQ_TICK);     /* 1. the tick */
-
-	if (regs && !user_mode(regs) && klet_in_image_text(c->inst, regs->ip) &&
-	    klet_in_kernelet(c) && !klet_irq_off(c))
-		klet_virq_redirect(c, regs);
-
-	if (!tick) {                                /* a requested firing goes back to its period's own expiry */
-		hrtimer_set_expires(timer, this_cpu_read(klet_watch_period_end));
-		return HRTIMER_RESTART;
-	}
-	hrtimer_forward_now(timer, ns_to_ktime(KLET_WATCH_INTERVAL_NS));
-	return HRTIMER_RESTART;
-}
-```
-
-The excerpt shows virtual IRQ delivery. The same callback can also [insert a host scheduling point](sharing-a-processor-politely.md) before the selected guest return address, even when virtual IRQs are masked.
-
-The callback's two tests keep it from redirecting anything but kernelet code. `klet_in_image_text` asks whether the interrupted instruction lies in the kernelet image's code; Linux's code and the endovisor's never do. `klet_in_kernelet` asks whether the carrier is running kernelet code and not a service: state `RUNNING`, depth 0, not asleep in `vcpu_idle`, and not *evicted*, that is, not already being forced out of kernelet code by the endovisor, as happens when the sandbox is being stopped. A carrier inside a service call is never redirected, because it may hold Linux's locks.
-
-`klet_virq_raise` sets the bit and does the two cheap things that get it noticed. It wakes the carrier if it is asleep in `vcpu_idle`. It flags the carrier if it is in state `KLET_USER`, so that the resume hook checks for pending events. The return value of `user_run` depends on whether the tenant has entered user mode.
+Before redirecting the interrupted instruction to an upcall, the endovisor checks that
+`klet_in_image_text` places it in the guest image and `klet_in_kernelet` confirms that the carrier
+is running guest code. A carrier in a Linux service may hold host locks and must finish the service first.
 
 When the carrier is in kernelet code with virtual IRQs enabled and enough stack space, the endovisor redirects the saved instruction pointer.
 
@@ -116,7 +70,10 @@ The redirect is refused when interrupts are masked or when the task's kernelet s
 
 ## The upcall
 
-When the endovisor redirects a virtual interrupt, the carrier resumes kernelet code at the **upcall** stub. If Linux also wants the processor, the [host yield stub](sharing-a-processor-politely.md) can run first.
+When the endovisor redirects a virtual interrupt, the carrier resumes kernelet code at the **upcall** stub.
+Linux may schedule another task before the first upcall instruction.
+The [guest return check](../endovisor/carrier-scheduling.md#eligible-interrupt-returns) makes that scheduling decision
+before resuming the carrier, even when virtual interrupts are masked.
 
 The stub, in vOSTD's assembly, saves everything on the *current task's* kernelet stack, calls a Rust function, and returns to the interrupted instruction. It is assembly because it is entered between two arbitrary instructions and must put every general register and the flags back exactly.
 

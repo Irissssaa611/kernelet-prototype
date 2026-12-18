@@ -81,7 +81,9 @@ That covers corruption, and reads the program asks for. Side channels, by which 
 
 A kernelet reaches the host in only a few fixed ways, because its boundary is the language, not a hardware mode. What the kernel proper can call or refer to is only what is linked into its image: its own crates; Rust's `core`, `alloc` and `compiler_builtins`; the library crates it depends on; and vOSTD. The image calls no symbol of the host's. What vOSTD can ask of the host is a fixed list of functions, the **service table**, that it is handed when it starts. Besides those calls, vOSTD touches the host's memory only where the host hands it a place: the arguments it is started with; the memory its services hand it; a few words of the host's own; one shared record per virtual CPU (one of the fixed number of processors a kernelet is given) and per tenant address space; the tenant's page tables, which the host keeps; and the host's direct map, its mapping of all physical memory, through which vOSTD reaches the tenant's pages and must reach nothing else. The chapter on the kernelet ABI lists them.
 
-The language confines what a kernelet can touch, not how long it holds a processor. Keeping a kernelet from starving its neighbors is the host's job. Linux can preempt a carrier directly under `preempt=full`. Under `none` and `voluntary`, the endovisor's per-processor timer supplies a scheduling point. Neither a preemption guard nor a virtual interrupt mask can hold Linux off. The chapters on virtual interrupts and on sharing a processor show how.
+Safe Rust allows a kernelet to loop forever. Keeping it from starving its neighbors is the host's job.
+The [carrier scheduling contract](../endovisor/carrier-scheduling.md) gives Linux a scheduling point
+before it resumes guest kernel code, even if the guest holds a preemption guard or masks virtual interrupts.
 
 ## What the book builds
 

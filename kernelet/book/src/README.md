@@ -8,7 +8,7 @@ The book is organized around an introduction, system design, and the interfaces 
 |---|---|
 | [Introduction](introduction/README.md) | Motivation, terminology, the threat model, and the Hello World kernel |
 | [Design](design/README.md) | The accepted design and implementation, including mechanisms that require several components to cooperate |
-| [Endovisor](endovisor/README.md) | The UAPI exposed to host programs and the host services exposed to vOSTD |
+| [Endovisor](endovisor/README.md) | Carrier scheduling, the UAPI exposed to host programs and the host services exposed to vOSTD |
 | [runkl](runkl/README.md) | The command-line interface exposed to users |
 | [vOSTD](vostd/README.md) | The Rust API exposed to kernelet kernel code |
 
@@ -63,7 +63,7 @@ The terminology used below is introduced in [Why a kernel of your own](introduct
 - [Into user mode and back](design/into-user-mode-and-back.md) is the round trip of a system call, after which the hundred-line kernel prints its greeting.
 - [Tasks and virtual CPUs](design/tasks-and-virtual-cpus.md) gives the kernelet its own tasks and its own scheduler.
 - [Virtual interrupts](design/virtual-interrupts.md) gives it a timer.
-- [Sharing a processor politely](design/sharing-a-processor-politely.md) keeps it from holding a processor against Linux.
+- [Sharing a processor politely](design/sharing-a-processor-politely.md) explains how a spinning vCPU can help a preempted lock holder run again.
 - [Stopping a kernelet](design/stopping-a-kernelet.md) removes it, even when it will not cooperate.
 - [Tenant memory on Linux's page tables](design/tenant-memory-on-linux-page-tables.md) puts the tenant's memory in a Linux address space that the kernelet edits only by asking.
 - [What vOSTD adds on top](design/what-vostd-adds-on-top.md) is the bookkeeping that keeps that arrangement memory-safe, or *sound*, as introduced in [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md#a-kernel-in-two-layers).

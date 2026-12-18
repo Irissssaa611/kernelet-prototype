@@ -6,7 +6,10 @@ So the design needs a way to **hand a system call to a kernelet before Linux han
 
 To Linux, a carrier is a task with one new field: a pointer to its **carrier event hooks**, a table of two functions. A **carrier** is a Linux task that carries one of a sandbox's virtual CPUs: it runs the kernelet's code and enters user mode for it (see [the introductory word table](../introduction/why-a-kernel-of-your-own.md#the-words) and [how the runtime creates a carrier](the-endovisor-uapi.md#the-holder-runtime)). Linux calls the two functions at the two events through which every crossing between a carrier's user mode and the kernel passes: a system call from the carrier's user mode, and the carrier's return to user mode with work pending. For an ordinary task the pointer is null, and nothing in the patch is reached.
 
-The table is the whole interface by which Linux's core calls into the endovisor. The core knows the type of the two functions and the two places to call them, and nothing of what is behind them; the endovisor implements the functions, puts a table into the record it keeps for each carrier, and finds that record from the table's address when a hook is called.
+The endovisor implements both functions in the current Linux patch.
+It embeds the table in the carrier record and finds the record from the table's address when Linux calls a hook.
+Both hooks concern user mode. The [guest return check](../endovisor/carrier-scheduling.md#our-approach-add-a-scheduling-point-on-interrupt-return)
+covers a different case, when a physical interrupt returns directly to guest kernel code.
 
 ## Where Linux can be hooked
 

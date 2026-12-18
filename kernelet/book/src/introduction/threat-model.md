@@ -30,7 +30,7 @@ There is a similar distinction when *removing* a mapping. Safe Rust lets the cal
 
 ## What if the kernel never returns?
 
-Safe Rust allows an infinite loop. The host has to [take the processor back](../design/sharing-a-processor-politely.md) even if the kernel proper never yields. When the operator [stops a kernelet](../design/stopping-a-kernelet.md), the endovisor stops its carriers and reclaims the resources it recorded, without running a destructor in the image.
+Safe Rust allows an infinite loop. The host has to [take the processor back](../endovisor/carrier-scheduling.md#1-scheduling-isolation) even if the kernel proper never yields. When the operator [stops a kernelet](../design/stopping-a-kernelet.md), the endovisor stops its carriers and reclaims the resources it recorded, without running a destructor in the image.
 
 ## Limits of the model and the prototype
 
