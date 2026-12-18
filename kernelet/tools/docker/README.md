@@ -1,3 +1,5 @@
 # Development image
 
 The Dockerfile and Bake definition produce the development image pinned in `kernelet/DOCKER_IMAGE`. The release workflow invokes `kernelet/tools/docker/build-ci-image.sh IMAGE` at the repository root. Use `--help` for its command line.
+
+The image build runs `make crates` to cache the dependencies in the workspace lockfiles for offline tests. If a rebase adds a dependency that the pinned image lacks, follow the [image release procedure](../../README.md#building-and-running). Include a file change in the release PR. Squashing an empty commit can leave `main` unchanged, so no push triggers the release workflow.
