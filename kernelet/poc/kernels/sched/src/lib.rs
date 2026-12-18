@@ -1046,7 +1046,10 @@ fn exercise_slice_grants(lock: &SpinLock<()>, handler_us: &AtomicU64) {
     ctx.set_rdi(2);
     let mut user = UserMode::new(ctx);
     for _ in 0..ROUNDS {
-        assert_eq!(user.execute(&DummyUserHooks), ReturnReason::UserSyscall);
+        user.loop_with_until(&DummyUserHooks, |_, reason, _| {
+            assert_eq!(reason, ReturnReason::UserSyscall);
+            true
+        });
         {
             // Prevent an IRQ redirect from taking the guard grant.
             let _irq = ostd::irq::disable_local();
