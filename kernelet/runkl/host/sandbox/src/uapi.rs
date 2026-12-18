@@ -11,6 +11,9 @@ use std::{
 
 use super::Key;
 
+/// The interface version shared by the endovisor UAPI and the image ABI.
+pub(super) const KLET_VERSION: i32 = include!(concat!(env!("OUT_DIR"), "/klet_version.rs"));
+
 // Request direction and command numbers from endovisor/uapi/endovisor.h.
 const NONE: u32 = 0;
 const WRITE: u32 = 1;
@@ -102,7 +105,7 @@ unsafe fn call<T>(fd: RawFd, direction: u32, number: u32, arg: &mut T) -> io::Re
     }
 }
 
-/// Returns the ABI version reported by the system descriptor.
+/// Returns the Kernelet interface version reported by the system descriptor.
 pub(super) fn version(system: &File) -> io::Result<i32> {
     // SAFETY: GET_API_VERSION takes no argument and returns an integer.
     unsafe { call(system.as_raw_fd(), NONE, GET_API_VERSION, &mut ()) }

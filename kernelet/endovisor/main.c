@@ -487,7 +487,7 @@ static long klet_dev_ioctl(struct file *file, unsigned int cmd,
 
 	switch (cmd) {
 	case KLET_GET_API_VERSION:
-		return KLET_API_VERSION;
+		return KLET_VERSION;
 	case KLET_KIND_REGISTER:
 		return klet_kind_register(uarg);
 	case KLET_KIND_LIST:
@@ -568,9 +568,9 @@ static int __init klet_init(void)
 		return err;
 	}
 
-	pr_info("kernelet: endovisor loaded: /dev/endovisor, API %d, image ABI %llu, fpu area %llu B, tsc %u kHz%s\n",
-		KLET_API_VERSION, KLET_ABI_VERSION, klet_fpu_area_size(),
-		tsc_khz, klet_test_hooks ? ", TEST HOOK on" : "");
+	pr_info("kernelet: endovisor loaded: /dev/endovisor, interface version %d, fpu area %llu B, tsc %u kHz%s\n",
+		KLET_VERSION, klet_fpu_area_size(), tsc_khz,
+		klet_test_hooks ? ", TEST HOOK on" : "");
 	return 0;
 }
 

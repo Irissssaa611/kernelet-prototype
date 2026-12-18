@@ -153,7 +153,7 @@ For the example bundle, the read-only root and writable `/data` are separate mou
 
 ### Runtime operation flow
 
-The CLI reserves the container ID and starts the host PID proxy. The proxy retains the host workload streams and launches `runkl-sandbox`, called the **bridge** below. The bridge issues endovisor ioctls and starts the carrier. The agent prepares the workload inside Asterinas. Each pseudocode line names the actor performing the step. The implementation uses endovisor UAPI v2 with `KLET_MANAGE`, `KLET_REOPEN`, and `KLET_RETIRE` for the managed sandbox lifetime.
+The CLI reserves the container ID and starts the host PID proxy. The proxy retains the host workload streams and launches `runkl-sandbox`, called the **bridge** below. The bridge issues endovisor ioctls and starts the carrier. The agent prepares the workload inside Asterinas. Each pseudocode line names the actor performing the step. The implementation uses the endovisor ioctls `KLET_MANAGE`, `KLET_REOPEN`, and `KLET_RETIRE` for the managed sandbox lifetime.
 
 #### Create: establish the sandbox and prepare the workload
 
@@ -173,7 +173,7 @@ The bridge verifies that the process identified by the pidfd is its parent. The 
 
 `bridge: endovisor_fd = open("/dev/endovisor", O_RDWR | O_CLOEXEC)`
 
-The bridge checks `KLET_GET_API_VERSION` and looks up the registered Asterinas image with `KLET_KIND_LIST`. It uses `KLET_KIND_REGISTER` with the host-supplied image when installing the shared kind for the first time. [Endovisor UAPI](../design/the-endovisor-uapi.md)
+The bridge checks that `KLET_GET_API_VERSION` returns `KLET_VERSION` and looks up the registered Asterinas image with `KLET_KIND_LIST`. It uses `KLET_KIND_REGISTER` with the host-supplied image when installing the shared kind for the first time. [Endovisor UAPI](../design/the-endovisor-uapi.md)
 
 `bridge: persist_new_instance_key(); enter_sandbox_cgroup(); sandbox_fd = ioctl(endovisor_fd, KLET_CREATE, &create)`
 

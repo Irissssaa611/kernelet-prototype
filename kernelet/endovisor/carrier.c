@@ -2300,7 +2300,7 @@ static void klet_svc_stop(u64 code)
 }
 
 const struct klet_services klet_services = {
-	.abi_version = KLET_ABI_VERSION,
+	.abi_version = KLET_VERSION,
 	.log_write = klet_svc_log_write,
 	.mem_alloc = klet_svc_mem_alloc,
 	.mem_free = klet_svc_mem_free,

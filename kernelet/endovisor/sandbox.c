@@ -772,7 +772,7 @@ int klet_sandbox_start(struct klet_inst *inst)
 	if (err)
 		return err;
 
-	inst->boot.abi_version = KLET_ABI_VERSION;
+	inst->boot.abi_version = KLET_VERSION;
 	inst->boot.grant_pages_ptr = (unsigned long)inst->grant_pages;
 	inst->boot.grant_len = inst->memory_initial;
 	inst->boot.linear_map_base = (u64)(unsigned long)__va(0);

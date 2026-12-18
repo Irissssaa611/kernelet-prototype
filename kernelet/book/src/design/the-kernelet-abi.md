@@ -95,7 +95,7 @@ vOSTD defines the entry table under the symbol `kernelet_entry_table`; the final
 ```rust
 #[no_mangle]
 pub static kernelet_entry_table: EntryTable = EntryTable {
-    abi_version: KLET_ABI_VERSION,
+    abi_version: KLET_VERSION,
     kernelet_entry: crate::kernelet_entry,
     vcpu_entry: crate::vcpu_entry,
     virq_entry: crate::vcpu::klet_virq_entry,
@@ -106,10 +106,12 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
 };
 ```
 
-During prototyping, the endovisor and vOSTD keep `KLET_ABI_VERSION` at `0` even when the image ABI changes incompatibly.
+The image ABI and the [endovisor UAPI](the-endovisor-uapi.md#klet_get_api_version) share `KLET_VERSION`.
+The endovisor defines it in `endovisor/uapi/endovisor.h`, and vOSTD and `runkl-sandbox` read it at build time.
+During prototyping the version stays at `0` even when either interface changes incompatibly.
 Two builds reporting `0` can disagree on table layouts or field meanings.
-After an ABI change, rebuild the endovisor and all kernelet images from the same revision.
-The first stable image ABI will use version `1`. Only incompatible changes will increment the version after that.
+After either interface changes, rebuild the endovisor, host tools and kernelet images from the same revision.
+The first stable version will be `1`. After that, only incompatible changes to either interface will increment the shared version.
 
 At registration the endovisor checks `abi_version` before requiring the full entry table.
 A version mismatch returns `EPROTO` even if the table is shorter than expected.
@@ -147,7 +149,7 @@ int klet_sandbox_start(struct klet_inst *inst)
     if (err)
         return err;
 
-    inst->boot.abi_version = KLET_ABI_VERSION;
+    inst->boot.abi_version = KLET_VERSION;
     inst->boot.grant_pages_ptr = (unsigned long)inst->grant_pages;
     inst->boot.grant_len = inst->memory_initial;
     inst->boot.linear_map_base = (u64)(unsigned long)__va(0);

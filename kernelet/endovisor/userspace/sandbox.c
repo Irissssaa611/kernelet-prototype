@@ -117,7 +117,7 @@ int open_system(void)
 
 	if (sys_fd < 0)
 		die("/dev/endovisor");
-	if (ioctl(sys_fd, KLET_GET_API_VERSION) != KLET_API_VERSION) {
+	if (ioctl(sys_fd, KLET_GET_API_VERSION) != KLET_VERSION) {
 		sandbox_say("/dev/endovisor speaks another version");
 		exit(127);
 	}

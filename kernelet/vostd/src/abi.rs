@@ -24,12 +24,8 @@ use core::{
 
 use crate::arch::trap::RawUserContext;
 
-/// The base image ABI version.
-///
-/// Keep this at `0` until the image ABI stabilizes.
-/// Development builds may be incompatible even when both report `0`.
-/// An image declares required table extensions in its boot requirements.
-pub const KLET_ABI_VERSION: u64 = 0;
+/// The interface version shared by the endovisor UAPI and the image ABI.
+pub const KLET_VERSION: u64 = include!(concat!(env!("OUT_DIR"), "/klet_version.rs"));
 
 const KLET_BOOT_STABLE_TSC: u32 = 1 << 0;
 const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;
@@ -49,7 +45,7 @@ pub(crate) const KLET_RUN_KERNEL_EVENT: u64 = 3;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct BootArgs {
-    /// Must equal [`KLET_ABI_VERSION`].
+    /// Must equal [`KLET_VERSION`].
     pub abi_version: u64,
     /// Pointer to the sorted immutable physical address of each granted page.
     pub grant_pages_ptr: u64,
@@ -157,7 +153,7 @@ pub struct MemStats {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Services {
-    /// Must equal [`KLET_ABI_VERSION`].
+    /// Must equal [`KLET_VERSION`].
     pub abi_version: u64,
     /// Writes one line of the kernel log: vOSTD's own lines. No trailing
     /// newline.
@@ -230,7 +226,7 @@ pub struct Services {
 /// The kernelet functions the host may call.
 #[repr(C)]
 pub struct EntryTable {
-    /// Must equal [`KLET_ABI_VERSION`].
+    /// Must equal [`KLET_VERSION`].
     pub abi_version: u64,
     /// Initialises the instance and runs `__ostd_main`, on virtual CPU 0.
     pub kernelet_entry: unsafe extern "C" fn(boot: *const BootArgs, svc: *const Services),
@@ -319,7 +315,7 @@ pub const VIRQ_CONSOLE: u32 = 1 << 3;
 /// The one symbol the endovisor resolves in the kernelet image.
 #[unsafe(no_mangle)]
 pub static kernelet_entry_table: EntryTable = EntryTable {
-    abi_version: KLET_ABI_VERSION,
+    abi_version: KLET_VERSION,
     kernelet_entry: crate::kernelet_entry,
     vcpu_entry: crate::vcpu_entry,
     virq_entry: crate::vcpu::klet_virq_entry,
@@ -350,8 +346,8 @@ static MEM_STATS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) unsafe fn init_tables(boot: *const BootArgs, svc: *const Services) {
     // SAFETY: The caller guarantees both tables remain valid for the instance.
     let (boot, services) = unsafe { (&*boot, &*svc) };
-    assert_eq!(services.abi_version, KLET_ABI_VERSION);
-    assert_eq!(boot.abi_version, KLET_ABI_VERSION);
+    assert_eq!(services.abi_version, KLET_VERSION);
+    assert_eq!(boot.abi_version, KLET_VERSION);
     LINEAR_MAP_BASE.store(boot.linear_map_base as usize, Ordering::Relaxed);
     // The walk is four-level; refuse a five-level host rather than misread it.
     assert_eq!(

@@ -389,7 +389,7 @@ static int klet_image_entry(struct klet_kind *kind)
 	    !IS_ALIGNED(kind->entry_offset, __alignof__(*entry)))
 		return -ENOEXEC;
 	entry = (const void *)(kind->image + kind->entry_offset);
-	if (entry->abi_version != KLET_ABI_VERSION)
+	if (entry->abi_version != KLET_VERSION)
 		return -EPROTO;
 	if (!klet_image_range(kind->entry_offset - seg->offset, sizeof(*entry),
 			      seg->filesz))

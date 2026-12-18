@@ -36,9 +36,6 @@
 /* The image ABI. Mirrors vostd/src/abi.rs; keep the two in step.     */
 /* ------------------------------------------------------------------ */
 
-// Keep the image ABI at `0` until it stabilizes.
-// Development builds may be incompatible even when both report `0`.
-#define KLET_ABI_VERSION 0ULL
 #define KLET_CPU_LOCAL_MAX (1UL << 20)
 #define KLET_IRQ_EXPLICIT BIT(31)
 #define KLET_BOOT_STABLE_TSC BIT(0)

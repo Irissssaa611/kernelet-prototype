@@ -62,11 +62,11 @@ def check(path):
         raise ValueError(f'address range {va:#x}+{size:#x} is not in an allowed load segment')
     # Entry is an object, not the initial instruction pointer: ABI + three callbacks and the CPU limit.
     entry_offset = segment(entry, ENTRY_PREFIX.size + ENTRY_METADATA.size + ENTRY_LOCAL.size, writable=True, file_backed=True)
-    abi_header = Path(__file__).resolve().parents[1] / 'endovisor/kernelet.h'
-    abi_version = re.search(r'^#define\s+KLET_ABI_VERSION\s+([0-9]+)ULL\s*$', abi_header.read_text(), re.MULTILINE)
-    if abi_version is None:
-        raise ValueError('cannot read KLET_ABI_VERSION from kernelet.h')
-    if struct.unpack_from('<Q', data, entry_offset)[0] != int(abi_version[1]):
+    uapi_header = Path(__file__).resolve().parents[1] / 'endovisor/uapi/endovisor.h'
+    version_match = re.search(r'^#define\s+KLET_VERSION\s+([0-9]+)\s*$', uapi_header.read_text(), re.MULTILINE)
+    if version_match is None:
+        raise ValueError('cannot read KLET_VERSION from endovisor.h')
+    if struct.unpack_from('<Q', data, entry_offset)[0] != int(version_match[1]):
         raise ValueError('entry table ABI version differs from the endovisor')
     max_vcpus, requirements = ENTRY_METADATA.unpack_from(data, entry_offset + ENTRY_PREFIX.size)
     if requirements & ~SUPPORTED_BOOT_REQUIREMENTS:

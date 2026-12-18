@@ -996,8 +996,8 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	sys_fd = open_system();
-	ok(ioctl(sys_fd, KLET_GET_API_VERSION) == KLET_API_VERSION,
-	   "KLET_GET_API_VERSION is 2", "not 2");
+	ok(ioctl(sys_fd, KLET_GET_API_VERSION) == KLET_VERSION,
+	   "KLET_GET_API_VERSION matches KLET_VERSION", "version mismatch");
 
 	/* KLET_KIND_REGISTER */
 	refused(register_as(sys_fd, "check", argv[1], 1), EINVAL,

@@ -28,8 +28,10 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
-// Returned by `KLET_GET_API_VERSION`; a runtime refuses any other value.
-#define KLET_API_VERSION 2
+// The endovisor UAPI and the kernelet image ABI share this version.
+// Keep it at `0` throughout prototyping, even for incompatible changes.
+// Matching development versions do not guarantee compatibility.
+#define KLET_VERSION 0
 
 // The ioctl type byte is used by the endovisor.
 // `0xEB` is unassigned in `Documentation/userspace-api/ioctl/ioctl-number.rst` at v6.12.
@@ -43,9 +45,10 @@
 // The system descriptor
 // ------------------------------------------------------------------
 
-// The ioctl for querying the endovisor UAPI version.
+// The ioctl for querying the shared Kernelet interface version.
 //
-// The ioctl takes no argument and returns `KLET_API_VERSION`.
+// The ioctl takes no argument and returns `KLET_VERSION`.
+// A runtime must refuse any other version.
 // This operation cannot fail.
 #define KLET_GET_API_VERSION _IO(KLET_IOC, 0x00)
 

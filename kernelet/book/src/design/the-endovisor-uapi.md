@@ -27,7 +27,7 @@ int open_system(void)
 {
 	int sys_fd = open("/dev/endovisor", O_RDWR | O_CLOEXEC);
 
-	if (ioctl(sys_fd, KLET_GET_API_VERSION) != KLET_API_VERSION)
+	if (ioctl(sys_fd, KLET_GET_API_VERSION) != KLET_VERSION)
 		exit(127);                                  /* an interface this program does not know */
 	return sys_fd;
 }
@@ -187,7 +187,7 @@ Image registration executes no guest code.
 At registration, the loader in `endovisor/image.c` validates the image and retains its shared pages and pristine data template. When a sandbox starts, it creates a mapping at the segment offsets specified by the linker, using the kind's physical pages for code and read-only data and fresh physical pages for writable data. It copies the data template, zeroes uninitialized storage, applies the private relocations and sets the mapping's permissions. The kind's shared pages stay alive until every sandbox of that kind has been destroyed and the kind is unregistered.
 
 These checks validate the image format and the declared ABI version.
-While the version stays at `0`, the loader cannot tell from it whether two development builds agree on the ABI.
+A matching version of `0` cannot rule out incompatible changes between development builds.
 The checks also do not establish that arbitrary machine code obeys the safe-Rust and vOSTD boundary. That still depends on the trusted build, which is why registering an image requires the right to load kernel code.
 
 <div class="background">
@@ -254,11 +254,13 @@ The system descriptor is `open("/dev/endovisor")`. The node is owned by root; an
 
 #### `KLET_GET_API_VERSION`
 
-*Unchanged from `endovisor/uapi/endovisor.h`: `KLET_API_VERSION`, `KLET_GET_API_VERSION`.*
+*Unchanged from `endovisor/uapi/endovisor.h`: `KLET_VERSION`, `KLET_GET_API_VERSION`.*
 
 ```c
-// Returned by `KLET_GET_API_VERSION`; a runtime refuses any other value.
-#define KLET_API_VERSION 2
+// The endovisor UAPI and the kernelet image ABI share this version.
+// Keep it at `0` throughout prototyping, even for incompatible changes.
+// Matching development versions do not guarantee compatibility.
+#define KLET_VERSION 0
 
 // The ioctl type byte is used by the endovisor.
 // `0xEB` is unassigned in `Documentation/userspace-api/ioctl/ioctl-number.rst` at v6.12.
@@ -272,9 +274,10 @@ The system descriptor is `open("/dev/endovisor")`. The node is owned by root; an
 // The system descriptor
 // ------------------------------------------------------------------
 
-// The ioctl for querying the endovisor UAPI version.
+// The ioctl for querying the shared Kernelet interface version.
 //
-// The ioctl takes no argument and returns `KLET_API_VERSION`.
+// The ioctl takes no argument and returns `KLET_VERSION`.
+// A runtime must refuse any other version.
 // This operation cannot fail.
 #define KLET_GET_API_VERSION _IO(KLET_IOC, 0x00)
 ```

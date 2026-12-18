@@ -41,7 +41,7 @@ fn endpoint() -> io::Result<File> {
         .read(true)
         .write(true)
         .open("/dev/endovisor")?;
-    if uapi::version(&system)? != 2 {
+    if uapi::version(&system)? != uapi::KLET_VERSION {
         return Err(io::Error::other("unsupported endovisor UAPI version"));
     }
     Ok(system)
