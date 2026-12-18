@@ -60,7 +60,8 @@ COPY kernelet/examples/deepseek-harness/Dockerfile kernelet/examples/deepseek-ha
 COPY kernelet/examples/openclaw/Dockerfile kernelet/examples/openclaw/package*.json kernelet/examples/openclaw/runtime-files.txt /opt/kernelet/runkl/examples/openclaw/source/
 COPY kernelet/examples/codex/Dockerfile /opt/kernelet/runkl/examples/codex/source/
 COPY kernelet/examples/redis/Dockerfile /opt/kernelet/runkl/examples/redis/source/
-COPY kernelet/examples/sqlite/Dockerfile /opt/kernelet/runkl/examples/sqlite/source/
+# Keep the old offline recipe until the new image digest is pinned.
+COPY kernelet/examples/sqlite/Dockerfile.next /opt/kernelet/runkl/examples/sqlite/source/Dockerfile
 
 # The runkl workflow tests and gVisor probe use a full static BusyBox.
 RUN --mount=type=bind,source=kernelet/tools/find-busybox.sh,target=/tmp/find-busybox.sh \
