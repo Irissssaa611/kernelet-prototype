@@ -1138,14 +1138,6 @@ void klet_kill_carriers(struct klet_inst *inst)
  */
 void klet_stop_instance(struct klet_inst *inst, u64 code)
 {
-	bool first;
-
-	spin_lock(&inst->lock);
-	first = !inst->stopped;
-	WRITE_ONCE(inst->stopped, true);
-	spin_unlock(&inst->lock);
-	if (first)
-		pr_info("kernelet: stopped, exit code %llu\n", code);
 	klet_end(inst, KLET_END_EXITED, (s32)code, 0);
 }
 
@@ -1167,7 +1159,7 @@ static void klet_carrier_doom(struct klet_carrier *c, u64 op)
 	if (c->doomed)
 		return;
 	c->doomed = true;
-	if (READ_ONCE(inst->stopped) || READ_ONCE(inst->dying))
+	if (READ_ONCE(inst->dying))
 		return;
 	c->killed_in = "a service";
 	atomic_inc(&inst->n.kills_in_service);
@@ -1235,8 +1227,7 @@ static void klet_on_resume(struct pt_regs *regs)
 	for (;;) {
 		int fatal;
 
-		if (c->state == KLET_DEAD || c->inst->stopped ||
-		    c->inst->dying) {
+		if (c->state == KLET_DEAD || c->inst->dying) {
 			klet_carrier_die(c);
 			return;
 		}
@@ -1717,7 +1708,7 @@ static void klet_do_vcpu_idle(struct klet_carrier *c, u64 deadline_ns)
 	WRITE_ONCE(c->idle, true);
 	smp_mb();
 
-	if (!atomic_read(&c->vrec.pending) && !inst->stopped && !inst->dying &&
+	if (!atomic_read(&c->vrec.pending) && !inst->dying &&
 	    !fatal_signal_pending(current))
 		schedule_hrtimeout(&timeout, HRTIMER_MODE_REL);
 
@@ -2203,7 +2194,7 @@ static s64 klet_svc_vm_wait(u64 space, u32 stripe, u64 expected)
 	s64 ret =
 		(s64)klet_svc_enter(KLET_SVC_VM_WAIT, space, stripe, expected);
 
-	if (c->inst->stopped || c->inst->dying || c->evicted ||
+	if (c->inst->dying || c->evicted ||
 	    fatal_signal_pending(current)) {
 		for (;;)
 			klet_leave(c, KLET_DEAD);

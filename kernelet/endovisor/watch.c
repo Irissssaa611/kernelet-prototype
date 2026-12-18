@@ -62,7 +62,7 @@ bool klet_on_kernel_return(struct pt_regs *regs)
 		return false;
 
 	fatal = fatal_signal_pending(current);
-	if (READ_ONCE(c->inst->dying) || READ_ONCE(c->inst->stopped)) {
+	if (READ_ONCE(c->inst->dying)) {
 		// The sweep may have missed a carrier that was off CPU.
 		c->evicted = true;
 		atomic_inc(&c->inst->n.evictions);
@@ -101,7 +101,7 @@ static enum hrtimer_restart klet_watch_fn(struct hrtimer *timer)
 	c = klet_current_carrier();
 	inst = c->inst;
 	if (c->task != current || c->state == KLET_DEAD ||
-	    READ_ONCE(inst->dying) || READ_ONCE(inst->stopped))
+	    READ_ONCE(inst->dying))
 		return HRTIMER_NORESTART;
 
 	// The bit wakes the guest. The counters retain coalesced samples.

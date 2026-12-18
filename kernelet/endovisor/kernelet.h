@@ -599,14 +599,9 @@ struct klet_inst {
 	atomic64_t
 		heap_bad_frees; /* mem_free of an address that is not a block */
 
-	/*
-	 * The end (sandbox.c, klet_end). `stopped`: the kernel proper powered
-	 * off. `dying`: the sandbox has been marked dying, for whatever reason,
-	 * stop included; no carrier may arrive after it. `exited`: every carrier
-	 * is gone since, and `exit` is final. `released`: the last copy of the
-	 * sandbox descriptor is closed. `destroyed`: everything is given back.
-	 */
-	bool stopped;
+	// `klet_end()` records the first exit reason under `lock` before
+	// publishing `dying`. No new carriers may arrive after that point.
+	// Once the last carrier leaves, `exited` makes the record readable.
 	bool dying;
 	bool exited;
 	bool released;
