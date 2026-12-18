@@ -79,12 +79,21 @@ ENV LINUX_MIRROR=file:///opt/kernelet/linux
 
 # Keep one parent beyond the cutoff so git diff works for the first
 # commits on branches forked at or before v6.16.
+# Drop advertised boundaries absent from the pack before deepening.
+# A shallow merge can hide an entire side branch. Keep the pagefault
+# guard commit and its parent reachable even if the main walk skips it.
 RUN url=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git \
     && git init --bare /opt/kernelet/linux/torvalds.git \
     && cd /opt/kernelet/linux/torvalds.git \
     && git fetch --no-tags --shallow-exclude=refs/tags/v6.16 "$url" refs/tags/v7.3:refs/tags/v7.3 \
     && test "$(git rev-parse 'v7.3^{commit}')" = c03c1a14507dfaf8b856c2608f9ac216021fc222 \
+    && git cat-file --batch-check='%(objectname) %(objecttype)' <shallow >boundary \
+    && awk '$2 == "commit" {print $1}' boundary >shallow \
+    && rm boundary \
     && git fetch --no-tags --deepen=1 "$url" refs/tags/v7.3:refs/tags/v7.3 \
+    && guard=3a95a561f2763e3854e207de3ea821e795a1f1e0 \
+    && git fetch --no-tags --depth=2 "$url" "$guard:refs/backports/pagefault-guard" \
+    && git cat-file -e "$guard^1^{tree}" \
     && git tag v6.16 038d61fd642278bab63ee8ef722c50d10ab01e8f \
     && git update-ref --no-deref HEAD 'v7.3^{commit}'
 

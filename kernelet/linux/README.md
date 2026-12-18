@@ -75,7 +75,7 @@ does not remove the development image's caches.
 
 The development image includes a bare repository at `/opt/kernelet/linux/torvalds.git`
 for extracting backports from [mainline Linux](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/).
-It covers commits in `v6.16..v7.3` and one extra generation of parents.
+It starts from `v7.3`, excludes history through `v6.16` and fetches one extra generation of parents.
 A branch may have forked before v6.16. Without its first commit's parent,
 Git cannot reconstruct the change made by that commit.
 
@@ -87,8 +87,10 @@ git -C /opt/kernelet/linux/torvalds.git diff "$commit^" "$commit"
 ```
 
 The build still starts from the Linux 6.16 release archive.
-Adding a backport within the cached range needs no image update.
-Commits outside that range require another source of Git objects or a refreshed image.
+A shallow merge can hide commits on a side branch, even within the release range.
+The image also fetches the pagefault guard change (`3a95a561f276`) and its parent explicitly.
+Check availability with `git -C /opt/kernelet/linux/torvalds.git cat-file -e "$commit^1^{tree}"`.
+Only missing objects require another source of Git history or a refreshed image.
 
 ## Files
 
