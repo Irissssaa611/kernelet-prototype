@@ -16,6 +16,12 @@
   `TIF_NOTIFY_RESUME`, *before* the hook rather than after it, so that a
   virtual interrupt the endovisor flags while the hook runs is not cleared
   with it but makes the loop run the hook again;
+- an `on_kernel_return` hook in `irqentry_exit()`. It runs
+  with interrupts disabled, before the normal Linux preemption check.
+  For a guest frame the hook checks for pending reschedules. Linux retries the hook on return. The hook can redirect the saved IP and must never sleep. The endovisor checks returns to guest kernel
+  code for fatal signals, pending reschedules,
+  and unmasked virtual interrupts. The watch timer supplies guest ticks.
+  Sandbox-wide eviction keeps its independent sweep;
 - `kernelet_switch_mm()`, which makes the current user task run in another
   address space, modelled on `exec_mmap()` with the concurrency-id brackets
   (`kernel/fork.c`);

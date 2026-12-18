@@ -367,8 +367,6 @@ struct klet_carrier {
 	void *stack;
 	void *coro_sp;
 	void *linux_sp;
-	// Guest instruction or virtual IRQ entry to resume after a host yield.
-	unsigned long yield_ip;
 	u64 run_ret;
 	struct klet_user_ctx *ctx;
 	struct klet_tls host_tls;
@@ -377,13 +375,13 @@ struct klet_carrier {
 	/*
 	 * How deep the carrier is inside host services. Zero means the kernelet
 	 * is running its own code on its own stack, which is the only state in
-	 * which the watch timer may hijack its instruction pointer.
+	 * which the return hook may redirect its instruction pointer.
 	 */
 	int depth;
 
 	/*
 	 * Set on the Linux stack when a fatal signal is found pending on the
-	 * carrier, in a service (klet_svc_body) or by the watch timer in kernelet
+	 * carrier, in a service (klet_svc_body) or on interrupt return to kernelet
 	 * code: the carrier must not go back into the kernelet, but leave it for
 	 * good and die, so that a SIGKILL ends the sandbox wherever the carrier
 	 * was. `killed_in` says which, for the log.
@@ -454,12 +452,7 @@ static_assert(offsetof(struct klet_carrier, cpu_local) -
 struct klet_counters {
 	atomic_t evictions;
 	atomic_t ticks;
-	atomic_t stub_rescheds;
-	atomic_t watch_fires; /* requested firings of the watch timer (kicks) */
-	atomic_t kick_ipis; /* kick IPIs that found their carrier running */
-	atomic_t fires_redirected; /* requested firings that delivered an upcall */
-	atomic_t fires_elsewhere; /* ... that found user mode, a service or Linux code */
-	atomic_t fires_masked; /* ... that found virtual IRQs masked */
+	atomic_t return_rescheds;
 	atomic_t virqs; /* upcalls delivered by redirect */
 	atomic_t on_spins;
 	atomic_t yield_tos;
@@ -763,11 +756,6 @@ void klet_coro_trampoline(void);
 void klet_coro_main(struct klet_carrier *c);
 void klet_run_on_linux_stack(void *linux_sp, struct klet_svc_args *args);
 void klet_exit_stub(void);
-void klet_yield_stub(void);
-
-// Called by `klet_yield_stub` on the guest and Linux stacks respectively.
-void *klet_yield_linux_sp(void);
-unsigned long klet_yield_body(void);
 
 /* carrier.c */
 void klet_svc_body(struct klet_svc_args *args);
@@ -848,7 +836,7 @@ void klet_evict_arm(struct klet_inst *inst);
 void klet_watch_init(void);
 void klet_watch_exit(void);
 void klet_watch_arm(void);
-void klet_watch_fire_now(void);
+bool klet_on_kernel_return(struct pt_regs *regs);
 
 /* the kernelet-stack pool, in carrier.c */
 u64 klet_kstack_alloc(struct klet_inst *inst);
@@ -867,6 +855,5 @@ void klet_sched_exit(void);
 void klet_sched_attach(struct klet_carrier *c);
 void klet_sched_detach(struct klet_carrier *c);
 void klet_do_on_spin(struct klet_carrier *c);
-void klet_kick_remote(struct klet_carrier *c);
 
 #endif /* _KLET_ENDOVISOR_H */

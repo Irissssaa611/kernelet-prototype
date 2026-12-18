@@ -81,7 +81,7 @@ SYM_FUNC_END(klet_run_on_linux_stack)
 /*
  * The eviction exit stub.
  *
- * The sweep's hrtimer callback points the interrupted regs->ip here, so this is
+ * The return hook or sweep redirects regs->ip here, so this is
  * entered by the interrupt's own `iret`, on the kernelet stack, at whatever rsp
  * the kernelet happened to have. Realign and make the ordinary switch back to
  * the carrier's Linux stack, never to return.
@@ -95,60 +95,3 @@ SYM_CODE_START(klet_exit_stub)
 	/* klet_evict_leave never returns. */
 	int3
 SYM_CODE_END(klet_exit_stub)
-
-// Entered by interrupt return at an arbitrary guest instruction. Preserve
-// all GPRs and flags. Reserve the return slot with LEA before saving flags
-// because SUB would change them. The image is built without a red zone.
-// RBP holds the guest frame across both calls and the Linux stack switch.
-SYM_CODE_START(klet_yield_stub)
-	UNWIND_HINT_END_OF_STACK
-	ENDBR
-	leaq	-8(%rsp), %rsp		/* the return address slot; not subq, see above */
-	pushfq
-	cld	/* The C handler requires DF clear; popfq restores the saved value. */
-	pushq	%rax
-	pushq	%rcx
-	pushq	%rdx
-	pushq	%rbx
-	pushq	%rbp
-	pushq	%rsi
-	pushq	%rdi
-	pushq	%r8
-	pushq	%r9
-	pushq	%r10
-	pushq	%r11
-	pushq	%r12
-	pushq	%r13
-	pushq	%r14
-	pushq	%r15
-
-	movq	%rsp, %rbp		/* rbp is saved above, so it is scratch now */
-	andq	$-16, %rsp
-	call	klet_yield_linux_sp
-	movq	%rax, %rsp
-	andq	$-16, %rsp
-	call	klet_yield_body		/* 0: leave for good; else the ip to resume */
-	movq	%rbp, %rsp
-
-	testq	%rax, %rax
-	jz	klet_exit_stub
-	movq	%rax, 128(%rsp)		/* the return address slot at S-8 */
-
-	popq	%r15
-	popq	%r14
-	popq	%r13
-	popq	%r12
-	popq	%r11
-	popq	%r10
-	popq	%r9
-	popq	%r8
-	popq	%rdi
-	popq	%rsi
-	popq	%rbp
-	popq	%rbx
-	popq	%rdx
-	popq	%rcx
-	popq	%rax
-	popfq
-	RET
-SYM_CODE_END(klet_yield_stub)

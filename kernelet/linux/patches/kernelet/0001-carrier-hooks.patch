@@ -1,4 +1,4 @@
-kernelet: two carrier hooks in the generic entry layer, a task_struct pointer,
+kernelet: three carrier hooks in the generic entry layer, a task_struct pointer,
 a syscall-work bit, a helper for changing a user task's address space, one for
 allocating a tenant process's address space, and the two exports an endovisor
 module needs that Linux does not already make: kernel_clone, and
@@ -112,7 +112,7 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  #define SYSCALL_WORK_EXIT	(SYSCALL_WORK_SYSCALL_TRACEPOINT |	\
 --- /dev/null
 +++ b/include/linux/kernelet.h
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,71 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Carrier event hooks: the places where a Linux task that carries a
@@ -159,6 +159,11 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
 +	 * them alone when it has nothing to do.
 +	 */
 +	void (*on_resume)(struct pt_regs *regs);
++
++	/* IRQs off, after hardirq exit. May redirect the saved IP.
++	 * Return true for guest code, false for an ordinary Linux return.
++	 */
++	bool (*on_kernel_return)(struct pt_regs *regs);
 +};
 +
 +/*
@@ -227,7 +232,7 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  
 +config KERNELET
 +	bool "Kernelet carrier hooks (Asterinas kernelets in kernel mode)"
-+	depends on GENERIC_ENTRY && X86_64
++	depends on GENERIC_ENTRY && X86_64 && PREEMPTION
 +	select PREEMPT_NOTIFIERS
 +	help
 +	  Adds hooks for syscall entry, user return and IRQ return, a
@@ -282,6 +287,44 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  		if (ti_work & (_TIF_NEED_RESCHED | _TIF_NEED_RESCHED_LAZY)) {
  			if (!rseq_grant_slice_extension(ti_work, TIF_SLICE_EXT_DENY))
  				schedule();
+@@ -209,6 +234,23 @@
+ #endif
+ #endif
+ 
++#ifdef CONFIG_KERNELET
++static __always_inline bool kernelet_irq_exit(struct pt_regs *regs)
++{
++	if (likely(!current->carrier_hooks) || preempt_count())
++		return false;
++
++	for (;;) {
++		if (!current->carrier_hooks->on_kernel_return(regs))
++			return false;
++		if (!(read_thread_flags() & (_TIF_NEED_RESCHED | _TIF_NEED_RESCHED_LAZY)))
++			return true;
++		rcu_irq_exit_check_preempt();
++		preempt_schedule_irq();
++	}
++}
++#endif
++
+ noinstr void irqentry_exit(struct pt_regs *regs, irqentry_state_t state)
+ {
+ 	lockdep_assert_irqs_disabled();
+@@ -234,8 +276,11 @@
+ 		}
+ 
+ 		instrumentation_begin();
+-		if (IS_ENABLED(CONFIG_PREEMPTION))
+-			irqentry_exit_cond_resched();
++#ifdef CONFIG_KERNELET
++		if (!kernelet_irq_exit(regs))
++#endif
++			if (IS_ENABLED(CONFIG_PREEMPTION))
++				irqentry_exit_cond_resched();
+ 
+ 		/* Covers both tracing and lockdep */
+ 		trace_hardirqs_on();
 --- a/kernel/entry/syscall-common.c
 +++ b/kernel/entry/syscall-common.c
 @@ -1,5 +1,6 @@

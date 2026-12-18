@@ -8,7 +8,7 @@
  * Also here are the memory test hooks, the refusal
  * to load on a kernel that emulates the vsyscall page, and the counters
  * printed at unload, the totals of every sandbox, which end with "endovisor
- * unloaded" and which the tests read: the watch timer's ticks and upcalls,
+ * unloaded" and which the tests read: the guest clock and virtual interrupts,
  * the kicks, STATS, MEMSTATS, the kills, the heap, the kernelet stacks and
  * the carrier records.
  */
@@ -524,16 +524,15 @@ static int __init klet_init(void)
 {
 	int err;
 
-	/*
-	 * With vsyscall emulation, a tenant that jumps to the vsyscall page
-	 * faults, and Linux's fault handler runs gettimeofday, time or getcpu
-	 * for it (emulate_vsyscall()) and returns to user mode: a system call
-	 * the syscall hook never sees, which no other path in the endovisor can
-	 * catch. Whether `vsyscall=none` was given at boot is held in a static
-	 * of Linux's that no module can read, so a kernel built with emulation
-	 * is refused outright.
-	 */
+	// The return hook needs Linux's interrupt preemption machinery,
+	// including when dynamic preemption is set to none or voluntary.
+	if (!IS_ENABLED(CONFIG_PREEMPTION))
+		return -EOPNOTSUPP;
+
 #ifdef CONFIG_X86_VSYSCALL_EMULATION
+	// The emulated vsyscall page bypasses syscall entry and our hook.
+	// A boot-time override is private to Linux, so reject kernels built
+	// with emulation even when the operator passed vsyscall=none.
 	pr_err("kernelet: refusing to load: this kernel emulates the vsyscall page (CONFIG_X86_VSYSCALL_EMULATION=y), through which a tenant could have Linux run a system call without passing the syscall hook; build Linux with it off\n");
 	return -EINVAL;
 #endif
@@ -598,17 +597,12 @@ static void __exit klet_exit(void)
 			klet_kinds[i].used = false;
 		}
 
-	if (atomic_read(&t->sweeps))
+	if (atomic_read(&t->sweeps) || atomic_read(&t->n.evictions))
 		pr_info("kernelet: eviction: %d sweep(s), %d eviction(s)\n",
 			atomic_read(&t->sweeps), atomic_read(&t->n.evictions));
-	pr_info("kernelet: watch timer: %d tick(s), %d upcall(s), %d host reschedule(s) via stub\n",
+	pr_info("kernelet: %d tick(s), %d upcall(s), %d host reschedule(s) on guest return\n",
 		atomic_read(&t->n.ticks), atomic_read(&t->n.virqs),
-		atomic_read(&t->n.stub_rescheds));
-	pr_info("kernelet: kicks: %d IPI(s), %d requested firing(s): %d delivered an upcall, %d found user mode or a service, %d masked virtual interrupts\n",
-		atomic_read(&t->n.kick_ipis), atomic_read(&t->n.watch_fires),
-		atomic_read(&t->n.fires_redirected),
-		atomic_read(&t->n.fires_elsewhere),
-		atomic_read(&t->n.fires_masked));
+		atomic_read(&t->n.return_rescheds));
 	pr_info("kernelet: STATS sandboxes=%d on_spin=%d yield_to=%d mm_switch=%d fpu_swap=%d fpu_reject=%d stolen_ms=%d kstacks=%d\n",
 		atomic_read(&t->sandboxes), atomic_read(&t->n.on_spins),
 		atomic_read(&t->n.yield_tos), atomic_read(&t->n.mm_switches),
@@ -630,7 +624,7 @@ static void __exit klet_exit(void)
 			atomic64_read(&m->wait_sleeps),
 			atomic64_read(&m->wakes), atomic64_read(&m->spaces));
 	}
-	pr_info("kernelet: kills: %d found in a service, %d in kernelet code by the watch timer\n",
+	pr_info("kernelet: kills: %d found in a service, %d in kernelet code on guest return\n",
 		atomic_read(&t->n.kills_in_service),
 		atomic_read(&t->n.kills_in_kernelet));
 	{

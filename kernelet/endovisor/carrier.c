@@ -216,7 +216,7 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 	 * Masked, as a processor comes out of reset with IF clear: vOSTD unmasks
 	 * once it can take a virtual interrupt, vCPU 0 right after kernelet_entry
 	 * has published the GS displacement and the others first thing in
-	 * vcpu_entry. Unmasked from the start, the watch timer could redirect a
+	 * vcpu_entry. Unmasked from the start, the return hook could redirect a
 	 * carrier preempted in the first instructions of kernelet_entry into the
 	 * upcall stub before vOSTD can find its own record (the upcall then
 	 * reads the per-processor area at offset 0): seen once, with two
@@ -699,7 +699,7 @@ void klet_coro_main(struct klet_carrier *c)
 }
 
 /*
- * Called from klet_exit_stub, on a kernelet stack, after the eviction sweep
+ * Called from klet_exit_stub, on a kernelet stack, after the return hook or sweep
  * pointed the interrupted instruction pointer at the stub. The only thing left to
  * do is the ordinary switch back, with a flag that says "do not come back".
  *
@@ -1360,6 +1360,7 @@ static void klet_on_resume(struct pt_regs *regs)
 const struct carrier_event_hooks klet_carrier_hooks = {
 	.on_syscall = klet_on_syscall,
 	.on_resume = klet_on_resume,
+	.on_kernel_return = klet_on_kernel_return,
 };
 
 /* ------------------------------------------------------------------ */
@@ -1674,12 +1675,11 @@ static void klet_do_vcpu_kick(struct klet_inst *inst, u64 id)
 		wake_up_process(target->task);
 	if (READ_ONCE(target->state) == KLET_USER && target->task)
 		set_notify_resume(target->task);
-	/*
-	 * If the target is running kernelet code right now, an inter-processor
-	 * interrupt gets the upcall in within microseconds instead of waiting for
-	 * that processor's next watch tick. This is the reschedule IPI.
-	 */
-	klet_kick_remote(target);
+	// The pending bit survives migration or an already descheduled target.
+	// A running remote carrier checks it on return from the reschedule IPI.
+	if (target->task && READ_ONCE(target->state) == KLET_RUNNING &&
+	    !READ_ONCE(target->depth))
+		kick_process(target->task);
 	klet_carrier_put(target);
 }
 
@@ -1904,7 +1904,7 @@ load:
 	fpregs_unlock();
 }
 
-// Keep the watch timer and eviction sweep out of host services.
+// Keep the return hook and eviction sweep out of host services.
 // A Linux service may sleep even when its guest caller holds a guard.
 static inline void klet_svc_prologue(struct klet_carrier *c)
 {

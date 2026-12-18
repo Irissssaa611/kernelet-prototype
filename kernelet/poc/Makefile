@@ -208,10 +208,10 @@ stage-yield: endovisor-module image $(HOLDER) $(BUILD)/yield-rival $(RUNTEST)
 	@echo "staged: endovisor.ko, /yieldk.image, /tests/10-yield"
 
 # PROBE_RUNMODE says how the probe's sandbox ends: `kill`, a SIGKILL to the
-# carrier of vCPU 0 a second after the start, which the watch timer finds in
+# carrier of vCPU 0 a second after the start, which the return hook finds in
 # kernelet code and evicts; `seccomp`, a filter that kills the process on the
 # probe's endless system call; `klet-kill`, KLET_KILL a second after the start,
-# which leaves the spinning carrier to the eviction sweep.
+# which the return hook or the eviction sweep handles.
 PROBE_RUNMODE ?= kill
 PROBE_HOW_kill      := --kill-after 1000
 PROBE_HOW_seccomp   := --seccomp-kill 1000
@@ -283,8 +283,8 @@ define run_preemption_modes
 	  $(SUITE_MAKE) run KERNEL_CMDLINE="$(KERNEL_CMDLINE) preempt=$$mode" \
 	    TIMEOUT=$(call boot_timeout,180) SERIAL=$$log; \
 	  grep -F "Dynamic Preempt: $$mode" $$log; \
-	  if [ "$$mode" = full ]; then count=0; else count='[1-9][0-9]*'; fi; \
-	  grep -E "watch timer: .* $$count host reschedule\(s\) via stub" $$log; \
+	  count='[1-9][0-9]*'; \
+	  grep -E "upcall\(s\), $$count host reschedule\(s\) on guest return" $$log; \
 	  $(SUITE_MAKE) --no-print-directory $(2) SERIAL=$$log; \
 	done
 endef
@@ -524,7 +524,7 @@ mem-conc:
 # not act on the SIGKILL by itself, because it is not going to user mode:
 # asleep in vcpu_idle with nothing to run (the service path notices), and
 # running a kernel task that loops in kernelet code and calls no service (the
-# watch timer notices). Each kill must end the sandbox at once, which vCPU 0's
+# IRQ return hook notices). Each kill must end the sandbox at once, which vCPU 0's
 # tenant would otherwise outlive by seconds.
 mem-kill:
 	$(SUITE_MAKE) mem-boot MEM_VCPUS=2 MEM_ARGS="mode=kill dur=20000" MEM_RUNMODE=kill MEM_LOG=kill
@@ -768,11 +768,11 @@ check-probe-log:
 	for pat in 'probe: demand paging: read back "PROBE-OK"' \
 	           'probe: breakpoint before' \
 	           'probe: general protection fault at' \
-	           'probe: spinning inside the kernelet at depth 0' \
+	           'probe: spinning inside the kernelet at depth 0 with guard and IRQ mask' \
 	           'holder: sandbox 0 before the end: state 3 (running)' \
 	           'holder: SIGKILL to the carrier of vcpu 0 (pid' \
 	           'dying, killed in kernelet code' \
-	           'kernelet: kills: 0 found in a service, 1 in kernelet code by the watch timer' \
+	           'kernelet: kills: 0 found in a service, 1 in kernelet code on guest return' \
 	           'a carrier is gone, the sandbox is dying' \
 	           'kernelet: sandbox 0 exited: killed, reason 0x80000001 (a carrier is gone)' \
 	           'holder: sandbox 0 was killed: reason 0x80000001' \
@@ -835,24 +835,21 @@ check-probe-seccomp:
 # uapi-check's checks, every one of which must pass (poc/tests/hello/uapi-check.c).
 UAPI_CHECKS := 139
 # The probe ended by KLET_KILL: the sandbox is marked dying first, so the
-# watch timer stops and leaves the carrier spinning in kernelet code to the
-# eviction sweep, which the kill arms because no root carrier is left to.
+# return hook and the eviction sweep can both catch the spinning carrier.
 check-probe-klet-kill:
 	@test -f $(PROBE_KLETKILL_LOG) || { echo "check-log: no $(PROBE_KLETKILL_LOG)"; exit 1; }
 	@echo "--- $$(basename $(PROBE_KLETKILL_LOG)), from the module load to the end ---"
 	@sed -n '/INIT: loading endovisor.ko/,$$p' $(PROBE_KLETKILL_LOG) | sed 's/\r$$//' | grep -vE 'kernelet: signal|probe: '
 	@echo "----------------------------------------------------------------"
 	@f=$(PROBE_KLETKILL_LOG); rc=0; \
-	for pat in 'probe: spinning inside the kernelet at depth 0' \
+	for pat in 'probe: spinning inside the kernelet at depth 0 with guard and IRQ mask' \
 	           'holder: KLET_KILL(1) after 1000 ms' \
 	           'kernelet: sandbox 0: killed by its holder, the sandbox is dying; 1 carrier(s) left' \
-	           'kernelet: arming the eviction sweep' \
-	           'evicting vcpu carrier' \
 	           'dying (evicted)' \
 	           'kernelet: sandbox 0 exited: killed, reason 0x1 (killed by its holder)' \
 	           'holder: sandbox 0 was killed: reason 0x1' \
 	           'RUN-TEST: /holder run -k -c /sys/fs/cgroup/sandbox --klet-kill-after 1000 probe 1 exited 129' \
-	           'kernelet: kills: 0 found in a service, 0 in kernelet code by the watch timer' \
+	           'kernelet: kills: 0 found in a service, 0 in kernelet code on guest return' \
 	           'INIT: unloading endovisor' 'INIT: done'; do \
 	  if grep -qF "$$pat" $$f; then echo "  ok      $$pat"; \
 	  else echo "  MISSING $$pat"; rc=1; fi; \
