@@ -327,7 +327,8 @@ static struct klet_tls klet_read_tls(void)
 // Install user TLS in hardware and in Linux's context-switch state.
 // With null selectors on FSGSBASE machines only the bases can differ.
 // Teardown passes no live snapshot and performs a full restore.
-static void klet_set_tls(const struct klet_tls *from, const struct klet_tls *to)
+static __always_inline void klet_set_tls(const struct klet_tls *from,
+					 const struct klet_tls *to)
 {
 	if (from && boot_cpu_has(X86_FEATURE_FSGSBASE) && !from->fsindex &&
 	    !from->gsindex && !to->fsindex && !to->gsindex) {
@@ -764,8 +765,9 @@ static unsigned long klet_switch_count(void)
 	return READ_ONCE(current->nvcsw) + READ_ONCE(current->nivcsw);
 }
 
-static bool klet_install_guest_tls(struct klet_carrier *c,
-				   const struct klet_syscall_tls *saved)
+static __always_inline bool
+klet_install_guest_tls(struct klet_carrier *c,
+		       const struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
 	struct klet_tls from;
@@ -817,9 +819,9 @@ static bool klet_install_guest_tls(struct klet_carrier *c,
 	return true;
 }
 
-static void klet_install_user_context(struct klet_carrier *c,
-				      struct pt_regs *regs,
-				      const struct klet_syscall_tls *saved)
+static __always_inline void
+klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
+			  const struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
 
@@ -852,8 +854,9 @@ static void klet_install_user_context(struct klet_carrier *c,
 	c->user_live = true;
 }
 
-static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs,
-			     struct klet_syscall_tls *saved)
+static __always_inline void klet_regs_to_ctx(struct klet_carrier *c,
+					     struct pt_regs *regs,
+					     struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
 	struct klet_tls guest;
