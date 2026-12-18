@@ -47,23 +47,31 @@ is running guest code. A carrier in a Linux service may hold host locks and must
 
 When the carrier is in kernelet code with virtual IRQs enabled and enough stack space, the endovisor redirects the saved instruction pointer.
 
-*Simplified from `endovisor/watch.c`: `klet_virq_redirect`.*
+*Simplified from `endovisor/irq_return.c`.*
 
 ```c
-static bool klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
+static bool klet_can_redirect(struct klet_carrier *c, struct pt_regs *regs)
 {
 	u64 limit;
 
+	if (!atomic_read(&c->vrec.pending) || klet_irq_off(c))
+		return false;
 	limit = READ_ONCE(c->vrec.stack_limit);
-	if (!limit || regs->sp < limit || regs->sp - limit < KLET_UPCALL_HEADROOM)
-		return false;                            /* no limit published, or not enough stack for the handler */
+	return limit && regs->sp >= limit &&
+	       regs->sp - limit >= KLET_UPCALL_HEADROOM;
+}
 
-	WRITE_ONCE(c->vrec.virq_ip, regs->ip);       /* where we interrupted the kernelet */
-	WRITE_ONCE(c->vrec.irq_off, KLET_IRQ_EXPLICIT);              /* mask, as hardware clears IF when it takes an interrupt */
-	regs->ip = (unsigned long)c->inst->entry->virq_entry;   /* return there instead */
-	return true;
+static void klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
+{
+	WRITE_ONCE(c->vrec.dispatch, 1);
+	WRITE_ONCE(c->vrec.virq_ip, regs->ip);
+	WRITE_ONCE(c->vrec.irq_off, KLET_IRQ_EXPLICIT);
+	regs->ip = (unsigned long)c->inst->entry->virq_entry;
 }
 ```
+
+The host considers the impending dispatch when deciding whether to grant a [time slice extension](../endovisor/carrier-scheduling.md).
+It sets `dispatch` before the first upcall instruction. vOSTD clears it and returns any matching grant at the end of each batch, including an empty upcall.
 
 The redirect is refused when interrupts are masked or when the task's kernelet stack has too little room. vOSTD publishes each task's stack limit at every task switch. The endovisor requires 32 KiB below the interrupted stack pointer (`KLET_UPCALL_HEADROOM`): 16 KiB for the upcall and the callbacks it runs, and 16 KiB reserved for Linux, which runs on whatever stack it interrupts until it switches to its interrupt stack, runs its scheduler there when it preempts the carrier on the way out of an interrupt, and runs the whole handler of a kernel-mode exception there.
 
@@ -113,7 +121,13 @@ extern "C" fn klet_virq_body() -> u64 {
 fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
     loop {
         let pending = rec.pending.swap(0, Ordering::AcqRel);
-        if pending == 0 { break; }
+        if pending == 0 {
+            if rec.dispatch.load(Ordering::Relaxed) != 0 {
+                end_dispatch(rec);
+            }
+            break;
+        }
+        rec.dispatch.store(1, Ordering::Release);
         if pending & VIRQ_TICK != 0 {
             let user = rec.user_ticks.swap(0, Ordering::AcqRel);
             let kernel = rec.kernel_ticks.swap(0, Ordering::AcqRel);
@@ -128,6 +142,7 @@ fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
         }
         if pending & VIRQ_CONSOLE != 0 { crate::irq::enter(crate::console::notify_input, interrupted); }
         if pending & (VIRQ_KICK | VIRQ_LINES) != 0 { cpu_local::set_need_preempt(); }
+        end_dispatch(rec);
     }
 }
 ```

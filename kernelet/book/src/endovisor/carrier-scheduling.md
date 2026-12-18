@@ -324,7 +324,7 @@ Otherwise a guest that never drops a guard could keep presenting the same reques
 - **Early completion.** vOSTD publishes the end of the region, then checks the host's grant indication.
   With a matching grant it calls the host at the first safe point on the same carrier.
   In the 2 µs example Linux can reconsider scheduling then, without waiting out the remaining 3 µs.
-  Entering any other host service, including the spin waiter's `vcpu_on_spin`, also ends the grant,
+  Entering any other host service except the calibration no-op, including the spin waiter's `vcpu_on_spin`, also ends the grant,
   just as [a system call ends a native grant](https://github.com/torvalds/linux/blob/v7.1/kernel/rseq.c#L689-L743).
 - **Expiry.** A pinned high-resolution host timer requests scheduling.
   Even a guest that masks virtual interrupts and loops inside a guard cannot renew the grant.
@@ -339,28 +339,26 @@ Interrupt latency can delay the actual switch, and several carriers can receive 
 
 ### Linux integration
 
-The pseudocode describes the design. The Linux 6.16 build in this tree lacks the guest return check.
-The [image ABI](../design/the-kernelet-abi.md#the-three-tables) exposes the guard count.
-The dispatch indication, grant indication and return service require an ABI extension.
+Linux 6.16 calls `on_kernel_return` from `irqentry_exit()` on the carrier path.
+The scheduling point is always active. Time slice extensions are disabled by default.
+Load `endovisor.ko` with `slice_extension=1` to allow them.
 
-A carrier runs guest kernel code, so Linux cannot use a user thread's rseq registration.
-A Linux 6.16 backport must preserve the upstream eligibility rules, duration and timer behavior.
-If the backport lacks a configurable duration, use the upstream default.
-Kernelet adds no user-space control. A host that cannot enforce the policy must decline all grants.
-
-The host must [consume the reschedule request](https://github.com/torvalds/linux/blob/v7.1/include/linux/rseq_entry.h#L128-L226)
-with local interrupts disabled while updating both the task flag and the CPU's preemption state.
-A concurrent remote request can coalesce with that request.
-The [host timer](https://github.com/torvalds/linux/blob/v7.1/kernel/rseq.c#L577-L629) covers this race.
-Arm it before resuming the guest. If arming fails or the deadline has passed, restore the request immediately.
+The Linux backport uses the native rseq duration (5 µs by default) and pinned timer.
+The host declines grants if the extension is unavailable, the local high-resolution timer is inactive,
+the carrier has a user rseq registration or a previous grant is still live.
+The endovisor tests both reschedule and conflicting work against one snapshot of the thread flags.
+After publishing a grant, it checks again and revokes the grant before resuming vOSTD if conflicting work has arrived.
+On RT kernels a carrier consumes only the lazy bit, preserving a concurrent urgent request.
+On other kernels a concurrent request can coalesce with the one being consumed.
+The [host timer](https://github.com/torvalds/linux/blob/v7.1/kernel/rseq.c#L577-L629) bounds the extension in that case.
 
 ### Grant indication and return service
 
-The endovisor and vOSTD must both support the following protocol before the host grants an extension.
-Without that support, Linux schedules the carrier without granting extra time.
+The [image ABI](../design/the-kernelet-abi.md#the-three-tables) includes `dispatch`, `grant` and the `slice_yield` service.
+The prototype shares `KLET_VERSION = 0` with the endovisor UAPI. Rebuild the module, host tools and images together.
 
-vOSTD can reuse the [single GS pointer](../vostd/vcpu-local-state.md#how-the-single-gs-pointer-works)
-it already resolves on guard release. It can use the same record for the decrement and the grant check,
+vOSTD reuses the [single GS pointer](../vostd/vcpu-local-state.md#how-the-single-gs-pointer-works)
+it already resolves on guard release. It uses the same record for the decrement and the grant check,
 without a second GS lookup. Only the last release needs to check for a guard grant. Testing the full result for zero would miss
 the last release when bit 31 is set. The extra test and conditional load have a cost even if
 the host never grants an extension.
