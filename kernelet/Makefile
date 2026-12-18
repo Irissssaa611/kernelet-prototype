@@ -23,6 +23,7 @@ BUILD         ?= $(CURDIR)/.build
 LINUX_DIR     ?= $(BUILD)/linux-$(LINUX_VERSION)
 LINUX_CACHE   ?= /opt/kernelet/linux/runkl-build
 LINUX_SOURCE_CACHE ?= /opt/kernelet/linux
+LINUX_HISTORY ?= $(LINUX_SOURCE_CACHE)/torvalds.git
 # Any qemu-system-x86_64 with KVM; the one on PATH unless QEMU names another.
 QEMU          ?= qemu-system-x86_64
 
@@ -68,7 +69,6 @@ SERIAL    := $(BUILD)/serial.log
 KBUILD := $(MAKE) -C $(LINUX_DIR) ARCH=$(ARCH)
 
 # --- kernelet images ---------------------------------------------
-PATCH      := $(sort $(wildcard $(CURDIR)/linux/patches/*.patch))
 CARGO      ?= cargo
 RUST_TARGET := x86_64-unknown-none
 CARGO_DIR  := $(BUILD)/cargo
@@ -170,21 +170,14 @@ test-runkl-workflow: test-runkl-kernel-cache test-runkl-image-cache test-runkl-w
 
 # --- the Linux patch (the carrier hooks)---------------------------------
 
-# Idempotent: a successful reverse dry-run means the patch is already in. The
-# stamp makes it run once per change of the patch, not once per target.
+# A different checkout may have older timestamps but a different series.
 PATCH_STAMP := $(LINUX_DIR)/.carrier-hooks-patch
 
+.PHONY: force-linux-patch-check
 patch: $(PATCH_STAMP)
 
-$(PATCH_STAMP): $(PATCH) $(LINUX_DIR)/Makefile
-	@cd $(LINUX_DIR) && \
-	 for patch_file in $(PATCH); do \
-	 if patch -p1 -R --dry-run --silent --force < "$$patch_file" >/dev/null 2>&1; then \
-	   echo "patch: $$patch_file already applied"; \
-	 else \
-	   patch -p1 --force --silent < "$$patch_file" && echo "patch: $$patch_file applied" || exit 1; \
-	 fi; done
-	@touch $@
+$(PATCH_STAMP): force-linux-patch-check | $(LINUX_DIR)/Makefile
+	python3 linux/cache.py apply $(LINUX_PATCH_ARGS) --history "$(LINUX_HISTORY)"
 
 # --- kernel -------------------------------------------------------------
 
@@ -206,21 +199,11 @@ df-guard:
 	 test "$$free" -ge "$(MIN_FREE_GB)" || \
 	   { echo "refusing to continue with less than $(MIN_FREE_GB) GiB free"; exit 1; }
 
+# Even make -B must not unpack over a patched or locally edited tree.
 $(LINUX_DIR)/Makefile:
-	$(SUITE_MAKE) --no-print-directory df-guard
-	@mkdir -p "$(@D)"
-	@set -e; \
-	 archive="$(LINUX_SOURCE_CACHE)/$(LINUX_TARBALL)"; \
-	 if test -f "$$archive"; then \
-	   echo "linux: unpacking local source cache"; \
-	 else \
-	   echo "linux: fetching $(LINUX_URL)"; \
-	   archive=$$(mktemp "$(@D)/linux-XXXXXX.tar.xz"); \
-	   trap 'rm -f "$$archive"' EXIT; \
-	   curl -fL -o "$$archive" "$(LINUX_URL)"; \
-	 fi; \
-	 tar xf "$$archive" --strip-components=1 -C "$(@D)"
-	@test -f "$@" || { echo "unpack failed: no $@"; exit 1; }
+	@test -f "$@" || $(SUITE_MAKE) --no-print-directory df-guard
+	python3 linux/cache.py extract --tree "$(LINUX_DIR)" \
+	  --archive "$(LINUX_SOURCE_CACHE)/$(LINUX_TARBALL)" --url "$(LINUX_URL)"
 
 .PHONY: source
 source: $(LINUX_DIR)/Makefile $(PATCH_STAMP)
@@ -255,8 +238,8 @@ test-linux-cache: check-linux-config
 check-linux-config:
 	python3 linux/check-config.py
 
-LINUX_CACHE_ARGS = --tree "$(LINUX_DIR)" --cache "$(LINUX_CACHE)" \
-    --fragment "$(FRAGMENT)" --patches "$(CURDIR)/linux/patches" \
+LINUX_PATCH_ARGS = --tree "$(LINUX_DIR)" --patches "$(CURDIR)/linux/patches"
+LINUX_CACHE_ARGS = $(LINUX_PATCH_ARGS) --cache "$(LINUX_CACHE)" --fragment "$(FRAGMENT)" \
     --version "$(LINUX_VERSION)" --arch "$(ARCH)"
 
 linux: check-linux-config
@@ -290,7 +273,7 @@ $(BENCHMARK_LINUX_FRAGMENT): force-linux-config-check $(BENCHMARK_LINUX_IMAGE) |
 	  "$(LINUX_DIR)/scripts/extract-ikconfig" "$(BENCHMARK_LINUX_IMAGE)" > "$$tmp"; \
 	  grep -Fqx "# Linux/x86 $(LINUX_VERSION).0 Kernel Configuration" "$$tmp" || \
 	    { echo "Expected the Linux $(LINUX_VERSION).0 x86 benchmark image" >&2; exit 1; }; \
-	  "$(LINUX_DIR)/scripts/config" --file "$$tmp" -e KERNELET -d X86_VSYSCALL_EMULATION; \
+	  "$(LINUX_DIR)/scripts/config" --file "$$tmp" -e KERNELET -e RSEQ_SLICE_EXTENSION -d X86_VSYSCALL_EMULATION; \
 	  if ! cmp -s "$$tmp" "$@"; then mv "$$tmp" "$@"; fi
 
 benchmark-linux-config:
@@ -308,17 +291,23 @@ endif
 
 # The build tools report their versions and capabilities through Kconfig.
 # An unavailable pahole also hides the already disabled BTF option.
+# The rseq backport splits generic entry and replaces DEBUG_RSEQ.
 .PHONY: check-benchmark-linux-config
 check-benchmark-linux-config:
 	@set -eu; changes=$$("$(LINUX_DIR)/scripts/diffconfig" "$(BENCHMARK_LINUX_FRAGMENT)" "$(CONFIG)"); \
 	  unexpected=$$(printf '%s\n' "$$changes" | sed -E \
 	    -e '/^[-+ ](PAHOLE_VERSION|PAHOLE_HAS_LANG_EXCLUDE|PAHOLE_HAS_SPLIT_BTF) /d' \
+	    -e '/^\+(GENERIC_IRQ_ENTRY|GENERIC_SYSCALL|HAVE_GENERIC_TIF_BITS) y$$/d' \
+	    -e '/^-DEBUG_RSEQ n$$/d' -e '/^\+(RSEQ_DEBUG_DEFAULT_ENABLE|RSEQ_STATS) n$$/d' \
 	    -e '/^[-+ ](RUSTC_VERSION|RUSTC_LLVM_VERSION) /d' -e '/^-DEBUG_INFO_BTF n$$/d'); \
 	  test -z "$$unexpected" || { echo "Unexpected benchmark Kconfig changes" >&2; echo "$$unexpected" >&2; exit 1; }
 
 # --- out-of-tree modules ------------------------------------------------
 
 # make module DIR=endovisor
+ifeq ($(abspath $(DIR)),$(abspath endovisor))
+module: $(PATCH_STAMP)
+endif
 module:
 	@test -n "$(DIR)" || { echo "usage: make module DIR=<dir>"; exit 2; }
 	$(KBUILD) -j$(JOBS) M=$(abspath $(DIR)) modules

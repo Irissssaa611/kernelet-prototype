@@ -27,6 +27,22 @@ use crate::arch::trap::RawUserContext;
 /// The interface version shared by the endovisor UAPI and the image ABI.
 pub const KLET_VERSION: u64 = include!(concat!(env!("OUT_DIR"), "/klet_version.rs"));
 
+/// The guest execution region responsible for returning a time slice grant.
+///
+/// The low bit of a nonzero grant identifies its return point.
+#[repr(u64)]
+pub(crate) enum GrantKind {
+    Guard = 0,
+    Dispatch = 1,
+}
+
+impl GrantKind {
+    pub(crate) fn matches(self, grant: u64) -> bool {
+        const KIND_MASK: u64 = 1;
+        grant != 0 && grant & KIND_MASK == self as u64
+    }
+}
+
 const KLET_BOOT_STABLE_TSC: u32 = 1 << 0;
 const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;
 const KLET_BOOT_AGENT_XFER: u32 = 1 << 2;
@@ -221,6 +237,10 @@ pub struct Services {
     pub console_read_byte: unsafe extern "C" fn() -> i64,
     /// Transfers bytes on one of the managed sandbox's nonblocking agent sockets.
     pub agent_xfer: unsafe extern "C" fn(u64, u64, *mut u8, u64) -> i64,
+    /// Ends a matching carrier grant.
+    ///
+    /// A stale identifier has no effect.
+    pub slice_yield: unsafe extern "C" fn(u64),
 }
 
 /// The kernelet functions the host may call.
@@ -259,7 +279,8 @@ pub struct VcpuRec {
     pub vcpu_id: u32,
     /// How many vCPUs the sandbox has.
     pub nr_vcpus: u32,
-    reserved: u32,
+    /// One batch of virtual interrupt handlers is active.
+    pub(crate) dispatch: AtomicU32,
     /// OSTD's preemption word: bits 0..30 are the guard count, including spin
     /// locks, bit 31 is `!need_preempt`. A guard does *not* mask this vCPU's
     /// interrupts, exactly as a preemption guard on bare metal does not mask the
@@ -279,9 +300,10 @@ pub struct VcpuRec {
     /// by vOSTD at every task switch. The endovisor will not push an upcall onto
     /// a stack with too little room left.
     pub stack_limit: UnsafeCell<u64>,
-    /// How long the host has kept this vCPU off a processor while it was running
-    /// kernelet code. Written by the endovisor.
-    pub stolen_ns: UnsafeCell<u64>,
+    /// A host-issued grant, or zero when inactive.
+    ///
+    /// Bit zero selects the IRQ dispatch or guard that may return it.
+    pub(crate) grant: AtomicU64,
     /// Where an IRQ guard last changed this vCPU from unmasked to masked.
     pub(crate) last_irq_mask: core::sync::atomic::AtomicPtr<core::panic::Location<'static>>,
     /// Remote senders post interrupts on a separate cache line.
@@ -290,6 +312,9 @@ pub struct VcpuRec {
     pub kernel_ticks: AtomicU64,
     /// Undelivered hardware timer samples that interrupted guest userspace.
     pub user_ticks: AtomicU64,
+    /// How long the host has kept this vCPU off a processor while it was running
+    /// kernelet code. Written by the endovisor.
+    pub stolen_ns: UnsafeCell<u64>,
 }
 
 // SAFETY: every field the kernelet writes belongs to the one virtual CPU that
@@ -300,6 +325,7 @@ pub struct VcpuRec {
 unsafe impl Sync for VcpuRec {}
 
 const _: () = {
+    assert!(core::mem::offset_of!(VcpuRec, grant) == 48);
     assert!(core::mem::offset_of!(VcpuRec, pending) == 64);
     assert!(core::mem::size_of::<VcpuRec>() == 128);
 };

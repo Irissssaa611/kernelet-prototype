@@ -57,7 +57,7 @@ The terminology used below is introduced in [Why a kernel of your own](introduct
 - [System design](design/README.md) introduces the scope and reading order of the design chapters.
 - [The endovisor UAPI](design/the-endovisor-uapi.md), its user-space interface, is what a program on the host may ask of the endovisor: the image as a file, the device node and its descriptors, and how user space creates the carriers.
 - [The kernelet ABI](design/the-kernelet-abi.md), its binary interface, is how a kernelet talks to its host from the inside: the tables passed between host and kernelet, the grant, and the first services.
-- [Carrier hooks and patch overview](design/carrier-hooks.md) adds the two carrier event hooks, where a carrier enters and leaves kernelet code, and lists the rest of the small patch Kernelet applies to Linux.
+- [Carrier hooks and patch overview](design/carrier-hooks.md) covers syscall entry, return to user mode and interrupt return to guest kernel code.
 - [Carriers](design/carriers.md) puts a kernelet on the Linux tasks it runs on.
 - [Two stacks](design/two-stacks.md) is how a kernelet keeps its own stacks on a Linux task.
 - [Into user mode and back](design/into-user-mode-and-back.md) is the round trip of a system call, after which the hundred-line kernel prints its greeting.

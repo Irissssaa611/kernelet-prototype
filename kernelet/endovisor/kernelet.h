@@ -38,6 +38,15 @@
 
 #define KLET_CPU_LOCAL_MAX (1UL << 20)
 #define KLET_IRQ_EXPLICIT BIT(31)
+#define KLET_GUARD_COUNT_MASK GENMASK(30, 0)
+#define KLET_GRANT_KIND_MASK BIT_ULL(0)
+#define KLET_GRANT_STEP (KLET_GRANT_KIND_MASK << 1)
+
+enum klet_grant_kind {
+	KLET_GRANT_GUARD = 0,
+	KLET_GRANT_DISPATCH = 1,
+};
+
 #define KLET_BOOT_STABLE_TSC BIT(0)
 #define KLET_BOOT_FOUR_LEVEL_PT BIT(1)
 #define KLET_BOOT_AGENT_XFER BIT(2)
@@ -160,8 +169,8 @@ struct klet_user_ctx {
 struct klet_vcpu_rec {
 	u32 vcpu_id;
 	u32 nr_vcpus;
-	u32 reserved;
-	// Guest scheduling state. Linux never uses it to decide preemption.
+	u32 dispatch; // One active batch of virtual interrupt handlers.
+	// Only the low 31 bits request an extension. vOSTD owns this word.
 	u32 preempt_info;
 	// Bit 31 masks delivery explicitly. Bits 0..30 count guest IRQ guards.
 	// The vCPU starts masked until vOSTD is ready to handle interrupts.
@@ -180,15 +189,16 @@ struct klet_vcpu_rec {
 	 * and the upcall frame, because the upcall is pushed on *that* stack.
 	 */
 	u64 stack_limit;
-	/* How long the host has kept this vCPU off a processor while it was
-	 * running kernelet code. Written by the endovisor, read by the kernelet. */
-	u64 stolen_ns;
+	u64 grant; // Zero if inactive. Bit 0 selects dispatch (1) or guard (0).
 	u64 last_irq_mask; // Guest diagnostic, opaque to the host.
 	// Keep remote writes off the cache line containing both local counters.
 	atomic_t pending __aligned(64);
 	/* Timer samples since the guest last consumed them, split by interrupted mode. */
 	atomic64_t kernel_ticks;
 	atomic64_t user_ticks;
+	/* How long the host has kept this vCPU off a processor while it was
+	 * running kernelet code. Written by the endovisor, read by the kernelet. */
+	u64 stolen_ns;
 };
 
 /*
@@ -236,6 +246,7 @@ struct klet_services {
 	// Returns the next input byte, or `-EAGAIN` if the queue is empty.
 	s64 (*console_read_byte)(void);
 	s64 (*agent_xfer)(u64 channel, u64 send, void *buf, u64 size);
+	void (*slice_yield)(u64 grant);
 };
 
 struct klet_entry_table {
@@ -367,8 +378,6 @@ struct klet_carrier {
 	void *stack;
 	void *coro_sp;
 	void *linux_sp;
-	// Guest instruction or virtual IRQ entry to resume after a host yield.
-	unsigned long yield_ip;
 	u64 run_ret;
 	struct klet_user_ctx *ctx;
 	struct klet_tls host_tls;
@@ -377,13 +386,13 @@ struct klet_carrier {
 	/*
 	 * How deep the carrier is inside host services. Zero means the kernelet
 	 * is running its own code on its own stack, which is the only state in
-	 * which the watch timer may hijack its instruction pointer.
+	 * which the return hook may redirect its instruction pointer.
 	 */
 	int depth;
 
 	/*
 	 * Set on the Linux stack when a fatal signal is found pending on the
-	 * carrier, in a service (klet_svc_body) or by the watch timer in kernelet
+	 * carrier, in a service (klet_svc_body) or on interrupt return to kernelet
 	 * code: the carrier must not go back into the kernelet, but leave it for
 	 * good and die, so that a SIGKILL ends the sandbox wherever the carrier
 	 * was. `killed_in` says which, for the log.
@@ -420,7 +429,7 @@ struct klet_carrier {
 	u64 exc_error;
 	u64 exc_addr;
 
-	/* the eviction sweep set our instruction pointer to the exit stub */
+	// A stop or fatal signal redirected this carrier to the exit stub.
 	bool evicted;
 
 	/* the boot handshake for a vCPU other than 0, and where this carrier
@@ -431,6 +440,11 @@ struct klet_carrier {
 	struct preempt_notifier pnotifier;
 	bool pnotifier_on;
 
+	// Only the host can issue or retire a grant. Its timer is CPU local.
+	bool slice_used;
+	u64 slice_id;
+	u64 slice_deadline_ns;
+
 	refcount_t refs;
 	struct list_head link;
 
@@ -440,6 +454,7 @@ struct klet_carrier {
 	u8 cpu_local[] __aligned(64);
 };
 
+static_assert(offsetof(struct klet_vcpu_rec, grant) == 48);
 static_assert(offsetof(struct klet_vcpu_rec, pending) == 64);
 static_assert(sizeof(struct klet_vcpu_rec) == 128);
 static_assert(offsetof(struct klet_carrier, cpu_local) -
@@ -454,12 +469,15 @@ static_assert(offsetof(struct klet_carrier, cpu_local) -
 struct klet_counters {
 	atomic_t evictions;
 	atomic_t ticks;
-	atomic_t stub_rescheds;
-	atomic_t watch_fires; /* requested firings of the watch timer (kicks) */
-	atomic_t kick_ipis; /* kick IPIs that found their carrier running */
-	atomic_t fires_redirected; /* requested firings that delivered an upcall */
-	atomic_t fires_elsewhere; /* ... that found user mode, a service or Linux code */
-	atomic_t fires_masked; /* ... that found virtual IRQs masked */
+	atomic_t return_rescheds;
+	atomic_t guard_grants;
+	atomic_t irq_grants;
+	atomic_t guard_returns;
+	atomic_t irq_returns;
+	atomic_t service_ends;
+	atomic_t expiries;
+	atomic_t timer_fires;
+	atomic_t revocations;
 	atomic_t virqs; /* upcalls delivered by redirect */
 	atomic_t on_spins;
 	atomic_t yield_tos;
@@ -606,14 +624,9 @@ struct klet_inst {
 	atomic64_t
 		heap_bad_frees; /* mem_free of an address that is not a block */
 
-	/*
-	 * The end (sandbox.c, klet_end). `stopped`: the kernel proper powered
-	 * off. `dying`: the sandbox has been marked dying, for whatever reason,
-	 * stop included; no carrier may arrive after it. `exited`: every carrier
-	 * is gone since, and `exit` is final. `released`: the last copy of the
-	 * sandbox descriptor is closed. `destroyed`: everything is given back.
-	 */
-	bool stopped;
+	// `klet_end()` records the first exit reason under `lock` before
+	// publishing `dying`. No new carriers may arrive after that point.
+	// Once the last carrier leaves, `exited` makes the record readable.
 	bool dying;
 	bool exited;
 	bool released;
@@ -740,6 +753,7 @@ enum klet_svc_op {
 	KLET_SVC_VM_WAKE,
 	KLET_SVC_CONSOLE_WRITE,
 	KLET_SVC_AGENT_XFER,
+	KLET_SVC_SLICE_YIELD,
 };
 
 /*
@@ -763,11 +777,6 @@ void klet_coro_trampoline(void);
 void klet_coro_main(struct klet_carrier *c);
 void klet_run_on_linux_stack(void *linux_sp, struct klet_svc_args *args);
 void klet_exit_stub(void);
-void klet_yield_stub(void);
-
-// Called by `klet_yield_stub` on the guest and Linux stacks respectively.
-void *klet_yield_linux_sp(void);
-unsigned long klet_yield_body(void);
 
 /* carrier.c */
 void klet_svc_body(struct klet_svc_args *args);
@@ -848,7 +857,10 @@ void klet_evict_arm(struct klet_inst *inst);
 void klet_watch_init(void);
 void klet_watch_exit(void);
 void klet_watch_arm(void);
-void klet_watch_fire_now(void);
+
+/* irq_return.c */
+enum kernelet_irq_action klet_on_kernel_return(struct pt_regs *regs,
+					       unsigned long deny_mask);
 
 /* the kernelet-stack pool, in carrier.c */
 u64 klet_kstack_alloc(struct klet_inst *inst);
@@ -860,6 +872,23 @@ unsigned int klet_kstack_pool_destroy(struct klet_inst *inst,
 void klet_heap_init(struct klet_inst *inst);
 unsigned long klet_heap_destroy(struct klet_inst *inst, unsigned long *bytes);
 
+/* slice.c */
+enum klet_slice_end_reason {
+	KLET_SLICE_HANDBACK,
+	KLET_SLICE_SERVICE,
+	KLET_SLICE_CONFLICT,
+	KLET_SLICE_SCHEDULE,
+	KLET_SLICE_SWITCH,
+	KLET_SLICE_EXIT,
+};
+
+void klet_slice_end(struct klet_carrier *c, enum klet_slice_end_reason reason);
+void klet_slice_service(struct klet_carrier *c);
+void klet_slice_handback(struct klet_carrier *c, u64 id);
+bool klet_update_slice_and_check_resched(struct klet_carrier *c,
+					 unsigned long deny_mask,
+					 bool redirect);
+
 /* sched.c */
 int klet_publish_vrec_offset(struct klet_inst *inst);
 void klet_sched_init(void);
@@ -867,6 +896,5 @@ void klet_sched_exit(void);
 void klet_sched_attach(struct klet_carrier *c);
 void klet_sched_detach(struct klet_carrier *c);
 void klet_do_on_spin(struct klet_carrier *c);
-void klet_kick_remote(struct klet_carrier *c);
 
 #endif /* _KLET_ENDOVISOR_H */

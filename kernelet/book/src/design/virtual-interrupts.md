@@ -36,8 +36,7 @@ The **watch timer** raises periodic virtual timer interrupts. The endovisor arms
 on the current processor when a carrier attaches. The carrier's preemption notifier arms the timer
 on each processor where Linux subsequently runs it. The timer stops when it fires without a live carrier.
 
-At each one-millisecond expiry, the endovisor calls `klet_virq_raise` to raise TICK. A [kick](#the-kicks-interrupt) can trigger an earlier firing
-to deliver a pending event without advancing the periodic deadline or charging an extra tick.
+At each one-millisecond expiry, the endovisor calls `klet_virq_raise` to raise TICK. A [kick](#the-kicks-interrupt) uses a separate interrupt and leaves the periodic deadline unchanged.
 
 Raising a virtual interrupt sets its pending bit. It also wakes a carrier asleep in `vcpu_idle`
 or flags a carrier in `KLET_USER` so the resume hook checks for pending events.
@@ -48,23 +47,31 @@ is running guest code. A carrier in a Linux service may hold host locks and must
 
 When the carrier is in kernelet code with virtual IRQs enabled and enough stack space, the endovisor redirects the saved instruction pointer.
 
-*Simplified from `endovisor/watch.c`: `klet_virq_redirect`.*
+*Simplified from `endovisor/irq_return.c`.*
 
 ```c
-static bool klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
+static bool klet_can_redirect(struct klet_carrier *c, struct pt_regs *regs)
 {
 	u64 limit;
 
+	if (!atomic_read(&c->vrec.pending) || klet_irq_off(c))
+		return false;
 	limit = READ_ONCE(c->vrec.stack_limit);
-	if (!limit || regs->sp < limit || regs->sp - limit < KLET_UPCALL_HEADROOM)
-		return false;                            /* no limit published, or not enough stack for the handler */
+	return limit && regs->sp >= limit &&
+	       regs->sp - limit >= KLET_UPCALL_HEADROOM;
+}
 
-	WRITE_ONCE(c->vrec.virq_ip, regs->ip);       /* where we interrupted the kernelet */
-	WRITE_ONCE(c->vrec.irq_off, KLET_IRQ_EXPLICIT);              /* mask, as hardware clears IF when it takes an interrupt */
-	regs->ip = (unsigned long)c->inst->entry->virq_entry;   /* return there instead */
-	return true;
+static void klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
+{
+	WRITE_ONCE(c->vrec.dispatch, 1);
+	WRITE_ONCE(c->vrec.virq_ip, regs->ip);
+	WRITE_ONCE(c->vrec.irq_off, KLET_IRQ_EXPLICIT);
+	regs->ip = (unsigned long)c->inst->entry->virq_entry;
 }
 ```
+
+The host considers the impending dispatch when deciding whether to grant a [time slice extension](../endovisor/carrier-scheduling.md).
+It sets `dispatch` before the first upcall instruction. vOSTD clears it and returns any matching grant at the end of each batch, including an empty upcall.
 
 The redirect is refused when interrupts are masked or when the task's kernelet stack has too little room. vOSTD publishes each task's stack limit at every task switch. The endovisor requires 32 KiB below the interrupted stack pointer (`KLET_UPCALL_HEADROOM`): 16 KiB for the upcall and the callbacks it runs, and 16 KiB reserved for Linux, which runs on whatever stack it interrupts until it switches to its interrupt stack, runs its scheduler there when it preempts the carrier on the way out of an interrupt, and runs the whole handler of a kernel-mode exception there.
 
@@ -114,7 +121,13 @@ extern "C" fn klet_virq_body() -> u64 {
 fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
     loop {
         let pending = rec.pending.swap(0, Ordering::AcqRel);
-        if pending == 0 { break; }
+        if pending == 0 {
+            if rec.dispatch.load(Ordering::Relaxed) != 0 {
+                end_dispatch(rec);
+            }
+            break;
+        }
+        rec.dispatch.store(1, Ordering::Release);
         if pending & VIRQ_TICK != 0 {
             let user = rec.user_ticks.swap(0, Ordering::AcqRel);
             let kernel = rec.kernel_ticks.swap(0, Ordering::AcqRel);
@@ -129,6 +142,7 @@ fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
         }
         if pending & VIRQ_CONSOLE != 0 { crate::irq::enter(crate::console::notify_input, interrupted); }
         if pending & (VIRQ_KICK | VIRQ_LINES) != 0 { cpu_local::set_need_preempt(); }
+        end_dispatch(rec);
     }
 }
 ```
@@ -207,27 +221,11 @@ Neither the flag nor the bit can be lost in a race. The [exit loop](carrier-hook
 
 ## The kick's interrupt
 
-A kick to kernelet code on another processor makes that processor's watch timer fire at once, through an inter-processor interrupt, instead of waiting up to a millisecond for its next tick. The endovisor sends it with [`smp_call_function_single()`](https://elixir.bootlin.com/linux/v6.12/source/kernel/smp.c), which runs a function on a named processor, in interrupt context there, through an inter-processor interrupt; the last argument, 0, means the caller does not wait. The function it runs there cannot redirect anything itself, because that kind of interrupt does not publish the interrupted registers; what it can do is restart the watch timer with zero delay (`klet_watch_fire_now`), so that the timer interrupt, whose callback does see the registers, arrives as soon as the cross-processor call returns, and delivers the kick:
-
-*Simplified from `endovisor/sched.c`: `klet_kick_remote`, `klet_kick_ipi`.*
-
-```c
-void klet_kick_remote(struct klet_carrier *c)
-{
-	if (c->state != KLET_RUNNING || c->depth != 0 || !klet_task_on_cpu(c->task))
-		return;                                 /* not in kernelet code on a processor: the bit will be found */
-	smp_call_function_single(task_cpu(c->task), klet_kick_ipi, c, 0);
-}
-
-static void klet_kick_ipi(void *arg)            /* runs in interrupt context on that processor */
-{
-	struct klet_carrier *c = arg;
-	if (current->carrier_hooks == &c->hooks)          /* still the same carrier there? */
-		klet_watch_fire_now();                  /* then make the watch timer fire, and it will redirect */
-}
-```
-
-A requested firing is not a tick, unless the period it cut short has already run out: the callback raises no TICK for it, and puts the timer back on the expiry of the period it cut short, so a kick neither raises an extra tick nor delays the next one.
+After posting KICK, the endovisor calls `kick_process` for a remote carrier running guest kernel code.
+Linux sends a reschedule IPI if that carrier is running on another CPU.
+The [guest return check](../endovisor/carrier-scheduling.md#eligible-interrupt-returns)
+can deliver KICK on return from that IPI. If the carrier moved, or virtual interrupts are masked,
+the bit remains pending until the next delivery opportunity.
 
 A kick whose bit is already set does nothing at all, so a thousand kicks before the bit is taken cost one delivery.
 
@@ -239,7 +237,7 @@ The watch period is a polling interval. Linux can delay the timer interrupt or k
 
 ```mermaid
 flowchart TB
-    t["watch timer fires<br/>(interrupt context)"] --> raise["set TICK in the record<br/>(unless a kick's firing);<br/>flag the carrier if in user mode"]
+    t["watch timer fires<br/>(interrupt context)"] --> raise["set TICK in the record<br/>flag the carrier if in user mode"]
     raise --> where{"what was interrupted?"}
     where -- "user mode" --> flag["resume hook saves user context,<br/>vOSTD handles events,<br/>vOSTD checks before user entry"]
     where -- "kernelet code, virtual IRQs enabled,<br/>stack to spare" --> redir["saved ip := virq_entry<br/>irq_off := KLET_IRQ_EXPLICIT"]

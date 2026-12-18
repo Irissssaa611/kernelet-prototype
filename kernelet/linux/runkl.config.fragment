@@ -124,7 +124,7 @@ CONFIG_MAGIC_SYSRQ=y
 # Retpoline and the other speculation mitigations are left at their
 # defaults on purpose.
 
-# --- the carrier hooks (patches/0001-carrier-hooks.patch) ----------------
+# --- the carrier hooks (patches/kernelet/0001-carrier-hooks.patch) ----------------
 CONFIG_KERNELET=y
 
 # --- the scheduler tests and measurements --------------------------------
@@ -143,6 +143,7 @@ CONFIG_SCHEDSTATS=y
 # address space leaks a concurrency id per adoption and nothing shows it, so the
 # kernelet_switch_mm() helper's mm_cid brackets would be dead code here.
 CONFIG_RSEQ=y
+CONFIG_RSEQ_SLICE_EXTENSION=y
 
 # --- tenant memory on Linux's page tables --------------------------------
 # A host memory service may sleep while a guest preemption guard is held.

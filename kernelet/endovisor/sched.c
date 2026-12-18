@@ -9,12 +9,6 @@
  *    for a vCPU Linux has descheduled. yield_to() a sibling vCPU carrier that is
  *    runnable but not running, which is what a paravirtualised guest's
  *    `kvm_vcpu_on_spin` does for the same reason.
- *
- * 3. **The reschedule IPI.** A kick to a vCPU whose carrier is running right now
- *    on another processor does not want to wait for that processor's next watch
- *    tick, so it is an inter-processor interrupt whose handler makes that
- *    processor's watch timer fire at once, and the timer's callback redirects
- *    the interrupted kernelet code into the upcall stub.
  */
 
 #include <linux/kernel.h>
@@ -113,6 +107,9 @@ static void klet_sched_out(struct preempt_notifier *pn,
 		container_of(pn, struct klet_carrier, pnotifier);
 
 	(void)next;
+	klet_slice_end(c, KLET_SLICE_SWITCH);
+	// Only a real switch makes another grant possible.
+	c->slice_used = false;
 	klet_clear_vrec(c);
 
 	/* Only time spent off a processor *while running kernelet code* is stolen. */
@@ -158,6 +155,7 @@ void klet_sched_detach(struct klet_carrier *c)
 	preempt_disable();
 	c->pnotifier_on = false;
 	preempt_notifier_unregister(&c->pnotifier);
+	scoped_guard(irqsave) klet_slice_end(c, KLET_SLICE_EXIT);
 	klet_clear_vrec(c);
 	preempt_enable();
 }
@@ -216,61 +214,4 @@ void klet_do_on_spin(struct klet_carrier *c)
 		}
 		klet_carrier_put(o);
 	}
-}
-
-/* ------------------------------------------------------------------ */
-/* The reschedule IPI                                                 */
-/* ------------------------------------------------------------------ */
-
-/*
- * Runs in hard interrupt context on the processor the target carrier is on.
- * The handler of this vector is not given the interrupted registers
- * (get_irq_regs() is NULL here: smp_call_function_single()'s vector never
- * calls set_irq_regs()), so it cannot redirect the interrupted kernelet code
- * itself. It makes the processor's watch timer fire at once instead, and the
- * timer's callback, which is given the registers, delivers the KICK the caller
- * has already raised: into the upcall stub if the kernelet can take it, and
- * otherwise when it unmasks interrupts, as for any pending interrupt.
- */
-static void klet_kick_ipi(void *arg)
-{
-	struct klet_carrier *c = arg;
-
-	if (!current->carrier_hooks || current->carrier_hooks != &c->hooks)
-		return;
-	atomic_inc(&c->inst->n.kick_ipis);
-	klet_watch_fire_now();
-}
-
-void klet_kick_remote(struct klet_carrier *c)
-{
-	struct task_struct *t = c->task;
-	int cpu;
-
-	if (!t)
-		return;
-	if (READ_ONCE(c->state) != KLET_RUNNING || READ_ONCE(c->depth) != 0)
-		return;
-	if (!klet_task_on_cpu(t))
-		return;
-
-	/*
-	 * A service runs preemptible, so the processor this one is on may change
-	 * under the test; raw_smp_processor_id() says so, and a stale answer is
-	 * harmless either way. If the caller has moved onto the target's
-	 * processor, smp_call_function_single() runs the handler right here, and
-	 * it finds the caller, not the target, in `current` and does nothing;
-	 * if it has moved off it, the target may go one tick without a kick, as
-	 * when it moves itself. The KICK bit is set already, and the next watch
-	 * tick or IRQ unmask delivers it.
-	 */
-	cpu = task_cpu(t);
-	if (cpu == raw_smp_processor_id())
-		return;
-
-	/*
-	 * Fire and forget: if the carrier moved or stopped running kernelet code
-	 * in the meantime, the handler simply finds nothing to do.
-	 */
-	smp_call_function_single(cpu, klet_kick_ipi, c, 0);
 }

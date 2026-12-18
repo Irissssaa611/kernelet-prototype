@@ -115,7 +115,7 @@ static void klet_leave(struct klet_carrier *c, enum klet_cstate state)
 }
 ```
 
-`klet_enter` is called from exactly two places, the two hooks: the resume hook, which also makes a [new carrier's first entry](carriers.md#entering-the-kernelet) on its way out of the exec, and the syscall hook. Each of those is a frame on the Linux stack, and `klet_switch` parks that frame until the kernelet leaves.
+`klet_enter` is called from the two hooks that handle user mode: the resume hook, which also makes a [new carrier's first entry](carriers.md#entering-the-kernelet) on its way out of the exec, and the syscall hook. Each of those is a frame on the Linux stack, and `klet_switch` parks that frame until the kernelet leaves.
 
 ## Where the stacks come from
 
@@ -221,7 +221,7 @@ void klet_svc_body(struct klet_svc_args *args)                /* runs on the Lin
 
 The endovisor finds the calling carrier from Linux's `current` task and the hooks pointer in it: `klet_current_carrier()` is `container_of(current->carrier_hooks, struct klet_carrier, hooks)` (given a pointer to a field, `container_of` subtracts the field's offset to get the enclosing structure). No service takes a "which kernelet" argument, so a kernelet cannot claim to be another.
 
-The **depth** counter is 1 while a service body runs on the kernelet's behalf, when the carrier may hold Linux's locks. The endovisor's per-processor timer and the sweep that takes a processor back from a stopped sandbox, both built later, read it, with the carrier's state, before touching a carrier's instruction pointer.
+The **depth** counter is 1 while a service body runs on the kernelet's behalf, when the carrier may hold Linux's locks. The interrupt return hook (`klet_on_kernel_return()`) and eviction sweep (`klet_sweep()`) check the depth and carrier state before redirecting the instruction pointer.
 
 Two services do not simply return: `user_run`, which leaves the kernelet stack and does not come back until the next hook brings the carrier in, as the next chapter shows; and `stop`, which uses the stub like any service and then leaves forever.
 

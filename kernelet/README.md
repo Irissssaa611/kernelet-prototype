@@ -51,18 +51,24 @@ python3 kernelet/test/benchmark/run-asterinas-benchmarks.py kernelet/.build/nati
 
 ### Running directly on the host
 
+Before building outside the development image, point `LINUX_HISTORY` at a [mainline Linux checkout or bare repository](linux/README.md#offline-access-to-upstream-commits) containing the commits in [the patch series](linux/patches/series) and their parents.
+
+```sh
+export LINUX_HISTORY=/path/to/linux
+```
+
 From the repository root, `make -C kernelet asterinas` builds and opens the interactive shell. The build-only target `make kernelet` builds the Asterinas guest image at `kernelet/.build/asterinas.image`. Run `make -C kernelet asterinas-test` to exercise that image with one and two vCPUs.
 
 Run these commands from `kernelet/` on an x86-64 Linux host with QEMU and access to `/dev/kvm`. The first build needs network access and at least 6 GiB free on the filesystem containing `.build/`.
 
-Install rustup, GCC with static libc and pthread support, GNU Make, binutils, flex, bison, bc, Perl, libelf headers, Python 3, curl, patch, tar, xz, gzip, and `qemu-system-x86_64`. Rustup selects the toolchain in the repository root’s `rust-toolchain.toml`.
+Install rustup, GCC with static libc and pthread support, GNU Make, binutils, flex, bison, bc, Perl, libelf headers, Python 3, curl, Git, `sha256sum`, tar, xz, gzip, and `qemu-system-x86_64`. Rustup selects the toolchain in the repository root’s `rust-toolchain.toml`.
 The one- and two-vCPU fixture (`make asterinas-test`) uses a static x86-64 BusyBox with job-control-enabled `ash` and the host's `script` utility to check it. Set `ASTER_BUSYBOX=/path/to/busybox` to select the fixture binary. The fixture prefers `musl-gcc` for its static test programs.
 
 ```sh
 make test     # Run the Asterinas and runkl integration suites
 ```
 
-The first boot downloads Linux 6.16, applies the patches in `linux/patches/`, and builds the guest kernel. Build products and serial logs are in `.build/`.
+The first boot downloads Linux 6.16, applies the series and builds the guest kernel. Build products and serial logs are in `.build/`.
 
 Run `make check-format clippy` from this directory to check the Rust and C sources with rustfmt, Clippy, and clang-format 18.
 

@@ -137,7 +137,7 @@ static vm_fault_t klet_space_report(struct vm_fault *vmf, bool mkwrite)
 	else
 		KSTAT_INC(inst, faults);
 
-	if (!c || c->inst != inst || inst->stopped || inst->dying)
+	if (!c || c->inst != inst || inst->dying)
 		return VM_FAULT_SIGBUS;
 
 	/*
@@ -534,7 +534,7 @@ static void klet_space_teardown(struct klet_inst *inst, struct klet_space *sp)
 	for (i = 0; i < KLET_SPACE_LOCK_WORDS; i++)
 		if (READ_ONCE(sp->rec->lock[i]))
 			held++;
-	if (held && !inst->dying && !inst->stopped)
+	if (held && !inst->dying)
 		pr_warn("kernelet: space %u destroyed with %u range-lock word(s) held\n",
 			sp->id, held);
 
@@ -980,7 +980,7 @@ s64 klet_do_vm_wait(struct klet_carrier *c, u64 id, u32 stripe, u64 expected)
 	init_wait_entry(&wait, 0);
 	spin_lock_irqsave(&sp->wq.lock, flags);
 	if (READ_ONCE(sp->rec->lock[stripe]) != expected ||
-	    READ_ONCE(sp->dying) || inst->stopped || inst->dying) {
+	    READ_ONCE(sp->dying) || inst->dying) {
 		spin_unlock_irqrestore(&sp->wq.lock, flags);
 		klet_space_put(sp);
 		return 0;

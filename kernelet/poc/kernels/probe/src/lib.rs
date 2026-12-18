@@ -207,7 +207,9 @@ fn handle_syscall(user_context: &mut UserContext, vm_space: &VmSpace) {
             user_context.set_rax(buf_len);
         }
         SYS_SPIN => {
-            println!("probe: spinning inside the kernelet at depth 0; only eviction can stop me");
+            let _guard = ostd::task::disable_preempt();
+            let _irq = ostd::irq::disable_local();
+            println!("probe: spinning inside the kernelet at depth 0 with guard and IRQ mask");
             loop {
                 core::hint::spin_loop();
             }

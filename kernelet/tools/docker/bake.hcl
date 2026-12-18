@@ -23,7 +23,6 @@ target "redis" {
   context = "kernelet/examples/redis"
 }
 target "sqlite" {
-  dockerfile = "Dockerfile.next"
   inherits = ["dependencies"]
   context = "kernelet/examples/sqlite"
 }

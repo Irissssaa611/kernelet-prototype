@@ -70,19 +70,25 @@ A carrier and the kernelet need a small amount of shared state per virtual CPU, 
 struct klet_vcpu_rec {
 	u32 vcpu_id;            /* which virtual CPU this is: CpuId::current() reads it */
 	u32 nr_vcpus;
-	u32 reserved;
+	u32 dispatch;           // a virtual IRQ batch is starting or running
 	u32 preempt_info;       /* OSTD's preemption word: guard count and need-preempt bit */
 	u32 irq_off;            // explicit mask and local IRQ guard count
 	u64 virq_ip;            /* where an upcall interrupted the kernelet: the next chapter */
 	u64 space;              /* the tenant address space this vCPU has activated: see tenant memory */
 	u64 stack_limit;        /* the bottom of the current task's kernelet stack */
-	u64 stolen_ns;          /* time off CPU during kernelet execution */
+	u64 grant;              // host-issued time slice grant at byte 48
 	u64 last_irq_mask;      // last guard that masked an enabled vCPU
 	atomic_t pending __aligned(64);
 	atomic64_t kernel_ticks; /* watch samples in kernel mode awaiting delivery */
 	atomic64_t user_ticks;   /* watch samples in guest userspace awaiting delivery */
+	u64 stolen_ns;          // time off CPU during kernelet execution
 };
 ```
+
+The endovisor publishes a nonzero `grant` only when Linux defers a pending reschedule.
+Bit 0 selects the return point, with 0 for the last preemption guard and 1 for the end of an IRQ batch.
+The remaining bits identify the grant. Zero means no grant.
+vOSTD passes the complete identifier to [`slice_yield`](../endovisor/carrier-scheduling.md#grant-indication-and-return-service).
 
 The record occupies the last 128 bytes of the fixed part of the carrier.
 A flexible array follows it.

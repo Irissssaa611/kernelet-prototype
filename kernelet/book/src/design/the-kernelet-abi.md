@@ -66,6 +66,7 @@ pub struct Services {
     // ... vcpu_on_spin, fpu_save, fpu_load
     pub stop: unsafe extern "C" fn(code: u64) -> !,
     // ... console_write, console_read_byte, agent_xfer
+    pub slice_yield: unsafe extern "C" fn(u64),
 }
 
 /// The kernelet functions the host may call.
@@ -112,6 +113,10 @@ During prototyping the version stays at `0` even when either interface changes i
 Two builds reporting `0` can disagree on table layouts or field meanings.
 After either interface changes, rebuild the endovisor, host tools and kernelet images from the same revision.
 The first stable version will be `1`. After that, only incompatible changes to either interface will increment the shared version.
+
+The `slice_yield` service takes the identifier from the [virtual CPU record](tasks-and-virtual-cpus.md#the-virtual-cpu-record).
+A matching call ends the current grant and can schedule the carrier on its Linux stack.
+A stale identifier has no effect. The service and record layout are part of every build, even when `slice_extension=0`.
 
 At registration the endovisor checks `abi_version` before requiring the full entry table.
 A version mismatch returns `EPROTO` even if the table is shorter than expected.

@@ -29,8 +29,8 @@ endovisor refuses to load on a kernel built with it):
 - control groups and group scheduling for the CPU contention and fairness tests.
 - `CONFIG_KERNELET`, the carrier hooks (`patches/`), which selects
   `PREEMPT_NOTIFIERS`;
-- `RSEQ`, so that the concurrency-id brackets of `kernelet_switch_mm()` are
-  exercised;
+- `RSEQ` and `RSEQ_SLICE_EXTENSION` for the concurrency-id brackets of
+  `kernelet_switch_mm()` and optional carrier time slice extensions;
 - `DEBUG_ATOMIC_SLEEP`, so that every memory test would see a service that
   slept under a raised preemption count;
 - `BUG`, which `tinyconfig` turns off: without it every `WARN_ON()` in Linux
@@ -99,4 +99,4 @@ Only missing objects require another source of Git history or a refreshed image.
 | `version` | Linux release used by the build and manager |
 | `config.fragment` | the configuration fragment |
 | `runkl.config.fragment` | self-contained host configuration for runkl’s container managers |
-| `patches/` | the [carrier hooks](../book/src/design/carrier-hooks.md), `0001-carrier-hooks.patch` |
+| `patches/` | the [upstream rseq backport and carrier hooks](patches/README.md) |

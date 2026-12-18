@@ -1,0 +1,49 @@
+--- a/include/linux/rseq_entry.h
++++ b/include/linux/rseq_entry.h
+@@ -110,7 +110,7 @@
+ 	t->rseq.slice.state.granted = false;
+ }
+ 
+-static __always_inline bool rseq_grant_slice_extension(bool work_pending)
++static __always_inline bool __rseq_grant_slice_extension(bool work_pending)
+ {
+ 	struct task_struct *curr = current;
+ 	struct rseq_slice_ctrl usr_ctrl;
+@@ -215,11 +215,16 @@
+ 	return false;
+ }
+ 
++static __always_inline bool rseq_grant_slice_extension(unsigned long ti_work, unsigned long mask)
++{
++	return __rseq_grant_slice_extension(ti_work & mask);
++}
++
+ #else /* CONFIG_RSEQ_SLICE_EXTENSION */
+ static __always_inline bool rseq_slice_extension_enabled(void) { return false; }
+ static __always_inline bool rseq_arm_slice_extension_timer(void) { return false; }
+ static __always_inline void rseq_slice_clear_grant(struct task_struct *t) { }
+-static __always_inline bool rseq_grant_slice_extension(bool work_pending) { return false; }
++static __always_inline bool rseq_grant_slice_extension(unsigned long ti_work, unsigned long mask) { return false; }
+ #endif /* !CONFIG_RSEQ_SLICE_EXTENSION */
+ 
+ bool rseq_debug_update_user_cs(struct task_struct *t, struct pt_regs *regs, unsigned long csaddr);
+@@ -778,7 +783,7 @@
+ static inline void rseq_irqentry_exit_to_user_mode(void) { }
+ static inline void rseq_exit_to_user_mode_legacy(void) { }
+ static inline void rseq_debug_syscall_return(struct pt_regs *regs) { }
+-static inline bool rseq_grant_slice_extension(bool work_pending) { return false; }
++static inline bool rseq_grant_slice_extension(unsigned long ti_work, unsigned long mask) { return false; }
+ #endif /* !CONFIG_RSEQ */
+ 
+ #endif /* _LINUX_RSEQ_ENTRY_H */
+--- a/kernel/entry/common.c
++++ b/kernel/entry/common.c
+@@ -50,7 +50,7 @@
+ 		local_irq_enable_exit_to_user(ti_work);
+ 
+ 		if (ti_work & (_TIF_NEED_RESCHED | _TIF_NEED_RESCHED_LAZY)) {
+-			if (!rseq_grant_slice_extension(ti_work & TIF_SLICE_EXT_DENY))
++			if (!rseq_grant_slice_extension(ti_work, TIF_SLICE_EXT_DENY))
+ 				schedule();
+ 		}
+ 

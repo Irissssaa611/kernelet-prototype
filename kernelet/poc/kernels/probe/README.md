@@ -32,8 +32,9 @@ and [faults on tenant memory](../../../book/src/design/tenant-memory-on-linux-pa
 `make -C poc probe`: `KLET_KERNEL=probe`, the image, the module, the holder run by
 `run-test` as the test, and three boots. The first is the probe, which the
 holder ends a second after the start with a SIGKILL to the carrier
-(`--kill-after 1000`); the carrier is spinning in kernelet code, so the watch
-timer finds the signal and evicts it; checked by `check-probe-log`. The second
+(`--kill-after 1000`). The carrier spins with a preemption guard and virtual
+interrupts masked. `check-probe-log` checks that the guest return hook
+finds the signal and evicts it. The second
 runs the same image and tenant with a seccomp filter, installed by the holder
 between the fork and the exec (`--seccomp-kill 1000`), that kills the process
 on system call 1000, the endless one: seccomp runs before the syscall hook, so
@@ -43,8 +44,8 @@ Linux to deliver, that the carrier died by it, that its death ended the
 sandbox with nobody killing anything, and that Linux printed no warning (a
 carrier that lived on would hit one in seccomp at its next system call). The
 third ends the probe with `KLET_KILL` (`--klet-kill-after 1000`): the sandbox
-is marked dying first, the watch timer stops, and the eviction sweep the kill
-arms takes the processor back; `check-probe-klet-kill`.
+is marked dying first. Either the guest return hook or the eviction sweep
+can catch the carrier. `check-probe-klet-kill` checks its termination.
 
 ## Files
 

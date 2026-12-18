@@ -4,7 +4,7 @@ However a kernelet ends, every carrier stops, everything the kernelet held goes 
 
 ## The shape of a death
 
-1. The kernelet is **marked** stopped or dying, which is a single store.
+1. The endovisor records the first exit reason and **marks** the sandbox dying under the same lock.
 2. Every carrier is **stopped**, at a point where it holds nothing of Linux's.
 3. When no carrier is left, the sandbox has **exited**: what the kernelet held goes back and the holder can read the exit record from the sandbox descriptor.
 
@@ -12,15 +12,13 @@ A kernelet's state is abandoned, not tidied: nothing is unwound and no destructo
 
 ## Stopping from inside
 
-Both the kernel proper's `poweroff` and a panic in the kernelet end in the service `stop`, which marks the instance dying and kills every carrier, its caller included. On the endovisor's side it records the exit code for the holder to read from the sandbox descriptor, marks the instance as dying, sends `SIGKILL` to every carrier, the caller included, and arms the eviction sweep of the end of this chapter; then the calling carrier leaves its kernelet stack for the last time.
+Both the kernel proper's `poweroff` and a panic in the kernelet end in the service `stop`, which marks the instance dying and kills every carrier, its caller included. On the endovisor's side it records the exit code for the holder to read from the sandbox descriptor, marks the instance as dying, sends `SIGKILL` to every carrier, the caller included, and arms the eviction sweep if carriers remain; then the calling carrier leaves its kernelet stack for the last time.
 
 *Simplified from `endovisor/carrier.c`: `klet_stop_instance`, `klet_svc_stop`, `klet_carrier_die`.*
 
 ```c
 void klet_stop_instance(struct klet_inst *inst, u64 code)
 {
-	inst->stopped = true;
-	pr_info("kernelet: stopped, exit code %llu\n", code);
 	klet_end(inst, KLET_END_EXITED, code, 0);    /* every end of a sandbox goes through klet_end: the next section shows it */
 }
 
@@ -48,7 +46,7 @@ In the current implementation, how a carrier stops depends on where it is when t
 | in user mode | Linux's signal handling: the carrier enters the exit loop, the resume hook sees the mark and dies |
 | asleep in a service (`vcpu_idle`, or `vm_wait`, where a memory service waits for a lock) | the sleep is *killable*, so `SIGKILL` wakes it; on the way back, the service body finds the signal pending and **dooms** the carrier, and the stub leaves for good instead of returning into kernelet code |
 | running a service | the same: the service completes, and the stub leaves for good |
-| **running kernelet code** | the [eviction sweep](#eviction) interrupts the carrier and redirects it to the exit stub |
+| **running kernelet code** | the interrupt return hook or the [eviction sweep](#eviction) redirects the carrier to the exit stub |
 
 ## Stopping from outside
 
@@ -104,7 +102,8 @@ void klet_end(struct klet_inst *inst, u32 how, s32 code, u32 reason)
 
 Any carrier's death while the sandbox is running ends it: a sandbox that had lost a virtual CPU would otherwise run on, with the others spinning on whatever locks the lost one held.
 
-Every end of a sandbox goes through `klet_end`, which records why, marks it dying, kills every carrier and arms the eviction sweep. The current implementation arms the sweep even for the kernelet's own stop.
+Every end of a sandbox goes through `klet_end`, which records why, marks it dying, kills every carrier and arms the sweep if carriers remain.
+The exit record and `dying` are set under the same lock. Otherwise a peer could be evicted first and its lifeline closure could replace a successful poweroff with a carrier-loss report.
 A virtual CPU left spinning in guest kernel code may never reach a service or return to user mode.
 The [carrier scheduling contract](../endovisor/carrier-scheduling.md#eligible-interrupt-returns)
 also requires the endovisor to check for a stop or fatal signal before a physical interrupt returns to guest code.
@@ -136,9 +135,9 @@ The endovisor redirects the carrier to the exit stub. The carrier's death then e
 
 A carrier stuck in a `loop {}` may never return to user mode.
 The endovisor needs a physical interrupt on the carrier's processor and a way to redirect the saved instruction pointer to the exit stub.
-The eviction sweep supplies that interrupt for a dying sandbox.
+The interrupt return hook can redirect the carrier on any eligible return. The eviction sweep supplies a fallback interrupt if carriers remain.
 
-The **eviction sweep** is one `hrtimer` per processor, pinned and hard, armed on every processor when a kernelet is marked dying, and re-armed every millisecond until no dying sandbox has a carrier left. Its callback checks four things about what it interrupted: that the task is a carrier of a dying kernelet, that the interrupted context is kernel mode, that the interrupted instruction lies inside the kernelet image's text, and that the carrier's service-call depth is zero. If all four hold, it overwrites the saved instruction pointer with the address of an **exit stub**, and nothing else.
+The **eviction sweep** is one `hrtimer` per processor, pinned and hard, armed on every processor if a dying sandbox still has carriers, and re-armed every millisecond until no dying sandbox has a carrier left. Its callback checks four things about what it interrupted: that the task is a carrier of a dying kernelet, that the interrupted context is kernel mode, that the interrupted instruction lies inside the kernelet image's text, and that the carrier's service-call depth is zero. If all four hold, the sweep retires any active time slice grant and cancels its timer. It changes only one saved register, setting the instruction pointer to the address of an **exit stub**.
 
 *Simplified from `endovisor/evict.c`: `klet_sweep`.*
 
@@ -160,6 +159,7 @@ static enum hrtimer_restart klet_sweep(struct hrtimer *timer)
 	if (c->depth != 0 || c->evicted || c->state != KLET_RUNNING)
 		goto again;
 
+	klet_slice_end(c, KLET_SLICE_EXIT);
 	c->evicted = true;
 	regs->ip = (unsigned long)klet_exit_stub;    /* the only register the endovisor touches */
 again:
@@ -207,18 +207,21 @@ A carrier inside a service call is left alone by the depth test, and finishes th
 
 ## The test
 
-`make -C poc probe` boots one probe kernel three times and ends its sandbox a different way each time. The kernel, in `poc/kernels/probe/src/lib.rs`, has a handler for system call number 1000 that is `loop {}`. In the first boot the holder waits a second and then sends `SIGKILL` to the carrier of virtual CPU 0, which is spinning in kernelet code; the log shows the endovisor detecting the signal and evicting the carrier, its lifeline closing and ending the sandbox, and the module unloading with its reference count at zero. In the second boot the tenant runs under a seccomp filter that kills on its endless system call, and the sandbox ends by that signal. In the third the holder asks the endovisor instead, with `KLET_KILL`: the log then shows the sweep being armed and the spinning carrier evicted by an early sweep, at an address the endovisor places a few kilobytes into the kernelet image's text. The build checks those lines and that Linux printed no warning, a check that means something only because the Linux the tests boot is built with `CONFIG_BUG` on, which the minimal configuration it starts from turns off.
+`make -C poc probe` boots one probe kernel three times and ends its sandbox a different way each time. The kernel, in `poc/kernels/probe/src/lib.rs`, has a handler for system call number 1000 that is `loop {}`. In the first boot the holder waits a second and then sends `SIGKILL` to the carrier of virtual CPU 0, which is spinning in kernelet code; the log shows the endovisor detecting the signal and evicting the carrier, its lifeline closing and ending the sandbox, and the module unloading with its reference count at zero. In the second boot the tenant runs under a seccomp filter that kills on its endless system call, and the sandbox ends by that signal. In the third boot the holder requests `KLET_KILL`. The interrupt return hook may evict the last carrier before the sweep is armed. The test checks the eviction, exit reason, holder status and resource cleanup whichever path wins.
+
 
 The same test exercises [exception handling](into-user-mode-and-back.md#coming-back-by-an-exception) that the hundred-line kernel never reaches: a [demand-paging fault](tenant-memory-on-linux-page-tables.md#faults), an illegal instruction (`ud2`, twice, to check that the signal drain restores the ignored disposition), a breakpoint (`int3`) and a privileged instruction (`hlt`), the last two being exceptions Linux reports with `SI_KERNEL`; the kernel proper steps past the three instructions, and the test reads the carrier's signal dispositions back and checks that everything but `SIGKILL` and `SIGSTOP` is ignored. The tenant also asks for a 2 GiB write, which the kernel proper refuses for want of memory rather than letting the host warn.
 
-One of the memory tests, `make -C poc mem-kill`, kills a virtual CPU's carrier while its sibling is taking page faults in the same address space, and checks that the whole sandbox ends cleanly, with the module's reference count at zero.
+The memory test `make -C poc mem-kill` kills a virtual CPU's carrier while its sibling is taking page faults in the same address space, and checks that the whole sandbox ends cleanly, with the module's reference count at zero.
 
-The same test checks that Linux [discards ignored signals](into-user-mode-and-back.md#coming-back-by-an-exception) before they reach the carrier's queue. It sends the carrier `SIGTERM` and `SIGUSR1`, then two thousand rounds of `SIGQUIT`, `SIGABRT`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU`. It checks that the carrier survives and that none of the signals reached its queue.
+The same memory test checks that Linux [discards ignored signals](into-user-mode-and-back.md#coming-back-by-an-exception) before they reach the carrier's queue. It sends the carrier `SIGTERM` and `SIGUSR1`, then two thousand rounds of `SIGQUIT`, `SIGABRT`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU`. It checks that the carrier survives and that none of the signals reached its queue.
 
-Two more boots of the same test kill the carrier where Linux by itself would never act on the signal: once while it is idle in `vcpu_idle` with nothing to run, and once while it runs a kernel task that loops and calls no service. The log must show the sandbox ending within a bounded time after the kill, the endovisor's counter saying which path caught it, no stall report from Linux, and a clean unload.
+Two more boots of `mem-kill` kill the carrier where Linux by itself would never act on the signal: once while it is idle in `vcpu_idle` with nothing to run, and once while it runs a kernel task that loops and calls no service. The log must show the sandbox ending within a bounded time after the kill, the endovisor's counter saying which path caught it, no stall report from Linux, and a clean unload.
+
+In `make -C poc sched-stop`, one vCPU requests a normal shutdown of the entire sandbox while another spins with a preemption guard and virtual IRQs masked. The holder must read a normal exit with code zero.
 
 <div class="recap">
 
-**Recap.** A kernelet ends by the `stop` service or by the death of any of its carriers; either marks the instance and sends `SIGKILL` to every carrier. A carrier in user mode dies by Linux's own exit path, after a hook sees the mark and detaches it; one asleep in a killable service is woken and leaves for good on its way back, as does one that was running a service. A carrier running kernelet code is evicted: a timer on its processor finds the interrupted instruction in the image's text at depth 0 and points it at an exit stub, which leaves through the stack switch for good. The last lifeline's release is the sandbox's end, and returns everything the kernelet held.
+**Recap.** A kernelet ends by the `stop` service or by the death of any of its carriers; either marks the instance and sends `SIGKILL` to every carrier. A carrier in user mode dies by Linux's own exit path, after a hook sees the mark and detaches it; one asleep in a killable service is woken and leaves for good on its way back, as does one that was running a service. A carrier running kernelet code is evicted: the interrupt return hook or the sweep finds the interrupted instruction in the image's text at depth 0 and points it at an exit stub, which leaves through the stack switch for good. The last lifeline's release is the sandbox's end, and returns everything the kernelet held.
 
 </div>

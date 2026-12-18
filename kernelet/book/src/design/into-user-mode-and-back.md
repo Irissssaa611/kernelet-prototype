@@ -207,7 +207,7 @@ static void klet_on_resume(struct pt_regs *regs)
 	struct klet_carrier *c = klet_current_carrier();
 
 	for (;;) {
-		if (c->state == KLET_DEAD || c->inst->stopped || c->inst->dying) {
+		if (c->state == KLET_DEAD || c->inst->dying) {
 			klet_carrier_die(c);                                 /* stopping a kernelet, later */
 			return;
 		}

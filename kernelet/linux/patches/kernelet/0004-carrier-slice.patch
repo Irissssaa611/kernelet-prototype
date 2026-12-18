@@ -1,0 +1,232 @@
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -16,6 +16,14 @@
+ 
+ struct pt_regs;
+ 
++#define KERNELET_RESCHED_MASK (_TIF_NEED_RESCHED | _TIF_NEED_RESCHED_LAZY)
++
++enum kernelet_irq_action {
++	KERNELET_IRQ_HOST,
++	KERNELET_IRQ_RESUME,
++	KERNELET_IRQ_SCHEDULE,
++};
++
+ struct carrier_event_hooks {
+ 	/*
+ 	 * Called from syscall_trace_enter(), after seccomp, for a system call
+@@ -46,9 +54,10 @@
+ 	void (*on_resume)(struct pt_regs *regs);
+ 
+ 	/* IRQs off, after hardirq exit. May redirect the saved IP.
+-	 * Return true for guest code, false for an ordinary Linux return.
++	 * Retire a live grant before requesting a scheduling pass.
+ 	 */
+-	bool (*on_kernel_return)(struct pt_regs *regs);
++	enum kernelet_irq_action (*on_kernel_return)(struct pt_regs *regs,
++						     unsigned long deny_mask);
+ };
+ 
+ /*
+@@ -68,4 +77,22 @@
+ struct task_struct;
+ struct mm_struct *kernelet_mm_alloc(struct task_struct *owner);
+ 
++#ifdef CONFIG_RSEQ
++void kernelet_rseq_after_exec(void);
++#else
++static inline void kernelet_rseq_after_exec(void) { }
++#endif
++
++/* Called with IRQs off. A grant returns an absolute monotonic deadline
++ * in nanoseconds, or zero if Linux declined the request.
++ */
++#ifdef CONFIG_RSEQ_SLICE_EXTENSION
++u64 kernelet_grant_slice(void);
++/* True only if the matching timer callback requested a reschedule. */
++bool kernelet_end_slice(bool resched);
++#else
++static inline u64 kernelet_grant_slice(void) { return 0; }
++static inline bool kernelet_end_slice(bool resched) { return false; }
++#endif
++
+ #endif /* _LINUX_KERNELET_H */
+--- a/include/linux/rseq_entry.h
++++ b/include/linux/rseq_entry.h
+@@ -124,7 +124,7 @@
+ 		unsafe_put_user(0U, &rseq->slice_ctrl.all, efault);	\
+ } while (0)
+ 
+-static __always_inline void rseq_start_slice(struct task_struct *curr);
++static __always_inline void rseq_start_slice(struct task_struct *curr, bool lazy_only);
+ 
+ static __always_inline bool __rseq_grant_slice_extension(bool work_pending)
+ {
+@@ -172,7 +172,7 @@
+ 		unsafe_put_user(usr_ctrl.all, &rseq->slice_ctrl.all, efault);
+ 	}
+ 
+-	rseq_start_slice(curr);
++	rseq_start_slice(curr, false);
+ 	return true;
+ 
+ efault:
+@@ -180,12 +180,19 @@
+ 	return false;
+ }
+ 
+-static __always_inline void rseq_start_slice(struct task_struct *curr)
++static __always_inline void rseq_start_slice(struct task_struct *curr, bool lazy_only)
+ {
+ 	rseq_stat_inc(rseq_stats.s_granted);
+ 	curr->rseq.slice.state.granted = true;
+ 	/* Store expiry time for arming the timer on the way out */
+ 	curr->rseq.slice.expires = data_race(rseq_slice_ext_nsecs) + ktime_get_mono_fast_ns();
++	/* A carrier on RT may consume only the lazy bit. A remote CPU
++	 * can set the urgent bit even while local interrupts are off.
++	 */
++	if (lazy_only) {
++		clear_thread_flag(TIF_NEED_RESCHED_LAZY);
++		return;
++	}
+ 	/*
+ 	 * This is racy against a remote CPU setting TIF_NEED_RESCHED in
+ 	 * several ways:
+--- a/kernel/rseq.c
++++ b/kernel/rseq.c
+@@ -72,6 +72,7 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/hrtimer.h>
++#include <linux/kernelet.h>
+ #include <linux/percpu.h>
+ #include <linux/prctl.h>
+ #include <linux/ratelimit.h>
+@@ -561,10 +562,25 @@
+ 	return rseq_register(rseq, rseq_len, flags, sig);
+ }
+ 
++#ifdef CONFIG_KERNELET
++/* The exec that created the carrier cleared its registration. A
++ * kernel-only guest may never reach the normal return to user mode.
++ */
++void kernelet_rseq_after_exec(void)
++{
++	if (!current->rseq.usrptr)
++		clear_tif_rseq();
++}
++EXPORT_SYMBOL_GPL(kernelet_rseq_after_exec);
++#endif
++
+ #ifdef CONFIG_RSEQ_SLICE_EXTENSION
+ struct slice_timer {
+ 	struct hrtimer	timer;
+ 	void		*cookie;
++#ifdef CONFIG_KERNELET
++	bool		carrier_timer_fired;
++#endif
+ };
+ 
+ static const unsigned int rseq_slice_ext_nsecs_min =  5 * NSEC_PER_USEC;
+@@ -593,6 +609,10 @@
+ 	if (st->cookie == current && current->rseq.slice.state.granted) {
+ 		rseq_stat_inc(rseq_stats.s_expired);
+ 		set_need_resched_current();
++#ifdef CONFIG_KERNELET
++		if (current->carrier_hooks && !current->rseq.usrptr)
++			st->carrier_timer_fired = true;
++#endif
+ 	}
+ 	return HRTIMER_NORESTART;
+ }
+@@ -623,8 +643,9 @@
+ 	 */
+ 	st->cookie = curr;
+ 	hrtimer_start(&st->timer, curr->rseq.slice.expires, HRTIMER_MODE_ABS_PINNED_HARD);
+-	/* Arm the syscall entry work */
+-	set_task_syscall_work(curr, SYSCALL_RSEQ_SLICE);
++	/* A carrier without a user registration returns via a host service. */
++	if (curr->rseq.usrptr)
++		set_task_syscall_work(curr, SYSCALL_RSEQ_SLICE);
+ 	return false;
+ }
+ 
+@@ -649,6 +670,46 @@
+ 		hrtimer_try_to_cancel(&st->timer);
+ }
+ 
++#ifdef CONFIG_KERNELET
++/* Use the native state and CPU-local timer only on a carrier without a
++ * userspace rseq registration. Never access a guest-supplied user address.
++ */
++u64 kernelet_grant_slice(void)
++{
++	lockdep_assert_irqs_disabled();
++	if (!rseq_slice_extension_enabled() || current->rseq.usrptr ||
++	    current->rseq.slice.state.granted)
++		return 0;
++
++	this_cpu_write(slice_timer.carrier_timer_fired, false);
++	rseq_start_slice(current, IS_ENABLED(CONFIG_PREEMPT_RT));
++	if (__rseq_arm_slice_extension_timer()) {
++		rseq_slice_clear_grant(current);
++		return 0;
++	}
++	/* Only the pinned start binds a never-used timer to this CPU.
++	 * Undo the grant before restoring IRQs if its base is low-res.
++	 */
++	if (!hrtimer_is_hres_active(this_cpu_ptr(&slice_timer.timer))) {
++		kernelet_end_slice(true);
++		return 0;
++	}
++	return current->rseq.slice.expires;
++}
++EXPORT_SYMBOL_GPL(kernelet_grant_slice);
++
++bool kernelet_end_slice(bool resched)
++{
++	lockdep_assert_irqs_disabled();
++	rseq_cancel_slice_extension_timer();
++	rseq_slice_clear_grant(current);
++	if (resched)
++		set_need_resched_current();
++	return this_cpu_read(slice_timer.carrier_timer_fired);
++}
++EXPORT_SYMBOL_GPL(kernelet_end_slice);
++#endif
++
+ static inline void rseq_slice_set_need_resched(struct task_struct *curr)
+ {
+ 	/*
+--- a/kernel/entry/common.c
++++ b/kernel/entry/common.c
+@@ -235,16 +235,27 @@
+ #endif
+ 
+ #ifdef CONFIG_KERNELET
++#ifdef CONFIG_PREEMPT_RT
++static_assert(TIF_SLICE_EXT_DENY & _TIF_NEED_RESCHED);
++#endif
++
+ static __always_inline bool kernelet_irq_exit(struct pt_regs *regs)
+ {
+ 	if (likely(!current->carrier_hooks) || preempt_count())
+ 		return false;
+ 
+ 	for (;;) {
+-		if (!current->carrier_hooks->on_kernel_return(regs))
++		/* The hook samples the reschedule flags and retires any
++		 * outstanding grant together, even if we pick current again.
++		 */
++		switch (current->carrier_hooks->on_kernel_return(regs, TIF_SLICE_EXT_DENY)) {
++		case KERNELET_IRQ_HOST:
+ 			return false;
+-		if (!(read_thread_flags() & (_TIF_NEED_RESCHED | _TIF_NEED_RESCHED_LAZY)))
++		case KERNELET_IRQ_RESUME:
+ 			return true;
++		case KERNELET_IRQ_SCHEDULE:
++			break;
++		}
+ 		rcu_irq_exit_check_preempt();
+ 		preempt_schedule_irq();
+ 	}

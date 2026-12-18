@@ -1,0 +1,10 @@
+kernelet/6.16-base.patch
+upstream/entry.series
+kernelet/6.16-mm-cid.patch
+upstream/rseq.series
+kernelet/6.16-timer.patch
+upstream/abi-fixes.series
+kernelet/0001-carrier-hooks.patch
+kernelet/0002-carrier-user-gs.patch
+kernelet/0003-rseq-start-slice.patch
+kernelet/0004-carrier-slice.patch

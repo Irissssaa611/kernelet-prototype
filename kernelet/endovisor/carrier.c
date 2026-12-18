@@ -216,7 +216,7 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 	 * Masked, as a processor comes out of reset with IF clear: vOSTD unmasks
 	 * once it can take a virtual interrupt, vCPU 0 right after kernelet_entry
 	 * has published the GS displacement and the others first thing in
-	 * vcpu_entry. Unmasked from the start, the watch timer could redirect a
+	 * vcpu_entry. Unmasked from the start, the return hook could redirect a
 	 * carrier preempted in the first instructions of kernelet_entry into the
 	 * upcall stub before vOSTD can find its own record (the upcall then
 	 * reads the per-processor area at offset 0): seen once, with two
@@ -699,7 +699,7 @@ void klet_coro_main(struct klet_carrier *c)
 }
 
 /*
- * Called from klet_exit_stub, on a kernelet stack, after the eviction sweep
+ * Called from klet_exit_stub, on a kernelet stack, after the return hook or sweep
  * pointed the interrupted instruction pointer at the stub. The only thing left to
  * do is the ordinary switch back, with a flag that says "do not come back".
  *
@@ -1138,14 +1138,6 @@ void klet_kill_carriers(struct klet_inst *inst)
  */
 void klet_stop_instance(struct klet_inst *inst, u64 code)
 {
-	bool first;
-
-	spin_lock(&inst->lock);
-	first = !inst->stopped;
-	WRITE_ONCE(inst->stopped, true);
-	spin_unlock(&inst->lock);
-	if (first)
-		pr_info("kernelet: stopped, exit code %llu\n", code);
 	klet_end(inst, KLET_END_EXITED, (s32)code, 0);
 }
 
@@ -1167,7 +1159,7 @@ static void klet_carrier_doom(struct klet_carrier *c, u64 op)
 	if (c->doomed)
 		return;
 	c->doomed = true;
-	if (READ_ONCE(inst->stopped) || READ_ONCE(inst->dying))
+	if (READ_ONCE(inst->dying))
 		return;
 	c->killed_in = "a service";
 	atomic_inc(&inst->n.kills_in_service);
@@ -1235,8 +1227,7 @@ static void klet_on_resume(struct pt_regs *regs)
 	for (;;) {
 		int fatal;
 
-		if (c->state == KLET_DEAD || c->inst->stopped ||
-		    c->inst->dying) {
+		if (c->state == KLET_DEAD || c->inst->dying) {
 			klet_carrier_die(c);
 			return;
 		}
@@ -1266,6 +1257,7 @@ static void klet_on_resume(struct pt_regs *regs)
 		 * made it: wait until this virtual CPU may enter the image.
 		 */
 		if (c->state == KLET_NEW) {
+			kernelet_rseq_after_exec();
 			if (!klet_vcpu_await(c)) {
 				klet_carrier_die(c);
 				return;
@@ -1360,6 +1352,7 @@ static void klet_on_resume(struct pt_regs *regs)
 const struct carrier_event_hooks klet_carrier_hooks = {
 	.on_syscall = klet_on_syscall,
 	.on_resume = klet_on_resume,
+	.on_kernel_return = klet_on_kernel_return,
 };
 
 /* ------------------------------------------------------------------ */
@@ -1674,12 +1667,11 @@ static void klet_do_vcpu_kick(struct klet_inst *inst, u64 id)
 		wake_up_process(target->task);
 	if (READ_ONCE(target->state) == KLET_USER && target->task)
 		set_notify_resume(target->task);
-	/*
-	 * If the target is running kernelet code right now, an inter-processor
-	 * interrupt gets the upcall in within microseconds instead of waiting for
-	 * that processor's next watch tick. This is the reschedule IPI.
-	 */
-	klet_kick_remote(target);
+	// The pending bit survives migration or an already descheduled target.
+	// A running remote carrier checks it on return from the reschedule IPI.
+	if (target->task && READ_ONCE(target->state) == KLET_RUNNING &&
+	    !READ_ONCE(target->depth))
+		kick_process(target->task);
 	klet_carrier_put(target);
 }
 
@@ -1717,7 +1709,7 @@ static void klet_do_vcpu_idle(struct klet_carrier *c, u64 deadline_ns)
 	WRITE_ONCE(c->idle, true);
 	smp_mb();
 
-	if (!atomic_read(&c->vrec.pending) && !inst->stopped && !inst->dying &&
+	if (!atomic_read(&c->vrec.pending) && !inst->dying &&
 	    !fatal_signal_pending(current))
 		schedule_hrtimeout(&timeout, HRTIMER_MODE_REL);
 
@@ -1904,7 +1896,7 @@ load:
 	fpregs_unlock();
 }
 
-// Keep the watch timer and eviction sweep out of host services.
+// Keep the return hook and eviction sweep out of host services.
 // A Linux service may sleep even when its guest caller holds a guard.
 static inline void klet_svc_prologue(struct klet_carrier *c)
 {
@@ -1922,10 +1914,18 @@ void klet_svc_body(struct klet_svc_args *args)
 	struct klet_carrier *c = klet_current_carrier();
 
 	klet_svc_prologue(c);
+	if (unlikely(READ_ONCE(c->slice_deadline_ns))) {
+		if (args->op == KLET_SVC_SLICE_YIELD)
+			klet_slice_handback(c, args->a0);
+		else if (args->op != KLET_SVC_NOP)
+			klet_slice_service(c);
+	}
 	if (args->op != KLET_SVC_NOP)
 		atomic64_inc(&c->inst->service_calls);
 
 	switch (args->op) {
+	case KLET_SVC_SLICE_YIELD:
+		break;
 	case KLET_SVC_NOP:
 		/*
 		 * With a count, the measurement's second half: what the epilogue
@@ -2119,7 +2119,7 @@ static void klet_svc_log_write(const char *ptr, u64 len)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
-	if (!c->inst->stub_cycles)
+	if (!c->inst->stub_cycles && !READ_ONCE(c->slice_deadline_ns))
 		klet_measure_switch(c);
 	klet_svc_enter(KLET_SVC_LOG_WRITE, (u64)ptr, len, 0);
 }
@@ -2128,7 +2128,7 @@ static void klet_svc_console_write(const char *ptr, u64 len)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
-	if (!c->inst->stub_cycles)
+	if (!c->inst->stub_cycles && !READ_ONCE(c->slice_deadline_ns))
 		klet_measure_switch(c);
 	klet_svc_enter(KLET_SVC_CONSOLE_WRITE, (u64)ptr, len, 0);
 }
@@ -2203,8 +2203,7 @@ static s64 klet_svc_vm_wait(u64 space, u32 stripe, u64 expected)
 	s64 ret =
 		(s64)klet_svc_enter(KLET_SVC_VM_WAIT, space, stripe, expected);
 
-	if (c->inst->stopped || c->inst->dying || c->evicted ||
-	    fatal_signal_pending(current)) {
+	if (c->inst->dying || c->evicted || fatal_signal_pending(current)) {
 		for (;;)
 			klet_leave(c, KLET_DEAD);
 	}
@@ -2241,6 +2240,11 @@ static void klet_svc_vcpu_idle(u64 deadline_ns)
 	klet_svc_enter(KLET_SVC_VCPU_IDLE, deadline_ns, 0, 0);
 }
 
+static void klet_svc_slice_yield(u64 grant)
+{
+	klet_svc_enter(KLET_SVC_SLICE_YIELD, grant, 0, 0);
+}
+
 static void klet_svc_vcpu_on_spin(void)
 {
 	klet_svc_enter(KLET_SVC_VCPU_ON_SPIN, 0, 0, 0);
@@ -2269,6 +2273,9 @@ static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
+	// user_run normally bypasses klet_svc_body.
+	if (unlikely(READ_ONCE(c->slice_deadline_ns)))
+		klet_svc_slice_yield(c->slice_id);
 	c->ctx = ctx;
 	WRITE_ONCE(c->state, KLET_USER);
 	smp_mb();
@@ -2326,4 +2333,5 @@ const struct klet_services klet_services = {
 	.console_write = klet_svc_console_write,
 	.console_read_byte = klet_svc_console_read_byte,
 	.agent_xfer = klet_svc_agent_xfer,
+	.slice_yield = klet_svc_slice_yield,
 };

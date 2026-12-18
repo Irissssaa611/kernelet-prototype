@@ -837,6 +837,8 @@ void klet_end(struct klet_inst *inst, u32 how, s32 code, u32 reason)
 		inst->exit.code = how == KLET_END_EXITED ? code : 0;
 		inst->exit.reason = how == KLET_END_KILLED ? reason : 0;
 	}
+	// A peer may leave the image and close its lifeline as soon as
+	// it sees `dying`. Its exit must not win over the recorded reason.
 	first_mark = !inst->dying;
 	WRITE_ONCE(inst->dying, true);
 	klet_check_exited_locked(inst, &claim);
@@ -845,7 +847,9 @@ void klet_end(struct klet_inst *inst, u32 how, s32 code, u32 reason)
 
 	if (first_mark) {
 		wake_up_interruptible(&inst->input_wq);
-		if (how == KLET_END_KILLED)
+		if (how == KLET_END_EXITED)
+			pr_info("kernelet: stopped, exit code %d\n", code);
+		else if (how == KLET_END_KILLED)
 			pr_info("kernelet: sandbox %d: %s, the sandbox is dying; %d carrier(s) left\n",
 				inst->slot, klet_reason_name(reason), left);
 		klet_kill_carriers(inst);
