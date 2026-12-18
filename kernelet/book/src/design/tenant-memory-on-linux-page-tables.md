@@ -97,7 +97,7 @@ A carrier must run in the address space of the process whose thread it carries, 
 
 The helper does what the two have in common: under the task's lock and with interrupts off, set the task's `mm` and `active_mm` to the new space, load the new page table with the architecture's `switch_mm_irqs_off()`, and keep Linux's per-space bookkeeping in step. It consumes the caller's reference on the new space and hands back the old one, for the caller to drop in a context that may sleep.
 
-*Simplified from `linux/patches/0001-carrier-hooks.patch`: `kernelet_switch_mm`, `kernelet_mm_alloc`.*
+*Simplified from `linux/patches/kernelet/0001-carrier-hooks.patch`: `kernelet_switch_mm`, `kernelet_mm_alloc`.*
 
 ```c
 struct mm_struct *kernelet_switch_mm(struct mm_struct *mm)

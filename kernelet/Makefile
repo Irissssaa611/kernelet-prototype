@@ -273,7 +273,7 @@ $(BENCHMARK_LINUX_FRAGMENT): force-linux-config-check $(BENCHMARK_LINUX_IMAGE) |
 	  "$(LINUX_DIR)/scripts/extract-ikconfig" "$(BENCHMARK_LINUX_IMAGE)" > "$$tmp"; \
 	  grep -Fqx "# Linux/x86 $(LINUX_VERSION).0 Kernel Configuration" "$$tmp" || \
 	    { echo "Expected the Linux $(LINUX_VERSION).0 x86 benchmark image" >&2; exit 1; }; \
-	  "$(LINUX_DIR)/scripts/config" --file "$$tmp" -e KERNELET -d X86_VSYSCALL_EMULATION; \
+	  "$(LINUX_DIR)/scripts/config" --file "$$tmp" -e KERNELET -e RSEQ_SLICE_EXTENSION -d X86_VSYSCALL_EMULATION; \
 	  if ! cmp -s "$$tmp" "$@"; then mv "$$tmp" "$@"; fi
 
 benchmark-linux-config:
@@ -291,11 +291,14 @@ endif
 
 # The build tools report their versions and capabilities through Kconfig.
 # An unavailable pahole also hides the already disabled BTF option.
+# The rseq backport splits generic entry and replaces DEBUG_RSEQ.
 .PHONY: check-benchmark-linux-config
 check-benchmark-linux-config:
 	@set -eu; changes=$$("$(LINUX_DIR)/scripts/diffconfig" "$(BENCHMARK_LINUX_FRAGMENT)" "$(CONFIG)"); \
 	  unexpected=$$(printf '%s\n' "$$changes" | sed -E \
 	    -e '/^[-+ ](PAHOLE_VERSION|PAHOLE_HAS_LANG_EXCLUDE|PAHOLE_HAS_SPLIT_BTF) /d' \
+	    -e '/^\+(GENERIC_IRQ_ENTRY|GENERIC_SYSCALL|HAVE_GENERIC_TIF_BITS) y$$/d' \
+	    -e '/^-DEBUG_RSEQ n$$/d' -e '/^\+(RSEQ_DEBUG_DEFAULT_ENABLE|RSEQ_STATS) n$$/d' \
 	    -e '/^[-+ ](RUSTC_VERSION|RUSTC_LLVM_VERSION) /d' -e '/^-DEBUG_INFO_BTF n$$/d'); \
 	  test -z "$$unexpected" || { echo "Unexpected benchmark Kconfig changes" >&2; echo "$$unexpected" >&2; exit 1; }
 

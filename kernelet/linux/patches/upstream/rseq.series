@@ -1,0 +1,40 @@
+4b7de6df20d43dd651031aef8d818fa5da981dbf  # rseq: Cache CPU ID and MM CID values
+2fc0e4b4126caadfa5772ba69276b350609584dd  # rseq: Record interrupt from user space
+dab344753e021fe84c24f9d8b0b63cb5bcf463d7  # rseq: Provide tracepoint wrappers for inline code
+5412910487d0839111e4f2f3a6f33f6c9af9b007  # rseq: Expose lightweight statistics in debugfs
+9c37cb6e80b8fcdddc1236ba42ffd438f511192b  # rseq: Provide static branch for runtime debugging
+abc850e7616c91ebaa3f5ba3617ab0a104d45039  # rseq: Provide and use rseq_update_user_cs()
+f7ee1964ac397bee5c6d1c017557c0eec8856145  # rseq: Replace the original debug implementation
+c1cbad8f99b5c73c6af6e96acbfa64eaaaeb085f  # rseq: Make exit debugging static branch based
+eaa9088d568c84afd72fa32dbe01833aef861d0d  # rseq: Use static branch for syscall exit debug when GENERIC_IRQ_ENTRY=y
+0f085b41880e3140efa6941ff2b8fd43bac4d659  # rseq: Provide and use rseq_set_ids()
+9f6ffd4cebda86841700775de3213f22bb0ea22d  # rseq: Separate the signal delivery path
+e2d4f42271155045a49b89530f2c06ad8e9f1a1e  # rseq: Rework the TIF_NOTIFY handler
+39a167560a61f913560ba803a96dbe6c15239f5c  # rseq: Optimize event setting
+05b44aef709cae5e4274590f050cf35049dcc24e  # rseq: Implement fast path for exit to user
+3db6b38dfe640207da706b286d4181237391f5bd  # rseq: Switch to fast path processing on exit to user
+70fe25a3bc53a891f0e6184c12bd55cc524cb13b --exclude=arch/arm64/kernel/entry-common.c  # entry: Split up exit_to_user_mode_prepare()
+7a5201ea1907534efe3a6e9c001ef4c0257cb3f0  # rseq: Split up rseq_exit_to_user_mode()
+32034df66b5f49626aa450ceaf1849a08d87906e  # rseq: Switch to TIF_RSEQ if supported
+bdae29d6512ddc589200b9ae6bda467bdbab863d  # rseq: Always inline rseq_debug_syscall_return()
+4a824c3128998158a093eaadd776a79abe3a601a  # entry: Always inline local_irq_{enable,disable}_exit_to_user()
+80adaccf0e1c8c8fff44be2d959f6dba80af0491  # rseq: Delete duplicate if statement in rseq_virt_userspace_exit()
+d7a5da7a0f7fa7ff081140c4f6f971db98882703  # rseq: Add fields and constants for time slice extension
+f8380f976804533df4c6c3d3a0b2cd03c2d262bc --exclude=Documentation/admin-guide/kernel-parameters.txt  # rseq: Provide static branch for time slice extensions
+b5b8282441bc4f8f1ff505e19d566dbd7b805761  # rseq: Add statistics for time slice extensions
+28621ec2d46c6adf7d33a6facbd83e2fa566bd34 -C1  # rseq: Add prctl() to enable time slice extensions
+99d2592023e5d0a31f5f5a83c694df48239a1e6c -C2 --exclude=*.tbl --exclude=include/uapi/asm-generic/unistd.h  # rseq: Implement sys_rseq_slice_yield()
+dd0a04606937af5810e9117d343ee3792635bd3d  # rseq: Implement syscall entry work for time slice extensions
+0ac3b5c3dc45085b28a10ee730fb2860841f08ef  # rseq: Implement time slice extension enforcement timer
+7ee58f98b59b0ec32ea8a92f0bc85cb46fcd3de3  # rseq: Reset slice extension when scheduled
+dfb630f548a7c715efb0651c6abf334dca75cd52  # rseq: Implement rseq_grant_slice_extension()
+3c78aaec19b0621bf952756670c8b066a55202fe  # entry: Hook up rseq time slice extension
+d6200245c75e832af2087bc60ba2e6641a90eee9  # rseq: Allow registering RSEQ with slice extension
+e1d7f54900f1e1d3003a85b78cd7105a64203ff7  # rseq: Move slice_ext_nsec to debugfs
+21c0e92d0681fbd10ac024311bd09bca439e0bb1  # rseq: Lower default slice extension
+26d43a90be81fc90e26688a51d3ec83188602731  # rseq: Clarify rseq registration rseq_size bound check comment
+3b68df978133ac3d46d570af065a73debbb68248  # rseq: slice ext: Ensure rseq feature size differs from original rseq size
+4c652a47722f69c6f2685f05b17490ea97f643a8  # rseq: Mark rseq_arm_slice_extension_timer() __always_inline
+e9766e6f7d330dce7530918d8c6e3ec96d6c6e24  # rseq: Protect rseq_reset() against interrupts
+2cb68e45120dfc66404c7547d95b8ac6ff0b25ce  # rseq: Set rseq::cpu_id_start to 0 on unregistration
+010b7723c0a3b9ad58f50b715dbe2e7781d29400  # rseq: Don't advertise time slice extensions if disabled
