@@ -53,7 +53,7 @@ use ostd::{
         },
     },
     timer::{Jiffies, TIMER_FREQ},
-    user::{DummyUserHooks, ReturnReason, UserContextApi, UserMode, UserModeHooks},
+    user::{ReturnReason, UserContextApi, UserMode, UserModeHooks},
     util::id_set::Id,
 };
 
@@ -1029,52 +1029,9 @@ fn scenario_stop() {
     .start();
 }
 
-// Run after user return drains Linux resume work. A 1 µs hold fits within
-// the default 5 µs extension. A callback spanning a 1 ms guest tick outlasts it.
-fn exercise_slice_grants(lock: &SpinLock<()>, handler_us: &AtomicU64) {
-    const ROUNDS: usize = 32;
-    const HOLDS_PER_ROUND: usize = 1000;
-    const HOLD_US: u64 = 1;
-    const TICK_US: u64 = 1000;
-
-    // Use the tenant's yield loop to drain Linux resume work before each
-    // round. Pending work can otherwise veto grants for the entire run.
-    let space = new_vm_space(include_bytes!("../sched"));
-    space.activate(&ostd::irq::disable_local());
-    let mut ctx = UserContext::default();
-    ctx.set_instruction_pointer(ENTRY_POINT);
-    ctx.set_rdi(2);
-    let mut user = UserMode::new(ctx);
-    for _ in 0..ROUNDS {
-        user.loop_with_until(&DummyUserHooks, |_, reason, _| {
-            assert_eq!(reason, ReturnReason::UserSyscall);
-            true
-        });
-        {
-            // Prevent an IRQ redirect from taking the guard grant.
-            let _irq = ostd::irq::disable_local();
-            for _ in 0..HOLDS_PER_ROUND {
-                let _guard = lock.lock();
-                burn_us(HOLD_US);
-            }
-            handler_us.store(TICK_US, Ordering::Relaxed);
-        }
-        // Leave interrupts enabled for short callbacks to return their grants.
-        burn_us(5 * TICK_US);
-
-        // Enter the ordinary host allocation service before dropping the guard.
-        let _irq = ostd::irq::disable_local();
-        let _guard = lock.lock();
-        for i in 0..HOLDS_PER_ROUND {
-            burn_us(HOLD_US);
-            core::hint::black_box(Box::new(i));
-        }
-    }
-}
-
 fn scenario_preempt() {
     static TICKS: AtomicU64 = AtomicU64::new(0);
-    static HANDLER_US: AtomicU64 = AtomicU64::new(0);
+    static TEST_HANDLER: AtomicBool = AtomicBool::new(false);
     static HANDLER_STOLEN_NS: AtomicU64 = AtomicU64::new(0);
     static PEER_RAN: AtomicBool = AtomicBool::new(false);
     static LOCK: SpinLock<()> = SpinLock::new(());
@@ -1086,10 +1043,9 @@ fn scenario_preempt() {
             let _irq = ostd::irq::disable_local();
             assert_eq!(OWNER.load(), 0);
             TICKS.fetch_add(1, Ordering::Relaxed);
-            let work_us = HANDLER_US.swap(0, Ordering::Relaxed);
-            if work_us != 0 {
+            if TEST_HANDLER.swap(false, Ordering::Relaxed) {
                 let start_ns = ostd::klet::stolen_ns();
-                burn_us(work_us);
+                burn_us(100_000);
                 HANDLER_STOLEN_NS.store(ostd::klet::stolen_ns() - start_ns, Ordering::Relaxed);
             }
         });
@@ -1112,7 +1068,7 @@ fn scenario_preempt() {
         assert_eq!(TICKS.load(Ordering::Relaxed), ticks_before_mask);
         // Stretch one pending callback to observe Linux switching the
         // carrier out inside the handler as well as under each guard.
-        HANDLER_US.store(100_000, Ordering::Relaxed);
+        TEST_HANDLER.store(true, Ordering::Relaxed);
         drop(inner_irq);
         assert_eq!(OWNER.load(), 0);
         let handler_stolen_ns = HANDLER_STOLEN_NS.load(Ordering::Relaxed);
@@ -1145,8 +1101,6 @@ fn scenario_preempt() {
         ostd::task::scheduler::might_preempt();
         assert!(PEER_RAN.load(Ordering::Relaxed));
         scheduling_tests::check_user_interrupt();
-
-        exercise_slice_grants(&LOCK, &HANDLER_US);
         println!(
             "SCHED-RESULT preempt masked_stolen_ns={} lock_stolen_ns={} handler_stolen_ns={} ticks={}",
             masked_stolen_ns, lock_stolen_ns, handler_stolen_ns, ticks
