@@ -2,6 +2,8 @@
 
 `0002-carrier-user-gs.patch` exports the x86 helpers for accessing the inactive GS base.
 
+`0003-rseq-start-slice.patch` extracts the native grant helper.
+
 `0001-carrier-hooks.patch` installs the carrier hooks after the rseq backport. It uses
 `CONFIG_KERNELET` to enable the following hooks and helpers.
 

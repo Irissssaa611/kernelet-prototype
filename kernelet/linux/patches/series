@@ -6,3 +6,4 @@ kernelet/6.16-timer.patch
 upstream/abi-fixes.series
 kernelet/0001-carrier-hooks.patch
 kernelet/0002-carrier-user-gs.patch
+kernelet/0003-rseq-start-slice.patch
