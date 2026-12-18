@@ -3,6 +3,11 @@
 `0002-carrier-user-gs.patch` exports the x86 helpers for accessing the inactive GS base.
 
 `0003-rseq-start-slice.patch` extracts the native grant helper.
+`0004-carrier-slice.patch` shares rseq's grant, deadline and pinned timer with the endovisor.
+The carrier path accepts no user pointer and requires an unregistered task.
+It returns a grant through the image ABI, so only native user grants need syscall entry work.
+The endovisor enables carrier grants with `slice_extension=1` at module load.
+The guest return scheduling point works with extensions disabled.
 
 `0001-carrier-hooks.patch` installs the carrier hooks after the rseq backport. It uses
 `CONFIG_KERNELET` to enable the following hooks and helpers.
@@ -20,7 +25,7 @@
   with it but makes the loop run the hook again;
 - an `on_kernel_return` hook in `irqentry_exit()`. It runs
   with interrupts disabled, before the normal Linux preemption check.
-  For a guest frame the hook checks for pending reschedules. Linux retries the hook on return. The hook can redirect the saved IP and must never sleep. The endovisor checks returns to guest kernel
+  For a guest frame the hook checks both reschedule flags and retires any grant before asking Linux to schedule. Linux retries the hook on return. The hook can redirect the saved IP and must never sleep. The endovisor checks returns to guest kernel
   code for fatal signals, pending reschedules,
   and unmasked virtual interrupts. The watch timer supplies guest ticks.
   Sandbox-wide eviction keeps its independent sweep;

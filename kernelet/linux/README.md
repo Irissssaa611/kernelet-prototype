@@ -30,7 +30,7 @@ endovisor refuses to load on a kernel built with it):
 - `CONFIG_KERNELET`, the carrier hooks (`patches/`), which selects
   `PREEMPT_NOTIFIERS`;
 - `RSEQ` and `RSEQ_SLICE_EXTENSION` for the concurrency-id brackets of
-  `kernelet_switch_mm()` and native time slice extensions;
+  `kernelet_switch_mm()` and optional carrier time slice extensions;
 - `DEBUG_ATOMIC_SLEEP`, so that every memory test would see a service that
   slept under a raised preemption count;
 - `BUG`, which `tinyconfig` turns off: without it every `WARN_ON()` in Linux

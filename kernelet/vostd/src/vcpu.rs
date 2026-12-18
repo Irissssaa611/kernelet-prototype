@@ -21,7 +21,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::abi::{BootArgs, VIRQ_CONSOLE, VIRQ_KICK, VIRQ_LINES, VIRQ_TICK, VcpuRec, svc};
+use crate::abi::{self, BootArgs, GrantKind, VcpuRec};
 
 static GS_VREC: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_TEXT_LO: AtomicUsize = AtomicUsize::new(0);
@@ -226,15 +226,38 @@ extern "C" fn klet_virq_body() -> u64 {
     ip as u64
 }
 
+/// Returns only the grant for the region that just ended.
+/// A switch between the load and the service can invalidate the token.
+#[inline(always)]
+pub(crate) fn return_slice(rec: &VcpuRec, kind: GrantKind) {
+    let grant = rec.grant.load(Ordering::Acquire);
+    if kind.matches(grant) {
+        // SAFETY: The service checks the token against this carrier's live grant.
+        unsafe { (abi::svc().slice_yield)(grant) }
+    }
+}
+
+#[inline]
+fn end_dispatch(rec: &VcpuRec) {
+    rec.dispatch.store(0, Ordering::Release);
+    return_slice(rec, GrantKind::Dispatch);
+}
+
 /// Takes every pending virtual interrupt of `rec` and runs what it means.
 fn run_handlers(rec: &VcpuRec, interrupted: crate::cpu::PrivilegeLevel) {
     use crate::cpu::PrivilegeLevel;
     loop {
         let pending = rec.pending.swap(0, Ordering::AcqRel);
         if pending == 0 {
+            // An upcall starts at redirection, even if there is no work left.
+            if rec.dispatch.load(Ordering::Relaxed) != 0 {
+                end_dispatch(rec);
+            }
             break;
         }
-        if pending & VIRQ_TICK != 0 {
+        // Synchronous delivery and subsequent batches start here.
+        rec.dispatch.store(1, Ordering::Release);
+        if pending & abi::VIRQ_TICK != 0 {
             let user = rec.user_ticks.swap(0, Ordering::AcqRel);
             let kernel = rec.kernel_ticks.swap(0, Ordering::AcqRel);
             let deliver_fn = |samples, privilege| {
@@ -257,13 +280,14 @@ fn run_handlers(rec: &VcpuRec, interrupted: crate::cpu::PrivilegeLevel) {
                 deliver_fn(0, interrupted);
             }
         }
-        if pending & VIRQ_CONSOLE != 0 {
+        if pending & abi::VIRQ_CONSOLE != 0 {
             crate::irq::enter(crate::console::notify_input, interrupted);
         }
-        if pending & (VIRQ_KICK | VIRQ_LINES) != 0 {
+        if pending & (abi::VIRQ_KICK | abi::VIRQ_LINES) != 0 {
             // What a reschedule IPI means: look again at who should run.
             crate::task::preempt::cpu_local::set_need_preempt();
         }
+        end_dispatch(rec);
     }
 }
 
@@ -292,13 +316,13 @@ pub(crate) fn deliver_pending_no_switch() {
 /// is on bare metal.
 pub(crate) fn kick(id: u32) {
     // SAFETY: the service only touches the named vCPU's record and carrier.
-    unsafe { (svc().vcpu_kick)(id as u64) }
+    unsafe { (abi::svc().vcpu_kick)(id as u64) }
 }
 
 /// Starts virtual CPU `id`.
 pub fn boot(id: u32) {
     // SAFETY: as above.
-    unsafe { (svc().vcpu_boot)(id as u64) }
+    unsafe { (abi::svc().vcpu_boot)(id as u64) }
 }
 
 /// Sleeps only if the vCPU still has no scheduling request.
@@ -324,7 +348,7 @@ pub(crate) fn idle(deadline_ns: u64) {
         #[cfg(feature = "track-idle-calls")]
         crate::klet::IDLE_CALLS.store(crate::klet::idle_calls() + 1);
         // SAFETY: the host checks pending events independently of the mask.
-        unsafe { (svc().vcpu_idle)(deadline_ns) }
+        unsafe { (abi::svc().vcpu_idle)(deadline_ns) }
     });
     // An idle return raises a timer interrupt, including when a pending kick
     // prevented sleep. Service it before the idle task tests for preemption.
@@ -338,5 +362,5 @@ pub(crate) fn on_spin() {
         return;
     }
     // SAFETY: as above.
-    unsafe { (svc().vcpu_on_spin)() }
+    unsafe { (abi::svc().vcpu_on_spin)() }
 }

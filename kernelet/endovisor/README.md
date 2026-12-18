@@ -32,7 +32,7 @@ DIR=endovisor`). `Makefile` in this directory is the Kbuild file. The
 images are built apart, by `make image` (`.build/<kernel>.image`), and one
 module serves every kernel proper.
 
-The supplied Linux kernel defaults to `preempt=full`. In all three dynamic preemption modes,
+The supplied Linux kernel defaults to `preempt=full`. With any of the tested modes (`none`, `voluntary` and `full`),
 Linux checks for pending reschedules before it resumes guest code after a physical interrupt.
 Guest preemption guards and virtual IRQ masks cannot prevent this check.
 
@@ -40,6 +40,7 @@ Guest preemption guards and virtual IRQ masks cannot prevent this check.
 
 | parameter | default | what it does |
 |---|---|---|
+| `slice_extension` | 0 | allow Linux to grant [time slice extensions](../book/src/endovisor/carrier-scheduling.md) for guest guards and virtual interrupt dispatch |
 | `klet_test_hooks` | 0 | enable the carrier tests and the sleep hook for `vm_map` calls with `KLET_PROT_TEST_SLEEP` |
 | `klet_test_pause_carrier` | 0 | pause allocation after admission for the cgroup migration test when test hooks are enabled |
 | `klet_test_fail_carrier` | 0 | fail carrier allocation while test hooks are enabled |
@@ -59,6 +60,7 @@ Guest preemption guards and virtual IRQ masks cannot prevent this check.
 | `space.c` | tenant memory: a `VmSpace` as a Linux address space with one PFN-mapped area; the area's fault handlers; `vm_create`, `vm_destroy`, `vm_activate`, `vm_map`, `vm_unmap`, `vm_protect`, `vm_flush`, `vm_wait`, `vm_wake`; adoption (`klet_space_adopt`) and `klet_leave_space` | [Tenant memory], [vOSTD memory management] |
 | `watch.c` | the virtual clock | [Virtual interrupts] |
 | `irq_return.c` | termination, scheduling and virtual IRQ delivery on return to guest kernel code | [Virtual interrupts], [Processor sharing] |
+| `slice.c` | time slice grants, early returns and revocation | [Processor sharing] |
 | `sched.c` | the preempt notifiers (`klet_sched_in`/`out`: publishing the vCPU record pointer, arming the watch, accounting for stolen time) and `vcpu_on_spin` | [Tasks and virtual CPUs], [Virtual interrupts], [Processor sharing] |
 | `evict.c` | the eviction sweep: taking a processor back from kernelet code of a dying sandbox, armed by every end of a sandbox while it has carriers | [Stopping a kernelet] |
 | `switch.S` | `klet_switch` (the coroutine switch between a carrier's Linux stack and a kernelet stack), `klet_run_on_linux_stack` and the eviction exit stub | [Two stacks], [Processor sharing], [Stopping a kernelet] |

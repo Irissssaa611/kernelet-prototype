@@ -49,7 +49,6 @@ macro_rules! one_instruction_rmw {
 }
 
 one_instruction_rmw!(add_assign, "add");
-one_instruction_rmw!(sub_assign, "sub");
 one_instruction_rmw!(bitand_assign, "and");
 one_instruction_rmw!(bitor_assign, "or");
 
@@ -141,7 +140,22 @@ pub(crate) fn inc_guard_count() {
 #[inline(always)]
 pub(crate) fn dec_guard_count() {
     debug_assert!(get_guard_count() > 0);
-    sub_assign(1);
+    let Some(rec) = vcpu::try_vrec() else {
+        return;
+    };
+    // SAFETY: The local vCPU owns this word. The single subtraction
+    // preserves bit 31 even if a handler requests a task switch.
+    unsafe {
+        asm!(
+            "sub dword ptr [{word}], 1",
+            word = in(reg) rec.preempt_info.get(),
+            options(nostack),
+        );
+    }
+    // SAFETY: A local handler can change bit 31. Only guard depth matters.
+    if unsafe { core::ptr::read_volatile(rec.preempt_info.get()) } & GUARD_COUNT_MASK == 0 {
+        vcpu::return_slice(rec, crate::abi::GrantKind::Guard);
+    }
 }
 
 /// Masks this vCPU's interrupts. Called only when they were unmasked.

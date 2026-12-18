@@ -603,6 +603,12 @@ static void __exit klet_exit(void)
 	pr_info("kernelet: %d tick(s), %d upcall(s), %d host reschedule(s) on guest return\n",
 		atomic_read(&t->n.ticks), atomic_read(&t->n.virqs),
 		atomic_read(&t->n.return_rescheds));
+	pr_info("kernelet: slices guard=%d irq=%d guard_return=%d irq_return=%d service=%d expired=%d revoked=%d timer=%d\n",
+		atomic_read(&t->n.guard_grants), atomic_read(&t->n.irq_grants),
+		atomic_read(&t->n.guard_returns),
+		atomic_read(&t->n.irq_returns), atomic_read(&t->n.service_ends),
+		atomic_read(&t->n.expiries), atomic_read(&t->n.revocations),
+		atomic_read(&t->n.timer_fires));
 	pr_info("kernelet: STATS sandboxes=%d on_spin=%d yield_to=%d mm_switch=%d fpu_swap=%d fpu_reject=%d stolen_ms=%d kstacks=%d\n",
 		atomic_read(&t->sandboxes), atomic_read(&t->n.on_spins),
 		atomic_read(&t->n.yield_tos), atomic_read(&t->n.mm_switches),

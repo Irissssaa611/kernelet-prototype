@@ -12,7 +12,8 @@ standalone `make run_kernel`.
 Setting `BENCHMARK` also selects the Linux 6.16 host configuration derived
 from the comparator at `/opt/linux_binary_cache/vmlinuz`. Both local and CI
 runs enable `CONFIG_KERNELET` and `CONFIG_RSEQ_SLICE_EXTENSION` and disable
-`CONFIG_X86_VSYSCALL_EMULATION`. The rseq backport splits generic
+`CONFIG_X86_VSYSCALL_EMULATION`. Carrier grants remain off unless the
+endovisor loads with `slice_extension=1`. The rseq backport splits generic
 entry and replaces the disabled rseq debug option.
 The build checks for other changes after Kconfig resolves dependencies.
 Run `make -C kernelet benchmark-linux-host` to build the host in advance.

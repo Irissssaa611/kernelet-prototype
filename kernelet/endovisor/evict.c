@@ -64,6 +64,7 @@ static enum hrtimer_restart klet_sweep(struct hrtimer *timer)
 	if (c->depth != 0 || c->evicted || c->state != KLET_RUNNING)
 		goto again;
 
+	klet_slice_end(c, KLET_SLICE_EXIT);
 	c->evicted = true;
 	atomic_inc(&inst->n.evictions);
 	pr_info("kernelet: sandbox %d: evicting vcpu carrier (pid %d) on cpu %d: ip %#lx (+%#lx in the kernelet image, %pS), sweep %d\n",

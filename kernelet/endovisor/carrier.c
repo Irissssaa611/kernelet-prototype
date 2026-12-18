@@ -1257,6 +1257,7 @@ static void klet_on_resume(struct pt_regs *regs)
 		 * made it: wait until this virtual CPU may enter the image.
 		 */
 		if (c->state == KLET_NEW) {
+			kernelet_rseq_after_exec();
 			if (!klet_vcpu_await(c)) {
 				klet_carrier_die(c);
 				return;
@@ -1913,10 +1914,18 @@ void klet_svc_body(struct klet_svc_args *args)
 	struct klet_carrier *c = klet_current_carrier();
 
 	klet_svc_prologue(c);
+	if (unlikely(READ_ONCE(c->slice_deadline_ns))) {
+		if (args->op == KLET_SVC_SLICE_YIELD)
+			klet_slice_handback(c, args->a0);
+		else if (args->op != KLET_SVC_NOP)
+			klet_slice_service(c);
+	}
 	if (args->op != KLET_SVC_NOP)
 		atomic64_inc(&c->inst->service_calls);
 
 	switch (args->op) {
+	case KLET_SVC_SLICE_YIELD:
+		break;
 	case KLET_SVC_NOP:
 		/*
 		 * With a count, the measurement's second half: what the epilogue
@@ -2110,7 +2119,7 @@ static void klet_svc_log_write(const char *ptr, u64 len)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
-	if (!c->inst->stub_cycles)
+	if (!c->inst->stub_cycles && !READ_ONCE(c->slice_deadline_ns))
 		klet_measure_switch(c);
 	klet_svc_enter(KLET_SVC_LOG_WRITE, (u64)ptr, len, 0);
 }
@@ -2119,7 +2128,7 @@ static void klet_svc_console_write(const char *ptr, u64 len)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
-	if (!c->inst->stub_cycles)
+	if (!c->inst->stub_cycles && !READ_ONCE(c->slice_deadline_ns))
 		klet_measure_switch(c);
 	klet_svc_enter(KLET_SVC_CONSOLE_WRITE, (u64)ptr, len, 0);
 }
@@ -2194,8 +2203,7 @@ static s64 klet_svc_vm_wait(u64 space, u32 stripe, u64 expected)
 	s64 ret =
 		(s64)klet_svc_enter(KLET_SVC_VM_WAIT, space, stripe, expected);
 
-	if (c->inst->dying || c->evicted ||
-	    fatal_signal_pending(current)) {
+	if (c->inst->dying || c->evicted || fatal_signal_pending(current)) {
 		for (;;)
 			klet_leave(c, KLET_DEAD);
 	}
@@ -2232,6 +2240,11 @@ static void klet_svc_vcpu_idle(u64 deadline_ns)
 	klet_svc_enter(KLET_SVC_VCPU_IDLE, deadline_ns, 0, 0);
 }
 
+static void klet_svc_slice_yield(u64 grant)
+{
+	klet_svc_enter(KLET_SVC_SLICE_YIELD, grant, 0, 0);
+}
+
 static void klet_svc_vcpu_on_spin(void)
 {
 	klet_svc_enter(KLET_SVC_VCPU_ON_SPIN, 0, 0, 0);
@@ -2260,6 +2273,9 @@ static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
+	// user_run normally bypasses klet_svc_body.
+	if (unlikely(READ_ONCE(c->slice_deadline_ns)))
+		klet_svc_slice_yield(c->slice_id);
 	c->ctx = ctx;
 	WRITE_ONCE(c->state, KLET_USER);
 	smp_mb();
@@ -2317,4 +2333,5 @@ const struct klet_services klet_services = {
 	.console_write = klet_svc_console_write,
 	.console_read_byte = klet_svc_console_read_byte,
 	.agent_xfer = klet_svc_agent_xfer,
+	.slice_yield = klet_svc_slice_yield,
 };
