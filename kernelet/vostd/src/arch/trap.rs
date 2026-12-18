@@ -35,12 +35,27 @@ pub struct RawUserContext {
 impl RawUserContext {
     /// Enters user mode and returns the reason it came back: 0 a system call,
     /// 1 an exception, 2 a user-mode event, 3 a kernel-mode event.
+    #[inline(always)]
     pub(crate) fn run(&mut self) -> u64 {
-        // There is nothing to save around the call: what the carrier carries is
-        // a virtual CPU, and the current OSTD task of that vCPU is OSTD's own
-        // per-CPU state, which the carrier keeps across a trip to user mode.
         crate::sync::r2::assert_no_spin_lock("user_run");
-        // SAFETY: the service is given a valid context to read and write.
-        unsafe { (crate::abi::svc().user_run)(self) }
+        let reason;
+        // SAFETY: The image ABI saves the continuation and all callee-saved
+        // registers on this stack. The carrier resumes it with the same RSP
+        // and the reason in RAX. The context stays exclusively borrowed until
+        // then. Neither jump leaves a call outstanding across user execution.
+        unsafe {
+            core::arch::asm!(
+                "lea rsi, [rip + 2f]",
+                "jmp {entry}",
+                "2:",
+                "endbr64",
+                entry = in(reg) crate::abi::svc().user_run,
+                in("rdi") self,
+                out("rsi") _,
+                lateout("rax") reason,
+                clobber_abi("C"),
+            );
+        }
+        reason
     }
 }

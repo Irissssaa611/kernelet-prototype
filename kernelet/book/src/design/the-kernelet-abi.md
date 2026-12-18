@@ -53,7 +53,7 @@ pub struct Services {
     pub log_write: unsafe extern "C" fn(ptr: *const u8, len: u64),
     pub mem_alloc: unsafe extern "C" fn(size: u64, align: u64) -> *mut u8,
     pub mem_free: unsafe extern "C" fn(ptr: *mut u8, size: u64, align: u64),
-    pub user_run: unsafe extern "C" fn(ctx: *mut RawUserContext) -> u64,
+    pub user_run: unsafe extern "C" fn() -> !,
     pub vm_create: unsafe extern "C" fn() -> i64,
     // ... vm_destroy, vm_activate
     pub vm_map: unsafe extern "C" fn(space: u64, va: u64, paddr: u64, prot: u32) -> i64,
@@ -86,6 +86,8 @@ pub struct EntryTable {
 vOSTD is the only crate in the image that can reach the service table, which it keeps private, so only vOSTD can call a service.
 
 Service arguments are integers or pointers into the kernelet's own memory: a space number, a virtual address, a physical address, a buffer to log. The one exception is `mem_free`, whose pointer is into host memory that `mem_alloc` returned, below; the endovisor checks it against a table of the blocks it handed out, kept where the kernelet cannot reach, reads the block's number below the pointer with a read that tolerates a fault, and refuses what it does not recognize (a stale pointer to a block that was freed and handed out again at the same address is the one case it cannot tell apart).
+
+`user_run` is a jump target. The guest supplies the context in RDI, a continuation address in RSI and a 16-byte aligned stack pointer. The endovisor jumps to the continuation with the original stack pointer, the callee-saved registers restored and a [return reason](into-user-mode-and-back.md) in RAX. The other caller-saved registers may change. A normal C call to this entry is invalid.
 
 Three services write to buffers supplied by vOSTD. `user_run` updates the user context, `fpu_save` fills the save area, and `agent_xfer` receives data into a caller-provided buffer. vOSTD must keep each buffer valid and writable for the duration of the call.
 

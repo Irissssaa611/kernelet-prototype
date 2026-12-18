@@ -281,6 +281,7 @@ impl UserContext {
 }
 
 impl UserContextApiInternal for UserContext {
+    #[inline(always)]
     fn run(&mut self, guard: &DisabledLocalIrqGuard) {
         self.user_context.general.rflags |= RFLAGS_IF;
         let fs = USER_FS.load_with(guard);

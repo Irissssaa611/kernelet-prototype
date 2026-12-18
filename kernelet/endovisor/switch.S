@@ -5,8 +5,8 @@
  * Kernelet code for a carrier runs on a kernelet stack (vmalloc'ed, 256 KiB),
  * not on the carrier's 16 KiB Linux stack. This saves the callee-saved
  * registers, swaps rsp, and restores the other stack's callee-saved registers:
- * a plain SysV-ABI function as far as the compiler is concerned, which happens
- * to return on a different stack.
+ * Linux calls and returns on its own stack. The guest uses jumps in both
+ * directions so no guest return prediction spans a trip through user mode.
  *
  * Both stacks belong to the same Linux task, and rsp is valid at every
  * instruction, so being preempted in the middle is harmless.
@@ -17,32 +17,78 @@
 
 #include <linux/linkage.h>
 #include <asm/ibt.h>
+#include <asm/nospec-branch.h>
 #include <asm/unwind_hints.h>
 
-/* void klet_switch(void **save_sp, void *new_sp) */
-SYM_FUNC_START(klet_switch)
+.macro SAVE_CALLEE
 	pushq	%rbp
 	pushq	%rbx
 	pushq	%r12
 	pushq	%r13
 	pushq	%r14
 	pushq	%r15
-	movq	%rsp, (%rdi)
-	movq	%rsi, %rsp
-	UNWIND_HINT_UNDEFINED
+.endm
+
+.macro RESTORE_CALLEE
 	popq	%r15
 	popq	%r14
 	popq	%r13
 	popq	%r12
 	popq	%rbx
 	popq	%rbp
+.endm
+
+// A dead coroutine leaves its stack for the last time.
+SYM_FUNC_START(klet_switch)
+	SAVE_CALLEE
+	movq	%rsp, (%rdi)
+	movq	%rsi, %rsp
+	UNWIND_HINT_UNDEFINED
+	RESTORE_CALLEE
 	UNWIND_HINT_FUNC
 	RET
 SYM_FUNC_END(klet_switch)
 
+// The Linux call remains on the Linux stack until this hook exits.
+// The guest stack contains an explicit continuation, never a return address.
+SYM_FUNC_START(klet_resume_user)
+	SAVE_CALLEE
+	movq	%rsp, (%rdi)
+	movq	%rsi, %rsp
+	UNWIND_HINT_UNDEFINED
+	movq	%rdx, %rax
+.Lresume_guest:
+	RESTORE_CALLEE
+	popq	%r11
+	JMP_NOSPEC r11
+SYM_FUNC_END(klet_resume_user)
+
+// vOSTD jumps here with RDI = context, RSI = continuation, RSP aligned to 16.
+// Only the call to the C helper uses a guest return address. It returns
+// before we leave the guest stack, even when an interrupt cancels entry.
+SYM_FUNC_START(klet_user_run)
+	UNWIND_HINT_UNDEFINED
+	pushq	%rsi
+	SAVE_CALLEE
+	movq	%rsp, %rsi
+	subq	$8, %rsp
+	call	klet_prepare_user
+	addq	$8, %rsp
+	testq	%rax, %rax
+	jz	.Lpending
+	movq	%rax, %rsp
+	RESTORE_CALLEE
+	UNWIND_HINT_FUNC
+	RET
+.Lpending:
+	UNWIND_HINT_UNDEFINED
+	movl	$3, %eax	// KLET_RUN_KERNEL_EVENT
+	jmp	.Lresume_guest
+SYM_FUNC_END(klet_user_run)
+
 /*
  * The first thing a fresh coroutine executes. klet_carrier_new() plants this
- * address where klet_switch's `ret` will find it, and the carrier pointer where
+ * address where klet_resume_user will find it, and the carrier pointer where
  * the `popq %r12` will.
  */
 SYM_CODE_START(klet_coro_trampoline)
@@ -59,10 +105,9 @@ SYM_CODE_END(klet_coro_trampoline)
  *
  * Runs klet_svc_body(args) on the carrier's Linux stack and comes back. Every
  * service in the table but user_run (which leaves the kernelet stack by itself,
- * through klet_switch) goes through here, stop included, so that no host code
- * ever runs on a kernelet stack.
+ * through klet_user_run) goes through here, stop included.
  *
- * `linux_sp` is where klet_enter's klet_switch parked the Linux stack, i.e. the
+ * `linux_sp` is where klet_resume_user parked the Linux stack, i.e. the
  * lowest byte of it that is in use; everything below is free. The call is
  * direct, so no retpoline thunk is needed.
  */

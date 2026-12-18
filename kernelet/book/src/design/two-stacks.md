@@ -18,7 +18,7 @@ The resolution is to give kernelet code stacks of its own. A **kernelet stack** 
 flowchart TB
     subgraph L[" "]
         direction TB
-        l0["<b>the carrier's Linux stack, 16 KiB</b>"] ~~~ l1["pt_regs: the user registers"] --> l2["entry code frames"] --> l3["the hook's frame"] --> l4["klet_enter, parked in klet_switch"]
+        l0["<b>the carrier's Linux stack, 16 KiB</b>"] ~~~ l1["pt_regs: the user registers"] --> l2["entry code frames"] --> l3["the hook's frame"] --> l4["klet_enter, parked in klet_resume_user"]
     end
     subgraph B[" "]
         direction TB
@@ -26,11 +26,11 @@ flowchart TB
     end
     subgraph K[" "]
         direction TB
-        k0["<b>the task's kernelet stack, 256 KiB</b>"] ~~~ k1["user_task: the loop"] --> k2["loop_with_until()"] --> k3["user_run: parked in klet_switch"]
+        k0["<b>the task's kernelet stack, 256 KiB</b>"] ~~~ k1["user_task: the loop"] --> k2["loop_with_until()"] --> k3["user_run continuation"]
     end
-    L -- "klet_switch: into the kernelet" --> B
+    L -- "klet_resume_user: into the kernelet" --> B
     B -. "the kernelet's own task switch" .-> K
-    K -- "klet_switch: back to Linux" --> L
+    K -- "klet_user_run: back to Linux" --> L
 ```
 
 Linux tolerates one task with two stacks better than one might fear:
@@ -44,33 +44,28 @@ What Linux does *not* tolerate is kernelet code calling into Linux while on a ke
 
 ## The switch
 
-The switch is a few lines of assembly, the oldest trick in the book of coroutines: save the registers the calling convention makes the callee responsible for, swap the stack pointer, restore the other side's registers, and return. Because `ret` pops from the *new* stack, the function returns into whatever code was suspended there.
+Linux calls `klet_resume_user` when a hook enters the guest. The call puts a return address on the Linux stack. The guest saves its own continuation explicitly, so the assembly can resume the guest with a jump. In the opposite direction, `klet_user_run` restores the Linux stack and returns to the same hook.
 
-*Simplified from `endovisor/switch.S`: `klet_switch`.*
+<div class="background">
+
+**x86-64: return stack buffer.** A processor can predict where a return instruction will go by remembering the addresses following recent calls. Switching stacks and returning to a different caller can defeat that prediction. Pairing the Linux call and return within one hook lets the processor predict the return even though the guest ran in between.
+
+</div>
+
+*Simplified from `endovisor/switch.S`, function `klet_resume_user`.*
 
 ```asm
-/* void klet_switch(void **save_sp, void *new_sp) */
-klet_switch:
-	pushq	%rbp
-	pushq	%rbx
-	pushq	%r12
-	pushq	%r13
-	pushq	%r14
-	pushq	%r15
-	movq	%rsp, (%rdi)      /* remember where this stack stopped */
-	movq	%rsi, %rsp        /* and continue on the other one */
-	popq	%r15
-	popq	%r14
-	popq	%r13
-	popq	%r12
-	popq	%rbx
-	popq	%rbp
-	RET
+klet_resume_user:
+    SAVE_CALLEE
+    movq %rsp, (%rdi)
+    movq %rsi, %rsp
+    movq %rdx, %rax
+    RESTORE_CALLEE
+    popq %r11
+    JMP_NOSPEC r11
 ```
 
-The six pushed registers are the ones the x86-64 calling convention says a called function must preserve; the others may be clobbered by any call, so the compiler never expects them to survive one. To the compiler, `klet_switch` is an ordinary function that happens to return much later, on another stack.
-
-A fresh kernelet stack has to look as if `klet_switch` had already been called on it once, so that the first switch "returns" into the right place. The endovisor plants that frame by hand:
+Each side saves RBP, RBX and R12 through R15. The guest stack also holds a continuation address. The endovisor builds the first such frame by hand so that the jump lands on the bootstrap trampoline.
 
 *Simplified from `endovisor/carrier.c`: `klet_coro_prepare`.*
 
@@ -80,7 +75,7 @@ static void klet_coro_prepare(struct klet_carrier *c)
 	u64 *sp = (u64 *)((char *)c->stack + KLET_STACK_SIZE);   /* the top of the stack */
 
 	*--sp = 0;                              /* a fake return address */
-	*--sp = (u64)klet_coro_trampoline;      /* what klet_switch's `ret` will jump to */
+	*--sp = (u64)klet_coro_trampoline;      // First continuation.
 	*--sp = 0;                              /* rbp */
 	*--sp = 0;                              /* rbx */
 	*--sp = (u64)c;                         /* r12: the carrier, for the trampoline */
@@ -91,31 +86,9 @@ static void klet_coro_prepare(struct klet_carrier *c)
 }
 ```
 
-The first `klet_switch` onto a new stack lands in the kernelet's entry point, through a trampoline. The trampoline moves the carrier pointer from `r12` into the first-argument register and calls `klet_coro_main`, which for virtual CPU 0 is the call to [`kernelet_entry`](the-kernelet-abi.md#how-the-kernelet-starts), on a stack the kernelet owns.
+The first `klet_resume_user` onto a new stack lands in the kernelet's entry point, through a trampoline. The trampoline moves the carrier pointer from `r12` into the first-argument register and calls `klet_coro_main`, which for virtual CPU 0 is the call to [`kernelet_entry`](the-kernelet-abi.md#how-the-kernelet-starts), on a stack the kernelet owns.
 
-The endovisor wraps the switch in two functions, one for each direction:
-
-*Simplified from `endovisor/carrier.c`: `klet_enter`, `klet_leave`.*
-
-```c
-/* On the Linux stack: give control to the kernelet. */
-static void klet_enter(struct klet_carrier *c, u64 run_ret)
-{
-	c->run_ret = run_ret;                   /* what user_run will return, if that is where it stopped */
-	c->state = KLET_RUNNING;
-	c->depth = 0;
-	klet_switch(&c->linux_sp, c->coro_sp);  /* returns when the kernelet leaves */
-}
-
-/* On a kernelet stack: give control back to Linux. */
-static void klet_leave(struct klet_carrier *c, enum klet_cstate state)
-{
-	c->state = state;
-	klet_switch(&c->coro_sp, c->linux_sp);  /* returns when the kernelet is next entered */
-}
-```
-
-`klet_enter` is called from the two hooks that handle user mode: the resume hook, which also makes a [new carrier's first entry](carriers.md#entering-the-kernelet) on its way out of the exec, and the syscall hook. Each of those is a frame on the Linux stack, and `klet_switch` parks that frame until the kernelet leaves.
+Both the syscall hook and the resume hook call `klet_enter`. The resume hook makes a [new carrier’s first entry](carriers.md#entering-the-kernelet) as the exec completes. Each hook keeps its own Linux stack frame until the guest leaves. The [user-mode transition](into-user-mode-and-back.md) uses the saved continuation. Only a dying coroutine uses `klet_leave` and the one-way `klet_switch`.
 
 ## Where the stacks come from
 
@@ -180,7 +153,7 @@ klet_run_on_linux_stack:
 	RET
 ```
 
-A service runs on the Linux stack just below the frame `klet_enter` parked. `linux_sp` is where `klet_enter`'s `klet_switch` parked the Linux stack, that is, the lowest byte of it in use; everything below is free, and the service runs there.
+A service runs on the Linux stack just below the frame `klet_enter` parked. `linux_sp` is where `klet_resume_user` parked the Linux stack, that is, the lowest byte of it in use; everything below is free, and the service runs there.
 
 Every service in the table except one, `user_run`, goes through a stub: a stub packs the arguments into a small structure, calls `klet_run_on_linux_stack`, and unpacks the result.
 
@@ -227,6 +200,6 @@ Two services do not simply return: `user_run`, which leaves the kernelet stack a
 
 <div class="recap">
 
-**Recap.** Linux empties a task's kernel stack on every return to user mode; the kernel proper keeps a loop's frame alive across them. So kernelet code runs on kernelet stacks, 256 KiB each, from a per-sandbox pool over `vmalloc`, and the carrier switches between them and its Linux stack with `klet_switch`, a six-register coroutine switch. `klet_enter` hands control to the kernelet and `klet_leave` hands it back; every service call hops onto the Linux stack with `klet_run_on_linux_stack`, runs `klet_svc_body` there with the depth counter raised, and hops back.
+**Recap.** Linux unwinds its kernel stack on every return to user mode. The guest keeps its loop on a separate 256 KiB stack. The endovisor jumps to that loop and returns to the Linux hook on the Linux stack. Ordinary services run on the parked Linux stack through `klet_run_on_linux_stack`.
 
 </div>

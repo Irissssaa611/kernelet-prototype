@@ -16,28 +16,31 @@ vOSTD uses this distinction to charge timer ticks to the appropriate privilege l
 The endovisor reads and writes one `RawUserContext`.
 It contains the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), followed by the trap number, error code, fault address, FS and GS bases and selectors, and the user protection-key register (PKRU).
 
-On the endovisor's side, `user_run` is the one service that does not use the stub of the last chapter. It records the context, switches to the Linux stack, and does not come back until a hook brings the carrier into the kernelet again:
+The guest jumps to `klet_user_run` with a pointer to the context in RDI and a continuation address in RSI. The assembly saves the continuation and six callee-saved registers on the guest stack, then calls a short C helper. If the carrier still has a [time slice extension](../endovisor/carrier-scheduling.md#grant-lifetime), the helper gives it back before publishing the transition to user mode. It then checks for pending interrupts.
 
-*Simplified from `endovisor/carrier.c`: `klet_svc_user_run`.*
+*Simplified from `endovisor/carrier.c`, function `klet_prepare_user`.*
 
 ```c
-static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
+void *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
-	c->ctx = ctx;                               /* where the registers are, and where to put them later */
-	WRITE_ONCE(c->state, KLET_USER);            /* "in, or on the way to, user mode" */
-	smp_mb();                                   /* the state is published before the pending word is read: see virtual interrupts */
-	if (atomic_read(&c->vrec.pending)) {        /* a virtual interrupt arrived meanwhile */
+	if (unlikely(READ_ONCE(c->slice_deadline_ns)))
+		klet_svc_slice_yield(c->slice_id);
+	c->ctx = ctx;
+	WRITE_ONCE(c->state, KLET_USER);
+	smp_mb();
+	if (atomic_read(&c->vrec.pending)) {
 		WRITE_ONCE(c->state, KLET_RUNNING);
-		return KLET_RUN_KERNEL_EVENT;
+		return NULL;
 	}
-	klet_switch(&c->coro_sp, c->linux_sp);      /* to the Linux stack, inside whichever hook entered us */
-	return c->run_ret;                          /* ... much later, with the reason the hook recorded */
+
+	c->coro_sp = coro_sp;
+	return c->linux_sp;
 }
 ```
 
-The switch lands inside the `klet_enter` that last entered the kernelet on this carrier, which returns into its caller. That caller is always one of the two hooks: on the very first trip it is the resume hook, running on the carrier's way out of the [`execveat` that made it](carriers.md#a-carrier-is-born-by-fork-and-exec), and on every later trip it is whichever hook brought the carrier in.
+If an interrupt is pending, the assembly jumps straight back to the guest with reason 3. Otherwise it restores the Linux stack and returns to the hook that entered the guest. The first entry comes from the resume hook on the way out of the [exec that created the carrier](carriers.md#a-carrier-is-born-by-fork-and-exec). On later entries either hook may be the caller.
 
 ## Putting the registers where Linux will find them
 
@@ -111,7 +114,7 @@ static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
 }
 ```
 
-The `klet_enter` in the middle of the hook runs the kernel proper's whole handling of the call. `klet_enter` switches to the kernelet stack, where `user_run` is waiting inside `klet_switch`; `user_run` returns `0`; the loop invokes the callback with `UserSyscall` and resumes when the callback returns `false`; `user_run` switches back to the Linux stack, which lands *here*, just after `klet_enter`. Then the hook copies the kernelet's new registers out, returns `true`, and Linux returns to user mode with them, skipping its own system-call table entirely.
+The hook calls `klet_resume_user` through `klet_enter`. The assembly saves the Linux stack and jumps to the guest continuation with 0 in AX. The loop invokes its callback with `UserSyscall`. When the callback returns `false`, the loop prepares the next entry into user mode. The guest jumps to `klet_user_run`, which restores the Linux stack and returns to this invocation of the hook. The hook installs the result and returns `true`, so Linux skips its own syscall table.
 
 The kernel proper sees exactly the registers it would see on a machine. The `syscall` instruction itself overwrites two registers on the way in: it puts the return address in `rcx` and the flags in `r11`. `pt_regs` holds them as the instruction left them, and the call number is in `orig_ax`, where Linux's entry code put it.
 
@@ -133,7 +136,7 @@ sequenceDiagram
     L->>U: return to user mode
 ```
 
-Note what the sequence does *not* say: that the task which comes back is the one that left. Between the two switches the kernelet's own scheduler may have run another task, and then it is that task's `user_run` that leaves, with another thread's registers. Nothing in Linux's exit path minds, because everything Linux will restore from the stack is in `pt_regs`, and the hook overwrites all of it.
+The task that returns to user mode can differ from the one that issued the syscall. The hook copies the incoming registers into the outgoing task's own context before the guest can schedule. On return it installs the selected task's context in the carrier's `pt_regs`. A blocked task therefore keeps its registers even if it resumes on a different carrier. The scheduler never needs a pointer into a Linux stack.
 
 A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
 The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.

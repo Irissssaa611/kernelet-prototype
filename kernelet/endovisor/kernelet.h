@@ -221,7 +221,8 @@ struct klet_services {
 	void (*log_write)(const char *ptr, u64 len);
 	void *(*mem_alloc)(u64 size, u64 align);
 	void (*mem_free)(void *ptr, u64 size, u64 align);
-	u64 (*user_run)(struct klet_user_ctx *ctx);
+	// Jump with the context in RDI and the guest continuation in RSI.
+	void (*user_run)(void);
 	/* Tenant memory: a VmSpace is a Linux address space (space.c). */
 	s64 (*vm_create)(void);
 	s64 (*vm_destroy)(u64 space);
@@ -378,7 +379,6 @@ struct klet_carrier {
 	void *stack;
 	void *coro_sp;
 	void *linux_sp;
-	u64 run_ret;
 	struct klet_user_ctx *ctx;
 	struct klet_tls host_tls;
 	u32 host_pkru;
@@ -773,6 +773,9 @@ struct klet_svc_args {
 
 /* switch.S */
 void klet_switch(void **save_sp, void *new_sp);
+void klet_resume_user(void **save_sp, void *new_sp, u64 reason);
+void klet_user_run(void);
+void *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp);
 void klet_coro_trampoline(void);
 void klet_coro_main(struct klet_carrier *c);
 void klet_run_on_linux_stack(void *linux_sp, struct klet_svc_args *args);

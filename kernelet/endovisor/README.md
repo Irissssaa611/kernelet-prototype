@@ -63,7 +63,7 @@ Guest preemption guards and virtual IRQ masks cannot prevent this check.
 | `slice.c` | time slice grants, early returns and revocation | [Processor sharing] |
 | `sched.c` | the preempt notifiers (`klet_sched_in`/`out`: publishing the vCPU record pointer, arming the watch, accounting for stolen time) and `vcpu_on_spin` | [Tasks and virtual CPUs], [Virtual interrupts], [Processor sharing] |
 | `evict.c` | the eviction sweep: taking a processor back from kernelet code of a dying sandbox, armed by every end of a sandbox while it has carriers | [Stopping a kernelet] |
-| `switch.S` | `klet_switch` (the coroutine switch between a carrier's Linux stack and a kernelet stack), `klet_run_on_linux_stack` and the eviction exit stub | [Two stacks], [Processor sharing], [Stopping a kernelet] |
+| `switch.S` | `klet_resume_user` and `klet_user_run` for user-mode transitions, `klet_switch` for a departing coroutine, `klet_run_on_linux_stack` and the eviction exit stub | [Two stacks], [Processor sharing], [Stopping a kernelet] |
 
 Build products (`*.o`, `*.ko`, Kbuild's own files) are not in the repository.
 

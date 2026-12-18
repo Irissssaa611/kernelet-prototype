@@ -113,7 +113,7 @@ void klet_carrier_put(struct klet_carrier *c)
 }
 
 /*
- * Builds the bootstrap coroutine stack so that the first klet_switch() into it
+ * Builds the bootstrap coroutine stack so that the first klet_resume_user() into it
  * lands in klet_coro_trampoline with the carrier in %r12.
  */
 static void klet_coro_prepare(struct klet_carrier *c)
@@ -121,7 +121,7 @@ static void klet_coro_prepare(struct klet_carrier *c)
 	u64 *sp = (u64 *)((char *)c->stack + KLET_STACK_SIZE);
 
 	*--sp = 0; /* fake return address */
-	*--sp = (u64)klet_coro_trampoline; /* klet_switch's `ret` target */
+	*--sp = (u64)klet_coro_trampoline; // Initial jump target.
 	*--sp = 0; /* rbp */
 	*--sp = 0; /* rbx */
 	*--sp = (u64)c; /* r12: the carrier */
@@ -666,10 +666,9 @@ unsigned int klet_kstack_pool_destroy(struct klet_inst *inst,
 /* Runs on the Linux stack: gives control to the vCPU's kernelet code. */
 static void klet_enter(struct klet_carrier *c, u64 run_ret)
 {
-	c->run_ret = run_ret;
 	c->state = KLET_RUNNING;
 	c->depth = 0;
-	klet_switch(&c->linux_sp, c->coro_sp);
+	klet_resume_user(&c->linux_sp, c->coro_sp, run_ret);
 }
 
 /* Runs on a kernelet stack: gives control back to the Linux stack. */
@@ -2261,7 +2260,7 @@ static void klet_svc_fpu_load(const void *area, u64 len)
 }
 
 /*
- * Leaves the kernelet stack by itself: no stub.
+ * Publishes the parked guest stack and selects the Linux stack to resume.
  *
  * The carrier is marked as leaving *before* the pending word is read, so that a
  * virtual interrupt raised in the window is either seen here or makes the raiser
@@ -2269,7 +2268,7 @@ static void klet_svc_fpu_load(const void *area, u64 len)
  * hook is still running makes the exit loop run the hook again, because the
  * patched loop clears TIF_NOTIFY_RESUME before the hook, not after (klet_virq_raise).
  */
-static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
+void *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
@@ -2281,11 +2280,11 @@ static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
 	smp_mb();
 	if (atomic_read(&c->vrec.pending)) {
 		WRITE_ONCE(c->state, KLET_RUNNING);
-		return KLET_RUN_KERNEL_EVENT;
+		return NULL;
 	}
 
-	klet_switch(&c->coro_sp, c->linux_sp);
-	return c->run_ret;
+	c->coro_sp = coro_sp;
+	return c->linux_sp;
 }
 
 /*
@@ -2311,7 +2310,7 @@ const struct klet_services klet_services = {
 	.log_write = klet_svc_log_write,
 	.mem_alloc = klet_svc_mem_alloc,
 	.mem_free = klet_svc_mem_free,
-	.user_run = klet_svc_user_run,
+	.user_run = klet_user_run,
 	.vm_create = klet_svc_vm_create,
 	.vm_destroy = klet_svc_vm_destroy,
 	.vm_activate = klet_svc_vm_activate,

@@ -22,8 +22,6 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
-use crate::arch::trap::RawUserContext;
-
 /// The interface version shared by the endovisor UAPI and the image ABI.
 pub const KLET_VERSION: u64 = include!(concat!(env!("OUT_DIR"), "/klet_version.rs"));
 
@@ -178,12 +176,14 @@ pub struct Services {
     pub mem_alloc: unsafe extern "C" fn(size: u64, align: u64) -> *mut u8,
     /// Frees a block from [`Services::mem_alloc`].
     pub mem_free: unsafe extern "C" fn(ptr: *mut u8, size: u64, align: u64),
-    /// Enters user mode with `ctx`.
+    /// Jump target for user entry. Never call this as a Rust or C function.
+    /// RDI holds the raw context and RSI the continuation on the guest stack.
+    /// The continuation receives the reason in RAX.
     ///
     /// Returns 0 for a system call, 1 for an exception (with `trap_num`,
     /// `error_code` and `fault_addr` filled in), 2 for an interrupt of guest
     /// userspace, or 3 for one pending during guest kernel preparation.
-    pub user_run: unsafe extern "C" fn(ctx: *mut RawUserContext) -> u64,
+    pub user_run: unsafe extern "C" fn() -> !,
     /// Creates a Linux address space with its one area over the whole user
     /// range. Returns the space id (> 0) or a negated error. Sleeps.
     pub vm_create: unsafe extern "C" fn() -> i64,
