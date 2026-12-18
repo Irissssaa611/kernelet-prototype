@@ -266,7 +266,7 @@ Page faults on tenant memory take a shorter path through the endovisor's own fau
 ```
 INIT: loading endovisor.ko klet_test_hooks=1
 endovisor: loading out-of-tree module taints kernel.
-kernelet: endovisor loaded: /dev/endovisor, API 2, image ABI 11, fpu area 2432 B, tsc 2993050 kHz, TEST HOOK on
+kernelet: endovisor loaded: /dev/endovisor, API 2, image ABI 0, fpu area 2432 B, tsc 2993050 kHz, TEST HOOK on
 INIT: running /tests/10-hello
 RUN-TEST: running /holder register hello /hello.image
 kernelet: PIE image loaded: 159744 bytes, 143360 shared, 16384 private per instance, 544 relative relocations

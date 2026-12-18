@@ -162,7 +162,7 @@ static void malformed_images(int sys_fd, const char *path)
 		"invalid CPU-local alignment",
 		"relocation over CPU-local alignment",
 		"ABI 10 table at segment end",
-		"truncated ABI 11 table",
+		"truncated entry table with matching ABI version",
 		"CPU-local entry fields outside the file",
 	};
 	struct stat st;

@@ -340,7 +340,7 @@ Interrupt latency can delay the actual switch, and several carriers can receive 
 ### Linux integration
 
 The pseudocode describes the design. The Linux 6.16 build in this tree lacks the guest return check.
-[Image ABI 11](../design/the-kernelet-abi.md#the-three-tables) exposes the guard count.
+The [image ABI](../design/the-kernelet-abi.md#the-three-tables) exposes the guard count.
 The dispatch indication, grant indication and return service require an ABI extension.
 
 A carrier runs guest kernel code, so Linux cannot use a user thread's rseq registration.

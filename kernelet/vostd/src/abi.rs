@@ -24,8 +24,12 @@ use core::{
 
 use crate::arch::trap::RawUserContext;
 
-/// The base image ABI. An image declares required table extensions in its boot requirements.
-pub const KLET_ABI_VERSION: u64 = 11;
+/// The base image ABI version.
+///
+/// Keep this at `0` until the image ABI stabilizes.
+/// Development builds may be incompatible even when both report `0`.
+/// An image declares required table extensions in its boot requirements.
+pub const KLET_ABI_VERSION: u64 = 0;
 
 const KLET_BOOT_STABLE_TSC: u32 = 1 << 0;
 const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;

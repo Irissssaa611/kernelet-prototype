@@ -106,9 +106,13 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
 };
 ```
 
-The endovisor and vOSTD both use image ABI version 11.
-At registration the endovisor checks `abi_version` before requiring the full ABI 11 entry table.
-An older, shorter table returns `EPROTO` for the version mismatch.
+During prototyping, the endovisor and vOSTD keep `KLET_ABI_VERSION` at `0` even when the image ABI changes incompatibly.
+Two builds reporting `0` can disagree on table layouts or field meanings.
+After an ABI change, rebuild the endovisor and all kernelet images from the same revision.
+The first stable image ABI will use version `1`. Only incompatible changes will increment the version after that.
+
+At registration the endovisor checks `abi_version` before requiring the full entry table.
+A version mismatch returns `EPROTO` even if the table is shorter than expected.
 The entire 56-byte table must lie in the file-backed part of the writable segment.
 Registration returns `ENOEXEC` if any part of the table lies in the zero-filled tail, even when relocations would initialize it.
 Registration fails with `ENOEXEC` if `max_vcpus` is zero or `boot_requirements` contains unknown bits.
@@ -128,7 +132,6 @@ Registration returns `ENOEXEC` for invalid bounds, invalid alignment or a reloca
 Each carrier gets an aligned copy of the relocated bytes immediately after its [virtual CPU record](tasks-and-virtual-cpus.md#the-virtual-cpu-record).
 The endovisor publishes the record pointer at the kernel GS displacement in `gs_vrec` before guest execution.
 The displacement belongs to the running host build.
-Rebuild older guest images for ABI 11.
 
 ## The grant and the direct map
 

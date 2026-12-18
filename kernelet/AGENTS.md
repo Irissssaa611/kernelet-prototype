@@ -6,6 +6,12 @@
 - Test jobs that use a development image may pull it, but must never build or publish it, including when a pull fails.
 - When a test needs a different development image, submit a dedicated image PR to build and publish a new version first. Once that version is available from the registry, update the test's image reference and run the tests against it.
 
+## Image ABI versioning
+
+Keep `KLET_ABI_VERSION` at `0` in both `endovisor/kernelet.h` and `vostd/src/abi.rs` throughout prototyping, even for incompatible changes.
+After an ABI change, rebuild the endovisor and all kernelet images from the same revision.
+Use version `1` for the first stable image ABI. After that, increment the version only for incompatible changes.
+
 ## Scripts and directory documentation
 
 - Give every script a `--help` option that prints usage and exits before starting work.
