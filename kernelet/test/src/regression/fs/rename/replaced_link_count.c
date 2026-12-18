@@ -1,0 +1,1 @@
+../../../../../../test/initramfs/src/regression/fs/rename/replaced_link_count.c

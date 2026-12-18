@@ -142,6 +142,9 @@ with_fixture /dev/vdb ./exfat/read_eof
 ./isolation/chroot
 ./isolation/pivot_root
 
+TEST_TMPDIR=/tmp ./link/link_unlinked
+TEST_TMPDIR=/ext2 with_fixture /dev/vda ./link/link_unlinked
+
 ./mount/listmount
 ./mount/mount_api
 ./mount/mount_capability
@@ -156,8 +159,11 @@ TEST_TMPDIR=/ext2 with_fixture /dev/vda ./name_max/name_max
 ./overlayfs/lchown_lower_symlink
 ./overlayfs/link_lower_file
 ./overlayfs/mknod_whiteout_rejected
+./overlayfs/nested_metacopy_redirect
+./overlayfs/opaque_redirect
 ./overlayfs/ovl_test
 ./overlayfs/readdir_small_buffer
+./overlayfs/redirect_metacopy
 ./overlayfs/rmdir_lower_only_nonempty
 ./overlayfs/sparse_copyup_consistency
 ./overlayfs/xino_dino_identity
@@ -165,6 +171,7 @@ TEST_TMPDIR=/ext2 with_fixture /dev/vda ./name_max/name_max
 ./procfs/dentry_cache
 ./procfs/fd
 ./procfs/getdents
+./procfs/mounts
 ./procfs/mountstats
 ./procfs/pid_mem
 ./procfs/proc_fd_open_fifo_after_setid
@@ -179,12 +186,15 @@ TEST_TMPDIR=/ext2 with_fixture /dev/vda ./name_max/name_max
 ./pseudofs/pseudo_inode
 ./pseudofs/pseudo_mount
 
+./ramfs/fallocate
 ./ramfs/read_eof
 ./ramfs/read_truncate_race
 ./ramfs/readdir
 
 ./rename/permission
 ./rename/same_inode
+TEST_TMPDIR=/tmp ./rename/replaced_link_count
+TEST_TMPDIR=/ext2 with_fixture /dev/vda ./rename/replaced_link_count
 
 ./statx/btime
 

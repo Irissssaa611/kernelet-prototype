@@ -1,0 +1,1 @@
+../../../../../test/initramfs/src/regression/network/uevent_userspace.c
