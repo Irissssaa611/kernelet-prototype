@@ -29,8 +29,25 @@ const date = (r) =>
   });
 const current = () => history[selectedRun];
 const definition = () => catalog[$("work").value].metrics[$("metric").value];
+const isMean = () => $("work").value === "lmbench";
+const displayValue = (point) =>
+  point.value == null
+    ? "N/A"
+    : fmt(point.value) + (isMean() ? "×" : " " + point.unit);
 const start = () => Math.max(0, windowEnd - windowSize + 1);
 function record(i, key) {
+  if (isMean()) {
+    const suite = history[i].suites.lmbench;
+    if (!suite?.shared)
+      return { reason: "No LMbench metrics shared by all four systems." };
+    return {
+      value: suite.scores[key],
+      unit: "×",
+      cohort: suite.cohort,
+      output:
+        "Geometric mean relative to the Linux VM (1.00×). Each workload has equal weight.",
+    };
+  }
   const result = series?.[$("metric").value]?.[history[i].id]?.[key];
   if (!result) return { reason: "Metric was outside this run’s inventory." };
   if (result.unit !== definition().unit)
@@ -59,11 +76,18 @@ async function loadWorkload(preferred) {
   const job = catalog[$("work").value];
   const keys = Object.keys(job.metrics).sort();
   $("metric").replaceChildren(
-    ...keys.map((k) => new Option(job.metrics[k].title, k)),
+    ...keys.map(
+      (k) =>
+        new Option(
+          isMean() ? "Geometric mean vs. Linux" : job.metrics[k].title,
+          k,
+        ),
+    ),
   );
   if (keys.includes(preferred)) $("metric").value = preferred;
   series = null;
   render();
+  if (isMean()) return;
   try {
     const data = await read("../workloads/" + job.file);
     if (request !== generation) return;
@@ -94,8 +118,15 @@ function render() {
   $("action").href = repo + "/actions/runs/" + r.id + "/attempts/" + r.attempt;
   $("machine").textContent = r.boot ? r.boot.slice(0, 12) : "Unknown";
   $("machine").title = r.kernel || "";
-  $("coverage").textContent =
-    r.measured + " / " + r.expected + " metric values";
+  const suite = r.suites.lmbench;
+  $("coverage").textContent = isMean()
+    ? suite
+      ? `${suite.workloadCount} workloads · ${suite.shared} / ${suite.metricCount} metrics`
+      : "No LMbench results"
+    : r.measured + " / " + r.expected + " metric values";
+  $("valueHeading").textContent = isMean()
+    ? "Relative score"
+    : "Measured value";
   $("trigger").textContent =
     { schedule: "Nightly", workflow_dispatch: "Manual" }[r.trigger] ||
     r.trigger;
@@ -107,9 +138,9 @@ function render() {
     const row = $("rows").insertRow();
     if (key === selectedSystem) {
       row.className = "activeRow";
-      $("rawTitle").textContent = label + " measurement";
-      $("samples").textContent =
-        point.value == null ? "N/A" : fmt(point.value) + " " + point.unit;
+      $("rawTitle").textContent =
+        label + (isMean() ? " score" : " measurement");
+      $("samples").textContent = displayValue(point);
       const config = point.settings;
       $("profile").textContent = config
         ? [
@@ -128,9 +159,8 @@ function render() {
             .filter(Boolean)
             .join(" · ")
         : "";
-      $("reason").textContent = series
-        ? point.reason || point.output || ""
-        : "Loading…";
+      $("reason").textContent =
+        isMean() || series ? point.reason || point.output || "" : "Loading…";
     }
     const btn = document.createElement("button");
     btn.className = "system rowpick";
@@ -145,8 +175,7 @@ function render() {
       cell.className = "num";
       return cell;
     });
-    value.textContent =
-      point.value == null ? "N/A" : fmt(point.value) + " " + point.unit;
+    value.textContent = displayValue(point);
     change.textContent = "—";
     if (point.value != null) {
       for (let j = selectedRun - 1; j >= 0; j--) {
@@ -172,7 +201,11 @@ function render() {
       }
     }
     status.textContent =
-      point.value != null ? "Measured" : point.status || "Unavailable";
+      point.value != null
+        ? isMean()
+          ? "Geometric mean"
+          : "Measured"
+        : point.status || "Unavailable";
     if (point.reason) status.title = point.reason;
   });
   document
@@ -243,18 +276,20 @@ function draw() {
     return;
   }
   const max = Math.max(...points.map((p) => p.value), 0.000001);
-  const magnitude = 10 ** Math.floor(Math.log10(max / 4));
+  const target = max / (isMean() ? 5 : 4);
+  const magnitude = 10 ** Math.floor(Math.log10(target));
   const step =
-    [1, 2, 2.5, 5, 10].find((n) => n * magnitude >= max / 4) * magnitude;
-  const y = (v) => bottom - ((bottom - top) * v) / (4 * step);
-  ctx.fillText(definition().unit, 4, 13);
-  for (let j = 0; j <= 4; j++) {
+    [1, 2, 2.5, 5, 10].find((n) => n * magnitude >= target) * magnitude;
+  const ticks = isMean() ? Math.ceil(max / step) : 4;
+  const y = (v) => bottom - ((bottom - top) * v) / (ticks * step);
+  if (!isMean()) ctx.fillText(definition().unit, 4, 13);
+  for (let j = 0; j <= ticks; j++) {
     ctx.strokeStyle = "#dde6e2";
     ctx.beginPath();
     ctx.moveTo(left, y(j * step));
     ctx.lineTo(right, y(j * step));
     ctx.stroke();
-    ctx.fillText(fmt(step * j), 4, y(j * step) + 4);
+    ctx.fillText(fmt(step * j) + (isMean() ? "×" : ""), 4, y(j * step) + 4);
   }
   ctx.fillStyle = "#eaf4ef";
   ctx.fillRect(x(selectedRun) - 4, top, 8, bottom - top);
@@ -350,15 +385,28 @@ $("metric").onchange = render;
 $("work").onchange = () => loadWorkload();
 new ResizeObserver(draw).observe($("chart"));
 try {
-  const index = await read("../index.json");
+  const index = await read("../index.json?v=suites");
   history = index.runs;
   catalog = index.workloads;
   const names = Object.keys(catalog).sort();
+  if (history.some((r) => r.suites.lmbench)) {
+    catalog.lmbench = {
+      metrics: {
+        geomean: { title: "LMbench geometric mean", unit: "×", higher: true },
+      },
+    };
+    names.unshift("lmbench");
+  }
   if (!history.length || !names.length)
     notice("No benchmark runs have been published yet.");
   else {
-    $("work").replaceChildren(...names.map((name) => new Option(name, name)));
-    const preferred = query.get("workload") || "lmbench/process_getppid_lat";
+    $("work").replaceChildren(
+      ...names.map(
+        (name) =>
+          new Option(name === "lmbench" ? "LMbench · Overall" : name, name),
+      ),
+    );
+    const preferred = query.get("workload") || names[0];
     if (names.includes(preferred)) $("work").value = preferred;
     selectedRun = history.findIndex((r) => r.id === query.get("run"));
     windowEnd = history.length - 1;

@@ -11,6 +11,8 @@ const labels = systems.map(([key, label]) =>
 );
 const visible = new Set(systems.map(([key]) => key));
 let run,
+  runIndex,
+  suiteScores,
   rows = [],
   suites = new Map();
 
@@ -74,30 +76,6 @@ function metricRows(record) {
     }
   }
   return result;
-}
-function geometricMean(values) {
-  if (!values.length) return null;
-  return Math.exp(
-    values.reduce((sum, v) => sum + Math.log(v), 0) / values.length,
-  );
-}
-function aggregate(metrics) {
-  const workloads = new Map();
-  let shared = 0;
-  for (const row of metrics) {
-    if (!row.shared) continue;
-    if (!workloads.has(row.workload)) workloads.set(row.workload, []);
-    workloads.get(row.workload).push(row);
-    shared++;
-  }
-  const scores = systems.map((_, i) =>
-    geometricMean(
-      Array.from(workloads.values(), (group) =>
-        geometricMean(group.map((row) => row.scores[i])),
-      ),
-    ),
-  );
-  return { scores, shared, workloadCount: workloads.size };
 }
 function showDialog(title, ...content) {
   $("heading").textContent = title;
@@ -188,7 +166,7 @@ function drawScores() {
   });
   const body = table.createTBody();
   for (const [group, metrics] of suites) {
-    const total = aggregate(metrics);
+    const total = suiteScores[group];
     const row = body.insertRow();
     const heading = element("th");
     heading.scope = "row";
@@ -210,8 +188,13 @@ function drawScores() {
           " metrics",
       ),
     );
+    if (group === "lmbench") {
+      const params = new URLSearchParams({ workload: group, run: run.id });
+      heading.append(link("Mean trend →", "trends/?" + params));
+    }
     row.append(heading);
-    for (const score of total.scores) {
+    for (const [key] of systems) {
+      const score = total.scores[key];
       const cell = row.insertCell();
       cell.textContent = ratio(score);
       if (score == null)
@@ -225,10 +208,12 @@ function drawPlot() {
   const totals = Array.from(suites, ([group, metrics]) => ({
     group,
     metrics,
-    ...aggregate(metrics),
+    ...suiteScores[group],
   }));
   const logs = totals.flatMap((total) =>
-    total.scores.filter((s) => s != null).map(Math.log2),
+    Object.values(total.scores)
+      .filter((s) => s != null)
+      .map(Math.log2),
   );
   const step = Math.max(
     1,
@@ -274,8 +259,9 @@ function drawPlot() {
     }
     if (!suite.shared)
       track.append(element("span", "No four-system overlap", "no-overlap"));
-    suite.scores.forEach((score, i) => {
-      if (score == null || !visible.has(systems[i][0])) return;
+    systems.forEach(([key], i) => {
+      const score = suite.scores[key];
+      if (score == null || !visible.has(key)) return;
       const point = symbol(i);
       point.classList.add("point");
       point.style.left = position(Math.log2(score));
@@ -372,6 +358,7 @@ async function loadRun() {
     const record = await read(path);
     if ($("run").value !== id) return;
     run = record;
+    suiteScores = runIndex.get(id).suites;
     rows = metricRows(run);
     const groups = new Set(rows.map((row) => row.group));
     suites = new Map(
@@ -424,7 +411,8 @@ $("method").onclick = () =>
 $("run").onchange = loadRun;
 $("search").oninput = drawTables;
 try {
-  const { branch, runs } = await read("index.json");
+  const { branch, runs } = await read("index.json?v=suites");
+  runIndex = new Map(runs.map((entry) => [String(entry.id), entry]));
   $("branch").textContent = branch;
   if (!runs.length) notice("No benchmark runs have been published yet.");
   else {

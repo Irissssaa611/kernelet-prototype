@@ -1,3 +1,5 @@
 # Historical trends page
 
-The trends HTML entry point loads the shared dashboard scripts and published measurement records.
+The Trends page defaults to the LMbench geometric mean when the branch has LMbench results.
+It reads suite scores from `index.json`, just like the summary.
+Individual measurements load on demand from `workloads/`.
