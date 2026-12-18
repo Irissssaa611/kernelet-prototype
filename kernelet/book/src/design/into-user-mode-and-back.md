@@ -140,8 +140,15 @@ The task that returns to user mode can differ from the one that issued the sysca
 
 A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
 The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.
-On guest entry the endovisor validates the selectors and bases, saves the carrier's own TLS and PKRU, and installs the guest values.
-On a syscall, fault, or interrupt from guest userspace, it records the guest selectors, bases and PKRU before restoring the carrier's state.
+Before entering guest userspace, the endovisor validates the selectors and bases and installs the selected thread's TLS and PKRU.
+On a syscall, fault, or interrupt, it reads the live hardware values back into that thread's context.
+This captures changes made directly by userspace with `WRFSBASE` or `WRGSBASE`.
+The endovisor restores the carrier's PKRU before running guest kernel code.
+
+With FSGSBASE and null selectors on both sides, Linux preserves the user bases across scheduling.
+The carrier can leave those bases installed and compare them with the next thread's values on return.
+It saves its own TLS before the first installation and restores it on detach or when leaving this fast path.
+Without FSGSBASE or with nonzero selectors, it restores its own TLS on every event.
 Linux's inactive user GS helper keeps the host kernel's per-CPU GS available throughout the exchange.
 
 ## Coming back by an exception

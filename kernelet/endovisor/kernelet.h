@@ -381,6 +381,7 @@ struct klet_carrier {
 	void *linux_sp;
 	struct klet_user_ctx *ctx;
 	struct klet_tls host_tls;
+	bool guest_tls_installed;
 	u32 host_pkru;
 
 	/*

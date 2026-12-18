@@ -346,6 +346,7 @@ static void klet_exit_user_tls(struct klet_carrier *c)
 {
 	preempt_disable();
 	klet_set_tls(NULL, &c->host_tls);
+	c->guest_tls_installed = false;
 	write_pkru(c->host_pkru);
 	preempt_enable();
 	c->user_live = false;
@@ -357,7 +358,7 @@ static void klet_exit_user_tls(struct klet_carrier *c)
  */
 static void klet_detach(struct klet_carrier *c)
 {
-	if (c->user_live)
+	if (c->guest_tls_installed)
 		klet_exit_user_tls(c);
 	clear_syscall_work(KERNELET);
 	current->carrier_hooks = NULL;
@@ -745,6 +746,7 @@ static bool klet_user_selector(u16 selector)
 static bool klet_install_guest_tls(struct klet_carrier *c)
 {
 	struct klet_user_ctx *x = c->ctx;
+	struct klet_tls from;
 	struct klet_tls guest = {
 		.fs = READ_ONCE(x->fs_base),
 		.gs = READ_ONCE(x->gs_base),
@@ -774,9 +776,12 @@ static bool klet_install_guest_tls(struct klet_carrier *c)
 	}
 
 	preempt_disable();
-	c->host_tls = klet_read_tls();
+	from = klet_read_tls();
+	if (!c->guest_tls_installed)
+		c->host_tls = from;
 	c->host_pkru = read_pkru();
-	klet_set_tls(&c->host_tls, &guest);
+	klet_set_tls(&from, &guest);
+	c->guest_tls_installed = true;
 	write_pkru(READ_ONCE(x->pkru));
 	preempt_enable();
 	return true;
@@ -829,7 +834,14 @@ static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
 	x->pkru = read_pkru();
 	x->fs_base = guest.fs;
 	x->gs_base = guest.gs;
-	klet_set_tls(&guest, &c->host_tls);
+	// With FSGSBASE, Linux preserves both user bases across scheduling.
+	// Keep them installed until the next validated context or detach.
+	// Always restore host PKRU before running guest kernel code.
+	if (!boot_cpu_has(X86_FEATURE_FSGSBASE) || guest.fsindex ||
+	    guest.gsindex || c->host_tls.fsindex || c->host_tls.gsindex) {
+		klet_set_tls(&guest, &c->host_tls);
+		c->guest_tls_installed = false;
+	}
 	write_pkru(c->host_pkru);
 	preempt_enable();
 	x->rax = regs->orig_ax;
@@ -1243,7 +1255,7 @@ static void klet_on_resume(struct pt_regs *regs)
 			if (c->forced_fatal_seen)
 				return;
 			c->forced_fatal_seen = true;
-			if (c->user_live)
+			if (c->guest_tls_installed)
 				klet_exit_user_tls(c);
 			pr_info("kernelet: sandbox %d: vcpu %d carrier (pid %d) has signal %d pending that Linux made fatal%s; left for Linux to deliver\n",
 				c->inst->slot, c->vcpu, current->pid, fatal,
