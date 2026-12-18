@@ -96,7 +96,7 @@ struct UserSide {
     vm_space: Arc<VmSpace>,
     /// What goes in `rdi` on the first entry to user mode.
     role: u64,
-    /// Saved on each return from `UserMode::execute`.
+    /// Saved on each user-mode callback.
     fpu: SpinLock<FpuContext>,
 }
 
@@ -688,27 +688,17 @@ fn run_user_thread() {
         UserMode::new(ctx)
     };
 
-    loop {
-        let reason = user_mode.execute(user);
+    user_mode.loop_with_until(user, |user, reason, ctx| {
         user.fpu.disable_irq().lock().save();
-        let ctx = user_mode.context_mut();
         match reason {
-            ReturnReason::UserSyscall => {
-                if handle_syscall(info, ctx) {
-                    return;
-                }
-            }
+            ReturnReason::UserSyscall => handle_syscall(info, ctx),
             ReturnReason::UserException => {
                 println!("SCHED: t{} unexpected exception, giving up", info.id);
                 poweroff(ExitCode::Failure);
             }
-            ReturnReason::KernelEvent => {
-                if past_deadline() || now_ms() >= info.deadline_ms {
-                    return;
-                }
-            }
+            ReturnReason::KernelEvent => past_deadline() || now_ms() >= info.deadline_ms,
         }
-    }
+    });
 }
 
 static FPU_CHECKINS: AtomicU64 = AtomicU64::new(0);
@@ -917,11 +907,8 @@ mod scheduling_tests {
                 assert!(!past_deadline(), "no user timer event");
             }
 
-            fn on_user_interrupt(&self) {
-                ostd::task::scheduler::might_preempt();
-            }
-
             fn has_kernel_event(&self) -> bool {
+                ostd::task::scheduler::might_preempt();
                 PENDING.load(Ordering::Relaxed)
             }
         }
@@ -943,10 +930,10 @@ mod scheduling_tests {
         let mut ctx = UserContext::default();
         ctx.set_instruction_pointer(ENTRY_POINT);
         ctx.set_rdi(0);
-        assert_eq!(
-            UserMode::new(ctx).execute(&Hooks),
-            ReturnReason::KernelEvent
-        );
+        UserMode::new(ctx).loop_with_until(&Hooks, |_, reason, _| {
+            assert_eq!(reason, ReturnReason::KernelEvent);
+            true
+        });
         println!("SCHED-EVENT handled before user reentry");
     }
 

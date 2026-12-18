@@ -17,6 +17,7 @@ ignore = [
     "src/sync/wait.rs",
     "src/task/scheduler/info.rs",
     "src/task/utils.rs",
+    "src/user.rs",
     "src/util/either.rs",
     "src/util/id_set.rs",
     "src/util/macros.rs",

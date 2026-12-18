@@ -5,6 +5,7 @@
 use crate::{
     abi::{KLET_RUN_EXCEPTION, KLET_RUN_KERNEL_EVENT, KLET_RUN_SYSCALL, KLET_RUN_USER_EVENT},
     arch::trap::RawUserContext,
+    irq::DisabledLocalIrqGuard,
     mm::Vaddr,
     user::{ReturnReason, UserContextApi, UserContextApiInternal, UserModeHooks},
 };
@@ -87,6 +88,7 @@ impl GsBase {
 pub struct UserContext {
     user_context: RawUserContext,
     exception: Option<CpuException>,
+    return_reason: u64,
 }
 
 /// General registers.
@@ -279,65 +281,63 @@ impl UserContext {
 }
 
 impl UserContextApiInternal for UserContext {
-    fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
+    fn run(&mut self, guard: &DisabledLocalIrqGuard) {
         self.user_context.general.rflags |= RFLAGS_IF;
+        let fs = USER_FS.load_with(guard);
+        let gs = USER_GS.load_with(guard);
+        self.user_context.fs_base = fs.base;
+        self.user_context.fsindex = fs.selector;
+        self.user_context.gs_base = gs.base;
+        self.user_context.gsindex = gs.selector;
+        self.return_reason = self.user_context.run();
+        USER_FS.store_with(
+            guard,
+            FsBase {
+                base: self.user_context.fs_base,
+                selector: self.user_context.fsindex,
+            },
+        );
+        USER_GS.store_with(
+            guard,
+            GsBase {
+                base: self.user_context.gs_base,
+                selector: self.user_context.gsindex,
+            },
+        );
+    }
 
-        loop {
-            // A tick or kick may have arrived in a syscall or in user mode.
-            crate::task::scheduler::might_preempt();
-
-            let guard = crate::irq::disable_local();
-            hooks.pre_user_run(&guard);
-            let fs = USER_FS.load_with(&guard);
-            let gs = USER_GS.load_with(&guard);
-            self.user_context.fs_base = fs.base;
-            self.user_context.fsindex = fs.selector;
-            self.user_context.gs_base = gs.base;
-            self.user_context.gsindex = gs.selector;
-            let reason = self.user_context.run();
-            USER_FS.store_with(
-                &guard,
-                FsBase {
-                    base: self.user_context.fs_base,
-                    selector: self.user_context.fsindex,
-                },
-            );
-            USER_GS.store_with(
-                &guard,
-                GsBase {
-                    base: self.user_context.gs_base,
-                    selector: self.user_context.gsindex,
-                },
-            );
-            if reason == KLET_RUN_USER_EVENT || reason == KLET_RUN_KERNEL_EVENT {
+    fn handle_trap<H: UserModeHooks>(
+        &mut self,
+        hooks: &H,
+        guard: DisabledLocalIrqGuard,
+    ) -> Option<ReturnReason> {
+        match self.return_reason {
+            KLET_RUN_SYSCALL => Some(ReturnReason::UserSyscall),
+            KLET_RUN_EXCEPTION => {
+                let frame = self.as_trap_frame();
+                self.exception =
+                    CpuException::new(frame.trap_num, frame.error_code, frame.fault_addr);
+                Some(ReturnReason::UserException)
+            }
+            KLET_RUN_USER_EVENT | KLET_RUN_KERNEL_EVENT => {
                 // Attribute pending ticks before unmasking can drain them in kernel mode.
-                let level = if reason == KLET_RUN_USER_EVENT {
+                let level = if self.return_reason == KLET_RUN_USER_EVENT {
                     crate::cpu::PrivilegeLevel::User
                 } else {
                     crate::cpu::PrivilegeLevel::Kernel
                 };
                 crate::vcpu::deliver_no_switch(level);
+                drop(guard);
+                hooks
+                    .has_kernel_event()
+                    .then_some(ReturnReason::KernelEvent)
             }
-            drop(guard);
-            match reason {
-                KLET_RUN_SYSCALL => return ReturnReason::UserSyscall,
-                KLET_RUN_EXCEPTION => {
-                    self.exception = CpuException::new(
-                        self.user_context.trap_num,
-                        self.user_context.error_code,
-                        self.user_context.fault_addr,
-                    );
-                    return ReturnReason::UserException;
-                }
-                KLET_RUN_USER_EVENT | KLET_RUN_KERNEL_EVENT => {
-                    hooks.on_user_interrupt();
-                    if hooks.has_kernel_event() {
-                        return ReturnReason::KernelEvent;
-                    }
-                }
-                _ => panic!("unexpected user_run return value {reason}"),
-            }
+            reason => panic!("unexpected user_run return value {reason}"),
         }
+    }
+
+    fn as_trap_frame(&self) -> RawUserContext {
+        self.user_context
     }
 }
 

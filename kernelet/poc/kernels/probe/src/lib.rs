@@ -110,15 +110,14 @@ fn create_user_task(vm_space: Arc<VmSpace>) -> Arc<Task> {
             UserMode::new(user_ctx)
         };
 
-        loop {
-            let return_reason = user_mode.execute(&DummyUserHooks);
-            let user_context = user_mode.context_mut();
+        user_mode.loop_with_until(&DummyUserHooks, |_, return_reason, user_context| {
             match return_reason {
                 ReturnReason::UserSyscall => handle_syscall(user_context, vm_space),
                 ReturnReason::UserException => handle_exception(user_context, vm_space),
                 ReturnReason::KernelEvent => (),
             }
-        }
+            false
+        });
     }
 
     Arc::new(TaskOptions::new(user_task).data(vm_space).build().unwrap())

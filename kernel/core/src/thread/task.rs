@@ -145,15 +145,12 @@ pub(crate) fn create_new_user_task(
 }
 
 impl UserModeHooks for Context<'_> {
-    // vOSTD invokes this hook on return from a virtual interrupt that interrupted userspace.
-    #[cfg(feature = "kernelet")]
-    fn on_user_interrupt(&self) {
-        // A guest-user tick may wake a signal worker on this CPU. CpuSync's
-        // schedule hooks preserve the interrupted thread's registers across the switch.
-        ostd::task::scheduler::might_preempt();
-    }
-
     fn has_kernel_event(&self) -> bool {
+        // A virtual user tick may have woken a signal worker. Let it run
+        // before testing for signals, while CpuSync protects the user state.
+        #[cfg(feature = "kernelet")]
+        ostd::task::scheduler::might_preempt();
+
         self.has_pending()
     }
 

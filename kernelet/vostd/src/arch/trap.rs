@@ -9,6 +9,9 @@ use super::cpu::context::GeneralRegs;
 pub const USER_CS_VALUE: usize = 0x33;
 pub const USER_SS_VALUE: usize = 0x2b;
 
+/// The endovisor supplies the full trap frame in the image ABI.
+pub(crate) type TrapFrame = RawUserContext;
+
 /// Userspace context.
 ///
 /// On bare metal the trailing fields are filled in by the trap handler from the

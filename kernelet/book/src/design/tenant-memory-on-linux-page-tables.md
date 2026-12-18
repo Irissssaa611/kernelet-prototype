@@ -257,7 +257,7 @@ static vm_fault_t klet_space_report(struct vm_fault *vmf, bool mkwrite)
 }
 ```
 
-The handler cannot run the kernel proper where it stands, inside Linux's fault path with Linux's lock held. So it records the fault, flags the carrier, and tells Linux the fault is handled. Linux heads back to user mode to retry the instruction, passes through the exit loop, and the [resume hook](into-user-mode-and-back.md#coming-back-by-an-exception) enters the kernelet with `user_run` returning an exception. The kernel proper's own fault handler runs as a normal task, free to sleep, maps the page with its ordinary cursor, which is a `vm_map`, and calls `execute` again. The retried instruction finds the entry where the processor looks and does not fault a second time.
+The handler cannot run the kernel proper where it stands, inside Linux's fault path with Linux's lock held. So it records the fault, flags the carrier, and tells Linux the fault is handled. Linux heads back to user mode to retry the instruction, passes through the exit loop, and the [resume hook](into-user-mode-and-back.md#coming-back-by-an-exception) enters the kernelet with `user_run` returning an exception. The kernel proper's own fault handler runs as a normal task, free to sleep, maps the page with its ordinary cursor, which is a `vm_map`, and returns to the user-mode loop. The retried instruction finds the entry where the processor looks and does not fault a second time.
 
 ```mermaid
 sequenceDiagram

@@ -10,7 +10,7 @@
 
 </div>
 
-The kernel proper is built the other way around. Its `execute` call must *return* when the program makes a system call, into a function whose frame was there before the program ran. If kernelet code used the carrier's Linux stack, that frame would be discarded the moment the carrier returned to user mode.
+The kernel proper is built the other way around. A system call resumes the user-mode loop in the stack frame that was there before the program ran. If kernelet code used the carrier's Linux stack, that frame would be discarded the moment the carrier returned to user mode.
 
 The resolution is to give kernelet code stacks of its own. A **kernelet stack** is a block of kernel memory that the endovisor allocates and that the kernelet's tasks run on. The carrier *switches* onto a kernelet stack to run kernelet code and back onto its Linux stack to let Linux return to user mode. Linux's stack is empty exactly when Linux expects it to be, and the kernelet's stack holds the suspended loop exactly as the kernel proper expects.
 
@@ -26,7 +26,7 @@ flowchart TB
     end
     subgraph K[" "]
         direction TB
-        k0["<b>the task's kernelet stack, 256 KiB</b>"] ~~~ k1["user_task: the loop"] --> k2["execute()"] --> k3["user_run: parked in klet_switch"]
+        k0["<b>the task's kernelet stack, 256 KiB</b>"] ~~~ k1["user_task: the loop"] --> k2["loop_with_until()"] --> k3["user_run: parked in klet_switch"]
     end
     L -- "klet_switch: into the kernelet" --> B
     B -. "the kernelet's own task switch" .-> K

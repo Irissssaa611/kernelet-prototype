@@ -199,7 +199,7 @@ This leaves pending events for the next delivery opportunity so that a copy insi
 
 When the watch interrupts guest userspace, the endovisor saves the tenant's registers and returns `KLET_RUN_USER_EVENT` from `user_run`. If it finds an event before the tenant enters userspace, it returns `KLET_RUN_KERNEL_EVENT`. In both cases vOSTD drains the pending events before releasing the guard that protects the saved user context.
 
-With virtual interrupts unmasked, vOSTD calls `on_user_interrupt` before `has_kernel_event`. Asterinas can schedule a worker here to queue a timer signal. When the interrupted thread resumes, it checks for that signal before running another user instruction. Kernels that save user registers only after `execute` returns can leave this hook empty.
+With virtual interrupts unmasked, vOSTD calls `has_kernel_event`. Asterinas first lets the scheduler run a worker that may queue a timer signal. When the interrupted thread resumes, it checks for that signal before running another user instruction. A kernel that saves registers in its callback can report a pending event immediately and schedule after saving them.
 
 Before [entering user mode again](into-user-mode-and-back.md), vOSTD checks `might_preempt` with virtual interrupts enabled. A CPU-bound application can therefore lose its time slice even if it never issues a system call. The check precedes `pre_user_run`, where the scheduler test kernel loads the selected thread's floating-point state.
 

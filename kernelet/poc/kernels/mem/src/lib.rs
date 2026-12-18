@@ -404,45 +404,48 @@ impl Tenant {
         }
         loop {
             self.space.activate(&ostd::irq::disable_local());
-            match self.um.execute(&DummyUserHooks) {
-                ReturnReason::UserSyscall => {
-                    let ctx = self.um.context_mut();
-                    if ctx.rax() == SYS_REPORT {
-                        ctx.set_rax(0);
-                        return ctx.rdi() as u64;
-                    }
-                    if ctx.rax() == SYS_CHECKPOINT {
-                        ctx.set_rax(0);
-                        let n = CHECKPOINTS.fetch_add(1, Ordering::Relaxed) + 1;
-                        if n % 500 == 0 {
-                            println!(
-                                "MEM-REWIND checkpoints={} rewinds={}",
-                                n,
-                                REWINDS.load(Ordering::Relaxed)
-                            );
-                        }
-                        continue;
-                    }
-                    if ctx.rax() == SYS_REWIND {
-                        let (reg, mem) = (ctx.rdi(), ctx.rsi());
-                        ctx.set_rax(0);
-                        REWINDS.fetch_add(1, Ordering::Relaxed);
-                        expect(
-                            "E11 rewind: the tenant's register count kept up with its memory count",
-                            false,
-                            format_args!(
-                                "(register {}, memory {}: its registers were put back)",
-                                reg, mem
-                            ),
-                        );
-                        continue;
-                    }
-                    println!("MEM: unexpected system call {}", ctx.rax());
-                    poweroff(ExitCode::Failure);
-                }
-                ReturnReason::UserException => self.on_exception(),
-                ReturnReason::KernelEvent => {}
+            let mut fault = false;
+            self.um.loop_with_until(&DummyUserHooks, |_, reason, _| {
+                fault = reason == ReturnReason::UserException;
+                reason != ReturnReason::KernelEvent
+            });
+            if fault {
+                self.on_exception();
+                continue;
             }
+            let ctx = self.um.context_mut();
+            if ctx.rax() == SYS_REPORT {
+                ctx.set_rax(0);
+                return ctx.rdi() as u64;
+            }
+            if ctx.rax() == SYS_CHECKPOINT {
+                ctx.set_rax(0);
+                let n = CHECKPOINTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n % 500 == 0 {
+                    println!(
+                        "MEM-REWIND checkpoints={} rewinds={}",
+                        n,
+                        REWINDS.load(Ordering::Relaxed)
+                    );
+                }
+                continue;
+            }
+            if ctx.rax() == SYS_REWIND {
+                let (reg, mem) = (ctx.rdi(), ctx.rsi());
+                ctx.set_rax(0);
+                REWINDS.fetch_add(1, Ordering::Relaxed);
+                expect(
+                    "E11 rewind: the tenant's register count kept up with its memory count",
+                    false,
+                    format_args!(
+                        "(register {}, memory {}: its registers were put back)",
+                        reg, mem
+                    ),
+                );
+                continue;
+            }
+            println!("MEM: unexpected system call {}", ctx.rax());
+            poweroff(ExitCode::Failure);
         }
     }
 

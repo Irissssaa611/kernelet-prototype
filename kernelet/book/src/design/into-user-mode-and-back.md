@@ -1,44 +1,10 @@
 # Into user mode and back
 
-Everything is now in place for the hundred-line kernel to run its program. The kernel proper's task calls `execute`, which in vOSTD is the service `user_run`. This chapter follows that call out of the kernelet, through Linux, into user mode, and back in again on the program's first system call. At the end the kernel prints *Hello, world*.
+Everything is now in place for the hundred-line kernel to run its program. The task enters `UserMode::loop_with_until`. Each iteration uses the `user_run` service to enter user mode. This chapter follows that call out of the kernelet, through Linux, into user mode, and back in again on the program's first system call. At the end the kernel prints *Hello, world*.
 
 ## Leaving: the `user_run` service
 
-`UserContext::execute` in vOSTD, which `UserMode::execute` calls, keeps OSTD's signature and loop: where OSTD enters user mode with its own assembly and decodes the trap number, vOSTD calls `user_run` with a pointer to the context, and interprets the number it returns.
-
-*Simplified from `vostd/src/arch/cpu/context.rs`: `execute`.*
-
-```rust
-fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
-    self.user_context.general.rflags |= RFLAGS_IF;
-    loop {
-        crate::task::scheduler::might_preempt();
-        let guard = crate::irq::disable_local();
-        hooks.pre_user_run(&guard);
-        // Copy the active FS and GS selectors and bases into the context before user_run,
-        // then capture any changes the guest made before returning.
-        let reason = self.user_context.run();
-        match reason {
-            KLET_RUN_USER_EVENT => crate::vcpu::deliver_no_switch(PrivilegeLevel::User),
-            KLET_RUN_KERNEL_EVENT => crate::vcpu::deliver_no_switch(PrivilegeLevel::Kernel),
-            _ => {}
-        }
-        drop(guard);
-        match reason {
-            KLET_RUN_SYSCALL => return ReturnReason::UserSyscall,
-            KLET_RUN_EXCEPTION => {
-                self.exception = CpuException::new(trap_num, error_code, fault_addr);
-                return ReturnReason::UserException;
-            }
-            KLET_RUN_USER_EVENT | KLET_RUN_KERNEL_EVENT => {
-                hooks.on_user_interrupt();
-                if hooks.has_kernel_event() { return ReturnReason::KernelEvent; }
-            }
-            _ => unreachable!(),
-        }
-    }
-}
-```
+vOSTD shares the implementation of `UserMode::loop_with_until` with OSTD. The architecture-specific `UserContext::run` saves the active FS and GS state in the context, calls the endovisor and records the reason for the return. It updates the virtual FS and GS state before `handle_trap` unmasks virtual interrupts. The loop passes system calls, exceptions and pending kernel events to the kernel proper's callback. A callback that returns `true` ends the loop.
 
 Before each entry into user mode, vOSTD checks for a pending scheduling request. This covers both a timer interrupt in a CPU-bound application and a request raised during a system call. The check comes before `pre_user_run` so the task that resumes can restore its own user state.
 
@@ -145,7 +111,7 @@ static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
 }
 ```
 
-The `klet_enter` in the middle of the hook runs the kernel proper's whole handling of the call. `klet_enter` switches to the kernelet stack, where `user_run` is waiting inside `klet_switch`; `user_run` returns `0`; `execute` returns `UserSyscall`; the kernel proper's loop handles the call and calls `execute` again; `user_run` switches back to the Linux stack, which lands *here*, just after `klet_enter`. Then the hook copies the kernelet's new registers out, returns `true`, and Linux returns to user mode with them, skipping its own system-call table entirely.
+The `klet_enter` in the middle of the hook runs the kernel proper's whole handling of the call. `klet_enter` switches to the kernelet stack, where `user_run` is waiting inside `klet_switch`; `user_run` returns `0`; the loop invokes the callback with `UserSyscall` and resumes when the callback returns `false`; `user_run` switches back to the Linux stack, which lands *here*, just after `klet_enter`. Then the hook copies the kernelet's new registers out, returns `true`, and Linux returns to user mode with them, skipping its own system-call table entirely.
 
 The kernel proper sees exactly the registers it would see on a machine. The `syscall` instruction itself overwrites two registers on the way in: it puts the return address in `rcx` and the flags in `r11`. `pt_regs` holds them as the instruction left them, and the call number is in `orig_ax`, where Linux's entry code put it.
 
@@ -167,7 +133,7 @@ sequenceDiagram
     L->>U: return to user mode
 ```
 
-Note what the sequence does *not* say: that the task which comes back is the one that left. Between the two switches the kernelet's own scheduler may have run another task, and then it is that task's `execute` that leaves, with another thread's registers. Nothing in Linux's exit path minds, because everything Linux will restore from the stack is in `pt_regs`, and the hook overwrites all of it.
+Note what the sequence does *not* say: that the task which comes back is the one that left. Between the two switches the kernelet's own scheduler may have run another task, and then it is that task's `user_run` that leaves, with another thread's registers. Nothing in Linux's exit path minds, because everything Linux will restore from the stack is in `pt_regs`, and the hook overwrites all of it.
 
 A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
 The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.
@@ -177,7 +143,7 @@ Linux's inactive user GS helper keeps the host kernel's per-CPU GS available thr
 
 ## Coming back by an exception
 
-A tenant's fault must reach the kernel proper as `execute` returning `UserException`, with the trap number and, for a page fault, the address. A tenant's instruction can fault: divide by zero, an illegal instruction, a touch of an address with no mapping. On a machine, OSTD's trap handler would fill those in from the hardware.
+A tenant's fault must reach the kernel proper as a callback with `UserException`, with the trap number and, for a page fault, the address. A tenant's instruction can fault: divide by zero, an illegal instruction, a touch of an address with no mapping. On a machine, OSTD's trap handler would fill those in from the hardware.
 
 <div class="background">
 
@@ -291,7 +257,7 @@ The same flag keeps the hook from rewinding a tenant when it runs for Linux's ow
 
 One of the memory tests, `make -C poc mem-kill`, runs a tenant that keeps a count in a register and the same count in memory and reports the first moment they part, while it is preempted, signaled, and stopped and continued.
 
-Page faults on tenant memory take a shorter path through the endovisor's own fault handler, which sets `exc_pending` directly, as the chapter on tenant memory shows. What the kernel proper sees is the same in both cases: `execute` returns `UserException`, with a `CpuException::PageFault` carrying the address.
+Page faults on tenant memory take a shorter path through the endovisor's own fault handler, which sets `exc_pending` directly, as the chapter on tenant memory shows. What the kernel proper sees is the same in both cases: the callback receives `UserException`, with a `CpuException::PageFault` carrying the address.
 
 ## Hello, world
 
@@ -355,6 +321,6 @@ The build checks that the console file holds the greeting, that the serial log h
 
 <div class="recap">
 
-**Recap.** `execute` is the service `user_run`, which records the context, marks the carrier as in user mode, and switches to the Linux stack inside whatever hook last entered the kernelet. That hook copies the context into `pt_regs` and returns, and Linux returns to user mode. A system call brings the carrier back through the syscall hook, which copies `pt_regs` into the context and enters the kernelet, where `user_run` returns 0. An exception becomes a signal, which the resume hook takes off the queue before Linux delivers it and reports as `user_run` returning 1. The hundred-line kernel now prints its greeting.
+**Recap.** The user-mode loop invokes `user_run`, which records the context, marks the carrier as in user mode, and switches to the Linux stack inside whatever hook last entered the kernelet. That hook copies the context into `pt_regs` and returns, and Linux returns to user mode. A system call brings the carrier back through the syscall hook, which copies `pt_regs` into the context and enters the kernelet, where `user_run` returns 0. An exception becomes a signal, which the resume hook takes off the queue before Linux delivers it and reports as `user_run` returning 1. The hundred-line kernel now prints its greeting.
 
 </div>

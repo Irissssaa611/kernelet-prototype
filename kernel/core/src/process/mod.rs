@@ -34,10 +34,11 @@ pub(crate) use namespace::{
 };
 pub(crate) use pid_file::PidFile;
 pub use process::Process;
+#[cfg(not(feature = "kernelet"))]
+pub(crate) use process::enqueue_signal_async;
 pub(crate) use process::{
     ExitCode, INIT_PROCESS_PID, JobControl, Pgid, Pid, ProcessGroup, ReapedChildrenStats, Session,
-    Sid, Terminal, broadcast_signal_async, enqueue_signal_async, enqueue_signal_async_if,
-    spawn_init_process,
+    Sid, Terminal, broadcast_signal_async, enqueue_signal_async_if, spawn_init_process,
 };
 pub(crate) use process_filter::ProcessFilter;
 pub(crate) use process_vm::{INIT_STACK_SIZE, LockedHeap, ProcessVm, VmarSnapshot};

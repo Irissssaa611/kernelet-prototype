@@ -831,6 +831,7 @@ impl Process {
 ///
 /// This is the asynchronous version of [`Process::enqueue_signal`]. By asynchronous, this method
 /// submits a work item and returns, so this method doesn't sleep and can be used in atomic mode.
+#[cfg(not(feature = "kernelet"))]
 pub(crate) fn enqueue_signal_async(process: Weak<Process>, signum: SigNum) {
     enqueue_signal_async_if(process, signum, |_| true);
 }
