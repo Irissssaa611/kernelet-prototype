@@ -831,6 +831,8 @@ void klet_evict_arm(struct klet_inst *inst);
 void klet_watch_init(void);
 void klet_watch_exit(void);
 void klet_watch_arm(void);
+
+/* irq_return.c */
 bool klet_on_kernel_return(struct pt_regs *regs);
 
 /* the kernelet-stack pool, in carrier.c */
