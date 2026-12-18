@@ -15,7 +15,7 @@ use core::{
 use ostd::{
     boot::boot_info,
     mm::PAGE_SIZE,
-    power::{poweroff, ExitCode},
+    power::{ExitCode, poweroff},
     prelude::*,
 };
 

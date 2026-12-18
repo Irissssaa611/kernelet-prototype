@@ -148,7 +148,7 @@ fn is_native_integer<T: 'static>() -> bool {
         || id == TypeId::of::<isize>()
 }
 
-extern "C" {
+unsafe extern "C" {
     pub(crate) static __cpu_local_start: u8;
     pub(crate) static __cpu_local_end: u8;
 }

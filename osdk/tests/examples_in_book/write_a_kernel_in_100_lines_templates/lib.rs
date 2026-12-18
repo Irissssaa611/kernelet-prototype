@@ -13,12 +13,12 @@ use alloc::vec;
 
 use ostd::arch::cpu::context::UserContext;
 use ostd::mm::{
-    CachePolicy, FallibleVmRead, FrameAllocOptions, PageFlags, PageProperty, Vaddr, VmIo, VmSpace,
-    VmWriter, PAGE_SIZE,
+    CachePolicy, FallibleVmRead, FrameAllocOptions, PAGE_SIZE, PageFlags, PageProperty, Vaddr,
+    VmIo, VmSpace, VmWriter,
 };
-use ostd::power::{poweroff, ExitCode};
+use ostd::power::{ExitCode, poweroff};
 use ostd::prelude::*;
-use ostd::task::{disable_preempt, Task, TaskOptions};
+use ostd::task::{Task, TaskOptions, disable_preempt};
 use ostd::user::{DummyUserHooks, ReturnReason, UserMode};
 
 /// The kernel's boot and initialization process is managed by OSTD.

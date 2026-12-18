@@ -4,7 +4,7 @@
 
 use ostd_pod::Pod;
 
-use super::{word, Infallible, VmReader, VmWriter};
+use super::{Infallible, VmReader, VmWriter, word};
 use crate::{Error, Result};
 
 /// A marker trait for POD types that can be read or written with one instruction.

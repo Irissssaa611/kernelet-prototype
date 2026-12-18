@@ -56,13 +56,13 @@ unsafe impl InAtomicMode for DisabledLocalIrqGuard {}
 impl DisabledLocalIrqGuard {
     #[track_caller]
     fn new() -> Self {
-        if let Some(rec) = vcpu::try_vrec() {
-            if cpu_local::inc_irq_guard_count(rec) {
-                rec.last_irq_mask.store(
-                    core::ptr::from_ref(core::panic::Location::caller()).cast_mut(),
-                    Ordering::Relaxed,
-                );
-            }
+        if let Some(rec) = vcpu::try_vrec()
+            && cpu_local::inc_irq_guard_count(rec)
+        {
+            rec.last_irq_mask.store(
+                core::ptr::from_ref(core::panic::Location::caller()).cast_mut(),
+                Ordering::Relaxed,
+            );
         }
         Self { _private: () }
     }

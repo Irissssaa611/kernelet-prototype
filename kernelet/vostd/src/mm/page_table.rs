@@ -13,7 +13,7 @@
 //! The walk is the four-level x86-64 one; vOSTD refuses to start on a host
 //! that uses five levels.
 
-use super::{paddr_to_vaddr, Paddr, PageFlags, Vaddr, PAGE_SIZE};
+use super::{PAGE_SIZE, Paddr, PageFlags, Vaddr, paddr_to_vaddr};
 
 /// x86-64 page table entry bits.
 #[allow(dead_code)]
@@ -158,17 +158,16 @@ fn visit(
         }
         let e = read_entry(node, idx);
         if level == 1 {
-            if slot >= va {
-                if let Some(leaf) = leaf_of(e) {
-                    if !f(slot, leaf) {
-                        return false;
-                    }
-                }
-            }
-        } else if let Some(next) = child(e) {
-            if !visit(next, level - 1, slot, va, end, f) {
+            if slot >= va
+                && let Some(leaf) = leaf_of(e)
+                && !f(slot, leaf)
+            {
                 return false;
             }
+        } else if let Some(next) = child(e)
+            && !visit(next, level - 1, slot, va, end, f)
+        {
+            return false;
         }
     }
     true

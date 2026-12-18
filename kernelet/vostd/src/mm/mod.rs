@@ -18,10 +18,10 @@ use core::fmt::Debug;
 
 pub use self::{
     frame::{
+        Frame, FrameRef,
         allocator::FrameAllocOptions,
         segment::{Segment, USegment},
         untyped::{AnyUFrameMeta, UFrame},
-        Frame, FrameRef,
     },
     io::{
         Fallible, FallibleVmRead, FallibleVmWrite, Infallible, PodAtomic, PodOnce, VmIo, VmIoFill,

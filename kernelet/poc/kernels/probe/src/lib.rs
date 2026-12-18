@@ -35,12 +35,12 @@ use align_ext::AlignExt;
 use ostd::{
     arch::cpu::context::{CpuException, UserContext},
     mm::{
-        CachePolicy, FallibleVmRead, FrameAllocOptions, PageFlags, PageProperty, Vaddr, VmIo,
-        VmSpace, VmWriter, PAGE_SIZE,
+        CachePolicy, FallibleVmRead, FrameAllocOptions, PAGE_SIZE, PageFlags, PageProperty, Vaddr,
+        VmIo, VmSpace, VmWriter,
     },
-    power::{poweroff, ExitCode},
+    power::{ExitCode, poweroff},
     prelude::*,
-    task::{disable_preempt, Task, TaskOptions},
+    task::{Task, TaskOptions, disable_preempt},
     user::{DummyUserHooks, ReturnReason, UserMode},
 };
 

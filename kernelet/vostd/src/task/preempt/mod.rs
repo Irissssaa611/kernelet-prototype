@@ -6,7 +6,7 @@
 pub(crate) mod cpu_local;
 mod guard;
 
-pub use self::guard::{disable_preempt, DisabledPreemptGuard};
+pub use self::guard::{DisabledPreemptGuard, disable_preempt};
 
 /// Halts the virtual CPU until an interrupt if no preemption is required.
 ///

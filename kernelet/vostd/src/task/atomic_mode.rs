@@ -18,7 +18,9 @@ pub fn might_sleep() {
     if guard_count != 0 || irq_off {
         panic!(
             "this function might break atomic mode (guards = {}, interrupts masked = {}; last masked at {:?})",
-            guard_count, irq_off, crate::irq::last_mask()
+            guard_count,
+            irq_off,
+            crate::irq::last_mask()
         );
     }
 }

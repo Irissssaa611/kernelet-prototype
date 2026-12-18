@@ -41,7 +41,7 @@ pub mod info;
 use crate::{
     cpu::{CpuId, PinCurrentCpu},
     prelude::*,
-    task::{disable_preempt, preempt::cpu_local, processor, Task},
+    task::{Task, disable_preempt, preempt::cpu_local, processor},
     timer,
     utils::Once,
 };

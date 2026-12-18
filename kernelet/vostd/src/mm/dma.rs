@@ -6,8 +6,8 @@
 use core::{convert::Infallible as Never, fmt::Debug, marker::PhantomData, ops::Range};
 
 use super::{
-    io::util::{HasVmReaderWriter, VmReaderWriterResult},
     HasDaddr, HasPaddr, HasSize, Infallible, USegment, VmReader, VmWriter,
+    io::util::{HasVmReaderWriter, VmReaderWriterResult},
 };
 use crate::{Error, Result};
 

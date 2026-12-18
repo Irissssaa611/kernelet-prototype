@@ -8,12 +8,12 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering},
 };
 
-use super::{segment::Segment, AnyFrameMeta, Frame};
+use super::{AnyFrameMeta, Frame, segment::Segment};
 use crate::{
+    Error,
     mm::{self, Paddr},
     prelude::Result,
     sync::{LocalIrqDisabled, SpinLock},
-    Error,
 };
 
 type ErasedMetadata = dyn core::any::Any + Send + Sync;

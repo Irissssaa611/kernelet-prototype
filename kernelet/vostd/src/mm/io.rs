@@ -24,10 +24,11 @@ use ostd_pod::Pod;
 pub use traits::{FallibleVmRead, FallibleVmWrite, VmIo, VmIoFill, VmIoOnce};
 
 use super::{
+    PAGE_SIZE, Paddr, Vaddr,
     fault::{Access, Fault},
-    paddr_to_vaddr, page_table, Paddr, Vaddr, PAGE_SIZE,
+    paddr_to_vaddr, page_table,
 };
-use crate::{prelude::Result, Error};
+use crate::{Error, prelude::Result};
 
 /// A marker type for infallible memory accesses (kernel memory).
 pub struct Infallible;
@@ -251,7 +252,8 @@ impl<'a> VmReader<'a, Infallible> {
     ///
     /// `ptr` must be valid for reads of `len` bytes for the lifetime `'a`.
     pub unsafe fn from_kernel_space(ptr: *const u8, len: usize) -> Self {
-        Self::from_kernel_range(ptr as usize, len)
+        // SAFETY: The caller guarantees access to this exact range for the borrow.
+        unsafe { Self::from_kernel_range(ptr as usize, len) }
     }
 
     /// Converts to a fallible reader.
@@ -401,7 +403,8 @@ impl<'a> VmWriter<'a, Infallible> {
     ///
     /// `ptr` must be valid for writes of `len` bytes for the lifetime `'a`.
     pub unsafe fn from_kernel_space(ptr: *mut u8, len: usize) -> Self {
-        Self::from_kernel_range(ptr as usize, len)
+        // SAFETY: The caller guarantees access to this exact range for the borrow.
+        unsafe { Self::from_kernel_range(ptr as usize, len) }
     }
 
     /// Converts to a fallible writer.

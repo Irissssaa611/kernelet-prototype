@@ -4,10 +4,11 @@
 
 use core::{marker::PhantomData, ops::Range};
 
-use super::{allocator, AnyFrameMeta, Frame};
+use super::{AnyFrameMeta, Frame, allocator};
 use crate::mm::{
+    HasPaddr, HasSize, PAGE_SIZE, Paddr,
     io::{Infallible, VmReader, VmWriter},
-    paddr_to_vaddr, HasPaddr, HasSize, Paddr, PAGE_SIZE,
+    paddr_to_vaddr,
 };
 
 /// A contiguous run of frames of the grant; holds one reference on each.

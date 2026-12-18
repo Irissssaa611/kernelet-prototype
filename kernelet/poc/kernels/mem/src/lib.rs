@@ -58,23 +58,22 @@ use ostd::{
         read_tsc,
     },
     boot::{boot_info, smp::register_ap_entry},
-    cpu::{num_cpus, CpuId, PinCurrentCpu},
+    cpu::{CpuId, PinCurrentCpu, num_cpus},
     klet::{self, MemStats},
     mm::{
-        tlb::TlbFlushOp, CachePolicy, CursorMut, FallibleVmRead, FallibleVmWrite,
-        FrameAllocOptions, HasPaddr, PageFlags, PageProperty, UFrame, Vaddr, VmIo, VmQueriedItem,
-        VmReader, VmSpace, VmWriter, PAGE_SIZE,
+        CachePolicy, CursorMut, FallibleVmRead, FallibleVmWrite, FrameAllocOptions, HasPaddr,
+        PAGE_SIZE, PageFlags, PageProperty, UFrame, Vaddr, VmIo, VmQueriedItem, VmReader, VmSpace,
+        VmWriter, tlb::TlbFlushOp,
     },
-    power::{poweroff, ExitCode},
+    power::{ExitCode, poweroff},
     prelude::*,
     sync::{GuardTransfer, SpinLock},
     task::{
-        disable_preempt,
+        Task, TaskOptions, disable_preempt,
         scheduler::{
-            enable_preemption_on_cpu, info::CommonSchedInfo, inject_scheduler, EnqueueFlags,
-            LocalRunQueue, Scheduler, UpdateFlags,
+            EnqueueFlags, LocalRunQueue, Scheduler, UpdateFlags, enable_preemption_on_cpu,
+            info::CommonSchedInfo, inject_scheduler,
         },
-        Task, TaskOptions,
     },
     user::{DummyUserHooks, ReturnReason, UserContextApi, UserMode},
     util::id_set::Id,
@@ -980,8 +979,19 @@ fn func_main() {
     println!(
         "MEM-RESULT e10 pages={} before_mismatches={} to_none={} withheld_in={} vm_unmaps={} \
          read_faults={} signals={} marker_ok={} back={} withheld_out={} maps={} after_mismatches={} check_faults={}",
-        n, bad0, pr, d_none.withheld_in, d_none.unmaps, faults(&d_read), t.signals,
-        got as usize == SIGNAL_MARKER, pr2, d_back.withheld_out, d_back.maps, bad1, faults(&d_check)
+        n,
+        bad0,
+        pr,
+        d_none.withheld_in,
+        d_none.unmaps,
+        faults(&d_read),
+        t.signals,
+        got as usize == SIGNAL_MARKER,
+        pr2,
+        d_back.withheld_out,
+        d_back.maps,
+        bad1,
+        faults(&d_check)
     );
     expect(
         "E10: PROT_NONE round trip through the withheld set, contents intact",
@@ -1401,12 +1411,12 @@ static POOL_SIG: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
 
 const E8_PAGES: usize = 64;
 
-fn sig(paddr: usize, gen: u64) -> u64 {
-    ((paddr as u64) << 20) ^ gen ^ 0x5a5a_0000_0000_0000
+fn sig(paddr: usize, generation: u64) -> u64 {
+    ((paddr as u64) << 20) ^ generation ^ 0x5a5a_0000_0000_0000
 }
 
-fn fill_sig(f: &UFrame, gen: u64) {
-    let v = sig(f.paddr(), gen).to_le_bytes();
+fn fill_sig(f: &UFrame, generation: u64) {
+    let v = sig(f.paddr(), generation).to_le_bytes();
     let mut page = [0u8; PAGE_SIZE];
     page.as_chunks_mut::<8>().0.fill(v);
     f.write_bytes(0, &page).unwrap();
@@ -1449,9 +1459,9 @@ fn conc_a() {
     space.activate(&ostd::irq::disable_local());
     let pool = new_frames(E8_PAGES);
     *POOL_SIG.lock() = pool.iter().map(|f| f.paddr()).collect();
-    let mut gen = 1u64;
+    let mut generation = 1u64;
     for f in &pool {
-        fill_sig(f, gen);
+        fill_sig(f, generation);
     }
 
     // E8.1
@@ -1466,9 +1476,9 @@ fn conc_a() {
         // "Reuse": the frames get new contents only after the unmap returned,
         // which, because of the grace period, is after every copy that saw
         // them.
-        gen += 1;
+        generation += 1;
         for f in &pool {
-            fill_sig(f, gen);
+            fill_sig(f, generation);
         }
         iters += 1;
     }
@@ -1517,7 +1527,7 @@ fn conc_a() {
     spin_ms(20);
     let s0 = stats();
     let n = unmap_pages(&x, REGION_A, E8_PAGES); // the exit's unmap
-                                                 // Reallocate at once: freed frames come straight back.
+    // Reallocate at once: freed frames come straight back.
     let fresh = new_frames(E8_PAGES);
     let reused = fresh
         .iter()
@@ -1564,7 +1574,13 @@ fn conc_a() {
     let reaped = stats().drained - before;
     println!(
         "MEM-RESULT e11 unmapped={} reused_frames={} corrupted={} grace_waits={} retired_in_irq_off={} drained={} frames_before_drain={} frames_after={}",
-        n, reused, corrupted, d_unmap.grace_waits, deferred, reaped, frames_before_drain,
+        n,
+        reused,
+        corrupted,
+        d_unmap.grace_waits,
+        deferred,
+        reaped,
+        frames_before_drain,
         stats().frames_in_use
     );
     drop(fresh);
@@ -1595,9 +1611,14 @@ fn conc_a() {
             sleeps, waited, cas
         ),
     );
-    expect("E11: no frame released before the grace period; the space retired with interrupts off and drained later",
-           corrupted == 0 && n == E8_PAGES && deferred == 1 && reaped >= 1,
-           format_args!("(corrupted {}, deferred {}, reaped {})", corrupted, deferred, reaped));
+    expect(
+        "E11: no frame released before the grace period; the space retired with interrupts off and drained later",
+        corrupted == 0 && n == E8_PAGES && deferred == 1 && reaped >= 1,
+        format_args!(
+            "(corrupted {}, deferred {}, reaped {})",
+            corrupted, deferred, reaped
+        ),
+    );
     finish();
 }
 

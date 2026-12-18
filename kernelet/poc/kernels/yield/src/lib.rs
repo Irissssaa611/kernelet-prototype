@@ -19,11 +19,11 @@ use align_ext::AlignExt;
 use ostd::{
     arch::cpu::context::UserContext,
     mm::{
-        CachePolicy, FrameAllocOptions, PageFlags, PageProperty, Vaddr, VmIo, VmSpace, PAGE_SIZE,
+        CachePolicy, FrameAllocOptions, PAGE_SIZE, PageFlags, PageProperty, Vaddr, VmIo, VmSpace,
     },
-    power::{poweroff, ExitCode},
+    power::{ExitCode, poweroff},
     prelude::*,
-    task::{disable_preempt, Task, TaskOptions},
+    task::{Task, TaskOptions, disable_preempt},
     user::{DummyUserHooks, ReturnReason, UserMode},
 };
 

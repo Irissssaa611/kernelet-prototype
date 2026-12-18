@@ -28,7 +28,7 @@ use processor::current_task;
 use utils::ForceSync;
 
 pub use self::{
-    preempt::{disable_preempt, halt_cpu, DisabledPreemptGuard},
+    preempt::{DisabledPreemptGuard, disable_preempt, halt_cpu},
     scheduler::info::{AtomicCpuId, TaskScheduleInfo},
 };
 use crate::{arch::task::TaskContext, irq::DisabledLocalIrqGuard, prelude::*, utils::Once};
@@ -172,7 +172,7 @@ impl TaskOptions {
         // # Safety
         //
         // Must be called from `switch.S` with the context prepared correctly.
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         unsafe extern "C" fn kernel_task_entry() -> ! {
             // SAFETY: the new task is switched to for the first time, so
             // `after_switching_to` has not been called yet.

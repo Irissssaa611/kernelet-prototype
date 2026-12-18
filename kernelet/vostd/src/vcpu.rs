@@ -21,7 +21,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::abi::{svc, BootArgs, VcpuRec, VIRQ_CONSOLE, VIRQ_KICK, VIRQ_LINES, VIRQ_TICK};
+use crate::abi::{BootArgs, VIRQ_CONSOLE, VIRQ_KICK, VIRQ_LINES, VIRQ_TICK, VcpuRec, svc};
 
 static GS_VREC: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_TEXT_LO: AtomicUsize = AtomicUsize::new(0);
@@ -198,7 +198,7 @@ global_asm!(
     ".popsection",
 );
 
-extern "C" {
+unsafe extern "C" {
     /// The address the endovisor redirects to. Never called as a function.
     pub(crate) fn klet_virq_entry();
 }
@@ -207,7 +207,7 @@ extern "C" {
 ///
 /// The host masks virtual IRQs before redirecting execution. Handlers may
 /// request rescheduling, but we always resume the interrupted kernel code.
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn klet_virq_body() -> u64 {
     let rec = vrec();
     let ip = unsafe { core::ptr::read_volatile(rec.virq_ip.get()) } as usize;

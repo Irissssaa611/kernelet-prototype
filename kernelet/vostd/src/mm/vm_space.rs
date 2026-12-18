@@ -30,20 +30,19 @@ use core::{
 };
 
 use super::{
+    CachePolicy, MAX_USERSPACE_VADDR, PAGE_SIZE, Paddr, PageFlags, PageProperty, UFrame, Vaddr,
     backend::Backend,
-    frame::{untyped::AnyUFrameMeta, FrameRef},
+    frame::{FrameRef, untyped::AnyUFrameMeta},
     io::{Fallible, VmReader, VmWriter},
     is_in_user_space, page_table,
     tlb::{FlushTarget, TlbFlusher},
-    CachePolicy, Paddr, PageFlags, PageProperty, UFrame, Vaddr, MAX_USERSPACE_VADDR, PAGE_SIZE,
 };
 use crate::{
-    abi,
+    Error, abi,
     irq::DisabledLocalIrqGuard,
     prelude::Result,
     sync::SpinLock,
-    task::{atomic_mode::AsAtomicModeGuard, disable_preempt, DisabledPreemptGuard},
-    Error,
+    task::{DisabledPreemptGuard, atomic_mode::AsAtomicModeGuard, disable_preempt},
 };
 
 // ---------------------------------------------------------------------------

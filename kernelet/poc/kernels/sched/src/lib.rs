@@ -37,21 +37,20 @@ use ostd::{
         read_tsc,
     },
     boot::{boot_info, smp::register_ap_entry},
-    cpu::{num_cpus, CpuId, PinCurrentCpu},
+    cpu::{CpuId, PinCurrentCpu, num_cpus},
     irq::DisabledLocalIrqGuard,
     mm::{
-        CachePolicy, FrameAllocOptions, PageFlags, PageProperty, Vaddr, VmIo, VmSpace, PAGE_SIZE,
+        CachePolicy, FrameAllocOptions, PAGE_SIZE, PageFlags, PageProperty, Vaddr, VmIo, VmSpace,
     },
-    power::{poweroff, ExitCode},
+    power::{ExitCode, poweroff},
     prelude::*,
     sync::{SpinLock, WaitQueue, Waiter},
     task::{
-        disable_preempt,
+        Task, TaskOptions, disable_preempt,
         scheduler::{
-            enable_preemption_on_cpu, info::CommonSchedInfo, inject_scheduler, EnqueueFlags,
-            LocalRunQueue, Scheduler, UpdateFlags,
+            EnqueueFlags, LocalRunQueue, Scheduler, UpdateFlags, enable_preemption_on_cpu,
+            info::CommonSchedInfo, inject_scheduler,
         },
-        Task, TaskOptions,
     },
     timer::{Jiffies, TIMER_FREQ},
     user::{ReturnReason, UserContextApi, UserMode, UserModeHooks},
@@ -343,11 +342,7 @@ impl Scheduler<Task> for PrioScheduler {
         rq.levels[prio].push(runnable);
         drop(rq);
 
-        if preempt {
-            Some(target)
-        } else {
-            None
-        }
+        if preempt { Some(target) } else { None }
     }
 
     fn local_rq_with(&self, f: &mut dyn FnMut(&dyn LocalRunQueue<Task>)) {
@@ -395,10 +390,8 @@ impl LocalRunQueue<Task> for PrioRunQueue {
                 let cur_prio = prio_of(cur) as usize;
 
                 // Strict priority: anything more urgent takes the processor now.
-                if let Some(best) = self.best_level() {
-                    if best < cur_prio {
-                        return true;
-                    }
+                if self.best_level().is_some_and(|best| best < cur_prio) {
+                    return true;
                 }
 
                 // Round robin inside the level, on a 5 ms slice.
@@ -491,10 +484,10 @@ impl PrioRunQueue {
 fn arg(key: &str) -> Option<&'static str> {
     let line: &'static str = &boot_info().kernel_cmdline;
     for token in line.split_whitespace() {
-        if let Some(rest) = token.strip_prefix(key) {
-            if let Some(value) = rest.strip_prefix('=') {
-                return Some(value);
-            }
+        if let Some(rest) = token.strip_prefix(key)
+            && let Some(value) = rest.strip_prefix('=')
+        {
+            return Some(value);
         }
     }
     None
@@ -804,26 +797,28 @@ fn scenario_policy() {
     );
 
     // Level 0 on vCPU 0: asleep, and urgent the moment it is woken.
-    kernel_task(1, 0, Some(0), || loop {
-        let woken = SLEEPER.wait_until(|| {
-            if SLEEPER_READY.swap(false, Ordering::Acquire) {
-                Some(true)
-            } else if SLEEPER_STOP.load(Ordering::Acquire) || past_deadline() {
-                Some(false)
-            } else {
-                None
+    kernel_task(1, 0, Some(0), || {
+        loop {
+            let woken = SLEEPER.wait_until(|| {
+                if SLEEPER_READY.swap(false, Ordering::Acquire) {
+                    Some(true)
+                } else if SLEEPER_STOP.load(Ordering::Acquire) || past_deadline() {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
+            if !woken {
+                break;
             }
-        });
-        if !woken {
-            break;
+            let stamp = WAKE_STAMP_P.load(Ordering::Acquire);
+            if stamp != 0 {
+                let dt = read_tsc().wrapping_sub(stamp);
+                WAKE_LATENCY_MAX.fetch_max(dt, Ordering::Relaxed);
+            }
+            event("run", 1, u32::from(CpuId::current_racy()));
+            burn_us(1000);
         }
-        let stamp = WAKE_STAMP_P.load(Ordering::Acquire);
-        if stamp != 0 {
-            let dt = read_tsc().wrapping_sub(stamp);
-            WAKE_LATENCY_MAX.fetch_max(dt, Ordering::Relaxed);
-        }
-        event("run", 1, u32::from(CpuId::current_racy()));
-        burn_us(1000);
     })
     .start();
 

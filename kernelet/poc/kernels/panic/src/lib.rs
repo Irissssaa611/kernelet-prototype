@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use ostd::{
     boot::boot_info,
     panic::{abort, begin_panic, catch_unwind, print_stack_trace},
-    power::{poweroff, ExitCode},
+    power::{ExitCode, poweroff},
     prelude::*,
     task::TaskOptions,
 };

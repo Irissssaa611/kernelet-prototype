@@ -1,4 +1,4 @@
-# OSTD checks the linked source files with its own Rust edition.
+# OSTD formats the linked source files in its own workspace.
 imports_granularity = "Crate"
 group_imports = "StdExternalCrate"
 ignore = [

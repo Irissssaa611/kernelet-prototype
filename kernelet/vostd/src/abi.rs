@@ -119,7 +119,7 @@ pub struct SpaceRec {
     /// The physical address of the space's page-table root (Linux's `mm->pgd`).
     pub root_paddr: AtomicU64,
     /// Bumped by every `vm_create` of this slot.
-    pub gen: AtomicU64,
+    pub r#gen: AtomicU64,
     /// The range lock's words: the kernelet's, written with compare-and-swap.
     /// Writer bit 63, waiters bit 62, writer-waiting bit 61, the reader count
     /// below.
@@ -313,7 +313,7 @@ pub const VIRQ_LINES: u32 = 1 << 2;
 pub const VIRQ_CONSOLE: u32 = 1 << 3;
 
 /// The one symbol the endovisor resolves in the kernelet image.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static kernelet_entry_table: EntryTable = EntryTable {
     abi_version: KLET_ABI_VERSION,
     kernelet_entry: crate::kernelet_entry,
@@ -344,22 +344,23 @@ static MEM_STATS: AtomicUsize = AtomicUsize::new(0);
 ///
 /// `boot` and `svc` must point to valid tables that outlive the instance.
 pub(crate) unsafe fn init_tables(boot: *const BootArgs, svc: *const Services) {
-    assert_eq!((*svc).abi_version, KLET_ABI_VERSION);
-    assert_eq!((*boot).abi_version, KLET_ABI_VERSION);
-    LINEAR_MAP_BASE.store((*boot).linear_map_base as usize, Ordering::Relaxed);
+    // SAFETY: The caller guarantees both tables remain valid for the instance.
+    let (boot, services) = unsafe { (&*boot, &*svc) };
+    assert_eq!(services.abi_version, KLET_ABI_VERSION);
+    assert_eq!(boot.abi_version, KLET_ABI_VERSION);
+    LINEAR_MAP_BASE.store(boot.linear_map_base as usize, Ordering::Relaxed);
     // The walk is four-level; refuse a five-level host rather than misread it.
     assert_eq!(
-        (*boot).pgtable_levels,
-        4,
+        boot.pgtable_levels, 4,
         "the host uses {}-level page tables; this vOSTD walks four",
-        (*boot).pgtable_levels
+        boot.pgtable_levels
     );
-    SPACE_RECS.store((*boot).space_recs as usize, Ordering::Relaxed);
-    NR_SPACE_RECS.store((*boot).nr_space_recs as usize, Ordering::Relaxed);
-    MEM_STATS.store((*boot).mem_stats as usize, Ordering::Relaxed);
+    SPACE_RECS.store(boot.space_recs as usize, Ordering::Relaxed);
+    NR_SPACE_RECS.store(boot.nr_space_recs as usize, Ordering::Relaxed);
+    MEM_STATS.store(boot.mem_stats as usize, Ordering::Relaxed);
     SERVICES.store(svc as usize, Ordering::Release);
     // Last: this is what makes the vCPU record reachable.
-    crate::vcpu::init_host_offsets(&*boot);
+    crate::vcpu::init_host_offsets(boot);
 }
 
 /// The service table.

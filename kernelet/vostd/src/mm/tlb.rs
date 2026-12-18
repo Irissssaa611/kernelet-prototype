@@ -15,7 +15,7 @@
 
 use core::ops::Range;
 
-use super::{Vaddr, PAGE_SIZE};
+use super::{PAGE_SIZE, Vaddr};
 use crate::cpu::PinCurrentCpu;
 
 const FLUSH_ALL_PAGES_THRESHOLD: usize = 32;

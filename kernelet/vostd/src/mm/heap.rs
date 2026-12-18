@@ -20,11 +20,13 @@ struct HostHeap;
 
 unsafe impl GlobalAlloc for HostHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        (svc().mem_alloc)(layout.size() as u64, layout.align() as u64)
+        // SAFETY: GlobalAlloc requires a nonzero size and Layout guarantees valid alignment.
+        unsafe { (svc().mem_alloc)(layout.size() as u64, layout.align() as u64) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        (svc().mem_free)(ptr, layout.size() as u64, layout.align() as u64)
+        // SAFETY: The caller supplies a live allocation and its original layout.
+        unsafe { (svc().mem_free)(ptr, layout.size() as u64, layout.align() as u64) }
     }
 }
 

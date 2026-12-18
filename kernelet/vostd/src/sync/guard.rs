@@ -6,8 +6,8 @@
 //! the vCPU record (see [`crate::task::preempt`] and [`crate::irq`]).
 
 use crate::{
-    irq::{disable_local, DisabledLocalIrqGuard},
-    task::{atomic_mode::AsAtomicModeGuard, disable_preempt, DisabledPreemptGuard},
+    irq::{DisabledLocalIrqGuard, disable_local},
+    task::{DisabledPreemptGuard, atomic_mode::AsAtomicModeGuard, disable_preempt},
 };
 
 /// A guardian that denotes the guard behavior for holding a spin-based lock.

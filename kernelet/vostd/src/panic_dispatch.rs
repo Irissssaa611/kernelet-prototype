@@ -4,7 +4,7 @@
 // directly, so vOSTD dispatches to the same overridable OSTD handler instead.
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    extern "Rust" {
+    unsafe extern "Rust" {
         fn __ostd_panic_handler(info: &core::panic::PanicInfo) -> !;
     }
     // SAFETY: the shared panic module supplies a weak default with this signature;
