@@ -35,6 +35,7 @@
 # Endovisor
 
 - [Endovisor interfaces](endovisor/README.md)
+- [Carrier scheduling isolation and time slice extensions](endovisor/carrier-scheduling.md)
 
 # runkl
 
