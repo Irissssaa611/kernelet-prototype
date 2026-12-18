@@ -98,7 +98,7 @@
             <thead>
               <tr>
                 <th>System</th>
-                <th class="num">Measured value</th>
+                <th id="valueHeading" class="num">Measured value</th>
                 <th class="num">vs. previous run¹</th>
                 <th class="num">Status</th>
               </tr>
@@ -109,9 +109,10 @@
       </section>
       <p class="footer">
         ¹ Previous successful measurement with comparable settings. Percentages
-        show the change in the measured value.
+        show the change in the selected value. Suite scores require the same
+        included metrics.
       </p>
     </div>
   </main>
-  <script type="module" src="../dashboard.js"></script>
+  <script type="module" src="../dashboard.js?v=mean"></script>
 </html>

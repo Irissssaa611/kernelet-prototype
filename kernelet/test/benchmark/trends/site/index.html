@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Kernelet · Benchmark summary</title>
     <link rel="stylesheet" href="style.css" />
-    <link rel="stylesheet" href="summary.css?v=suites" />
+    <link rel="stylesheet" href="summary.css?v=mean" />
   </head>
   <body>
     <header>
@@ -122,7 +122,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js?v=2");
+        await import("./summary.js?v=3");
       }
     </script>
   </body>

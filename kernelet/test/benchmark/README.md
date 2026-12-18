@@ -79,8 +79,11 @@ and pending samples and displays a median once all three samples are available.
 
 ## CI performance trends
 
-The [Trends page](https://tongminglaic.github.io/kernelet/benchmarks/trends/) plots
-one observation per workload and system per Actions run. Select a workload,
+The [Trends page](https://tongminglaic.github.io/kernelet/benchmarks/trends/) opens
+with the [LMbench geometric mean](https://tongminglaic.github.io/kernelet/benchmarks/trends/?workload=lmbench).
+Each point uses the same Linux-relative score and shared metrics as the run summary.
+The percentage change compares runs with matching metrics and settings.
+Select a workload,
 metric and run to inspect the output, source revision and hardware. Click a
 system in the legend to toggle its curve. The comparison table retains all measured
 systems, including missing measurements and their reasons.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 """Check branch isolation and compatibility of the generated benchmark site."""
+import copy
 import json
 import tempfile
 import unittest
@@ -107,6 +108,7 @@ class BuildTests(unittest.TestCase):
         for site in (self.site, self.site / "main"):
             index = self.index(site)
             self.assertEqual(set(index["workloads"]), {visible})
+            self.assertEqual(index["runs"][0]["suites"]["lmbench"]["shared"], 1)
             self.assertEqual(index["runs"][0]["measured"], len(SYSTEMS))
             self.assertEqual(index["runs"][0]["expected"], len(SYSTEMS))
             published = json.loads((site / "runs/1.json").read_text())
@@ -115,6 +117,54 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(len(list((site / "workloads").glob("*.json"))), 1)
         self.assertEqual(self.index(self.site / "feature")["workloads"], {})
         self.assertEqual(record_path.read_text(), original)
+
+    def test_lmbench_mean_weights_workloads_and_only_counts_shared_metrics(self):
+        self.record(1, "main", "lmbench/first")
+        path = self.history / "runs/1.json"
+        run = json.loads(path.read_text())
+        jobs = run["workloads"]
+        first = jobs["lmbench/first"]
+        jobs["lmbench/second"] = copy.deepcopy(first)
+        # First workload scores 4x for latency and 1x for throughput.
+        # Its mean is 2x. The second workload scores 1x, giving sqrt(2).
+        first["metrics"]["bandwidth"] = dict(first["metrics"]["latency"], higher=True)
+        for result in first["systems"].values():
+            result["metrics"]["bandwidth"] = {"value": 1}
+        first["systems"]["linux"]["metrics"]["latency"]["value"] = 4
+        first["systems"]["kernelet"]["status"] = "partial"
+        jobs["lmbench/missing"] = copy.deepcopy(first)
+        jobs["lmbench/missing"]["systems"]["gvisor"]["status"] = "failed"
+        jobs["sqlite/other"] = copy.deepcopy(first)
+        path.write_text(json.dumps(run))
+
+        build(self.history, self.site)
+        suites = self.index(self.site)["runs"][0]["suites"]
+        suite = suites["lmbench"]
+        self.assertEqual((suite["workloadCount"], suite["shared"], suite["metricCount"]), (2, 3, 5))
+        self.assertAlmostEqual(suite["scores"]["kernelet"], 2 ** 0.5)
+        self.assertEqual(suite["scores"]["linux"], 1)
+        self.assertEqual(suites["sqlite"]["scores"]["kernelet"], 2)
+
+    def test_suite_cohort_tracks_coverage_and_settings_but_not_values(self):
+        for run_id in range(1, 6):
+            self.record(run_id, "main", "lmbench/test")
+            path = self.history / f"runs/{run_id}.json"
+            record = json.loads(path.read_text())
+            job = record["workloads"]["lmbench/test"]
+            if run_id == 3:
+                job["systems"]["linux"]["settings"] = {"vcpus": 8}
+            if run_id == 4:
+                record["workloads"]["lmbench/extra"] = copy.deepcopy(job)
+            if run_id == 5:
+                job["systems"]["gvisor"]["metrics"]["latency"]["value"] = 0
+            path.write_text(json.dumps(record))
+
+        build(self.history, self.site)
+        scores = [run["suites"]["lmbench"] for run in self.index(self.site)["runs"]]
+        self.assertEqual(scores[0]["cohort"], scores[1]["cohort"])
+        self.assertEqual(len({score["cohort"] for score in scores}), 4)
+        self.assertEqual(scores[-1]["shared"], 0)
+        self.assertEqual(scores[-1]["scores"], dict.fromkeys(SYSTEMS))
 
     def test_feature_run_does_not_become_the_default_without_main_runs(self):
         self.record(1, "feature")

@@ -4,9 +4,11 @@
 import argparse
 import hashlib
 import json
+import math
 import shutil
 from collections import defaultdict
 from pathlib import Path
+from statistics import geometric_mean
 from urllib.parse import quote
 
 from systems import SYSTEMS
@@ -60,6 +62,39 @@ def build(history, site):
         build_branch(branch, records, site / branch_path(branch))
 
 
+def valid_sample(point):
+    value = point.get("value")
+    return (point["status"] in ("ok", "partial") and type(value) in (int, float)
+            and value > 0 and math.isfinite(value))
+
+
+def suite_score(metrics):
+    """Give each workload equal weight, using only metrics shared by all systems."""
+    workloads = defaultdict(list)
+    included = {}
+    for name, metric, higher, row in metrics:
+        if not all(valid_sample(point) for point in row.values()):
+            continue
+        linux = row["linux"]["value"]
+        ratios = {key: point["value"] / linux if higher else linux / point["value"]
+                  for key, point in row.items()}
+        if not all(score > 0 and math.isfinite(score) for score in ratios.values()):
+            continue
+        workloads[name].append(ratios)
+        # A change in coverage or settings must not look like a speedup.
+        included.setdefault(name, {})[metric] = [higher, [row[key]["cohort"] for key in SYSTEMS]]
+
+    scores = {}
+    for key in SYSTEMS:
+        means = [geometric_mean(row[key] for row in group) for group in workloads.values()]
+        scores[key] = geometric_mean(means) if means else None
+    return {
+        "scores": scores, "workloadCount": len(workloads),
+        "shared": sum(map(len, workloads.values())), "metricCount": len(metrics),
+        "cohort": fingerprint(included),
+    }
+
+
 def build_branch(branch, records, site):
     shutil.copytree(ASSETS, site)
     runs = []
@@ -80,6 +115,7 @@ def build_branch(branch, records, site):
                         arch=run["environment"].get("arch"), cpu=run["environment"].get("cpu"),
                         boot=machine.get("boot_id_sha256"), kernel=machine.get("kernel"))
         write(site / "runs" / f"{run_id}.json", run)
+        suites = defaultdict(list)
         env = run["environment"]
         for name, job in run["workloads"].items():
             file = fingerprint(name) + ".json"
@@ -103,11 +139,13 @@ def build_branch(branch, records, site):
                         row[system]["runtime"] = (env.get("platform") if system == "gvisor" else "QEMU/KVM")
                     if point.get("value") is None:
                         row[system]["reason"] = point.get("reason") or result.get("reason") or run.get("interruption") or "Measurement did not complete"
+                suites[name.partition("/")[0]].append((name, metric, definition["higher"], row))
                 timelines[file].setdefault(metric, {})[run_id] = row
                 item = catalog.setdefault(name, {"file": file, "metrics": {}})
                 prior = item["metrics"].get(metric)
                 if prior is None or prior["time"] < run["time"]:
                     item["metrics"][metric] = {**definition, "time": run["time"]}
+        runs[-1]["suites"] = {name: suite_score(metrics) for name, metrics in suites.items()}
     for file, series in timelines.items():
         write(site / "workloads" / file, series)
     write(site / "index.json", {"branch": branch, "runs": sorted(runs, key=lambda r: (r["time"], r["id"])), "workloads": catalog})

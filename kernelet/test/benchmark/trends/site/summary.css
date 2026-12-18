@@ -54,6 +54,11 @@ h1 {
   color: #d6ebe3;
   font-size: 11px;
 }
+.suite-scores a {
+  color: inherit;
+  font-size: 12px;
+  text-underline-offset: 3px;
+}
 .suite-scores small {
   display: block;
   color: #c9dfd8;
