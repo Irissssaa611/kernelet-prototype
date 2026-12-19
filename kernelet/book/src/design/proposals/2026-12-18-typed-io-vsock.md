@@ -19,6 +19,22 @@ The first version supports byte streams between local kernelets. The [vsock prot
 
 ## Connection establishment
 
+**Where does a peer connect enter the kernel?** Suppose A calls `connect`
+with B's CID 5. Today a kernelet can decode the address, but the socket
+syscall excludes vsock streams. Enabling that arm alone still fails.
+In `kernel/core/src/net/socket/vsock/stream/init.rs`, `InitStream::connect`
+rejects every CID except the host's 2 before asking the transport to connect.
+
+Keep the host check for native VirtIO. In a kernelet, reject wildcard
+destinations locally and let the router authorize the peer. Select the
+[transport module](../../typedio/drivers/vsock.md#frontend) at build time.
+The existing stream states already use `BoundPort`, `Listener`, `Connection`
+and `ConnectResult`. A second implementation of those types preserves
+the socket state machine and its error handling. Runtime dispatch would
+also allow both transports in one build, but would require a rule for
+choosing the owner of a wildcard bind. The first profile gives a kernelet
+one vsock attachment and needs no such choice.
+
 A client in kernelet A wants to connect to a service in kernelet B.
 A vsock address has two parts. The *context ID* (CID) identifies a kernelet and the *port* selects a socket within it.
 Here the client is at (42, 5000) and the service listens at (7, 8000).
@@ -183,6 +199,20 @@ A fault before any progress returns the error. A peek releases a read reservatio
 Copying application memory may block. If a writer held the socket lock throughout the copy, a reader on the same socket could stall too.
 The driver takes a reference to the endpoints under that lock, then serializes reads and writes separately.
 It releases the direction lock before waiting for space or data.
+
+This requires a change in `stream/mod.rs`. Today `try_send` and `try_recv`
+borrow a mutable connected stream through the state guard for the whole call.
+In the kernelet build only, take a shared reference to the installed connection
+and release that guard before copying. Keep the pending connection unique
+so only one caller can consume the connect result.
+
+Two writers expose a second race. The second can find the producer busy
+while the pipe still has space. If the first finishes without filling it,
+no transition from full to writable will wake the second. Restoring the
+endpoint therefore also refreshes socket readiness and wakes eligible
+waiters. The [driver contract](../../typedio/drivers/vsock.md#frontend)
+covers IRQ delivery while a copy owns the endpoint.
+
 If the peer resets the pipe during a copy, the final commit fails and the unpublished bytes are discarded.
 
 **A sleeping writer still needs a wakeup.** If B reads between A's check for space and A going to sleep, A might wait indefinitely.
@@ -237,6 +267,8 @@ A small Python enumeration exercised the two-span copy for every capacity C from
 | Posted receive requests fill the RX message queue | The frontend can still submit a send request if TX has space. |
 | The queue rejects a submission, the backend later reports an error, or the listener refuses the connection | The initiator stops waiting. If the listener reserved a backlog slot, it releases the slot exactly once. |
 | Deliver `Established` before the TX worker sees `ControlSent`. | The late acknowledgment releases its send record and leaves the installed socket intact. |
+| Connect to an authorized peer with CID 5 in each build | TypedIO submits an offer. The native host-only check still returns `ENETUNREACH`. |
+| Stall a writer during a copy with space left, then start a reader and another writer | The reader can progress. Returning the producer wakes the second writer without a peer read. |
 | Cancel one posted receive during pair preparation, then replace it. | Neither old reply is visible. A live attempt can retry with the same gate before its deadline. |
 | The listener agrees, but only one side has an available RX receive request | Neither side can retrieve `Established`. Setup can resume when the other side posts a receive request. On handshake timeout, reclaim the provisional resources and backlog slot. |
 | The handshake is abandoned or a device is removed before the host commits `Established` | Neither side observes successful establishment. The framework rolls back endpoint delivery and frees provisional resources. A late message cannot revive the canceled connection. |

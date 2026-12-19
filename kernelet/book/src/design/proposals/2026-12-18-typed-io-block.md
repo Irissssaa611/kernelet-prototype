@@ -55,6 +55,19 @@ Removing the Linux copy also requires checking every storage layer that can acce
 
 ## What the current kernel requires
 
+**Removal during enqueue.** In `kernel/core/comps/block/src/bio.rs`,
+`Bio::submit` restores the status from `Submit` to `Init` when `enqueue`
+returns an error. Completing the same BIO during removal would race that
+rollback. Removing the disk from the registry alone cannot prevent it because
+a caller may already hold a reference.
+
+The [frontend](../../typedio/drivers/block.md#frontend) publishes a prepared
+entry and closes admission under the same FIFO lock. If removal wins,
+the preparing caller releases its slot and returns an enqueue error.
+If publication wins, the driver owes a completion even if no host request
+is ever sent. Only the short decision requires the lock. A slow copy cannot
+hold up removal of unrelated entries.
+
 So far the read involved a single page. A single request can also cover several pages.
 If Linux fills page one and fails on page two, the driver has to decide whether the filesystem may use either page.
 Asterinas gives all pages in this batch one success or failure result.
@@ -191,6 +204,7 @@ For a queue initialized to W1, F, W2, mark the reserved positions ready in each 
 | Fail local page mapping, then fail admission after local acceptance | The first failure restores dirty state. The second invokes one error callback and clears writeback. |
 | Read two pages, complete child two first and fail child one | Neither page is marked up to date. Both page locks become available. |
 | Hold the first write in preparation, enqueue a flush and another write | The flush stays behind the first placeholder. Later writes stay off the device until flush completion. |
+| Remove the disk just before and just after local publication | Before publication the caller rolls back with no callback. After publication exactly one completion arrives, even if host submission fails. |
 | Finish child one inline and fail allocation for child two | Parent survives the inline callback. One final error releases all references. |
 | Remove the device during copy-back and repeat with forced client exit | No callback reaches a dead instance. A live client sees one terminal result after access ends. |
 | Repeat a partition read at the final legal block and one block beyond | The first touches only the assigned range. The second reaches no Linux device. |

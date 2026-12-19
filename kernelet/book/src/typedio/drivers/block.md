@@ -16,6 +16,41 @@
 
 ## Frontend
 
+The proposed implementation below specializes the existing trait in
+`kernel/core/comps/block/src/lib.rs`. The driver owns one queue, a bounded FIFO
+and the tag table for one attachment. Keep the registry API unchanged.
+
+```rust
+/// One whole disk. Keep its identity stable through removal.
+struct TypedIoBlockDevice { /* private */ }
+
+impl BlockDevice for TypedIoBlockDevice {
+    /// Reserve a FIFO position and storage for bio without waiting for I/O.
+    /// Validate and stage outside the FIFO lock. Publish only if still live.
+    /// TooBig rejects size limits, IsFull means no local credit, and Refused
+    /// covers removal, unsupported operations and failed preparation.
+    /// On error skip the position and never complete bio. On success the
+    /// driver owes one completion, even if host admission later fails.
+    fn enqueue(&self, bio: SubmittedBio) -> Result<(), BioEnqueueError>;
+
+    /// Return the checked sector count and staging limit calculated below.
+    fn metadata(&self) -> BlockDeviceMeta;
+
+    /// Return the stable local disk name, including while draining.
+    fn name(&self) -> &str;
+
+    /// Return the same local identifier used by register and unregister.
+    fn id(&self) -> DeviceId;
+}
+```
+
+**Publication.** In sleepable initialization, [discover the disk](../vostd/device-and-queue.md#discovery)
+and reject a capacity that cannot fit `BlockDeviceMeta::nr_sectors`.
+Open the queue, prepare the pool, bind the IRQ and start the drain worker before
+`register` makes the disk visible. On failure unwind in reverse order.
+A duplicate ID leaves the existing registration intact. Expose the assigned
+extent as one disk with the default partition hooks in the first implementation.
+
 Open `General` with `FLUSH` for writable disks.
 Omission or lack of support returns `OpenError::UnsupportedFeatures`.
 The initial read-only driver requests an empty mask and refuses local writes
@@ -44,7 +79,52 @@ For a successful read, synchronize for CPU access and copy the staged data back 
 Release the pending table lock before calling `SubmittedBio::complete` because
 the callback can run synchronously.
 
+**Draining.** A single sleepable worker submits ready heads and pops results.
+This also serializes early completions with the return from `try_submit`.
+Use [`sync_to_device`](../vostd/dma.md#synchronization-and-byte-access) before
+submitting writes and `sync_from_device` before reading staged results.
+Fail the accepted BIO on synchronization error. Never wait for queue capacity
+inside the worker. Drain available results before sleeping. On `WouldBlock` keep the returned
+request at the head and retry on capacity. Other submission errors produce no
+queue completion. Fail that BIO with `BioStatus::IoError` and advance.
+A duplicate tag indicates a driver bug. Never overwrite the earlier entry.
+Only a successful reply and any required copy-back yield `BioStatus::Complete`.
+
+On removal close admission under the FIFO lock, then unregister outside it.
+A preparing caller still owns its slot until it publishes or rolls back.
+Fail accepted local work that has not reached the host. Let an in-progress
+`try_submit` resolve ownership before choosing local failure or queue draining.
+Keep the worker and IRQ alive until all accepted tags retire. Drain and
+[rearm](../vostd/device-and-queue.md#interrupt-delivery) before sleeping.
+
 ## Backend
+
+Trusted setup binds one backend to the validated target and ordering domain
+through [`Registry::attach`](../framework/backend-api.md#registration-and-identity).
+These are proposed implementations of the framework callbacks.
+
+```rust
+/// Owns the target and the sequencer for this writable extent.
+struct BlockBackend { /* private */ }
+
+impl Backend<BlockProtocol> for BlockBackend {
+    /// On the host worker, enqueue the owned request in dispatch order.
+    /// Check stop_reason after insertion. Detach stopped work under the
+    /// sequencer lock and finish it outside. Never wait for disk completion.
+    fn handle(&self, request: HostRequest<BlockProtocol>);
+
+    /// Sweep stopped work even behind a flush. On removal stop dispatch
+    /// to the target. Leave issued work with its observer until retirement.
+    /// Resume eligible work after releasing the sequencer lock.
+    fn maintain(&self, removed: bool);
+}
+```
+
+Before `submit`, account for the write or mark the flush running.
+A synchronous `retired` can release that state before `submit` returns.
+On rejection the sequencer alone reverses the charge, resolves the returned
+request and schedules another drain. Never use frontend result consumption
+as evidence of device retirement.
 
 Dispatch [accepted requests](../framework/backend-api.md#dispatch-and-completion) through the sequencer.
 Validate the extent at attachment and recheck the relative range in the adapter.
