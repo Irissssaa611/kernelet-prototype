@@ -109,15 +109,15 @@ pub(crate) fn dec_irq_guard_count() {
         return;
     }
 
-    // Exchange the last guard for the explicit mask while draining events.
-    // Dispatch cannot switch guest tasks. Keep any guards the handler took.
-    irq::replace(rec, IRQ_EXPLICIT);
+    // Release the last guard before polling. An upcall that wins this
+    // race drains the same pending bits and resumes the interrupted task.
+    irq::replace(rec, 0);
     if rec.pending.load(Ordering::Relaxed) != 0 {
-        // Most critical sections end without a pending interrupt.
         core::hint::cold_path();
+        irq::set_bits(rec, IRQ_EXPLICIT);
         vcpu::deliver_no_switch(crate::cpu::PrivilegeLevel::Kernel);
+        irq::keep_bits(rec, GUARD_COUNT_MASK);
     }
-    irq::keep_bits(rec, GUARD_COUNT_MASK);
 }
 
 /// Returns whether the current task _should_ be preempted or not.
