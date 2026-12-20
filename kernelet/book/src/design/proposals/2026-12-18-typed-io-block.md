@@ -12,7 +12,7 @@ TypedIO Block would let an Asterinas filesystem inside a kernelet use a range of
 The filesystem can keep its existing read, write and flush operations.
 A new driver in the kernelet would send them to a service on the Linux host through a [TypedIO queue](2026-11-08-typed-io.md).
 
-A write must capture the version of a page the filesystem submitted, even if the application changes it again.
+For writes, the proposed driver captures the bytes while the caller still protects the source pages.
 A flush must reach the disk after the writes it promises to persist.
 We propose to copy data through a bounded pool of buffers and preserve submission order at both ends of the queue.
 The cost is two copies per transfer and memory reserved for outstanding requests.
@@ -33,8 +33,8 @@ The driver presents that range as a disk starting at sector zero.
 |---|---|
 | 1. The filesystem submits the BIO. | The frontend keeps the original BIO and reserves a reusable 4 KiB destination that the host can write. |
 | 2. The frontend submits a [read request](../../typedio/protocols/block.md#operations-and-results). | The queue carries a sector number and a description of the destination. A short identifier called a *tag* lets the driver find the BIO when the result arrives. |
-| 3. Linux reads the disk. | The backend checks the range, adds the disk's starting sector and asks Linux to read into a private page. It copies the bytes into the shared destination before reporting success. |
-| 4. The driver receives the result. | It finds the BIO by tag, makes the host's writes visible to the CPU and copies the bytes into the original page. Only then can the filesystem let the application read it. |
+| 3. The Linux adapter reads the disk. | It validates the range, adds the authorized base sector and reads into a private Linux page. After the read succeeds, it copies the data into the shared staging buffer. A failed copy makes the request fail. |
+| 4. The frontend takes the completion. | It finds the original BIO by tag. If `BlockReply.status` is `BlockStatus::Success`, it calls `sync_from_device` and copies the bytes into the filesystem page. Only after both steps succeed does it complete the BIO with `BioStatus::Complete`. |
 
 The queue carries descriptions and results. The 4 KiB travel through memory.
 
@@ -48,8 +48,8 @@ Giving it a private page lets it do so without racing a kernelet that can still 
 
 On the frontend side, Asterinas lends the driver a slice of a buffer through `BioSegment::dma_slice()`.
 Several requests can use different slices of the same allocation.
-Keeping the allocation alive can still let the pool hand that slice to someone else.
-The driver instead reserves a *staging buffer*, a slot in a preallocated pool that it controls until this operation finishes.
+A reference to the allocation alone does not prevent the pool from reusing a particular slice.
+The driver reserves a *staging buffer* in a preallocated pool and keeps that slot until host access and any frontend copy-back have ended.
 Removing this copy requires a way to reserve the exact original slice.
 Removing the Linux copy also requires checking every storage layer that can access the shared page.
 
@@ -61,43 +61,44 @@ returns an error. Completing the same BIO during removal would race that
 rollback. Removing the disk from the registry alone cannot prevent it because
 a caller may already hold a reference.
 
-The [frontend](../../typedio/drivers/block.md#frontend) publishes a prepared
-entry and closes admission under the same FIFO lock. If removal wins,
-the preparing caller releases its slot and returns an enqueue error.
-If publication wins, the driver owes a completion even if no host request
-is ever sent. Only the short decision requires the lock. A slow copy cannot
-hold up removal of unrelated entries.
+The [frontend](../../typedio/drivers/block.md#frontend) reserves a local FIFO position under the FIFO lock and prepares the BIO outside that lock.
+The [FIFO](../../typedio/drivers/block.md#fifo-and-completion-state) stores indices into a preallocated slot table.
+A reservation establishes order. The driver accepts the BIO only when it publishes the prepared entry under the same lock that removal uses to stop admission.
 
-So far the read involved a single page. A single request can also cover several pages.
-If Linux fills page one and fails on page two, the driver has to decide whether the filesystem may use either page.
-Asterinas gives all pages in this batch one success or failure result.
-Reporting success early would let an application read stale data from page two.
-We therefore keep one TypedIO request per original BIO and report success only when every part and the final copy have succeeded.
+- If removal closes admission first, the preparing caller skips its FIFO position, releases its staging slot and returns `BioEnqueueError::Refused` without calling `complete`.
+- If the frontend publishes first, `enqueue` returns `Ok(())`. The driver must call `SubmittedBio::complete` exactly once, even if removal prevents submission to the host.
+
+**When can the page cache use a read result?** A single Asterinas BIO can cover several pages.
+The frontend submits one TypedIO request for that BIO. Linux may split it into several operations.
+If page one succeeds and page two fails, the frontend completes the whole BIO with `BioStatus::IoError`.
+The page cache uses one status for every page in the BIO, so neither page becomes up to date.
+Even if all Linux reads succeed, both the host copy into staging and the frontend synchronization and copy-back must succeed before the frontend reports `BioStatus::Complete`.
 
 > **Page cache.** The kernel keeps file contents in memory. A modified page is *dirty*. Sending its contents to disk is called *writeback*. An application can modify the same page again while writeback is in progress.
 
 For a write, the critical decision is **when to take the copy**.
 Suppose a page contains A when the filesystem submits it.
-After the driver accepts it, the filesystem can unlock the page and an application can replace A with B.
-A worker that reads the page later might send B for the first write.
+After the driver accepts the BIO, the page cache can release the page lock and an application can replace A with B.
+The page cache marks the page dirty again for a later writeback.
+That tracks the new change, but a worker that first reads the original page after the change could send B for the earlier request.
 
-The frontend therefore reserves a place in submission order and copies A into its staging slot before returning success.
-It uses preallocated memory and releases the queue lock during the copy.
-The caller must exclude other writers while the copy runs.
+To capture A, the frontend copies the bytes into its reserved staging slot before publishing the local FIFO entry and returning `Ok(())` from `BlockDevice::enqueue`.
+The caller must exclude concurrent writes during the copy. The driver holds no queue lock while copying.
+This lets the page cache release the page lock after submission instead of waiting for the disk.
 Larger copies hold the page lock longer and require more memory per queued request.
 The [driver’s transfer limit](../../typedio/drivers/block.md#frontend) bounds both costs.
 For example, 16 slots of 512 KiB each reserve 8 MiB before counting metadata or Linux private pages.
 
-**Who reports a failure?** If the copy fails before the driver accepts the BIO, the filesystem can mark the page dirty again.
-Once the driver accepts it, the filesystem expects exactly one completion callback, even when the host later refuses the request. The callback tells the filesystem that the driver has finished using the BIO and reports the outcome.
-Returning an error and invoking the callback would make two paths try to finish the same operation.
-The callback can run inside `SubmittedBio::complete`, so the driver releases its pending table lock before calling it.
+**Who reports a failure?** If preparation fails before local acceptance, `enqueue` returns an error.
+The page cache guard restores the dirty state and clears the writeback flag for that submission.
+After acceptance, the completion callback clears the writeback flag and leaves any newer dirty state intact.
+The worker takes the BIO out of its slot and drops the FIFO lock before calling `SubmittedBio::complete` because the callback can run inline.
 
-| Handoff | If rejected | If accepted |
+| Handoff | If the call returns `Err` | If the call returns `Ok` |
 |---|---|---|
-| Filesystem to frontend | Return an enqueue error. Skip the reserved position and leave cleanup to the caller. | The frontend owes the caller one BIO completion. |
-| Frontend to host queue | Keep the request at the head on temporary pressure. Fail the BIO on permanent rejection. | The host retains the shared range. The frontend keeps the original BIO until the result arrives. |
-| Host to Linux adapter | The host still owns the request and must finish it. | The adapter owns completion through the last Linux operation and copy. |
+| Block layer → frontend · `BlockDevice::enqueue` | The frontend undoes any reservation. The caller rolls back the BIO without a completion callback. | The frontend owes one BIO completion, including on a later host rejection. |
+| Frontend → framework · `Queue::try_submit` | The framework returns the request without a completion. The frontend retries `WouldBlock` at the FIFO head and completes a permanently rejected BIO with `IoError`. | The framework returns a `RequestId`. The frontend tracks the BIO by a tag installed before submission, since the result may arrive before the call returns. |
+| Sequencer → Linux adapter · `BlockTarget::submit` | The sequencer finishes the returned request and releases its own write count or flush barrier. | The adapter owns the request until all child operations and copies end. Only the adapter calls `retired()` for this handoff. |
 
 ## From acceptance to persistence
 
@@ -111,27 +112,31 @@ First, W1 may still be copying when another worker prepares F.
 If F looks only at writes already running on the disk, it sees zero and can pass W1.
 Second, even if Linux receives W1 first, the adapter may still be submitting pieces of W1 when F arrives.
 
-**Preserve order before dispatch.** The frontend reserves a queue position before copying each write.
-A single worker submits ready entries from the head, keeping the head in place when the host queue is full.
-An independent completion worker must remain able to free space.
-On the host, the [ordered dispatch queue](2026-11-08-typed-io.md#request-submission-and-completion) reserves a position at acceptance, before scheduling preparation.
-Canceled entries are skipped in order and remain charged until preparation releases them.
-A rejected request never enters that order.
+**Preserve order before dispatch.** Each call to `enqueue` reserves a FIFO position before preparing the BIO. Even F needs a position, although it carries no data.
+A [single frontend worker](../../typedio/drivers/block.md#frontend) submits ready heads and drains completions.
+The worker uses the slot index as the tag, so an out-of-order result identifies the original BIO directly.
+On `WouldBlock` the framework returns the request. The worker puts it back with its BIO at the same FIFO position and drains other results to free capacity.
+Blocking that worker until a slot becomes available could prevent it from freeing the very slot it needs.
+
+On the host, the [ordered dispatch queue](2026-11-08-typed-io.md#request-submission-and-completion) assigns a position when the framework accepts a request, before scheduling worker preparation.
+The dispatcher skips canceled entries in order. The framework keeps their slots charged until outstanding preparation references drain.
+A request rejected by `try_submit` never enters the host dispatch order.
 
 ### The host sequencer
 
 **Preserve order through completion.** The *sequencer* is the part of the backend that decides which requests may reach Linux.
 If two queues could write the same sectors independently, one could issue a flush while the other still held an earlier write.
 The first version therefore gives each disk range one queue and excludes overlapping writable attachments.
-The sequencer lets writes run concurrently until a flush reaches the head.
-It counts outstanding writes and holds everything behind the flush until the disk returns its result.
+The [sequencer lock](../../typedio/drivers/block.md#sequencer-state) protects the waiting queue, outstanding write count and running flush.
+Writes may run concurrently. The sequencer counts W1 before removing it from the queue so that F cannot reach the head with W1 unaccounted for.
+F waits for the count to reach zero and blocks later dispatch until it retires.
 
 | What happens | What the sequencer can do |
 |---|---|
 | W2 and F finish preparation before W1. | Nothing yet. The host queue still has W1 at its head. |
-| W1 becomes ready. | Receive W1, F and W2 in order. Count W1 before handing it to the adapter. Keep F and W2 waiting. |
-| The last piece of W1 finishes. | Record W1's status and reduce the count. Start F when it reaches zero, even if the frontend has yet to read W1's result. |
-| F finishes. | Record its result before releasing W2. Failure allows the queue to progress but gives the filesystem no persistence guarantee. |
+| W1 finishes preparation on the host. | The framework dispatches W1, F and W2 in order. The sequencer counts W1 before handing it to the adapter and holds F and W2. |
+| The adapter records W1's final status after submission has ended and all children and accesses have finished. | The adapter calls `retired()`. The sequencer decrements the outstanding write count and issues F when it reaches zero, even if the frontend has yet to pop W1's result. |
+| The adapter records the device's result for F and calls `retired()`. | The sequencer releases W2. A failed F also releases the barrier but provides no persistence guarantee. |
 
 The sequencer must learn that W1 finished even if the kernelet exits.
 It supplies a [completion observer](../../typedio/drivers/block.md#backend), a host callback that releases the count or the running flush.
@@ -146,10 +151,13 @@ if let Err(rejected) = target.submit(request, observer.clone()) {
 }
 ```
 
-On success only the adapter calls `retired()`.
-Each call schedules another pass over the queue.
-The worker marks a flush running before issuing it and holds no sequencer lock across a device call. Reads may finish independently once dispatched.
-An unissued canceled flush loses its guarantee. Once issued, it holds later operations until the device responds.
+If `BlockTarget::submit` accepts the request, only the adapter calls `retired()`, even if a Linux operation subsequently fails.
+If it returns `Err`, no adapter callback follows. The sequencer resolves the returned request and invokes the observer itself.
+Each `retired()` call schedules another pass over the queue.
+The sequencer marks F as running under its lock, then drops the lock before calling the adapter.
+Reads may finish independently once dispatched.
+If cancellation prevents F from reaching the device, F provides no persistence guarantee.
+If F has already reached the device, the sequencer holds later operations until the adapter records the device response and retires F.
 
 W1 can fail even if F later succeeds. A flush cannot reconstruct missing data.
 The driver must preserve each write's error.
@@ -181,18 +189,20 @@ for range in ranges {
 parent.release(); // No more children can be added.
 ```
 
-If construction fails on child three, free only the unsubmitted pieces.
-The first two may still be using memory.
-The final worker copies successful reads into live destinations, releases access guards, records the first error or success and notifies the sequencer.
-A failed write may already have changed some sectors.
+If construction of child three fails, the submitter records the error and releases only unsubmitted resources.
+Children one and two may still be using memory. The last release, including the submitter's own, schedules one final worker.
+For a live read whose children all succeeded, the worker copies the data into the authorized destination and records any copy error.
+It releases the access guards, records the final result and calls `retired()` once. A failed write may already have changed some sectors.
 
-**What if the client disappears?** Stop accepting new work, fail local requests that never reached the host and cancel unissued host work.
-A maintenance pass removes stopped entries even behind a waiting flush.
-For issued requests, removal claims the result only if another outcome has yet to win.
-Skip a pending read copy for a discarded request, but let any copy already in progress finish.
+**What if the device is removed?** The frontend closes local admission and fails accepted BIOs that never reached the host.
+For a concurrent `try_submit`, the frontend uses the return value to decide whether to finish the BIO locally or drain a framework completion.
+On the host, `Backend::maintain` removes stopped, unissued work even behind a waiting flush.
+Removal claims a request's result only if no other terminal outcome has won.
+For issued work the adapter retains the pages until device access and any active copies end.
+It skips a pending read copy for a discarded request.
 
-A live frontend drains final results before disconnecting its interrupt handler.
-After kernelet death the host discards delivery and releases its own memory references when access ends.
+A live frontend drains all accepted tags before unbinding its interrupt handler.
+If the kernelet exits, the host discards undelivered results and releases its references after the last access ends.
 A timeout alone gives no evidence that Linux has stopped using a page.
 
 ## Validation and evidence
@@ -201,11 +211,12 @@ For a queue initialized to W1, F, W2, mark the reserved positions ready in each 
 
 | Injected schedule | Observation required |
 |---|---|
-| Fail local page mapping, then fail admission after local acceptance | The first failure restores dirty state. The second invokes one error callback and clears writeback. |
+| Fail the local page mapping in one run. In another, permanently reject `try_submit` after `enqueue` succeeds. | Mapping failure restores dirty state without a BIO callback. Host rejection produces one local error completion whose callback clears writeback. |
 | Read two pages, complete child two first and fail child one | Neither page is marked up to date. Both page locks become available. |
 | Hold the first write in preparation, enqueue a flush and another write | The flush stays behind the first placeholder. Later writes stay off the device until flush completion. |
+| Return `WouldBlock` for W1 with F behind it. Complete an older BIO and retry W1. | The old tag selects only the older BIO. W1 keeps its slot and reaches the host before F. No result is expected for the rejected submission. |
 | Remove the disk just before and just after local publication | Before publication the caller rolls back with no callback. After publication exactly one completion arrives, even if host submission fails. |
-| Finish child one inline and fail allocation for child two | Parent survives the inline callback. One final error releases all references. |
+| Finish child one inline and fail allocation for child two. | The submitter's reference keeps the parent alive until construction stops. The final worker reports one error and calls `retired()` once. |
 | Remove the device during copy-back and repeat with forced client exit | No callback reaches a dead instance. A live client sees one terminal result after access ends. |
 | Repeat a partition read at the final legal block and one block beyond | The first touches only the assigned range. The second reaches no Linux device. |
 

@@ -71,6 +71,18 @@ impl BoundPort {
 }
 
 impl Connection {
+    /// Return the local address while connecting or connected.
+    pub(in vsock) fn local_addr(&self) -> VsockSocketAddr;
+
+    /// Return the peer selected for this attempt.
+    pub(in vsock) fn remote_addr(&self) -> VsockSocketAddr;
+
+    /// Borrow this connection's notification source.
+    pub(in vsock) fn pollee(&self) -> &Pollee;
+
+    /// Take the pending socket error once under the connection lock.
+    pub(in vsock) fn test_and_clear_error(&self) -> Result<()>;
+
     /// Report whether finish_connect can resolve this attempt now.
     pub(in vsock) fn has_connect_result(&self) -> bool;
 
@@ -80,24 +92,101 @@ impl Connection {
     pub(in vsock) fn finish_connect(self) -> ConnectResult;
 }
 
+/// The socket owns the handle. Workers retain the inner object during setup.
+pub(in vsock) struct Listener {
+    inner: Arc<ListenerInner>,
+}
+
 impl Listener {
-    /// Remove one installed child and release one backlog slot.
-    /// Return EAGAIN for a live listener with no ready child.
+    /// Pop the oldest ready child and release its slot. Return EAGAIN
+    /// without waiting if a live listener has no ready child.
     pub(in vsock) fn try_accept(&self) -> Result<Connection>;
+
+    /// Update the admission limit under the listener lock. Keep existing entries.
+    pub(in vsock) fn set_backlog(&self, backlog: usize);
+
+    /// Return the address of the listening port.
+    pub(in vsock) fn local_addr(&self) -> VsockSocketAddr;
+
+    /// Report IN exactly while a child is ready. Consume nothing.
+    pub(in vsock) fn check_io_events(&self) -> IoEvents;
 }
 ```
 
 Keep the existing `new_exclusive` and `new_ephemeral` binding rules with
 the configured CID. Never rebind a stale port to a replacement generation.
-The worker updates the attempt and notifies its `Pollee` with `OUT` on success or `OUT | ERR` on failure. Only
-`lock_updated_state` converts the socket's connecting state through
-`ConnectingStream::into_result`. A ready child owns a separate `Pollee`
-that `try_accept` clones into the new socket. Notify the listener with
-`IN` only after enqueueing the child.
+On the initiating side, the connection lock protects the current `AttemptId`, deadline and connect result.
+Installation, timeout and failure can each resolve only the matching pending attempt.
+The winner unlocks before notifying `Pollee` with `OUT` on success or `OUT | ERR` on failure.
+Only `lock_updated_state` consumes the result through `ConnectingStream::into_result`.
+Each installed child has its own `Pollee`, which the socket clones on accept.
 
-Before [submitting](../vostd/device-and-queue.md#submission-and-completion) either
-`SendControl` or `ReceiveEvent`, record the operation under its [request tag](../vostd/device-and-queue.md#request-identities-and-results).
-A completion can arrive before submission returns.
+### Listener state
+
+These proposed private types belong to one listener in the kernelet.
+The existing `ListenStream` calls the four `Listener` methods above.
+
+```rust
+struct ListenerInner {
+    bound_port: BoundPort,
+    pollee: Pollee,
+    state: SpinLock<ListenerState, BottomHalfDisabled>,
+}
+
+struct ListenerState {
+    /// Limit on pending.len() + ready.len() for new admissions.
+    backlog: usize,
+    /// One reservation per accepted offer until publication or failure.
+    pending: BTreeMap<AttemptId, PendingConnection>,
+    /// Installed children in order of local publication.
+    ready: VecDeque<Arc<ConnectionInner>>,
+    closing: bool,
+}
+
+struct PendingConnection {
+    /// Expected incoming addresses.
+    flow: Flow,
+    /// Data mode selected from the offered socket type.
+    mode: VsockDataMode,
+    /// Absolute expiry on the local monotonic clock.
+    deadline: Duration,
+}
+
+impl ListenerInner {
+    /// Before ConnectAccept, insert only if open, the ID is vacant
+    /// and pending.len() + ready.len() < backlog. Never replace an entry.
+    fn reserve(&self, id: AttemptId, entry: PendingConnection) -> bool;
+
+    /// Recheck the live reservation and replace it with the installed
+    /// child atomically. Return a losing child for cleanup outside the lock.
+    fn publish(&self, id: AttemptId, child: Arc<ConnectionInner>)
+        -> Result<(), Arc<ConnectionInner>>;
+
+    /// Return the matching reservation once. Never remove a ready child.
+    fn release_pending(&self, id: AttemptId) -> Option<PendingConnection>;
+
+    /// Mark closing and take both collections once. Further calls return None.
+    fn close(&self) -> Option<ListenerState>;
+}
+```
+
+Cap the initial and updated limits at `MAX_BACKLOG`. A smaller limit never evicts entries.
+Use the same lock for admission, expiry, publication, accept, resizing and close.
+Lookup takes a reference under the port table lock and releases it before locking the listener.
+Check the ID, flow, mode and deadline before installation and again in `publish`.
+A closed listener or an expired or missing reservation cannot publish a child.
+Keep the reservation charged during installation. Submit controls, bind IRQs, notify and destroy endpoints outside the listener lock.
+
+Notify `IN` after appending to `ready` and invalidate cached readiness after a pop.
+On rejection, timeout or setup failure, call `release_pending`. Only the caller that removes the entry owns its cleanup.
+Run the deadline timer independently of RX progress. Dropping `Listener` calls `close` even if workers still hold references to its inner object.
+Unlink only that listener generation from the port table and reset detached attempts outside both locks.
+
+### Control completions
+
+Each TX or RX queue has its own tag table. Before [submission](../vostd/device-and-queue.md#submission-and-completion), insert the TX operation and attempt ID or an RX receive marker under the table lock.
+Drop the lock before `try_submit`. On rejection remove the entry locally. On acceptance only the completion consumer removes it, even if the result arrives before the call returns.
+Release the table lock before looking up a socket. Match RX events by flow and attempt, since a posted receive belongs to no particular socket.
 
 | Completion | What the frontend learns |
 |---|---|
@@ -109,7 +198,6 @@ After popping any RX result, including a canceled receive, replenish the pool wh
 
 Failures can occur at three stages. If `try_submit()` rejects the request, the frontend handles the [`SubmitError`](../vostd/device-and-queue.md#errors-and-event-flags) and removes its provisional record for the submission. After admission, `Ok(ControlRejected(reason))` reports a router refusal. An outer `Err(RequestError)` reports framework failure. Canceling a TX request cannot retract a forwarded control. Send `Reset` with the original attempt ID when abandoning a handshake. If the handshake fails after a `ConnectOffer` receives `ControlSent`, the backend sends `Reset` on RX to each side that is still waiting or holds reserved resources. See [`Queue::cancel()`](../vostd/device-and-queue.md#submission-and-completion) for canceling a queue request. The backend records handshake cancellation in the connection attempt's state.
 
-Apply the [backlog and deadline rules](../../design/proposals/2026-12-18-typed-io-vsock.md#connection-establishment).
 Map `Unreachable`, `Busy`, `Stale` and `Unsupported` to `EHOSTUNREACH`, `EAGAIN`,
 `ECONNREFUSED` and `EOPNOTSUPP` for an active connect.
 Install pending state before TX submission. RX may establish or terminate the
@@ -118,20 +206,24 @@ pending state or releases a ready child. On ambiguous TX failure for a still
 pending handshake, fail locally and retain a Reset ahead of new offers across
 TX pressure.
 
-Return `ConnectAccept` only when the socket type matches and a backlog slot is available.
-Otherwise send Reset, including when no listener matches.
+For a new offer, check the socket type and call `reserve` before sending `ConnectAccept`.
+Send `Reset` if the listener is missing, incompatible, closed or full. Ignore a duplicate of a live offer.
+On failure to send `ConnectAccept`, queue `Reset` only if `release_pending` returned the reservation.
 An incoming `Established` must match a live local attempt. Release stale deliveries.
 
 On `Established`, move the two endpoints into a provisional connection in
-worker context. Bind both IRQ routes, set interest, drain and rearm, then
-recheck the attempt under the local table lock before publishing. If timeout
-or listener close won, discard the provisional connection outside that lock.
+worker context. Bind both IRQ routes, set interest, drain and rearm.
+On B, call [`publish`](#listener-state) only after both directions are usable.
+On A, resolve the matching live connect attempt under its state lock.
+Release a losing connection outside the lock.
 
 After commit, importing an endpoint is infallible. Local socket installation can
 still fail, for example on IRQ quota exhaustion. Unbind any partial routes,
 drop both endpoints, release the matching pending slot, fail the local operation
 and queue Reset. Never report local success before both directions are usable.
 A peer may already have completed connect and must then observe reset.
+
+### Connected I/O
 
 For kernelet builds, `ConnectedStream` stores an `Arc<Connection>` after
 establishment. Clone it in `VsockStreamSocket::try_send` or `try_recv` under
@@ -174,14 +266,29 @@ progress commit only the copied prefix and return its length on success.
 A failed commit overrides the count. Hold no spin lock across a user copy.
 Return `EAGAIN` to the existing `block_on` loop before waiting for pipe progress.
 
-**Readiness.** Mark a direction busy under a short lock and take its endpoint
-out of the slot for the copy. Invalidate cached readiness on acquisition.
-On release restore the endpoint, recheck `readiness()` and notify `Pollee`
+**Readiness.** Each installed connection has two separately locked slots,
+`Direction<Producer>` and `Direction<Consumer>`.
+
+```rust
+struct Direction<E> {
+    /// None while borrowed or after close.
+    endpoint: Option<E>,
+    /// Prevent new borrowers, including while a copy holds the endpoint.
+    closed: bool,
+    /// The IRQ worker found the endpoint on loan.
+    drain_pending: bool,
+}
+```
+
+Take the endpoint under its slot lock, then unlock before copying.
+An empty open slot is busy. Invalidate cached readiness on acquisition.
+On release of an open role, restore the endpoint, recheck `readiness()` and notify `Pollee`
 of usable `IN` or `OUT` even if no new pipe edge arrived. This wakes callers
 that saw a busy direction. Preserve terminal events independently of busy bits.
 Queue IRQ work for a worker. If a role is borrowed, record the pending drain
-under the same lock so the returning owner reschedules it. Drain `take_events`,
-refresh readiness and retry if a bound `rearm_irq` returns false.
+under the same lock. The owner restores the open slot and takes the pending flag
+in one critical section, then schedules any deferred drain after unlocking.
+Drain `take_events`, refresh readiness and retry if a bound `rearm_irq` returns false.
 Publish state before notifying outside locks. Shutdown marks the requested
 direction closed immediately and defers endpoint drop until its borrower
 returns. Never restore a closed role to service.
@@ -217,6 +324,14 @@ impl Backend<VsockProtocol> for VsockBackend {
     fn maintain(&self, removed: bool);
 }
 ```
+
+**Handshake state.** The router lock protects each attempt's identity, peer generations, deadline, phase and optional pair of `PipeControl` handles.
+Keep one `PairGate` with the attempt through all retries.
+Under the lock, move both receives from their pools to one preparation worker and mark the attempt preparing.
+No second worker can select it. Recheck the same live attempt before attaching controls.
+If the handshake ends during allocation, discard provisional pipes and return live receives.
+After staging starts, the gate decides publication. A worker returning from the pair call must never overwrite a concurrent abort or reset.
+Retain the attempt until the worker exits, terminal deliveries finish and both published pipes, if any, report `is_drained()`.
 
 Schedule deadline processing independently of queue traffic. An idle peer
 may never post another receive. Expiry and maintenance use the same attempt
@@ -279,7 +394,7 @@ On abort discard undelivered offers and order Reset after any in-progress offer.
 Keep terminal storage until single-request `finish` succeeds or the recipient
 is removed. A canceled receive cannot consume that obligation.
 
-On handshake failure before publication, release the listener's reservation and
-notify waiting peers. After publication, reset both directions through
+On handshake failure before publication, send `Reset` to surviving waiters.
+B's frontend releases its [reservation](#listener-state) on reset or local expiry. After publication, reset both directions through
 [`PipeControl`](../framework/backend-api.md#host-pipe-control). The framework discards unread data
 and reclaims storage once existing accesses and grants have drained.

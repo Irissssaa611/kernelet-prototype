@@ -29,7 +29,7 @@ impl BlockDevice for TypedIoBlockDevice {
     /// Validate and stage outside the FIFO lock. Publish only if still live.
     /// TooBig rejects size limits, IsFull means no local credit, and Refused
     /// covers removal, unsupported operations and failed preparation.
-    /// On error skip the position and never complete bio. On success the
+    /// On error release the position and never complete bio. On success the
     /// driver owes one completion, even if host admission later fails.
     fn enqueue(&self, bio: SubmittedBio) -> Result<(), BioEnqueueError>;
 
@@ -74,25 +74,58 @@ Use checked arithmetic throughout. Map oversize to `TooBig`, a full local FIFO
 to `IsFull` and other local validation or staging errors to `Refused`.
 Capture writes before `BlockDevice::enqueue` succeeds and retain the original BIO through completion.
 
-Record the original `SubmittedBio` by tag before [submission](../vostd/device-and-queue.md#submission-and-completion).
-For a successful read, synchronize for CPU access and copy the staged data back before reporting success.
-Release the pending table lock before calling `SubmittedBio::complete` because
-the callback can run synchronously.
+### FIFO and completion state
+
+Use one preallocated slot per local credit. The FIFO holds slot indices in reservation order. Reserve capacity for all indices at setup.
+Use the index as `RequestTag` on this queue and keep the slot until all host access and local copy-back end.
+
+```rust
+/// Proposed private state under the frontend FIFO lock.
+struct SubmissionState {
+    accepting: bool,
+    order: VecDeque<usize>,
+    slots: Vec<Slot>,
+}
+
+enum Slot {
+    Free,
+    /// The enqueue caller owns the BIO while preparing it outside the lock.
+    Preparing,
+    /// The driver has accepted the BIO. The index remains in the FIFO.
+    Ready(SubmittedBio, BlockRequest),
+    /// The worker has taken the request for synchronization or submission.
+    Pending(SubmittedBio),
+    /// The worker owns the BIO during final copy-back or local failure.
+    Completing,
+}
+```
+
+Under the lock, reserve a free index and append it to `order` together.
+A preparing head blocks later submissions. Under the same lock, publish `Ready` only while accepting.
+On failure unlink the reservation and free its slot.
+Wake the worker after either change. Removal closes `accepting` and lets preparing callers roll back.
+
+For the ready head, install `Pending` before [submission](../vostd/device-and-queue.md#submission-and-completion). Keep its index at the head during the call.
+On `WouldBlock` restore `Ready` with the returned request at the same position. No completion follows that rejection.
+On acceptance unlink the index and keep `Pending` until the worker pops the result.
+On permanent rejection or synchronization failure unlink the index and finish locally.
+If removal wins before submission, fail the unsubmitted BIO locally.
+During removal the worker also fails any remaining `Ready` entries, even behind a preparing head.
+
+Move the BIO out once and mark the slot `Completing` before copying back.
+Hold no FIFO lock across synchronization, submission, copying or `SubmittedBio::complete`.
+Return the slot to `Free` after its last buffer access and before invoking the potentially reentrant completion callback.
 
 **Draining.** A single sleepable worker submits ready heads and pops results.
 This also serializes early completions with the return from `try_submit`.
 Use [`sync_to_device`](../vostd/dma.md#synchronization-and-byte-access) before
 submitting writes and `sync_from_device` before reading staged results.
-Fail the accepted BIO on synchronization error. Never wait for queue capacity
-inside the worker. Drain available results before sleeping. On `WouldBlock` keep the returned
-request at the head and retry on capacity. Other submission errors produce no
-queue completion. Fail that BIO with `BioStatus::IoError` and advance.
-A duplicate tag indicates a driver bug. Never overwrite the earlier entry.
-Only a successful reply and any required copy-back yield `BioStatus::Complete`.
+After a successful read reply, synchronize and copy into the original BIO before reporting `BioStatus::Complete`.
+Synchronization errors, failed replies, copy failures and permanent submission errors produce `BioStatus::IoError`.
+Never overwrite a live slot on duplicate tag. Never block the worker on capacity.
+Drain available results before sleeping and retry the head on `CAPACITY_AVAILABLE`.
 
-On removal close admission under the FIFO lock, then unregister outside it.
-A preparing caller still owns its slot until it publishes or rolls back.
-Fail accepted local work that has not reached the host. Let an in-progress
+On removal unregister outside the lock. Let an in-progress
 `try_submit` resolve ownership before choosing local failure or queue draining.
 Keep the worker and IRQ alive until all accepted tags retire. Drain and
 [rearm](../vostd/device-and-queue.md#interrupt-delivery) before sleeping.
@@ -120,11 +153,25 @@ impl Backend<BlockProtocol> for BlockBackend {
 }
 ```
 
-Before `submit`, account for the write or mark the flush running.
-A synchronous `retired` can release that state before `submit` returns.
-On rejection the sequencer alone reverses the charge, resolves the returned
-request and schedules another drain. Never use frontend result consumption
-as evidence of device retirement.
+### Sequencer state
+
+```rust
+/// One ordering domain, protected by the sequencer lock.
+struct SequencerState {
+    waiting: VecDeque<HostRequest<BlockProtocol>>,
+    outstanding_writes: usize,
+    flush_running: bool,
+    removed: bool,
+}
+```
+
+Removal sets `removed` under the sequencer lock and prevents further selections.
+One drain worker selects the head under the lock. A running flush blocks all later dispatch.
+A flush at the head waits for zero outstanding writes. Before unlinking the head, count a write or mark the flush running.
+Drop the lock before `submit`. Reads take neither charge.
+The observer releases the matching charge, if any, under the same lock and schedules another drain.
+On rejection the sequencer finishes the returned request and invokes the observer itself.
+On acceptance only the adapter invokes it, possibly before `submit` returns.
 
 Dispatch [accepted requests](../framework/backend-api.md#dispatch-and-completion) through the sequencer.
 Validate the extent at attachment and recheck the relative range in the adapter.
@@ -134,8 +181,9 @@ A raw unnegotiated Flush is rejected with `UnsupportedFeature`.
 
 Use the framework's [bounded buffer access](../framework/backend-api.md#host-buffer-access)
 for copies between staging buffers and Linux pages.
-See the [sequencer](../../design/proposals/2026-12-18-typed-io-block.md#the-host-sequencer)
-for the ownership change at target handoff.
+For a split request, protect the first error and remaining reference count with the parent lock.
+Start with one submitter reference, add one before each child handoff and release the submitter after construction stops.
+Only the transition to zero queues final work. For a live read, copy back only if all children succeeded. Release access guards and record the result before notifying the observer.
 
 ```rust
 /// Trusted adapter for submitting block operations to Linux.
@@ -145,8 +193,9 @@ pub struct BlockTarget { /* private */ }
 /// One preallocated observer per sequencer entry. The adapter holds a
 /// reference until all children, copies and access guards have retired.
 pub trait BlockCompletion: Send + Sync {
-    /// Called once from a final worker after recording the terminal status,
-    /// outside framework locks and independently of frontend delivery.
+    /// Called once after recording the terminal status, by the adapter's
+    /// final worker on acceptance or the sequencer on rejection.
+    /// Hold no framework or sequencer lock on entry.
     /// Release the write count or barrier and schedule another drain.
     fn retired(&self);
 }

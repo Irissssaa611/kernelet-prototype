@@ -118,7 +118,8 @@ pub struct Flow {
 /// Use the initiating attachment epoch as the high 32 bits. Allocate the
 /// low 32 bits from one in offer order and reattach before wrap. Echo the
 /// ID in replies. Reject stale results before endpoint installation.
-#[derive(Clone, Copy, PartialEq, Eq, Message)]
+/// Numeric ordering supports local lookup only. It does not order deliveries.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Message)]
 pub struct AttemptId(pub u64);
 ```
 

@@ -10,17 +10,16 @@
 
 Two applications in different kernelets on the same host want to talk over a socket.
 The host knows which kernelets may communicate. Only the receiving kernelet knows whether an application is listening.
-Once both have agreed to the connection, the applications could exchange bytes through shared memory.
 
 We propose to use [TypedIO](2026-11-08-typed-io.md) for the handshake and give each connection two one-way buffers, one for each direction.
-This lets the host check permissions and limit memory use during setup.
+This lets the host check permissions and limit memory use during setup. Each driver installs its own reader and writer and configures notifications before exposing the connection to its application.
 An ordinary send then needs a copy into the shared buffer and sometimes a wakeup, with no host service routing each packet.
 The first version supports byte streams between local kernelets. The [vsock protocol](../../typedio/protocols/vsock.md) defines the messages used below.
 
 ## Connection establishment
 
 **Where does a peer connect enter the kernel?** Suppose A calls `connect`
-with B's CID 5. Today a kernelet can decode the address, but the socket
+with B's CID 7. Today a kernelet can decode the address, but the socket
 syscall excludes vsock streams. Enabling that arm alone still fails.
 In `kernel/core/src/net/socket/vsock/stream/init.rs`, `InitStream::connect`
 rejects every CID except the host's 2 before asking the transport to connect.
@@ -39,7 +38,9 @@ A client in kernelet A wants to connect to a service in kernelet B.
 A vsock address has two parts. The *context ID* (CID) identifies a kernelet and the *port* selects a socket within it.
 Here the client is at (42, 5000) and the service listens at (7, 8000).
 
-> **Listening sockets.** A server calls `bind` to claim a local address and `listen` to receive connections. Its kernel can establish a connection before the application calls `accept` to retrieve the new socket. The listening socket stays open for other clients.
+> **Listening sockets and backlog.** A server calls `bind` to claim a local address and `listen(fd, backlog)` to start listening. The application may call `accept()` more slowly than clients connect. The *backlog* limits how many connections this listener can hold for the application to accept.
+>
+> In TypedIO, each offer the listener agrees to takes one slot, even while the driver is still waiting for the endpoints. The child socket keeps that slot until `accept()` takes it from the ready queue. The application can keep using the accepted socket without occupying a backlog slot.
 
 Each kernelet has a driver, the *frontend*. A host service, the *router*, delivers connection requests between drivers.
 The router checks that A may contact B. B's driver checks the listening port and decides whether it has space for a new connection.
@@ -85,7 +86,7 @@ Only the last one can lead to a successful `connect`.
 |---|---|
 | Submitting the offer returns a request ID. | The framework took responsibility for the request. The router may still reject it. |
 | A takes `ControlSent` from TX. | The router accepted the offer for delivery. B may still have no listener. Taking this result frees A's TX slot. |
-| A takes `Established` from RX. | The host committed both endpoint deliveries. A can report success after installing its reader, writer and notifications. |
+| A takes `Established` from RX for the pending attempt. | The host committed both endpoint deliveries. A can report success after installing its reader, writer and notifications. |
 
 If the router refuses to forward the offer, A gets `ControlRejected` on TX.
 If B refuses an already forwarded offer, A gets `Reset` on RX and reports `ECONNREFUSED`. A local timeout reports `ETIMEDOUT`.
@@ -115,34 +116,51 @@ With just one RX slot, B must post another receive after taking the offer or the
 The driver replenishes RX before doing work that could block, even when no application is waiting in `accept`.
 To decide whether this reuse pays off, compare service calls per connection and memory per idle queue against a direct event queue with the same capacity and delivery guarantees.
 
-## Publishing both endpoints
+<a id="publishing-both-endpoints"></a>
 
-Suppose B has room for one connection waiting for the application.
-B agrees to A's offer, but the host is still creating the buffers when C also connects.
-The queue of ready sockets is empty. Checking only that queue would let B promise the same place twice.
+## Publishing endpoints to both peers
 
-B counts both promises and ready sockets against its *backlog*, the limit on connections awaiting `accept`.
-Under the listener lock it reserves a place before replying.
-On success it moves that reservation to the ready queue without changing the total.
-Rejection and timeout release only the matching reservation.
-When the listener closes, remove it from lookup and detach both collections before resetting their connections outside the lock.
-If the limit shrinks, preserve existing entries and refuse new offers until there is room.
+**When does B use a backlog slot?** Suppose B's listener has a backlog of one.
+B's frontend replies to A's `ConnectOffer` with `ConnectAccept`.
+While the host prepares the two pipes, C sends an offer to the same listener.
+The ready queue is still empty. Checking only that queue would let B promise the same slot twice.
 
-A second race involves the host.
-Suppose A has a receive waiting but B has yet to replace the one used for the offer.
-Publishing A's result immediately would allow A to report success and send bytes even if the host later fails to deliver B's endpoints.
-Waiting for both applications to acknowledge installation would add a round trip and make setup depend on their scheduling.
+A counter alone cannot tell B whether a late `Established` belongs to an expired offer.
+The [listener](../../typedio/drivers/vsock.md#listener-state) keeps two local collections.
 
-We propose a narrower guarantee. **Both result records become available together. Each driver can install its endpoints later.**
-The host waits until both receives are available, then selects them together. While waiting it leaves a lone receive free for other connections.
-It [creates one pipe](../../typedio/framework/backend-api.md#host-pipe-control) from A to B and one from B to A.
-A gets the writer of the first pipe and the reader of the second. B gets the other two ends.
-The host keeps handles that can reset both directions.
-It records both handles before publishing either result so that a timeout immediately after publication can still stop both pipes.
+- `pending` maps each `AttemptId` to its addresses, mode and deadline. B can remove A's reservation on timeout regardless of the order in which offers complete.
+- `ready` holds installed children in the order they became available. `try_accept()` pops the oldest without scanning unfinished attempts.
 
-The [pair operation](../../typedio/framework/backend-api.md#paired-publication) takes two pending receives and their proposed replies.
-The *gate* records which happened first, committing this connection or abandoning it.
-This Rust pseudocode shows the one decision shared by both deliveries.
+A single map would need a scan or a second index to find the oldest ready child.
+Under one listener lock, `reserve` checks `pending.len() + ready.len() < backlog` and inserts A's reservation before B replies.
+B submits `ConnectAccept` after unlocking. Here the only slot belongs to A, so B refuses C.
+
+B checks the reservation on receiving `Established`. Outside the listener lock, it installs the endpoints in a provisional connection, binds both interrupt routes, sets interests, drains events and rearms notifications.
+Under the same listener lock, `publish` rechecks the reservation and deadline, removes the pending entry and appends the child to `ready`.
+No slot becomes free between these steps. Only then does B notify the application. Taking the child with `try_accept()` frees the slot.
+
+If timeout or setup failure wins, `release_pending` removes just that attempt. B discards late endpoints outside the lock.
+Closing the listener blocks new admissions and detaches both collections before B resets the connections.
+Reducing the limit preserves existing entries and blocks new offers until occupancy falls below the limit.
+
+**What does the host commit?** A may have a pending `ReceiveEvent` on RX while B has yet to replace the one that delivered A's offer.
+If the router completed A's receive first, A could install its endpoints and return from `connect()` even if delivery to B later failed.
+Waiting for both frontend drivers to acknowledge installation would add a round trip and make setup depend on their scheduling.
+
+**The framework publishes both `Established` completions at one commit point.**
+Neither frontend can retrieve its result before both records are in their respective RX queues.
+Each frontend then retrieves its own result and installs its endpoints independently. Local installation can still fail.
+
+If either side lacks a pending `ReceiveEvent`, the router leaves the handshake pending and continues serving other connections.
+A lone receive remains available for other events.
+Under the router lock, the router selects one pending receive from each peer for the live attempt, then releases the lock before allocating pipes.
+It [creates two pipes](../../typedio/framework/backend-api.md#host-pipe-control).
+A receives the writer for A → B and the reader for B → A. B receives the other two endpoints.
+The router stores both `PipeControl` handles in the attempt before staging either reply so it can reset both pipes immediately after commit.
+
+**Who decides between publication and cancellation?** The router creates one `PairGate` per handshake and reuses it across retries.
+The framework's [pair operation](../../typedio/framework/backend-api.md#paired-publication) and the router's `abort()` call compete to change the open gate to committed or aborted.
+Each tuple below pairs a pending RX request with the `Established` reply for that peer.
 
 ```rust
 let result = HostRequest::<VsockProtocol>::try_finish_pair(
@@ -152,30 +170,32 @@ let result = HostRequest::<VsockProtocol>::try_finish_pair(
 );
 ```
 
-Allocating the pipes can take time. The host releases the router lock first so that other connections can proceed.
-At commit it [locks both queues in a fixed order](../../typedio/framework/backend-api.md#commit-ordering) and rechecks that both peers and receives are still live.
-On failure the call returns both receives and both replies.
-Neither driver can retrieve an endpoint from that call.
-The reason for failure matters because losing one receive does not imply that either application has abandoned the connection.
+The router calls `try_finish_pair()` without holding the router lock.
+The framework prepares all four endpoint transfers before taking the gate lock.
+If the gate is open, it locks both attachments and queues in [fixed order](../../typedio/framework/backend-api.md#commit-ordering) and rechecks the attachment generations, cancellation state, credits and recipient grants.
+It commits both replies and marks the gate committed before releasing any lock.
+If `try_finish_pair()` returns `Err`, that call publishes neither reply. The framework rolls back staged transfers and returns both input pairs and the failure reason to the router.
+
+Suppose A times out locally and sends `Reset`. The host may still commit both results before the router processes that message.
+The router uses the result of `attempt.gate.abort()` to decide which resources to release.
 
 | Event | Required outcome |
 |---|---|
-| B cancels a receive while the host prepares the pipes. | Finish the canceled request and return any live receive to its pool. Discard the provisional pipes. Retry with fresh pipes and the same gate before the original deadline. |
-| A times out before commit or a pipe allocation fails permanently. | Abort the attempt, release unpublished resources and send a reset to surviving waiters. B releases its reserved place. |
-| A times out after commit. | Both results already exist. Reset both pipes and discard any late delivery for the expired attempt. |
-| B receives its endpoints but cannot register notifications. | Undo partial registrations, drop the endpoints, release the pending place and send a reset. A may already have returned from `connect` and must then observe a connection reset. |
+| B cancels only the selected RX request during preparation. | The router finishes the canceled request, rechecks the other receive before returning it to its pool and discards the provisional pipes. Once both receives are available, it may retry with fresh pipes and the same open gate while the handshake is live and before the original deadline. |
+| The router aborts the handshake and `abort()` returns `true`. | Publication is impossible. The router returns live receives to their pools, releases unpublished resources and sends `Reset` to surviving waiters. B releases any matching pending reservation. This path also handles permanent setup failure before commit. |
+| The router processes a reset or expiry and `abort()` returns `false`. | Both results have committed. The router resets both pipes. A frontend that has already abandoned the attempt releases any endpoints it retrieves later. |
+| B retrieves `Established` but cannot register notifications. | B undoes partial registrations, drops both endpoints, releases the matching pending slot and sends `Reset`. If A already returned from `connect()` successfully, A observes a connection reset. |
 
-**Why an address alone is insufficient.** A can reconnect from the same port before a reset from the first connection arrives.
-Every offer carries a fresh attempt number, echoed in the handshake events.
-The host assigns the upper half of the number when a kernelet attaches, and the client increments the lower half for each offer.
-That way even a restarted client can safely begin counting from one.
-Both drivers check the [attempt number](../../typedio/protocols/vsock.md#addressing-and-connection-identity) before changing socket state.
-A late result for the first attempt releases any endpoints it carries and leaves the second connection alone.
+**Why an address pair alone is insufficient.** A can reuse its local CID and port to reconnect to the same destination before the first attempt's `Reset` arrives.
+Every offer carries a fresh 64-bit [`AttemptId`](../../typedio/protocols/vsock.md#addressing-and-connection-identity), echoed in the handshake events.
+The host assigns the high 32 bits when it creates the initiating attachment. A's frontend increments the low 32 bits for each offer and must reattach before the counter wraps.
+A restarted frontend can begin at one under a new attachment epoch.
+Both drivers check the full ID before changing socket state. They release endpoints from stale replies without disturbing the current attempt.
 
-Canceling a send cannot recall an offer B has already received.
-A queues a reset for the same attempt ahead of new offers.
-To keep a full queue from stranding B’s reserved place, the router [reserves room for a final event](../../typedio/drivers/vsock.md#backend) before acknowledging the offer.
-A local deadline releases the place even if B never receives that event.
+Calling `Queue::cancel()` on A's TX request cannot recall a `ConnectOffer` the router has already forwarded.
+When abandoning the handshake, A's frontend queues a `Reset` for that attempt ahead of new offers, retaining it if TX is full.
+Before returning `ControlSent` for the offer, the router [reserves storage for one terminal event per peer](../../typedio/drivers/vsock.md#backend).
+If B never receives the reset, B's frontend releases the matching pending reservation when its local deadline expires.
 
 ## Established I/O
 
@@ -198,7 +218,8 @@ A fault before any progress returns the error. A peek releases a read reservatio
 
 Copying application memory may block. If a writer held the socket lock throughout the copy, a reader on the same socket could stall too.
 The driver takes a reference to the endpoints under that lock, then serializes reads and writes separately.
-It releases the direction lock before waiting for space or data.
+Under a short lock the driver borrows the endpoint for that direction, then unlocks before copying.
+It returns the endpoint before waiting for data or space.
 
 This requires a change in `stream/mod.rs`. Today `try_send` and `try_recv`
 borrow a mutable connected stream through the state guard for the whole call.
@@ -210,7 +231,7 @@ Two writers expose a second race. The second can find the producer busy
 while the pipe still has space. If the first finishes without filling it,
 no transition from full to writable will wake the second. Restoring the
 endpoint therefore also refreshes socket readiness and wakes eligible
-waiters. The [driver contract](../../typedio/drivers/vsock.md#frontend)
+waiters. The [driver contract](../../typedio/drivers/vsock.md#connected-io)
 covers IRQ delivery while a copy owns the endpoint.
 
 If the peer resets the pipe during a copy, the final commit fails and the unpublished bytes are discarded.
@@ -257,7 +278,12 @@ Closing either control queue takes its sibling offline as well.
 
 ## Validation and evidence
 
-A bounded check enumerated the six ways to interleave two offers and their deliveries, preserving offer-before-delivery for each client. Start with backlog one, no accept call and no failures. At offer time admit when occupancy is below one. At delivery convert an admitted attempt into a ready child. Counting only ready children overfilled the backlog in four schedules, precisely those where both offers preceded the first delivery. Counting pending plus ready children prevented overflow in all six. This models the lock-protected transitions. Listener destruction and late events need the separate tests below.
+A bounded check modeled two offers and the corresponding local installations at B, with backlog one, no `accept()` calls and no installation failures.
+For each client, the offer precedes its installation step. A rejected offer makes that step a no-op.
+An admitted offer reserves a slot. The installation step replaces the reservation with a ready child.
+Counting only ready children overfilled the backlog in four of the six interleavings, precisely those where both offers preceded the first installation.
+Counting pending reservations and ready children together prevented overflow in all six.
+This checks the listener's accounting under serialized transitions. Listener closure and late events still require implementation tests.
 
 A small Python enumeration exercised the two-span copy for every capacity C from 5 through 32, every starting index i in [0, C) and every record length n from 5 through C. Write the byte sequence 0 through n − 1, splitting at `min(n, C - i)`. Read back byte j at `(i + j) % C`. All 9,338 layouts reproduced the input. This checks the split arithmetic, including a split header. It leaves publication ordering and concurrent access to implementation tests.
 
@@ -270,9 +296,14 @@ A small Python enumeration exercised the two-span copy for every capacity C from
 | Connect to an authorized peer with CID 5 in each build | TypedIO submits an offer. The native host-only check still returns `ENETUNREACH`. |
 | Stall a writer during a copy with space left, then start a reader and another writer | The reader can progress. Returning the producer wakes the second writer without a peer read. |
 | Cancel one posted receive during pair preparation, then replace it. | Neither old reply is visible. A live attempt can retry with the same gate before its deadline. |
-| The listener agrees, but only one side has an available RX receive request | Neither side can retrieve `Established`. Setup can resume when the other side posts a receive request. On handshake timeout, reclaim the provisional resources and backlog slot. |
-| The handshake is abandoned or a device is removed before the host commits `Established` | Neither side observes successful establishment. The framework rolls back endpoint delivery and frees provisional resources. A late message cannot revive the canceled connection. |
-| A device is removed immediately after both `Established` deliveries are committed | Handle the removal as a reset after establishment. Endpoints that have yet to be installed can still be released safely. |
+| The listener agrees, but only one side has an available RX receive request | Neither side can retrieve `Established`. Setup can resume when the other side posts a receive request. If the handshake expires while still waiting for the missing receive, B releases the pending slot. |
+| Two offers reach a listener with backlog one before the first installation completes. | B refuses the second offer. Installing the first child leaves one slot occupied until the application takes it. |
+| Reserve A then C with backlog two. Publish C first, then expire A and deliver A's result late. | Only C makes the listener readable. A's late result releases its endpoints. One accept returns C, the next returns `EAGAIN`. |
+| B fails to bind the second interrupt route after both replies commit. | B unbinds the first route, releases the endpoints and pending slot, and sends `Reset`. No child enters the ready queue. |
+| A times out locally, but the host commits both replies before processing A's reset. | `abort()` returns `false`. The router resets both pipes. A discards the late endpoints. |
+| The gate is aborted or an attachment is removed before the framework commits the pair. | Neither frontend can retrieve an `Established` result for that attempt. The framework rolls back staged transfers and the router releases provisional resources. |
+| A device is removed immediately after both `Established` replies commit. | Reset both pipes. A frontend that installed its endpoints observes reset. A frontend that has abandoned the attempt discards any late delivery. |
+| B closes its listener and rebinds the port before the old result arrives. | The new listener receives no child from the old attempt. B releases the stale endpoints. |
 | A connection is retried on the same address pair and an endpoint delivery or reset from the previous attempt arrives | The new connection continues independently, and the stale endpoints can be reclaimed safely. |
 | A `SOCK_STREAM` initiator connects to a `SOCK_SEQPACKET` listener, or vice versa | Reject the connection before reserving a listener backlog slot or allocating pipes. |
 | Two `SOCK_SEQPACKET` messages are sent. The first wraps around the ring, and the receive buffer is smaller than that message. | The first message becomes readable only after publication. A short receive reports truncation and consumes the entire first message. The next read starts at the second message. |
