@@ -142,6 +142,34 @@ unsafe fn copy_opaque(dst: *mut u8, src: *const u8, n: usize) {
     }
 }
 
+/// Clears a span without exposing concurrent user accesses to the compiler.
+///
+/// # Safety
+///
+/// The caller must keep all `n` bytes at `dst` writable until this returns.
+#[inline]
+unsafe fn zero_opaque(dst: *mut u8, n: usize) {
+    use core::arch::asm;
+
+    // SAFETY: each store covers exactly the requested bytes. The ABI
+    // requires the direction flag to be clear on entry.
+    unsafe {
+        match n {
+            1 => asm!("mov byte ptr [{}], 0", in(reg) dst, options(nostack, preserves_flags)),
+            2 => asm!("mov word ptr [{}], 0", in(reg) dst, options(nostack, preserves_flags)),
+            4 => asm!("mov dword ptr [{}], 0", in(reg) dst, options(nostack, preserves_flags)),
+            8 => asm!("mov qword ptr [{}], 0", in(reg) dst, options(nostack, preserves_flags)),
+            _ => asm!(
+                "rep stosb",
+                inout("rcx") n => _,
+                inout("rdi") dst => _,
+                in("al") 0u8,
+                options(nostack, preserves_flags),
+            ),
+        }
+    }
+}
+
 /// Copies from `src` to `dst`, up to the smaller of the two remainders.
 ///
 /// Returns the byte count and whether the full copy completed.
@@ -419,14 +447,30 @@ impl<'a> VmWriter<'a, Infallible> {
 impl VmWriter<'_, Fallible> {
     /// Clears bytes up to `len`, reporting progress if a page cannot be faulted in.
     pub fn fill_zeros(&mut self, len: usize) -> Result<usize, (Error, usize)> {
-        static ZEROS: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
         let total = self.avail().min(len);
         let mut done = 0;
         while done < total {
-            let mut reader = VmReader::from(&ZEROS[..(total - done).min(PAGE_SIZE)]);
-            done += self
-                .write_fallible(&mut reader)
-                .map_err(|(error, count)| (error, done + count))?;
+            let clear = || -> core::result::Result<usize, Fault> {
+                let (ptr, avail) = self.region.resolve(Access::Write)?;
+                let n = avail.min(total - done);
+                // SAFETY: resolution bounds the store to this writable span.
+                // The read section pins a user frame until the store completes.
+                unsafe { zero_opaque(ptr, n) };
+                Ok(n)
+            };
+            let result = if matches!(self.region, Region::User { .. }) {
+                super::rcu::read(clear)
+            } else {
+                clear()
+            };
+            match result {
+                Ok(n) => {
+                    self.region.advance(n);
+                    done += n;
+                }
+                Err(fault) if fault.handle() => continue,
+                Err(_) => return Err((Error::PageFault, done)),
+            }
         }
         Ok(done)
     }
