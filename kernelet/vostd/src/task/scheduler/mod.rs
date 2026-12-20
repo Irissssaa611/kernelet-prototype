@@ -176,6 +176,7 @@ pub enum UpdateFlags {
 /// During bootstrap, under a preemption guard or with local IRQs masked,
 /// the request stays pending.
 #[track_caller]
+#[inline]
 pub fn might_preempt() {
     if !cpu_local::should_preempt() || processor::current_task().is_none() {
         return;
