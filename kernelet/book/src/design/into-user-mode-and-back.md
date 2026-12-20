@@ -29,7 +29,7 @@ void *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
 		klet_svc_slice_yield(c->slice_id);
 	c->ctx = ctx;
 	WRITE_ONCE(c->state, KLET_USER);
-	smp_mb();
+	barrier();
 	if (atomic_read(&c->vrec.pending)) {
 		WRITE_ONCE(c->state, KLET_RUNNING);
 		return NULL;
@@ -39,6 +39,11 @@ void *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
 	return c->linux_sp;
 }
 ```
+
+The compiler barrier keeps the state update ahead of the pending check for a local interrupt.
+A remote sender posts the interrupt and requests a Linux resume pass even if it still sees the carrier in guest code.
+Linux clears `TIF_NOTIFY_RESUME` before running the resume hook.
+An interrupt posted after the hook checks for work therefore requests another pass.
 
 If an interrupt is pending, the assembly jumps straight back to the guest with reason 3. Otherwise it restores the Linux stack and returns to the hook that entered the guest. The first entry comes from the resume hook on the way out of the [exec that created the carrier](carriers.md#a-carrier-is-born-by-fork-and-exec). On later entries either hook may be the caller.
 

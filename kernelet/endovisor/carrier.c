@@ -926,21 +926,13 @@ static void klet_ctx_set_exception(struct klet_carrier *c)
 /* Virtual interrupts                                                 */
 /* ------------------------------------------------------------------ */
 
-/*
- * Raises a virtual interrupt on a vCPU.
- *
- * The ordering closes the window in which the kernelet is on its way out to user
- * mode: user_run marks the carrier KLET_USER *before* it looks at the pending
- * word, and this sets the pending word before it looks at the state, so at least
- * one of the two sees the other and the interrupt is never lost.
- *
- * Nor is the set_notify_resume(): the patched exit loop clears TIF_NOTIFY_RESUME *before* it
- * runs the resume hook, in the same pass of the exit loop, so a request made
- * while the hook runs, after its last look at the pending word, is still set
- * when the loop reads the flags again, and the loop runs the hook once more.
- * Cleared after the hook, it would be swallowed, and the carrier would enter
- * user mode with the interrupt pending until the next watch tick.
- */
+// Post a virtual interrupt before requesting a Linux resume pass.
+//
+// A remote producer cannot rely on observing the transition to KLET_USER.
+// Linux clears TIF_NOTIFY_RESUME before our hook reads the pending word.
+// A later notification remains set for the next pass through the exit loop.
+// A local interrupt runs on the interrupted carrier itself, so it can test
+// its state before deciding whether to request a resume pass.
 void klet_virq_raise(struct klet_carrier *c, u32 bit)
 {
 	atomic_or(bit, &c->vrec.pending);
@@ -950,7 +942,7 @@ void klet_virq_raise(struct klet_carrier *c, u32 bit)
 	if (READ_ONCE(c->idle) && c->task)
 		wake_up_process(c->task);
 
-	if (READ_ONCE(c->state) == KLET_USER && c->task)
+	if (c->task && (c->task != current || READ_ONCE(c->state) == KLET_USER))
 		set_notify_resume(c->task);
 }
 
@@ -1716,12 +1708,14 @@ static void klet_do_vcpu_kick(struct klet_inst *inst, u64 id)
 	smp_mb();
 	if (READ_ONCE(target->idle) && target->task)
 		wake_up_process(target->task);
-	if (READ_ONCE(target->state) == KLET_USER && target->task)
-		set_notify_resume(target->task);
-	// The pending bit survives migration or an already descheduled target.
-	// A running remote carrier checks it on return from the reschedule IPI.
-	if (target->task && READ_ONCE(target->state) == KLET_RUNNING &&
-	    !READ_ONCE(target->depth))
+	// Publish the flag even for a carrier still running guest code.
+	// The same IPI prompts a running guest to check pending interrupts.
+	// A previous notification may have already sent its IPI, so send
+	// another one for a new kick to a carrier executing guest code.
+	if (target->task &&
+	    (!test_and_set_tsk_thread_flag(target->task, TIF_NOTIFY_RESUME) ||
+	     (READ_ONCE(target->state) == KLET_RUNNING &&
+	      !READ_ONCE(target->depth))))
 		kick_process(target->task);
 	klet_carrier_put(target);
 }
@@ -2307,15 +2301,8 @@ static void klet_svc_fpu_load(const void *area, u64 len)
 	klet_svc_enter(KLET_SVC_FPU_LOAD, (u64)area, len, 0);
 }
 
-/*
- * Publishes the parked guest stack and selects the Linux stack to resume.
- *
- * The carrier is marked as leaving *before* the pending word is read, so that a
- * virtual interrupt raised in the window is either seen here or makes the raiser
- * flag the carrier. Either way it is not lost: a flag raised while the resume
- * hook is still running makes the exit loop run the hook again, because the
- * patched loop clears TIF_NOTIFY_RESUME before the hook, not after (klet_virq_raise).
- */
+// A remote sender always requests a Linux resume pass. Publish the
+// state before polling so a local IRQ sees us leaving the guest.
 void *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
 {
 	struct klet_carrier *c = klet_current_carrier();
@@ -2325,7 +2312,7 @@ void *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
 		klet_svc_slice_yield(c->slice_id);
 	c->ctx = ctx;
 	WRITE_ONCE(c->state, KLET_USER);
-	smp_mb();
+	barrier();
 	if (atomic_read(&c->vrec.pending)) {
 		WRITE_ONCE(c->state, KLET_RUNNING);
 		return NULL;
