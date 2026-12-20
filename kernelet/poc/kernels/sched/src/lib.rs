@@ -33,7 +33,7 @@ use core::{
 use align_ext::AlignExt;
 use ostd::{
     arch::{
-        cpu::context::{FpuContext, UserContext},
+        cpu::context::{FpuContext, FsBase, GsBase, UserContext},
         read_tsc,
     },
     boot::{boot_info, smp::register_ap_entry},
@@ -74,6 +74,16 @@ const SYS_YIELD: usize = 3000;
 const SYS_FPU_OK: usize = 3001;
 const SYS_FPU_BAD: usize = 3002;
 
+// Failure codes passed in RSI by `sched.S`.
+const REG_FAILURE_XMM: usize = 0;
+const REG_FAILURE_SELECTOR: usize = 1;
+const REG_FAILURE_PKRU: usize = 2;
+const REG_FAILURE_FS_BASE: usize = 3;
+const REG_FAILURE_GS_BASE: usize = 4;
+
+const ROLE_FPU_FULL: u64 = 0x1122_3344_5566_7788;
+const ROLE_FPU_DEFERRED: u64 = 0x99aa_bbcc_ddee_ff00;
+
 // ---------------------------------------------------------------------------
 // What a task carries
 // ---------------------------------------------------------------------------
@@ -96,15 +106,23 @@ struct UserSide {
     vm_space: Arc<VmSpace>,
     /// What goes in `rdi` on the first entry to user mode.
     role: u64,
-    /// Saved on each user-mode callback.
-    fpu: SpinLock<FpuContext>,
+    registers: SpinLock<UserRegisters>,
+}
+
+struct UserRegisters {
+    fpu: FpuContext,
+    fs: FsBase,
+    gs: GsBase,
 }
 
 impl UserModeHooks for UserSide {
     fn pre_user_run(&self, guard: &DisabledLocalIrqGuard) {
         // The entry check can switch tasks before this hook runs.
         self.vm_space.activate(guard);
-        self.fpu.disable_irq().lock().load();
+        let registers = self.registers.disable_irq().lock();
+        registers.fs.load();
+        registers.gs.load(guard);
+        registers.fpu.load();
     }
 
     fn has_kernel_event(&self) -> bool {
@@ -686,7 +704,11 @@ fn user_task(
             user: Some(UserSide {
                 vm_space,
                 role,
-                fpu: SpinLock::new(FpuContext::new()),
+                registers: SpinLock::new(UserRegisters {
+                    fpu: FpuContext::new(),
+                    fs: FsBase::default(),
+                    gs: GsBase::default(),
+                }),
             }),
         })
         .build()
@@ -704,11 +726,23 @@ fn run_user_thread() {
         let mut ctx = UserContext::default();
         ctx.set_instruction_pointer(ENTRY_POINT);
         ctx.set_rdi(user.role as usize);
+        if matches!(user.role, ROLE_FPU_FULL | ROLE_FPU_DEFERRED) {
+            ctx.set_rsi(usize::from(user.role == ROLE_FPU_FULL));
+            ctx.set_r10(usize::from(arg("fsgsbase") == Some("1")));
+        }
         UserMode::new(ctx)
     };
 
     user_mode.loop_with_until(user, |user, reason, ctx| {
-        user.fpu.disable_irq().lock().save();
+        // `has_kernel_event` always returns true for these tenants, so every
+        // user exit reaches this callback before the next scheduling point.
+        {
+            let guard = ostd::irq::disable_local();
+            let mut registers = user.registers.disable_irq().lock();
+            registers.fs.save();
+            registers.gs.save(&guard);
+            registers.fpu.save();
+        }
         match reason {
             ReturnReason::UserSyscall => handle_syscall(info, ctx),
             ReturnReason::UserException => {
@@ -758,6 +792,18 @@ fn handle_syscall(info: &TaskInfo, ctx: &mut UserContext) -> bool {
             past_deadline() || now_ms() >= info.deadline_ms
         }
         SYS_FPU_OK => {
+            if ctx.rsi() == 1 {
+                let bases = if ctx.r10() != 0 { "checked" } else { "skipped" };
+                let pkru = if ctx.r9() != 0 {
+                    "checked"
+                } else {
+                    "skipped (no OSPKE)"
+                };
+                println!(
+                    "SCHED-FPU t{} PKRU {}, FS/GS bases {}",
+                    info.id, pkru, bases
+                );
+            }
             FPU_CHECKINS.fetch_add(1, Ordering::Relaxed);
             ctx.set_rax(0);
             Task::yield_now();
@@ -765,7 +811,23 @@ fn handle_syscall(info: &TaskInfo, ctx: &mut UserContext) -> bool {
         }
         SYS_FPU_BAD => {
             FPU_FAILED.store(true, Ordering::Relaxed);
-            println!("SCHED-FPU t{} FAILED: an xmm register changed", info.id);
+            let state = match ctx.rsi() {
+                REG_FAILURE_XMM => "XMM register",
+                REG_FAILURE_SELECTOR => "TLS selector",
+                REG_FAILURE_FS_BASE => "FS base",
+                REG_FAILURE_GS_BASE => "GS base",
+                REG_FAILURE_PKRU => {
+                    println!(
+                        "SCHED-FPU t{} FAILED: PKRU expected={:#x} actual={:#x}",
+                        info.id,
+                        ctx.r8(),
+                        ctx.rdx()
+                    );
+                    return true;
+                }
+                _ => "unknown register",
+            };
+            println!("SCHED-FPU t{} FAILED: {} changed", info.id, state);
             true
         }
         other => {
@@ -1343,8 +1405,8 @@ fn scenario_fpu() {
     // Two tenant threads on the *same* virtual CPU, in two different address
     // spaces, each keeping four distinct values in xmm0..xmm3 across every trip
     // through the kernel. Each tenant must recover its own floating-point state.
-    user_task(50, 1, Some(0), vm_a, 0x1122_3344_5566_7788, u64::MAX).start();
-    user_task(51, 1, Some(0), vm_b, 0x99aa_bbcc_ddee_ff00, u64::MAX).start();
+    user_task(50, 1, Some(0), vm_a, ROLE_FPU_FULL, u64::MAX).start();
+    user_task(51, 1, Some(0), vm_b, ROLE_FPU_DEFERRED, u64::MAX).start();
 
     reaper(|| {
         let checkins = FPU_CHECKINS.load(Ordering::Relaxed);

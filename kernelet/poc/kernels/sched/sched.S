@@ -10,14 +10,20 @@
 #   rdi = 2            the switch measurement: yield in a tight loop, timing
 #                      each yield from user mode with rdtsc, and pass the last
 #                      one's cycles to the kernel in rsi on the next yield
-#   rdi = other seed   the floating-point test: keep four distinct values in
-#                      xmm0..xmm3 across every trip through the kernel and
-#                      report the moment one of them changes
+#   rdi = other seed   check XMM, TLS and PKRU across switches. Initially
+#                      rsi selects nonzero selectors and a changed PKRU,
+#                      and r10 says whether Linux enabled FSGSBASE.
 #
 # System calls the kernel proper understands (its own numbers, not Linux's):
 #   3000  yield: give up the processor (rsi: the last yield's cycles, or 0)
-#   3001  fpu check-in: the values in xmm0..3 are still right
-#   3002  fpu failure
+#   3001  check in (rsi: completed checks, r9: OSPKE enabled)
+#   3002  report a register failure in rsi, as decoded by handle_syscall
+
+	.equ	REG_FAILURE_XMM, 0
+	.equ	REG_FAILURE_SELECTOR, 1
+	.equ	REG_FAILURE_PKRU, 2
+	.equ	REG_FAILURE_FS_BASE, 3
+	.equ	REG_FAILURE_GS_BASE, 4
 
 	.global _start
 	.section .text
@@ -59,11 +65,6 @@ pingpong:
 	# r12..r15, not r8..r11: the `syscall` instruction itself puts the return
 	# address in rcx and RFLAGS in r11, so r11 cannot hold anything across it.
 fpu_start:
-	# Kernel return must preserve the flat user TLS selectors chosen by this thread.
-	movw	%ss, %ax
-	movw	%ax, %fs
-	movw	%ax, %gs
-
 	# A new context must initialize XMM state even if its XSAVE header is empty.
 	por	%xmm1, %xmm0
 	por	%xmm2, %xmm0
@@ -74,23 +75,42 @@ fpu_start:
 	cmpl	$0xffff, %eax
 	jne	fpu_bad
 
-	# If the host enables protection keys, keep a per-thread value for key 15.
-	# The test's code and data use key 0.
+	# The null-selector thread keeps the initial PKRU so that its access
+	# rights can match the carrier's. Toggle key 15 on the other thread.
 	xorl	%r9d, %r9d
 	movl	$7, %eax
 	xorl	%ecx, %ecx
 	cpuid
 	testl	$0x10, %ecx		# CPUID.7.0:ECX.OSPKE
-	jz	.Lfpu_seed
+	jz	.Lselectors
 	incl	%r9d
-	movl	%edi, %r8d
-	andl	$0x80, %r8d
-	shll	$23, %r8d		# key 15 access-disable bit
-	movl	%r8d, %eax
 	xorl	%ecx, %ecx
+	rdpkru
+	testl	%esi, %esi		# nonzero for the full-snapshot thread
+	jz	.Lkeep_pkru
+	xorl	$(1 << 30), %eax	# access-disable bit for key 15
 	xorl	%edx, %edx
 	wrpkru
-.Lfpu_seed:
+.Lkeep_pkru:
+	movl	%eax, %r8d
+.Lselectors:
+	xorl	%ebx, %ebx
+	testl	%esi, %esi
+	jz	.Lset_tls
+	movw	%ss, %bx
+.Lset_tls:
+	movw	%bx, %fs
+	movw	%bx, %gs
+
+	# The low seed word and its complement are distinct, canonical user
+	# addresses. Install both after loading the selectors, which can reset them.
+	testl	%r10d, %r10d		# Linux enabled FSGSBASE
+	jz	.Lseed_xmm
+	movl	%edi, %eax
+	wrfsbase %rax
+	notl	%eax
+	wrgsbase %rax
+.Lseed_xmm:
 	movq	%rdi, %r12		# r12 = seed
 	movabsq	$0x1111111111111111, %rax
 	movq	%rdi, %r13
@@ -106,6 +126,7 @@ fpu_start:
 	movq	%r13, %xmm1
 	movq	%r14, %xmm2
 	movq	%r15, %xmm3
+	xorl	%esi, %esi
 
 fpu_loop:
 	movq	$3001, %rax		# check in: the kernel switches threads
@@ -116,15 +137,25 @@ fpu_loop:
 	xorl	%ecx, %ecx
 	rdpkru
 	cmpl	%r8d, %eax
-	jne	fpu_bad
+	jne	pkru_bad
 .Lfpu_check_segments:
-	movw	%ss, %dx
 	movw	%fs, %ax
-	cmpw	%dx, %ax
-	jne	fpu_bad
+	cmpw	%bx, %ax
+	jne	tls_bad
 	movw	%gs, %ax
-	cmpw	%dx, %ax
-	jne	fpu_bad
+	cmpw	%bx, %ax
+	jne	tls_bad
+	testl	%r10d, %r10d
+	jz	.Lcheck_xmm
+	movl	%r12d, %edx
+	rdfsbase %rax
+	cmpq	%rdx, %rax
+	jne	fs_bad
+	notl	%edx
+	rdgsbase %rax
+	cmpq	%rdx, %rax
+	jne	gs_bad
+.Lcheck_xmm:
 	movq	%xmm0, %rax
 	cmpq	%r12, %rax
 	jne	fpu_bad
@@ -138,15 +169,29 @@ fpu_loop:
 	cmpq	%r15, %rax
 	jne	fpu_bad
 
+	incq	%rsi
 	movl	$20000, %ecx		# burn a little user time between checks
 fpu_burn:
 	decl	%ecx
 	jnz	fpu_burn
 	jmp	fpu_loop
 
+pkru_bad:
+	movl	%eax, %edx		# observed value, expected value in r8d
+	movl	$REG_FAILURE_PKRU, %esi
+	jmp	.Lreport_failure
+fs_bad:
+	movl	$REG_FAILURE_FS_BASE, %esi
+	jmp	.Lreport_failure
+gs_bad:
+	movl	$REG_FAILURE_GS_BASE, %esi
+	jmp	.Lreport_failure
+tls_bad:
+	movl	$REG_FAILURE_SELECTOR, %esi
+	jmp	.Lreport_failure
 fpu_bad:
-	movq	$3002, %rax
-	movq	%rax, %rsi		# rsi is ignored; rax carries the news
-	movq	$3002, %rax
+	movl	$REG_FAILURE_XMM, %esi
+.Lreport_failure:
+	movl	$3002, %eax
 	syscall
-	jmp	fpu_bad
+	jmp	.Lreport_failure

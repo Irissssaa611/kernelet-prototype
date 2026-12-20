@@ -46,6 +46,7 @@ const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;
 const KLET_BOOT_AGENT_XFER: u32 = 1 << 2;
 const KLET_BOOT_FLUSH_CURRENT: u32 = 1 << 3;
 const KLET_BOOT_IRQ_STACK: u32 = 1 << 4;
+const KLET_BOOT_DEFER_TLS: u32 = 1 << 5;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -241,6 +242,10 @@ pub struct Services {
     ///
     /// A stale identifier has no effect.
     pub slice_yield: unsafe extern "C" fn(u64),
+    /// Snapshots both live TLS bases with virtual interrupts masked.
+    ///
+    /// Returns the FS base and stores the GS base in [`VcpuRec::tls_gs`].
+    pub(crate) tls_base: unsafe extern "C" fn() -> u64,
 }
 
 /// The kernelet functions the host may call.
@@ -290,6 +295,8 @@ pub struct VcpuRec {
     /// Bits 0..30 count outstanding local IRQ guards.
     /// Any nonzero value keeps virtual interrupts masked on this vCPU.
     pub irq_off: UnsafeCell<u32>,
+    /// Set when the latest user bases still belong to the carrier.
+    pub(crate) tls_live: AtomicU32,
     /// Where the endovisor interrupted the kernelet, for `virq_entry`.
     pub virq_ip: UnsafeCell<u64>,
     /// The address space this vCPU has activated: a space id, or 0 for none.
@@ -321,6 +328,8 @@ pub struct VcpuRec {
     pub(crate) irq_stack_size: usize,
     /// Size in bytes of each allocation returned by `kstack_alloc`.
     pub(crate) task_stack_size: usize,
+    /// The GS value from the same snapshot as the returned FS value.
+    pub(crate) tls_gs: AtomicU64,
 }
 
 // SAFETY: every field the kernelet writes belongs to the one virtual CPU that
@@ -359,6 +368,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_AGENT_XFER
         | KLET_BOOT_FLUSH_CURRENT
         | KLET_BOOT_IRQ_STACK
+        | KLET_BOOT_DEFER_TLS
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

@@ -4,7 +4,7 @@ Everything is now in place for the hundred-line kernel to run its program. The t
 
 ## Leaving: the `user_run` service
 
-vOSTD shares the implementation of `UserMode::loop_with_until` with OSTD. The architecture-specific `UserContext::run` saves the active FS and GS state in the context, calls the endovisor and records the reason for the return. It updates the virtual FS and GS state before `handle_trap` unmasks virtual interrupts. The loop passes system calls, exceptions and pending kernel events to the kernel proper's callback. A callback that returns `true` ends the loop.
+vOSTD shares the implementation of `UserMode::loop_with_until` with OSTD. The architecture-specific `UserContext::run` calls the endovisor and records the return reason. It copies FS and GS between the virtual CPU and the context unless the carrier still holds the live bases. The loop passes system calls, exceptions and pending kernel events to the kernel proper's callback. A callback that returns `true` ends the loop.
 
 Before each entry into user mode, vOSTD checks for a pending scheduling request. This covers both a timer interrupt in a CPU-bound application and a request raised during a system call. The check comes before `pre_user_run` so the task that resumes can restore its own user state.
 
@@ -80,10 +80,10 @@ The first trip needs nothing special. The carrier arrived by a system call, so t
 
 The tenant runs, and executes `syscall`. Linux saves its registers in `pt_regs`, finds the task's hooks, and calls the syscall hook:
 
-*Simplified from `endovisor/carrier.c`: `klet_on_syscall`, `klet_regs_to_ctx`.*
+*Simplified from `endovisor/carrier.c`: `klet_on_syscall_slow`, `klet_regs_to_ctx`.*
 
 ```c
-static bool klet_on_syscall(struct pt_regs *regs)
+static bool klet_on_syscall_slow(struct pt_regs *regs)
 {
 	struct klet_carrier *c = klet_current_carrier();
 	struct klet_syscall_tls saved;
@@ -149,8 +149,9 @@ The task that returns to user mode can differ from the one that issued the sysca
 
 A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
 The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.
-Before entering guest userspace, the endovisor validates the selectors and bases and installs the selected thread's TLS and PKRU.
-On a syscall, fault, or interrupt, it reads the live hardware values back into that thread's context.
+When loading a user context, the endovisor validates its selectors and bases before installing the selected thread's TLS and PKRU.
+If the same thread returns with its bases still live, the carrier can reuse them directly.
+On a fault, interrupt or full syscall entry, it reads the live hardware values back into the thread’s context.
 This captures changes made directly by userspace with `WRFSBASE` or `WRGSBASE`.
 The endovisor restores the carrier's PKRU before running guest kernel code.
 
@@ -159,7 +160,15 @@ The carrier can leave those bases installed and compare them with the next threa
 It saves its own TLS before the first installation and restores it on detach or when leaving this fast path.
 Without FSGSBASE or with nonzero selectors, it restores its own TLS on every event.
 
-The syscall hook keeps the entry snapshot on its Linux stack.
+On an ordinary 64-bit syscall with null selectors and matching PKRU, the carrier can keep the FS and GS bases live.
+This requires FSGSBASE, an active scheduling notifier, no host tracing and a guest that advertises `KLET_BOOT_DEFER_TLS`.
+A guest access to either base imports both through the `tls_base` service with virtual interrupts masked.
+A guest task switch also imports the pair before replacing it.
+If Linux schedules the carrier out first, the notifier captures the pair in carrier-private storage.
+On return the carrier restores a captured pair or installs the selected guest context if the guest imported the bases.
+When neither happened, it can return without reading either base.
+
+The full syscall hook keeps the entry snapshot on its Linux stack.
 If the user bases remained installed and Linux did not switch the carrier out, the endovisor can compare that snapshot with the selected thread's TLS without another hardware read.
 It still validates the selected context even when the guest changes threads.
 The resume hook has no such snapshot and reads the hardware again.

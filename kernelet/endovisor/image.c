@@ -397,7 +397,7 @@ static int klet_image_entry(struct klet_kind *kind)
 	unsupported = entry->boot_requirements &
 		      ~KLET_BOOT_PLATFORM_REQUIREMENTS;
 	unsupported &= ~(KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT |
-			 KLET_BOOT_IRQ_STACK);
+			 KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS);
 	// Older images hard-code the previous pool size and would start a
 	// task beyond the end of its allocation.
 	if (!entry->max_vcpus || unsupported ||

@@ -30,6 +30,35 @@ crate::cpu_local_cell! {
     static USER_GS: GsBase = GsBase::new(0);
 }
 
+#[inline]
+fn tls_live() -> bool {
+    crate::vcpu::vrec()
+        .tls_live
+        .load(core::sync::atomic::Ordering::Relaxed)
+        != 0
+}
+
+// Read a single snapshot while pinned to the carrier. Import both bases
+// before overwriting either half of the CPU-local state.
+fn import_tls(guard: &DisabledLocalIrqGuard) {
+    if tls_live() {
+        // SAFETY:
+        // 1. `guard` keeps virtual interrupts masked on this vCPU.
+        // 2. `tls_live()` confirms that the carrier holds this thread's TLS.
+        // 3. The image requires `KLET_BOOT_DEFER_TLS`, so the host provides
+        //    this service and the matching GS slot in the vCPU record.
+        let fs = unsafe { (crate::abi::svc().tls_base)() };
+        let gs = crate::vcpu::vrec()
+            .tls_gs
+            .load(core::sync::atomic::Ordering::Relaxed);
+        USER_FS.store_with(guard, FsBase::new(fs as usize));
+        USER_GS.store_with(guard, GsBase::new(gs as usize));
+        crate::vcpu::vrec()
+            .tls_live
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// User FS base of a guest thread.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FsBase {
@@ -48,10 +77,14 @@ impl FsBase {
         self.base
     }
     pub fn save(&mut self) {
-        *self = USER_FS.load();
+        let guard = crate::irq::disable_local();
+        import_tls(&guard);
+        *self = USER_FS.load_with(&guard);
     }
     pub fn load(&self) {
-        USER_FS.store(*self);
+        let guard = crate::irq::disable_local();
+        import_tls(&guard);
+        USER_FS.store_with(&guard, *self);
     }
 }
 
@@ -73,16 +106,23 @@ impl GsBase {
     pub fn addr(&self) -> usize {
         self.base
     }
-    pub fn save(&mut self, _: &crate::irq::DisabledLocalIrqGuard) {
-        *self = USER_GS.load();
+    pub fn save(&mut self, guard: &crate::irq::DisabledLocalIrqGuard) {
+        import_tls(guard);
+        *self = USER_GS.load_with(guard);
     }
-    pub fn load(&self, _: &crate::irq::DisabledLocalIrqGuard) {
-        USER_GS.store(*self);
+    pub fn load(&self, guard: &crate::irq::DisabledLocalIrqGuard) {
+        import_tls(guard);
+        USER_GS.store_with(guard, *self);
     }
 }
 
 /// Userspace CPU context, including general-purpose registers and exception
 /// information.
+///
+/// The current thread's FS and GS state can remain on the vCPU.
+/// A kernel multiplexing user threads must save that state before switching
+/// away and restore it in [`UserModeHooks::pre_user_run`] before user entry.
+/// A trap may be handled without returning to the user loop's callback.
 #[repr(C)]
 #[derive(Clone, Debug, Default)]
 pub struct UserContext {
@@ -284,13 +324,18 @@ impl UserContextApiInternal for UserContext {
     #[inline(always)]
     fn run(&mut self, guard: &DisabledLocalIrqGuard) {
         self.user_context.general.rflags |= RFLAGS_IF;
-        let fs = USER_FS.load_with(guard);
-        let gs = USER_GS.load_with(guard);
-        self.user_context.fs_base = fs.base;
-        self.user_context.fsindex = fs.selector;
-        self.user_context.gs_base = gs.base;
-        self.user_context.gsindex = gs.selector;
+        if !tls_live() {
+            let fs = USER_FS.load_with(guard);
+            let gs = USER_GS.load_with(guard);
+            self.user_context.fs_base = fs.base;
+            self.user_context.fsindex = fs.selector;
+            self.user_context.gs_base = gs.base;
+            self.user_context.gsindex = gs.selector;
+        }
         self.return_reason = self.user_context.run();
+        if tls_live() {
+            return;
+        }
         USER_FS.store_with(
             guard,
             FsBase {

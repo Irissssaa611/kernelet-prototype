@@ -52,6 +52,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_AGENT_XFER BIT(2)
 #define KLET_BOOT_FLUSH_CURRENT BIT(3)
 #define KLET_BOOT_IRQ_STACK BIT(4)
+#define KLET_BOOT_DEFER_TLS BIT(5)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT)
 
@@ -176,6 +177,8 @@ struct klet_vcpu_rec {
 	// Bit 31 masks delivery explicitly. Bits 0..30 count guest IRQ guards.
 	// The vCPU starts masked until vOSTD is ready to handle interrupts.
 	u32 irq_off;
+	// 1 while the carrier owns both bases. The guest clears it on import.
+	u32 tls_live;
 	u64 virq_ip;
 	/*
 	 * The address space this vCPU has activated: a space id, 0 for none.
@@ -201,6 +204,8 @@ struct klet_vcpu_rec {
 	u64 irq_stack_top;
 	u64 irq_stack_size;
 	u64 task_stack_size;
+	// Second half of the TLS snapshot returned by tls_base().
+	u64 tls_gs;
 };
 
 // Linux interrupt entry and return can use the interrupted stack.
@@ -248,6 +253,7 @@ struct klet_services {
 	s64 (*console_read_byte)(void);
 	s64 (*agent_xfer)(u64 channel, u64 send, void *buf, u64 size);
 	void (*slice_yield)(u64 grant);
+	u64 (*tls_base)(void);
 };
 
 struct klet_entry_table {
@@ -380,6 +386,10 @@ struct klet_carrier {
 	struct klet_user_ctx *ctx;
 	struct klet_tls host_tls;
 	bool guest_tls_installed;
+	// Private to the carrier. Never restore a snapshot from guest storage.
+	bool tls_deferred;
+	bool tls_captured;
+	struct klet_tls deferred_tls;
 	u32 host_pkru;
 
 	/*
@@ -738,6 +748,7 @@ enum klet_svc_op {
 	KLET_SVC_VCPU_KICK,
 	KLET_SVC_VCPU_IDLE,
 	KLET_SVC_VCPU_ON_SPIN,
+	KLET_SVC_TLS_BASE,
 	KLET_SVC_FPU_SAVE,
 	KLET_SVC_FPU_LOAD,
 	KLET_SVC_STOP,
@@ -790,6 +801,8 @@ void klet_carrier_put(struct klet_carrier *c);
 int klet_carrier_attach(struct klet_carrier *c);
 void klet_carrier_lifeline_closed(struct klet_carrier *c);
 void klet_carrier_die(struct klet_carrier *c);
+// The caller must disable preemption before capturing the current carrier.
+void klet_capture_tls(struct klet_carrier *c);
 void klet_kill_carriers(struct klet_inst *inst);
 void klet_sandbox_gone(struct klet_inst *inst);
 void klet_stop_instance(struct klet_inst *inst, u64 code);

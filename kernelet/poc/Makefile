@@ -355,8 +355,13 @@ check-sched-fpu:
 	@rc=0; \
 	grep -E 'SCHED-RESULT fpu|SCHED-FPU|fpu_swap' $(SERIAL) | sed 's/\r$$//'; \
 	if grep -q 'SCHED-RESULT fpu OK' $(SERIAL); then \
-	  echo "  ok      two tenant threads kept four distinct xmm values each across every switch"; \
-	else echo "  BAD     the floating-point state did not survive the switch"; rc=1; fi; \
+	  echo "  ok      register checks passed across tenant switches"; \
+	else echo "  BAD     the register test failed or did not finish"; rc=1; fi; \
+	for tid in 50 51; do \
+	  if ! grep -q "SCHED-FPU t$$tid .*FS/GS bases" $(SERIAL); then \
+	    echo "  BAD     t$$tid did not finish a register check"; rc=1; \
+	  fi; \
+	done; \
 	n=$$(grep -o 'checkins=[0-9]*' $(SERIAL) | tail -1 | cut -d= -f2); \
 	if [ "$${n:-0}" -ge 100 ]; then echo "  ok      $$n check-in(s)"; \
 	else echo "  BAD     only $${n:-0} check-in(s): the test did not really run"; rc=1; fi; \

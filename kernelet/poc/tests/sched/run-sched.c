@@ -20,6 +20,7 @@
  */
 
 #define _GNU_SOURCE
+#include <asm/hwcap2.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -29,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -411,6 +413,7 @@ static void native_pipe_wake(int same_cpu)
 
 int main(void)
 {
+	static const char fpu_mode[] = "mode=fpu ";
 	static char mode[32], cmdline[KLET_CMDLINE_MAX];
 	struct competitor comp[MAX_COMPETITORS];
 	int n = 0;
@@ -425,6 +428,18 @@ int main(void)
 			    &nr_vcpus, cmdline, sizeof(cmdline));
 
 	sandbox_who = "RUN-SCHED";
+	// CPUID alone cannot tell the tenant whether Linux enabled FSGSBASE.
+	if (!strncmp(cmdline, fpu_mode, sizeof(fpu_mode) - 1) &&
+	    (getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE)) {
+		static const char flag[] = " fsgsbase=1";
+		size_t len = strlen(cmdline);
+
+		if (len + sizeof(flag) > sizeof(cmdline)) {
+			say("no room for the FSGSBASE flag");
+			return 1;
+		}
+		memcpy(cmdline + len, flag, sizeof(flag));
+	}
 	shm = mmap(NULL, sizeof(*shm), PROT_READ | PROT_WRITE,
 		   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	memset(shm, 0, sizeof(*shm));
