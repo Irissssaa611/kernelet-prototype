@@ -458,7 +458,7 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 
 	sp->inst = inst;
 	sp->id = i + 1;
-	sp->mm = mm;
+	WRITE_ONCE(sp->mm, mm);
 	sp->file = file;
 	sp->dying = false;
 	sp->rec = &inst->space_recs[i];
@@ -470,7 +470,7 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 		pr_err("kernelet: vm_create: cannot make the area: %d\n", err);
 		fput(file);
 		mmput(mm);
-		sp->mm = NULL;
+		WRITE_ONCE(sp->mm, NULL);
 		sp->file = NULL;
 		mutex_unlock(&inst->spaces_lock);
 		return -KLET_NOMEM;
@@ -555,7 +555,7 @@ static void klet_space_teardown(struct klet_inst *inst, struct klet_space *sp)
 		klet_space_zap_all(sp);
 
 	WRITE_ONCE(sp->rec->root_paddr, 0);
-	sp->mm = NULL;
+	WRITE_ONCE(sp->mm, NULL);
 	sp->file = NULL;
 	/*
 	 * The endovisor's reference. A carrier that still has this mm adopted keeps
@@ -677,13 +677,11 @@ void klet_spaces_free(struct klet_inst *inst)
 /* Adoption at user_run                                               */
 /* ------------------------------------------------------------------ */
 
-int klet_space_adopt(struct klet_carrier *c, u64 id)
+int klet_space_adopt_slow(struct klet_carrier *c, u64 id)
 {
 	struct klet_space *sp;
 	struct mm_struct *old;
 
-	if (id == 0)
-		return 0; /* no space activated: nothing to adopt */
 	sp = klet_space_get(c->inst, id);
 	if (!sp)
 		return -ENOENT;

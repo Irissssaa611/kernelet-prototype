@@ -838,7 +838,27 @@ void klet_space_fs_exit(void);
 int klet_spaces_init(struct klet_inst *inst);
 void klet_spaces_free(struct klet_inst *inst);
 void klet_spaces_destroy(struct klet_inst *inst);
-int klet_space_adopt(struct klet_carrier *c, u64 id);
+int klet_space_adopt_slow(struct klet_carrier *c, u64 id);
+
+static inline int klet_space_adopt(struct klet_carrier *c, u64 id)
+{
+	struct klet_space *sp;
+
+	if (id == 0)
+		return 0; /* no space activated: nothing to adopt */
+	if (id > c->inst->nr_spaces)
+		return -ENOENT;
+
+	// The slot array lives until the last carrier exits.
+	// The carrier pins its current `mm`, so reusing a slot cannot
+	// recycle that address. Only compare the slot pointer here.
+	sp = &c->inst->spaces[id - 1];
+	if (current->mm && smp_load_acquire(&sp->live) &&
+	    READ_ONCE(sp->mm) == current->mm)
+		return 0;
+
+	return klet_space_adopt_slow(c, id);
+}
 void klet_leave_space(struct klet_carrier *c);
 s64 klet_do_vm_create(struct klet_carrier *c);
 s64 klet_do_vm_destroy(struct klet_carrier *c, u64 id);
