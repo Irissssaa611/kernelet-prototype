@@ -295,7 +295,7 @@ pub struct VcpuRec {
     /// The address space this vCPU has activated: a space id, or 0 for none.
     /// Written by `vm_activate`, read by the endovisor when the carrier goes to
     /// user mode, to know which Linux address space to adopt.
-    pub space: UnsafeCell<u64>,
+    pub space: AtomicU64,
     /// The low bound of the kernelet stack the current OSTD task is on, written
     /// by vOSTD at every task switch. The endovisor will not push an upcall onto
     /// a stack with too little room left.

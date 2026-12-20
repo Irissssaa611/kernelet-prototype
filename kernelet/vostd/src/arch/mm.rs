@@ -24,20 +24,24 @@ impl PagingConstsTrait for PagingConsts {
     const VA_SIGN_EXT: bool = true;
 }
 
-/// Keep the vCPU lookup and any access to its space record together. An
-/// upcall can switch spaces and release the previous id for reuse.
-fn with_current_space<R>(f: impl FnOnce(u64) -> R) -> R {
+/// Keep the vCPU lookup and any access to its space record together.
+/// The previous id may be reused after a space switch.
+fn with_current_space<R>(inspect_fn: impl FnOnce(u64) -> R) -> R {
     if !vcpu::is_up() {
-        return f(0);
+        return inspect_fn(0);
     }
     with_irqs_masked(|| {
-        // SAFETY: this vCPU cannot run vm_activate while IRQs are masked.
-        f(unsafe { core::ptr::read_volatile(vcpu::vrec().space.get()) })
+        // This vCPU cannot run vm_activate while IRQs are masked.
+        inspect_fn(vcpu::vrec().space.load(Ordering::Relaxed))
     })
 }
 
 pub(crate) fn is_current_space(id: u64) -> bool {
-    with_current_space(|current| current == id)
+    // Callers retain the backend being compared. An IRQ returns to
+    // the same vCPU, and there is no scheduling point before the load.
+    // Only compare the scalar. Looking up a root by id still needs the
+    // masked section above to protect the slot against reuse.
+    vcpu::try_vrec().map_or(0, |rec| rec.space.load(Ordering::Relaxed)) == id
 }
 
 pub(crate) fn root_is_active(root: Paddr) -> bool {
