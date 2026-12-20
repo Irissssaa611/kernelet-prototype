@@ -97,7 +97,7 @@ static bool klet_on_syscall(struct pt_regs *regs)
 		return true;
 	}
 
-	klet_regs_to_ctx(c, regs, &saved);          /* pt_regs -> the kernelet's context */
+	klet_regs_to_ctx(c, regs, regs->orig_ax, &saved);
 	c->user_live = false;                       /* the context is now the authority on the registers */
 	regs->orig_ax = -1;
 	klet_enter(c, KLET_RUN_SYSCALL);            /* run the kernelet: user_run returns 0 there */
@@ -114,10 +114,10 @@ static bool klet_on_syscall(struct pt_regs *regs)
 }
 
 static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs,
-			     struct klet_syscall_tls *saved)
+			     unsigned long rax, struct klet_syscall_tls *saved)
 {
 	// Read hardware TLS into the context and, if requested, the hook snapshot.
-	x->rax = regs->orig_ax;                     /* the call number as issued; ax itself holds -ENOSYS by now */
+	x->rax = rax;
 	x->rbx = regs->bx; /* ... every register ... */ x->rip = regs->ip; x->rflags = regs->flags;
 	x->trap_num = 0; x->error_code = 0; x->fault_addr = 0;
 }

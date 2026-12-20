@@ -819,14 +819,11 @@ klet_install_guest_tls(struct klet_carrier *c,
 	return true;
 }
 
-static __always_inline void
-klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
-			  const struct klet_syscall_tls *saved)
+// Publish the selected context in `pt_regs` and mark it live there.
+static __always_inline void klet_publish_user_regs(struct klet_carrier *c,
+						   struct pt_regs *regs)
 {
 	struct klet_user_ctx *x = c->ctx;
-
-	if (!klet_install_guest_tls(c, saved))
-		return;
 
 	regs->ax = x->rax;
 	regs->bx = x->rbx;
@@ -854,36 +851,22 @@ klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
 	c->user_live = true;
 }
 
-static __always_inline void klet_regs_to_ctx(struct klet_carrier *c,
-					     struct pt_regs *regs,
-					     struct klet_syscall_tls *saved)
+static __always_inline void
+klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
+			  const struct klet_syscall_tls *saved)
 {
-	struct klet_user_ctx *x = c->ctx;
-	struct klet_tls guest;
+	if (!klet_install_guest_tls(c, saved))
+		return;
+	klet_publish_user_regs(c, regs);
+}
 
-	/* The system call number as issued; ax itself holds -ENOSYS by now. */
-	preempt_disable();
-	guest = klet_read_tls();
-	if (saved) {
-		saved->live = guest;
-		saved->switches = klet_switch_count();
-	}
-	x->fsindex = guest.fsindex;
-	x->gsindex = guest.gsindex;
-	x->pkru = read_pkru();
-	x->fs_base = guest.fs;
-	x->gs_base = guest.gs;
-	// With FSGSBASE, Linux preserves both user bases across scheduling.
-	// Keep them installed until the next validated context or detach.
-	// Always restore host PKRU before running guest kernel code.
-	if (!boot_cpu_has(X86_FEATURE_FSGSBASE) || guest.fsindex ||
-	    guest.gsindex || c->host_tls.fsindex || c->host_tls.gsindex) {
-		klet_set_tls(&guest, &c->host_tls);
-		c->guest_tls_installed = false;
-	}
-	write_pkru(c->host_pkru);
-	preempt_enable();
-	x->rax = regs->orig_ax;
+// A new entry supersedes the previous trap details.
+// Exception handling fills them in after the copy.
+static __always_inline void klet_copy_from_user_regs(struct klet_user_ctx *x,
+						     const struct pt_regs *regs,
+						     unsigned long rax)
+{
+	x->rax = rax;
 	x->rbx = regs->bx;
 	x->rcx = regs->cx;
 	x->rdx = regs->dx;
@@ -906,11 +889,42 @@ static __always_inline void klet_regs_to_ctx(struct klet_carrier *c,
 	x->fault_addr = 0;
 }
 
+static __always_inline void klet_regs_to_ctx(struct klet_carrier *c,
+					     struct pt_regs *regs,
+					     unsigned long rax,
+					     struct klet_syscall_tls *saved)
+{
+	struct klet_user_ctx *x = c->ctx;
+	struct klet_tls guest;
+
+	preempt_disable();
+	guest = klet_read_tls();
+	if (saved) {
+		saved->live = guest;
+		saved->switches = klet_switch_count();
+	}
+	x->fsindex = guest.fsindex;
+	x->gsindex = guest.gsindex;
+	x->pkru = read_pkru();
+	x->fs_base = guest.fs;
+	x->gs_base = guest.gs;
+	// With FSGSBASE, Linux preserves both user bases across scheduling.
+	// Keep them installed until the next validated context or detach.
+	// Always restore host PKRU before running guest kernel code.
+	if (!boot_cpu_has(X86_FEATURE_FSGSBASE) || guest.fsindex ||
+	    guest.gsindex || c->host_tls.fsindex || c->host_tls.gsindex) {
+		klet_set_tls(&guest, &c->host_tls);
+		c->guest_tls_installed = false;
+	}
+	write_pkru(c->host_pkru);
+	preempt_enable();
+	klet_copy_from_user_regs(x, regs, rax);
+}
+
 /* Copies the user's registers out without treating this as a system call. */
 static void klet_regs_snapshot(struct klet_carrier *c, struct pt_regs *regs)
 {
-	klet_regs_to_ctx(c, regs, NULL);
-	c->ctx->rax = regs->ax;
+	klet_regs_to_ctx(c, regs, regs->ax, NULL);
 }
 
 static void klet_ctx_set_exception(struct klet_carrier *c)
@@ -1214,6 +1228,23 @@ static void klet_carrier_doom(struct klet_carrier *c, u64 op)
 /* The carrier hooks                                                  */
 /* ------------------------------------------------------------------ */
 
+// Adopt the selected thread's address space before returning to user mode.
+// On failure, stop the instance and terminate the carrier.
+// The caller must return immediately on `false`.
+static __always_inline bool klet_adopt_user_space_or_die(struct klet_carrier *c)
+{
+	u64 id = READ_ONCE(c->vrec.space);
+	int err = klet_space_adopt(c, id);
+
+	if (likely(!err))
+		return true;
+	pr_err("kernelet: pid %d cannot adopt address space %#llx: %d\n",
+	       current->pid, id, err);
+	klet_stop_instance(c->inst, 1);
+	klet_carrier_die(c);
+	return false;
+}
+
 static bool klet_on_syscall(struct pt_regs *regs)
 {
 	struct klet_carrier *c = klet_current_carrier();
@@ -1235,7 +1266,8 @@ static bool klet_on_syscall(struct pt_regs *regs)
 		return true;
 	}
 
-	klet_regs_to_ctx(c, regs, &saved);
+	// Linux has put `-ENOSYS` in `ax` and saved the syscall number in `orig_ax`.
+	klet_regs_to_ctx(c, regs, regs->orig_ax, &saved);
 	c->user_live = false;
 	regs->orig_ax = -1;
 
@@ -1249,13 +1281,8 @@ static bool klet_on_syscall(struct pt_regs *regs)
 		 * without passing the resume hook, so it adopts too. Without this the
 		 * tenant would resume in the previous address space.
 		 */
-		if (klet_space_adopt(c, READ_ONCE(c->vrec.space))) {
-			pr_err("kernelet: pid %d cannot adopt the address space %#llx\n",
-			       current->pid, c->vrec.space);
-			klet_stop_instance(c->inst, 1);
-			klet_carrier_die(c);
+		if (!klet_adopt_user_space_or_die(c))
 			return true;
-		}
 		klet_install_user_context(c, regs, &saved);
 	} else
 		klet_carrier_die(c);
@@ -1380,13 +1407,8 @@ static void klet_on_resume(struct pt_regs *regs)
 		 * user_run: the kernelet wants this carrier in user mode, in the
 		 * address space its vCPU has activated.
 		 */
-		if (klet_space_adopt(c, READ_ONCE(c->vrec.space))) {
-			pr_err("kernelet: pid %d cannot adopt the address space %#llx\n",
-			       current->pid, c->vrec.space);
-			klet_stop_instance(c->inst, 1);
-			klet_carrier_die(c);
+		if (!klet_adopt_user_space_or_die(c))
 			return;
-		}
 		klet_install_user_context(c, regs, NULL);
 		return;
 	}
