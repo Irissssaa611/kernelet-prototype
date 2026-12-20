@@ -52,6 +52,18 @@ one_instruction_rmw!(add_assign, "add");
 one_instruction_rmw!(bitand_assign, "and");
 one_instruction_rmw!(bitor_assign, "or");
 
+/// Read both local words from the same running vCPU.
+#[inline]
+pub(crate) fn atomic_state() -> (u32, bool) {
+    let Some(rec) = vcpu::try_vrec() else {
+        return (0, false);
+    };
+    // SAFETY: the carrier owns the aligned counter. IRQ delivery can
+    // change the reschedule bit but leaves the guard count unchanged.
+    let state = unsafe { rec.preempt_info.get().read_volatile() };
+    (state & GUARD_COUNT_MASK, irq::state(rec) != 0)
+}
+
 /// Whether this vCPU's virtual interrupts are masked for any reason.
 #[inline(always)]
 pub(crate) fn irq_is_off() -> bool {
