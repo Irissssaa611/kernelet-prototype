@@ -312,6 +312,7 @@ impl VmSpace {
     }
 
     /// Creates a reader to read data from the user space of the current task.
+    #[inline]
     pub fn reader(&self, vaddr: Vaddr, len: usize) -> Result<VmReader<'_, Fallible>> {
         self.check_active(vaddr, len)?;
         // SAFETY: the range is in user space and the table is this space's.
@@ -319,6 +320,7 @@ impl VmSpace {
     }
 
     /// Creates a writer to write data into the user space.
+    #[inline]
     pub fn writer(&self, vaddr: Vaddr, len: usize) -> Result<VmWriter<'_, Fallible>> {
         self.check_active(vaddr, len)?;
         // SAFETY: as above.
@@ -326,6 +328,7 @@ impl VmSpace {
     }
 
     /// Creates a reader/writer pair over the same range.
+    #[inline]
     pub fn reader_writer(
         &self,
         vaddr: Vaddr,
