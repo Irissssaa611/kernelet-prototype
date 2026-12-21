@@ -430,7 +430,7 @@ struct klet_carrier {
 
 	/* address spaces */
 	struct mm_struct *blank_mm; /* the carrier's own, empty one */
-	struct mm_struct *cur_mm; /* whatever it has adopted */
+	struct klet_space *user_space; // Last adopted slot, without a reference.
 
 	/*
 	 * pt_regs hold the tenant's live registers, because ctx was applied to
@@ -866,23 +866,21 @@ void klet_spaces_free(struct klet_inst *inst);
 void klet_spaces_destroy(struct klet_inst *inst);
 int klet_space_adopt_slow(struct klet_carrier *c, u64 id);
 
+static inline bool klet_space_current(struct klet_carrier *c, u64 id)
+{
+	struct klet_space *sp = c->user_space;
+
+	// Slots live as long as the instance. The ID alone cannot detect
+	// slot reuse, but the carrier pins its current mm, so a replacement
+	// cannot reuse that address. Never dereference the slot's mm here.
+	return sp && smp_load_acquire(&sp->live) && READ_ONCE(sp->id) == id &&
+	       current->mm && READ_ONCE(sp->mm) == current->mm;
+}
+
 static inline int klet_space_adopt(struct klet_carrier *c, u64 id)
 {
-	struct klet_space *sp;
-
-	if (id == 0)
-		return 0; /* no space activated: nothing to adopt */
-	if (id > c->inst->nr_spaces)
-		return -ENOENT;
-
-	// The slot array lives until the last carrier exits.
-	// The carrier pins its current `mm`, so reusing a slot cannot
-	// recycle that address. Only compare the slot pointer here.
-	sp = &c->inst->spaces[id - 1];
-	if (current->mm && smp_load_acquire(&sp->live) &&
-	    READ_ONCE(sp->mm) == current->mm)
+	if (!id || klet_space_current(c, id))
 		return 0;
-
 	return klet_space_adopt_slow(c, id);
 }
 void klet_leave_space(struct klet_carrier *c);

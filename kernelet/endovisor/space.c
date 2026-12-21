@@ -457,7 +457,7 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 	}
 
 	sp->inst = inst;
-	sp->id = i + 1;
+	WRITE_ONCE(sp->id, i + 1);
 	WRITE_ONCE(sp->mm, mm);
 	sp->file = file;
 	sp->dying = false;
@@ -691,7 +691,6 @@ int klet_space_adopt_slow(struct klet_carrier *c, u64 id)
 		 * the old one's. */
 		mmget(sp->mm);
 		old = kernelet_switch_mm(sp->mm);
-		c->cur_mm = sp->mm;
 		atomic_inc(&c->inst->n.mm_switches);
 		if (old && old != sp->mm)
 			mmput(old);
@@ -703,6 +702,7 @@ int klet_space_adopt_slow(struct klet_carrier *c, u64 id)
 		if (old)
 			mmput(old);
 	}
+	c->user_space = sp;
 	klet_space_put(sp);
 	return 0;
 }
@@ -721,7 +721,7 @@ void klet_leave_space(struct klet_carrier *c)
 
 	mmget(c->blank_mm);
 	old = kernelet_switch_mm(c->blank_mm);
-	c->cur_mm = c->blank_mm;
+	c->user_space = NULL;
 	if (old && old != c->blank_mm)
 		mmput(old);
 }

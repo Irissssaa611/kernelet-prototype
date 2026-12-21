@@ -294,7 +294,6 @@ static int klet_load_binary(struct linux_binprm *bprm)
 	/* The carrier's own, empty address space, to fall back to. */
 	mmget(current->mm);
 	c->blank_mm = current->mm;
-	c->cur_mm = current->mm;
 
 	spin_lock(&inst->lock);
 	inst->vcpus[vcpu] = c;
