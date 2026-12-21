@@ -16,27 +16,25 @@ vOSTD uses this distinction to charge timer ticks to the appropriate privilege l
 The endovisor reads and writes one `RawUserContext`.
 It contains the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), followed by the trap number, error code, fault address, and the FS and GS bases and selectors.
 
-The guest jumps to `klet_user_run` with a pointer to the context in RDI and a continuation address in RSI. The assembly saves the continuation and six callee-saved registers on the guest stack, then calls a short C helper. If the carrier still has a [time slice extension](../endovisor/carrier-scheduling.md#grant-lifetime), the helper gives it back before publishing the transition to user mode. It then checks for pending interrupts.
+The guest jumps to `klet_user_run` with a pointer to the context in RDI and a continuation address in RSI.
+The assembly saves the continuation and six callee-saved registers on the guest stack.
+On the [direct assembly path](two-stacks.md#a-syscall-with-no-suspended-c-caller), it can switch back to Linux before publishing the context.
+An active [time slice extension](../endovisor/carrier-scheduling.md#grant-lifetime) must be given back first, while the yield service can still use the parked Linux stack.
+Both paths publish the same state and check pending interrupts.
 
-*Simplified from `endovisor/carrier.c`, function `klet_prepare_user`.*
+*Simplified from `endovisor/carrier.c`, function `klet_park_user`.*
 
 ```c
-void *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
+static bool klet_park_user(struct klet_carrier *c, struct klet_user_ctx *ctx)
 {
-	struct klet_carrier *c = klet_current_carrier();
-
-	if (unlikely(READ_ONCE(c->slice_deadline_ns)))
-		klet_svc_slice_yield(c->slice_id);
 	c->ctx = ctx;
 	WRITE_ONCE(c->state, KLET_USER);
 	barrier();
 	if (atomic_read(&c->vrec.pending)) {
 		WRITE_ONCE(c->state, KLET_RUNNING);
-		return NULL;
+		return false;
 	}
-
-	c->coro_sp = coro_sp;
-	return c->linux_sp;
+	return true;
 }
 ```
 
@@ -45,7 +43,11 @@ A remote sender posts the interrupt and requests a Linux resume pass even if it 
 Linux clears `TIF_NOTIFY_RESUME` before running the resume hook.
 An interrupt posted after the hook checks for work therefore requests another pass.
 
-If an interrupt is pending, the assembly jumps straight back to the guest with reason 3. Otherwise it restores the Linux stack and returns to the hook that entered the guest. The first entry comes from the resume hook on the way out of the [exec that created the carrier](carriers.md#a-carrier-is-born-by-fork-and-exec). On later entries either hook may be the caller.
+If an interrupt is pending, the guest resumes with reason 3.
+The assembly can jump directly from the guest stack.
+If it has already switched to Linux, `klet_flat_end` uses `klet_enter` to resume the saved continuation.
+Neither path repeats the system call.
+The first entry comes from the resume hook on the way out of the [exec that created the carrier](carriers.md#a-carrier-is-born-by-fork-and-exec). On later entries either hook may be the caller.
 
 ## Putting the registers where Linux will find them
 
@@ -78,52 +80,24 @@ The first trip needs nothing special. The carrier arrived by a system call, so t
 
 ## Coming back by a system call
 
-The tenant runs, and executes `syscall`. Linux saves its registers in `pt_regs`, finds the task's hooks, and calls the syscall hook:
+The tenant executes `syscall` and Linux saves its registers in `pt_regs`.
+The assembly entry and the ordinary C hook both use `klet_begin_syscall` to check the carrier and prepare the register frame.
+If the fast path is unavailable, `klet_on_syscall_slow` handles the full TLS snapshot or reports an incompatible entry.
 
-*Simplified from `endovisor/carrier.c`: `klet_on_syscall_slow`, `klet_regs_to_ctx`.*
+*Simplified from `endovisor/carrier.c`, function `klet_regs_to_ctx`.*
 
 ```c
-static bool klet_on_syscall_slow(struct pt_regs *regs)
+static void klet_regs_to_ctx(struct klet_user_ctx *x, struct pt_regs *regs)
 {
-	struct klet_carrier *c = klet_current_carrier();
-	struct klet_syscall_tls saved;
-
-	if (c->state != KLET_USER || !c->ctx)
-		return false;                           /* not a carrier in user mode: not ours */
-	if (regs->cs != __USER_CS || in_compat_syscall()) {
-		/* a 32-bit entry instruction: report roughly what a machine would raise, a #GP (general-protection fault) */
-		c->exc_trap = X86_TRAP_GP; c->exc_pending = true;
-		set_thread_flag(TIF_NOTIFY_RESUME);
-		return true;
-	}
-
-	klet_regs_to_ctx(c, regs, regs->orig_ax, &saved);
-	c->user_live = false;                       /* the context is now the authority on the registers */
-	regs->orig_ax = -1;
-	klet_enter(c, KLET_RUN_SYSCALL);            /* run the kernelet: user_run returns 0 there */
-
-	/* ... the kernelet handled the call and called user_run again ... */
-	if (c->state == KLET_USER) {
-		klet_space_adopt(c, c->vrec.space);     /* the right address space: built with tenant memory */
-		klet_install_user_context(c, regs, &saved); /* its new registers */
-		c->user_live = true;                    /* from here on pt_regs is the authority, until the next hook */
-	} else {
-		klet_carrier_die(c);                    /* the kernelet stopped instead */
-	}
-	return true;                                /* Linux: do not dispatch this call */
-}
-
-static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs,
-			     unsigned long rax, struct klet_syscall_tls *saved)
-{
-	// Read hardware TLS into the context and, if requested, the hook snapshot.
-	x->rax = rax;
-	x->rbx = regs->bx; /* ... every register ... */ x->rip = regs->ip; x->rflags = regs->flags;
-	x->trap_num = 0; x->error_code = 0; x->fault_addr = 0;
+	regs->ax = regs->orig_ax;
+	x->gp_regs = (struct klet_general_regs *)regs;
 }
 ```
 
-The hook calls `klet_resume_user` through `klet_enter`. The assembly saves the Linux stack and jumps to the guest continuation with 0 in AX. The loop invokes its callback with `UserSyscall`. When the callback returns `false`, the loop prepares the next entry into user mode. The guest jumps to `klet_user_run`, which restores the Linux stack and returns to this invocation of the hook. The hook installs the result and returns `true`, so Linux skips its own syscall table.
+The assembly resumes the guest continuation with 0 in AX.
+The loop invokes its callback with `UserSyscall`.
+When the callback returns `false`, the guest prepares to run user code again.
+The endovisor installs the result and returns `true`, so Linux skips its syscall table.
 
 The kernel proper sees exactly the registers it would see on a machine. The `syscall` instruction itself overwrites two registers on the way in: it puts the return address in `rcx` and the flags in `r11`. `pt_regs` holds them as the instruction left them, and the call number is in `orig_ax`, where Linux's entry code put it.
 
@@ -134,9 +108,9 @@ sequenceDiagram
     participant E as endovisor
     participant K as kernelet
     U->>L: syscall
-    L->>E: hooks->on_syscall(regs)
-    E->>E: pt_regs -> ctx
-    E->>K: klet_enter
+    L->>E: flat_entry or on_syscall
+    E->>E: lend pt_regs to ctx
+    E->>K: resume continuation
     Note over K: user_run returns 0
     K->>K: handle_syscall
     K->>E: user_run again
@@ -145,7 +119,10 @@ sequenceDiagram
     L->>U: return to user mode
 ```
 
-The task that returns to user mode can differ from the one that issued the syscall. The hook copies the incoming registers into the outgoing task's own context before the guest can schedule. On return it installs the selected task's context in the carrier's `pt_regs`. A blocked task therefore keeps its registers even if it resumes on a different carrier. The scheduler never needs a pointer into a Linux stack.
+The task that returns to user mode can differ from the one that issued the syscall.
+Before switching tasks, vOSTD saves the borrowed registers in the outgoing task's own context.
+The endovisor installs the selected task's registers in the current carrier's `pt_regs`.
+A blocked task can therefore resume on another carrier.
 
 A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
 The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.

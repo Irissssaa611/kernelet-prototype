@@ -46,7 +46,7 @@ What Linux does *not* tolerate is kernelet code calling into Linux while on a ke
 
 ## The switch
 
-Linux calls `klet_resume_user` when a hook enters the guest. The call puts a return address on the Linux stack. The guest saves its own continuation explicitly, so the assembly can resume the guest with a jump. In the opposite direction, `klet_user_run` restores the Linux stack and returns to the same hook.
+The ordinary C hooks use `klet_resume_user` to enter the guest. The call puts a return address on the Linux stack. The guest saves its own continuation explicitly, so the assembly can resume the guest with a jump. In the opposite direction, `klet_user_run` restores the Linux stack and returns to the same hook.
 
 <div class="background">
 
@@ -67,7 +67,7 @@ klet_resume_user:
     JMP_NOSPEC r11
 ```
 
-Each side saves RBP, RBX and R12 through R15. The guest stack also holds a continuation address. The endovisor builds the first such frame by hand so that the jump lands on the bootstrap trampoline.
+On this path each side saves RBP, RBX and R12 through R15. The guest stack also holds a continuation address. The endovisor builds the first such frame by hand so that the jump lands on the bootstrap trampoline.
 
 *Simplified from `endovisor/carrier.c`: `klet_coro_prepare`.*
 
@@ -90,7 +90,25 @@ static void klet_coro_prepare(struct klet_carrier *c)
 
 The first `klet_resume_user` onto a new stack lands in the kernelet's entry point, through a trampoline. The trampoline moves the carrier pointer from `r12` into the first-argument register and calls `klet_coro_main`, which for virtual CPU 0 is the call to [`kernelet_entry`](the-kernelet-abi.md#how-the-kernelet-starts), on a stack the kernelet owns.
 
-Both the syscall hook and the resume hook call `klet_enter`. The resume hook makes a [new carrier’s first entry](carriers.md#entering-the-kernelet) as the exec completes. Each hook keeps its own Linux stack frame until the guest leaves. The [user-mode transition](into-user-mode-and-back.md) uses the saved continuation. Only a dying coroutine uses `klet_leave` and the one-way `klet_switch`.
+The resume hook makes a [new carrier’s first entry](carriers.md#entering-the-kernelet) through `klet_enter` as the exec completes.
+The ordinary C syscall hook also uses this path.
+Only a dying coroutine uses `klet_leave` and the one-way `klet_switch`.
+
+### A syscall with no suspended C caller
+
+On a native x86-64 syscall, Linux can finish its C entry work before entering the guest.
+When the carrier is the only pending syscall work and kernel stack offset randomization is inactive,
+the entry assembly can call `klet_flat_entry` directly.
+The return address sits immediately below `pt_regs`.
+Once `klet_flat_begin` has prepared the carrier and returned, no Linux C caller needs its registers preserved.
+The assembly parks RSP and resumes the same guest continuation as above.
+
+The guest may block and resume on a different carrier.
+On the way back, `klet_user_run` locates the **current** carrier through the per-CPU record pointer.
+The carrier's `flat` flag tells it which Linux stack layout to restore.
+For the assembly entry, `klet_flat_end` returns to Linux using the parked return address.
+Linux then performs the usual exit checks.
+The [user-mode transition](into-user-mode-and-back.md) retains the guest register frame and continuation rules on both paths.
 
 ## Where the stacks come from
 
@@ -157,7 +175,8 @@ klet_run_on_linux_stack:
 	RET
 ```
 
-A service runs on the Linux stack just below the frame `klet_enter` parked. `linux_sp` is where `klet_resume_user` parked the Linux stack, that is, the lowest byte of it in use; everything below is free, and the service runs there.
+A service runs on the Linux stack below `linux_sp`, the lowest byte in use.
+This boundary protects either the saved C registers or the assembly entry's return address.
 
 Every service in the table except one, `user_run`, goes through a stub: a stub packs the arguments into a small structure, calls `klet_run_on_linux_stack`, and unpacks the result.
 
