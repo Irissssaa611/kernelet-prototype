@@ -10,6 +10,20 @@ export const systems = [
 export const fmt = (n) =>
   new Intl.NumberFormat("en-US", { maximumSignificantDigits: 5 }).format(n);
 
+export function relativeScore(value, baseline, higher) {
+  if (!(baseline > 0 && value > 0)) return null;
+  const score = higher ? value / baseline : baseline / value;
+  return score > 0 && Number.isFinite(score) ? score : null;
+}
+
+export function ratio(value) {
+  if (value == null) return "N/A";
+  return (
+    (value < 0.01 || value >= 1000 ? value.toPrecision(2) : value.toFixed(2)) +
+    "×"
+  );
+}
+
 export function symbol(index) {
   const icon = document.createElement("i");
   icon.setAttribute("aria-hidden", "true");

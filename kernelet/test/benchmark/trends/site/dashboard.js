@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-import { $, systems, fmt, symbol, read } from "./shared.js";
+import {
+  $,
+  systems,
+  fmt,
+  symbol,
+  read,
+  relativeScore,
+  ratio,
+} from "./shared.js?v=score";
 const query = new URLSearchParams(location.search);
 const visible = new Set(
   systems
@@ -123,9 +131,6 @@ function render() {
       ? `${suite.workloadCount} workloads · ${suite.shared} / ${suite.metricCount} metrics`
       : "No LMbench results"
     : r.measured + " / " + r.expected + " metric values";
-  $("valueHeading").textContent = isMean()
-    ? "Relative score"
-    : "Measured value";
   $("trigger").textContent =
     { schedule: "Nightly", workflow_dispatch: "Manual" }[r.trigger] ||
     r.trigger;
@@ -170,25 +175,18 @@ function render() {
       render();
     };
     row.insertCell().append(btn);
-    const [value, change, status] = Array.from({ length: 3 }, () => {
+    const [value, score, status] = Array.from({ length: 3 }, () => {
       const cell = row.insertCell();
       cell.className = "num";
       return cell;
     });
-    value.textContent = displayValue(point);
-    change.textContent = "—";
-    if (linux.value > 0 && point.value != null) {
-      if (key === "linux") {
-        change.textContent = "Baseline";
-      } else {
-        const delta = 100 * (point.value / linux.value - 1);
-        change.textContent = (delta > 0 ? "+" : "") + delta.toFixed(1) + "%";
-        if (delta)
-          change.classList.add(
-            (definitionNow.higher ? delta > 0 : delta < 0) ? "faster" : "slower",
-          );
-      }
-    }
+    value.textContent = isMean() ? "—" : displayValue(point);
+    const relative = isMean()
+      ? point.value
+      : relativeScore(point.value, linux.value, definitionNow.higher);
+    score.textContent = ratio(relative);
+    if (relative != null && relative !== 1)
+      score.classList.add(relative > 1 ? "faster" : "slower");
     status.textContent =
       point.value != null
         ? isMean()

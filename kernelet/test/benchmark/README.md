@@ -88,7 +88,9 @@ and pending samples and displays a median once all three samples are available.
 The [Trends page](https://tongminglaic.github.io/kernelet/benchmarks/trends/) opens
 with the [LMbench geometric mean](https://tongminglaic.github.io/kernelet/benchmarks/trends/?workload=lmbench).
 Each point uses the same Linux-relative score and shared metrics as the run summary.
-The percentage change compares runs with matching metrics and settings.
+The system comparison table shows each measurement and its score relative
+to Linux in the selected run. The LMbench geometric mean combines different
+units, so it has only a relative score.
 Select a workload,
 metric and run to inspect the output, source revision and hardware. Click a
 system in the legend to toggle its curve. The comparison table retains all measured

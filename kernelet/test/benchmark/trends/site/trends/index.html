@@ -98,8 +98,8 @@
             <thead>
               <tr>
                 <th>System</th>
-                <th id="valueHeading" class="num">Measured value</th>
-                <th class="num">vs. Linux¹</th>
+                <th class="num">Measured value</th>
+                <th class="num">Relative score vs Linux</th>
                 <th class="num">Status</th>
               </tr>
             </thead>
@@ -108,11 +108,11 @@
         </div>
       </section>
       <p class="footer">
-        ¹ Percentages compare each value with Linux in the selected run.
-        Positive means higher, negative means lower. A dash indicates a missing
-        value or a nonpositive Linux baseline.
+        Linux scores 1.00× in the selected run. Higher scores are better.
+        The LMbench geometric mean combines metrics with different units, so
+        it has no single measured value.
       </p>
     </div>
   </main>
-  <script type="module" src="../dashboard.js?v=linux"></script>
+  <script type="module" src="../dashboard.js?v=score"></script>
 </html>

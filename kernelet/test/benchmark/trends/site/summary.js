@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-import { $, systems, fmt, symbol, read } from "./shared.js";
+import {
+  $,
+  systems,
+  fmt,
+  symbol,
+  read,
+  relativeScore,
+  ratio,
+} from "./shared.js?v=score";
 
 const suiteNames = new Map([
   ["lmbench", "LMbench"],
@@ -27,14 +35,6 @@ function link(label, href) {
   node.href = href;
   return node;
 }
-function ratio(value) {
-  if (value == null) return "N/A";
-  return (
-    (value < 0.01 || value >= 1000 ? value.toPrecision(2) : value.toFixed(2)) +
-    "×"
-  );
-}
-
 function metricRows(record) {
   const result = [];
   for (const [workload, job] of Object.entries(record.workloads).sort(
@@ -59,11 +59,9 @@ function metricRows(record) {
         };
       });
       const baseline = samples[linux].value;
-      const scores = samples.map(({ value }) => {
-        if (!(baseline > 0 && value > 0)) return null;
-        const score = definition.higher ? value / baseline : baseline / value;
-        return score > 0 && Number.isFinite(score) ? score : null;
-      });
+      const scores = samples.map(({ value }) =>
+        relativeScore(value, baseline, definition.higher),
+      );
       result.push({
         workload,
         group,
