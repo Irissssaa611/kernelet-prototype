@@ -2,16 +2,16 @@
 
 //! CPU execution context control.
 
+use alloc::boxed::Box;
+use core::{pin::Pin, ptr};
+
 use crate::{
     abi::{KLET_RUN_EXCEPTION, KLET_RUN_KERNEL_EVENT, KLET_RUN_SYSCALL, KLET_RUN_USER_EVENT},
-    arch::trap::RawUserContext,
+    arch::trap::{ExtraState, RawUserContext, TrapFrame},
     irq::DisabledLocalIrqGuard,
     mm::Vaddr,
     user::{ReturnReason, UserContextApi, UserContextApiInternal, UserModeHooks},
 };
-
-/// The interrupt flag, required to receive external interrupts in user mode.
-const RFLAGS_IF: usize = 1 << 9;
 
 /// Status flags the host can restore for an x86 user thread.
 pub const USER_MODIFIABLE_RFLAGS: usize = (1 << 0)
@@ -123,40 +123,114 @@ impl GsBase {
 /// A kernel multiplexing user threads must save that state before switching
 /// away and restore it in [`UserModeHooks::pre_user_run`] before user entry.
 /// A trap may be handled without returning to the user loop's callback.
-#[repr(C)]
-#[derive(Clone, Debug, Default)]
+///
+/// A running context belongs to one task.
+/// Use [`Self::snapshot`] to transfer register values to a new task or a debugger.
 pub struct UserContext {
-    user_context: RawUserContext,
+    // The callback may move or replace the context (e.g. exec). Keep the
+    // registered frame at a stable address independently of that borrow.
+    user_context: Pin<Box<RawUserContext>>,
     exception: Option<CpuException>,
     return_reason: u64,
 }
 
-/// General registers.
-///
-/// The field order is the image ABI: the endovisor copies these eighteen words
-/// to and from Linux's `struct pt_regs`.
+impl !Send for UserContext {}
+impl !Sync for UserContext {}
+
+impl Default for UserContext {
+    fn default() -> Self {
+        Self {
+            user_context: RawUserContext::new(),
+            exception: None,
+            return_reason: 0,
+        }
+    }
+}
+
+impl Drop for UserContext {
+    fn drop(&mut self) {
+        // A callback can replace the running context or drop an unrelated
+        // one. Only revoke our own registration before freeing the frame.
+        let guard = crate::irq::disable_local();
+        if ACTIVE_FRAME.load_with(&guard) == ptr::from_ref(&*self.user_context).addr() {
+            ACTIVE_FRAME.store_with(&guard, 0);
+        }
+    }
+}
+
+/// An independent register snapshot that can be transferred between tasks.
+#[derive(Clone, Debug)]
+pub struct SavedUserContext {
+    frame: TrapFrame,
+    extra: ExtraState,
+    exception: Option<CpuException>,
+    return_reason: u64,
+}
+
+impl From<SavedUserContext> for UserContext {
+    fn from(saved: SavedUserContext) -> Self {
+        Self {
+            user_context: RawUserContext::from_parts(saved.frame, saved.extra),
+            exception: saved.exception,
+            return_reason: saved.return_reason,
+        }
+    }
+}
+
+/// General registers excluding RSP, in Linux x86-64 `pt_regs` order.
 #[allow(missing_docs)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GeneralRegs {
-    pub rax: usize,
+    pub r15: usize,
+    pub r14: usize,
+    pub r13: usize,
+    pub r12: usize,
+    pub rbp: usize,
     pub rbx: usize,
+    pub r11: usize,
+    pub r10: usize,
+    pub r9: usize,
+    pub r8: usize,
+    pub rax: usize,
     pub rcx: usize,
     pub rdx: usize,
     pub rsi: usize,
     pub rdi: usize,
-    pub rbp: usize,
-    pub rsp: usize,
-    pub r8: usize,
-    pub r9: usize,
-    pub r10: usize,
-    pub r11: usize,
-    pub r12: usize,
-    pub r13: usize,
-    pub r14: usize,
-    pub r15: usize,
-    pub rip: usize,
-    pub rflags: usize,
+}
+
+crate::cpu_local_cell! {
+    // Non-owning pointer to the pinned frame registered by UserContext::run.
+    static ACTIVE_FRAME: usize = 0;
+}
+
+/// Saves the current task's borrowed syscall frame before a task switch.
+pub(crate) fn save_current_frame(guard: &DisabledLocalIrqGuard) {
+    let addr = ACTIVE_FRAME.load_with(guard);
+    if addr == 0 {
+        return;
+    }
+    ACTIVE_FRAME.store_with(guard, 0);
+    // SAFETY: the frame is pinned until UserContext::drop revokes the
+    // registration. Switches always clear the slot before task migration.
+    let ctx = unsafe { &*ptr::with_exposed_provenance::<RawUserContext>(addr) };
+    ctx.save();
+}
+
+impl Clone for UserContext {
+    fn clone(&self) -> Self {
+        self.snapshot().into()
+    }
+}
+
+impl core::fmt::Debug for UserContext {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UserContext")
+            .field("trap_frame", &self.as_trap_frame())
+            .field("exception", &self.exception)
+            .field("return_reason", &self.return_reason)
+            .finish()
+    }
 }
 
 /// Architectural CPU exceptions.
@@ -166,7 +240,7 @@ pub struct GeneralRegs {
 /// the one difference is where the address comes from. On bare metal OSTD reads
 /// CR2 in its own trap handler; here the endovisor has the address from Linux's
 /// `struct vm_fault` (or from the signal's `si_addr`) and passes it across the
-/// image ABI in `RawUserContext::fault_addr`.
+/// image ABI in `ExtraState::fault_addr`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CpuException {
     ///  0 - #DE  Divide-by-zero error.
@@ -293,63 +367,104 @@ impl core::ops::BitOr for PageFaultErrorCode {
 }
 
 impl UserContext {
-    /// Returns the saved user RFLAGS register.
-    pub fn rflags(&self) -> usize {
-        self.user_context.general.rflags
+    /// Makes an independent copy of the user trap frame and stored exception state.
+    ///
+    /// Callers must save live FS, GS, and floating-point state separately.
+    pub fn snapshot(&self) -> SavedUserContext {
+        // SAFETY: only run, which needs an exclusive borrow, updates extra.
+        let mut extra = unsafe { *self.user_context.extra.get() };
+        if self.return_reason != KLET_RUN_EXCEPTION {
+            extra.fault_addr = 0;
+        }
+        SavedUserContext {
+            frame: self.as_trap_frame(),
+            extra,
+            exception: self.exception,
+            return_reason: self.return_reason,
+        }
     }
 
-    /// Replaces the user-modifiable RFLAGS bits in the saved context.
-    pub fn set_rflags(&mut self, value: usize) {
-        self.user_context.general.rflags =
-            (self.rflags() & !USER_MODIFIABLE_RFLAGS) | (value & USER_MODIFIABLE_RFLAGS);
+    /// Restores a snapshot in place, preserving the pinned frame allocation.
+    ///
+    /// Callers must restore live FS, GS, and floating-point state separately.
+    pub fn restore(&mut self, saved: SavedUserContext) {
+        self.materialize();
+        // SAFETY: the frame is detached and this context is exclusively borrowed.
+        unsafe {
+            *self.user_context.frame.get() = saved.frame;
+            *self.user_context.extra.get() = saved.extra;
+        }
+        self.exception = saved.exception;
+        self.return_reason = saved.return_reason;
     }
 
-    /// Returns a reference to the general registers.
+    /// Returns a reference to the task's own general registers.
     pub fn general_regs(&self) -> &GeneralRegs {
-        &self.user_context.general
+        self.materialize();
+        // SAFETY: a saved frame stays detached until the next exclusive run.
+        unsafe { &(*self.user_context.frame.get()).general }
     }
 
-    /// Returns a mutable reference to the general registers.
+    /// Returns a mutable reference to the task's own general registers.
     pub fn general_regs_mut(&mut self) -> &mut GeneralRegs {
-        &mut self.user_context.general
+        self.materialize();
+        // SAFETY: the frame is detached and this context is exclusively borrowed.
+        unsafe { &mut (*self.user_context.frame.get()).general }
     }
 
     /// Takes the CPU exception out.
     pub fn take_exception(&mut self) -> Option<CpuException> {
         self.exception.take()
     }
+
+    fn materialize(&self) {
+        if !self.user_context.is_saved() {
+            save_current_frame(&crate::irq::disable_local());
+        }
+    }
 }
 
 impl UserContextApiInternal for UserContext {
     #[inline(always)]
     fn run(&mut self, guard: &DisabledLocalIrqGuard) {
-        self.user_context.general.rflags |= RFLAGS_IF;
-        if !tls_live() {
-            let fs = USER_FS.load_with(guard);
-            let gs = USER_GS.load_with(guard);
-            self.user_context.fs_base = fs.base;
-            self.user_context.fsindex = fs.selector;
-            self.user_context.gs_base = gs.base;
-            self.user_context.gsindex = gs.selector;
+        let ctx = &*self.user_context;
+        // A live frame is already registered here. A task switch always
+        // detaches it, and UserContext cannot be sent to a different task.
+        if ctx.is_saved() {
+            save_current_frame(guard);
+            ACTIVE_FRAME.store_with(guard, ptr::from_ref(ctx).expose_provenance());
         }
-        self.return_reason = self.user_context.run();
-        if tls_live() {
-            return;
+        // SAFETY: the caller exclusively borrows the UserContext and keeps
+        // virtual interrupts masked throughout the endovisor handoff.
+        unsafe {
+            let extra = ctx.extra.get();
+            if !tls_live() {
+                let fs = USER_FS.load_with(guard);
+                let gs = USER_GS.load_with(guard);
+                (*extra).fs_base = fs.base;
+                (*extra).fsindex = fs.selector;
+                (*extra).gs_base = gs.base;
+                (*extra).gsindex = gs.selector;
+            }
+            self.return_reason = ctx.run();
+            if tls_live() {
+                return;
+            }
+            USER_FS.store_with(
+                guard,
+                FsBase {
+                    base: (*extra).fs_base,
+                    selector: (*extra).fsindex,
+                },
+            );
+            USER_GS.store_with(
+                guard,
+                GsBase {
+                    base: (*extra).gs_base,
+                    selector: (*extra).gsindex,
+                },
+            );
         }
-        USER_FS.store_with(
-            guard,
-            FsBase {
-                base: self.user_context.fs_base,
-                selector: self.user_context.fsindex,
-            },
-        );
-        USER_GS.store_with(
-            guard,
-            GsBase {
-                base: self.user_context.gs_base,
-                selector: self.user_context.gsindex,
-            },
-        );
     }
 
     fn handle_trap<H: UserModeHooks>(
@@ -361,8 +476,9 @@ impl UserContextApiInternal for UserContext {
             KLET_RUN_SYSCALL => Some(ReturnReason::UserSyscall),
             KLET_RUN_EXCEPTION => {
                 let frame = self.as_trap_frame();
-                self.exception =
-                    CpuException::new(frame.trap_num, frame.error_code, frame.fault_addr);
+                // SAFETY: run finished and we exclusively own the context.
+                let fault_addr = unsafe { (*self.user_context.extra.get()).fault_addr };
+                self.exception = CpuException::new(frame.trap_num, frame.error_code, fault_addr);
                 Some(ReturnReason::UserException)
             }
             KLET_RUN_USER_EVENT | KLET_RUN_KERNEL_EVENT => {
@@ -382,8 +498,17 @@ impl UserContextApiInternal for UserContext {
         }
     }
 
-    fn as_trap_frame(&self) -> RawUserContext {
-        self.user_context
+    fn as_trap_frame(&self) -> TrapFrame {
+        self.materialize();
+        // SAFETY: the frame is detached and shared reads cannot change it.
+        let mut frame = unsafe { *self.user_context.frame.get() };
+        // A syscall borrows the carrier frame without updating the saved
+        // exception fields. Keep stale values out of snapshots and Debug.
+        if self.return_reason != KLET_RUN_EXCEPTION {
+            frame.trap_num = 0;
+            frame.error_code = 0;
+        }
+        frame
     }
 }
 
@@ -405,20 +530,58 @@ impl UserContextApi for UserContext {
     }
 }
 
+macro_rules! register_ptr {
+    ($ctx:expr, $field:ident, general) => {{ &raw mut (*$ctx.general()).$field }};
+    ($ctx:expr, $field:ident) => {{ $ctx.$field() }};
+}
+
+macro_rules! rflags_setter {
+    () => {
+        /// Sets the bits of RFLAGS that a user thread may modify.
+        pub fn set_rflags(&mut self, value: usize) {
+            self.write_rflags(
+                (self.rflags() & !USER_MODIFIABLE_RFLAGS) | (value & USER_MODIFIABLE_RFLAGS),
+            );
+        }
+    };
+}
+
 macro_rules! cpu_context_impl_getter_setter {
-    ( $( [ $field: ident, $setter_name: ident] ),*) => {
+    ( $( [ $field:ident, $vis:vis $setter_name:ident $(, $prefix:ident)?] ),*) => {
+        impl SavedUserContext {
+            rflags_setter!();
+
+            $(
+                #[doc = concat!("Gets the saved value of `", stringify!($field), "`.")]
+                pub fn $field(&self) -> usize {
+                    self.frame.$($prefix.)?$field
+                }
+
+                #[doc = concat!("Sets the saved value of `", stringify!($field), "`.")]
+                $vis fn $setter_name(&mut self, value: usize) {
+                    self.frame.$($prefix.)?$field = value;
+                }
+            )*
+        }
+
         impl UserContext {
+            rflags_setter!();
+
             $(
                 #[doc = concat!("Gets the value of `", stringify!($field), "`.")]
                 #[inline(always)]
                 pub fn $field(&self) -> usize {
-                    self.user_context.general.$field
+                    // SAFETY: the selected frame belongs to this task and no
+                    // guest scheduling point intervenes before the load.
+                    unsafe { *register_ptr!(self.user_context, $field $(, $prefix)?) }
                 }
 
                 #[doc = concat!("Sets the value of `", stringify!($field), "`.")]
                 #[inline(always)]
-                pub fn $setter_name(&mut self, $field: usize) {
-                    self.user_context.general.$field = $field;
+                $vis fn $setter_name(&mut self, $field: usize) {
+                    // SAFETY: the exclusive context owns the selected field.
+                    // No guest scheduling point intervenes before the store.
+                    unsafe { *register_ptr!(self.user_context, $field $(, $prefix)?) = $field }
                 }
             )*
         }
@@ -426,23 +589,24 @@ macro_rules! cpu_context_impl_getter_setter {
 }
 
 cpu_context_impl_getter_setter!(
-    [rax, set_rax],
-    [rbx, set_rbx],
-    [rcx, set_rcx],
-    [rdx, set_rdx],
-    [rsi, set_rsi],
-    [rdi, set_rdi],
-    [rbp, set_rbp],
-    [rsp, set_rsp],
-    [r8, set_r8],
-    [r9, set_r9],
-    [r10, set_r10],
-    [r11, set_r11],
-    [r12, set_r12],
-    [r13, set_r13],
-    [r14, set_r14],
-    [r15, set_r15],
-    [rip, set_rip]
+    [rax, pub set_rax, general],
+    [rbx, pub set_rbx, general],
+    [rcx, pub set_rcx, general],
+    [rdx, pub set_rdx, general],
+    [rsi, pub set_rsi, general],
+    [rdi, pub set_rdi, general],
+    [rbp, pub set_rbp, general],
+    [rsp, pub set_rsp],
+    [r8, pub set_r8, general],
+    [r9, pub set_r9, general],
+    [r10, pub set_r10, general],
+    [r11, pub set_r11, general],
+    [r12, pub set_r12, general],
+    [r13, pub set_r13, general],
+    [r14, pub set_r14, general],
+    [r15, pub set_r15, general],
+    [rip, pub set_rip],
+    [rflags, write_rflags]
 );
 
 // ---------------------------------------------------------------------------

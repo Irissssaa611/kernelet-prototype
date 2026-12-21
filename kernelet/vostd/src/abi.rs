@@ -48,6 +48,7 @@ const KLET_BOOT_FLUSH_CURRENT: u32 = 1 << 3;
 const KLET_BOOT_IRQ_STACK: u32 = 1 << 4;
 const KLET_BOOT_DEFER_TLS: u32 = 1 << 5;
 const KLET_BOOT_NO_PKU: u32 = 1 << 6;
+const KLET_BOOT_SYSCALL_FRAME: u32 = 1 << 7;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -371,6 +372,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_IRQ_STACK
         | KLET_BOOT_DEFER_TLS
         | KLET_BOOT_NO_PKU
+        | KLET_BOOT_SYSCALL_FRAME
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

@@ -829,30 +829,30 @@ klet_install_guest_tls(struct klet_carrier *c,
 	return true;
 }
 
+// vOSTD also accesses the return frame in place. Keep its offsets in sync.
+static_assert(offsetof(struct pt_regs, orig_ax) ==
+	      sizeof_field(struct klet_user_ctx, general));
+static_assert(offsetof(struct pt_regs, ax) ==
+	      offsetof(struct klet_general_regs, ax));
+static_assert(offsetof(struct pt_regs, ip) == 16 * sizeof(u64));
+static_assert(offsetof(struct pt_regs, flags) == 18 * sizeof(u64));
+static_assert(offsetof(struct pt_regs, sp) == 19 * sizeof(u64));
+static_assert(offsetof(struct klet_user_ctx, gp_regs) == 22 * sizeof(u64));
+static_assert(sizeof(struct klet_user_ctx) == 224);
+
 // Publish the selected context in `pt_regs` and mark it live there.
 static __always_inline void klet_publish_user_regs(struct klet_carrier *c,
 						   struct pt_regs *regs)
 {
 	struct klet_user_ctx *x = c->ctx;
 
-	regs->ax = x->rax;
-	regs->bx = x->rbx;
-	regs->cx = x->rcx;
-	regs->dx = x->rdx;
-	regs->si = x->rsi;
-	regs->di = x->rdi;
-	regs->bp = x->rbp;
-	regs->sp = x->rsp;
-	regs->r8 = x->r8;
-	regs->r9 = x->r9;
-	regs->r10 = x->r10;
-	regs->r11 = x->r11;
-	regs->r12 = x->r12;
-	regs->r13 = x->r13;
-	regs->r14 = x->r14;
-	regs->r15 = x->r15;
-	regs->ip = x->rip;
-	regs->flags = (x->rflags & KLET_RFLAGS_USER) | X86_EFLAGS_IF |
+	if (x->gp_regs == &x->general) {
+		memcpy(regs, &x->general, sizeof(x->general));
+		regs->ip = x->rip;
+		regs->sp = x->rsp;
+		regs->flags = x->rflags;
+	}
+	regs->flags = (regs->flags & KLET_RFLAGS_USER) | X86_EFLAGS_IF |
 		      X86_EFLAGS_FIXED;
 	regs->cs = __USER_CS;
 	regs->ss = __USER_DS;
@@ -870,39 +870,17 @@ klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
 	klet_publish_user_regs(c, regs);
 }
 
-// A new entry supersedes the previous trap details.
-// Exception handling fills them in after the copy.
-static __always_inline void klet_copy_from_user_regs(struct klet_user_ctx *x,
-						     const struct pt_regs *regs,
-						     unsigned long rax)
+// Lend the syscall frame to the context until the carrier needs it back.
+// Linux saved the syscall number in `orig_ax` and put `-ENOSYS` in `ax`.
+static __always_inline void klet_regs_to_ctx(struct klet_user_ctx *x,
+					     struct pt_regs *regs)
 {
-	x->rax = rax;
-	x->rbx = regs->bx;
-	x->rcx = regs->cx;
-	x->rdx = regs->dx;
-	x->rsi = regs->si;
-	x->rdi = regs->di;
-	x->rbp = regs->bp;
-	x->rsp = regs->sp;
-	x->r8 = regs->r8;
-	x->r9 = regs->r9;
-	x->r10 = regs->r10;
-	x->r11 = regs->r11;
-	x->r12 = regs->r12;
-	x->r13 = regs->r13;
-	x->r14 = regs->r14;
-	x->r15 = regs->r15;
-	x->rip = regs->ip;
-	x->rflags = regs->flags;
-	x->trap_num = 0;
-	x->error_code = 0;
-	x->fault_addr = 0;
+	regs->ax = regs->orig_ax;
+	x->gp_regs = (struct klet_general_regs *)regs;
 }
 
-static __always_inline void klet_regs_to_ctx(struct klet_carrier *c,
-					     struct pt_regs *regs,
-					     unsigned long rax,
-					     struct klet_syscall_tls *saved)
+static __always_inline void klet_save_guest_tls(struct klet_carrier *c,
+						struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
 	struct klet_tls guest;
@@ -926,13 +904,22 @@ static __always_inline void klet_regs_to_ctx(struct klet_carrier *c,
 		c->guest_tls_installed = false;
 	}
 	preempt_enable();
-	klet_copy_from_user_regs(x, regs, rax);
 }
 
-/* Copies the user's registers out without treating this as a system call. */
+// Exceptions and user interrupts always return an owned snapshot.
 static void klet_regs_snapshot(struct klet_carrier *c, struct pt_regs *regs)
 {
-	klet_regs_to_ctx(c, regs, regs->ax, NULL);
+	struct klet_user_ctx *x = c->ctx;
+
+	klet_save_guest_tls(c, NULL);
+	x->gp_regs = &x->general;
+	memcpy(&x->general, regs, sizeof(x->general));
+	x->rip = regs->ip;
+	x->rsp = regs->sp;
+	x->rflags = regs->flags;
+	x->trap_num = 0;
+	x->error_code = 0;
+	x->fault_addr = 0;
 }
 
 static void klet_ctx_set_exception(struct klet_carrier *c)
@@ -1274,8 +1261,8 @@ static noinline bool klet_on_syscall_slow(struct pt_regs *regs)
 		return true;
 	}
 
-	// Linux has put `-ENOSYS` in `ax` and saved the syscall number in `orig_ax`.
-	klet_regs_to_ctx(c, regs, regs->orig_ax, &saved);
+	klet_save_guest_tls(c, &saved);
+	klet_regs_to_ctx(c->ctx, regs);
 	c->user_live = false;
 	regs->orig_ax = -1;
 
@@ -1335,7 +1322,7 @@ static bool klet_on_syscall(struct pt_regs *regs)
 	WRITE_ONCE(c->tls_captured, false);
 	WRITE_ONCE(c->tls_deferred, true);
 	WRITE_ONCE(c->vrec.tls_live, 1);
-	klet_copy_from_user_regs(x, regs, regs->orig_ax);
+	klet_regs_to_ctx(x, regs);
 	c->user_live = false;
 	regs->orig_ax = -1;
 	klet_enter(c, KLET_RUN_SYSCALL);

@@ -4,6 +4,10 @@
 
 use core::ops::Range;
 
+#[cfg(feature = "kernelet")]
+use ostd::arch::cpu::context::SavedUserContext;
+#[cfg(not(feature = "kernelet"))]
+use ostd::arch::cpu::context::UserContext as SavedUserContext;
 use ostd::{
     arch::{
         cpu::context::{
@@ -84,7 +88,7 @@ impl CUserRegsStruct {
     ///
     /// `orig_rax` is left at zero. Callers needing the syscall-entry
     /// value should assign it from `ThreadLocal::orig_syscall_ret`.
-    fn from_regs(user_context: &UserContext, fs_base: FsBase, gs_base: GsBase) -> Self {
+    fn from_regs(user_context: &SavedUserContext, fs_base: FsBase, gs_base: GsBase) -> Self {
         let mut out = Self::default();
         let bytes = out.as_mut_bytes();
         for rule in REG_RULES {
@@ -122,7 +126,7 @@ impl CUserRegsStruct {
     /// Returns `EIO` on any invalid value.
     fn apply_prefix_to(
         &self,
-        user_context: &mut UserContext,
+        user_context: &mut SavedUserContext,
         fs_base: &mut FsBase,
         gs_base: &mut GsBase,
         len: usize,
@@ -263,7 +267,7 @@ impl Regset {
 
 /// x86-64 register state saved while a tracee is stopped.
 pub(crate) struct PtraceState {
-    user_context: UserContext,
+    user_context: SavedUserContext,
     fs_base: FsBase,
     gs_base: GsBase,
     orig_syscall_ret: usize,
@@ -281,6 +285,9 @@ impl PtraceState {
         orig_syscall_ret: Option<usize>,
     ) -> Self {
         Self {
+            #[cfg(feature = "kernelet")]
+            user_context: user_context.snapshot(),
+            #[cfg(not(feature = "kernelet"))]
             user_context: user_context.clone(),
             fs_base: supp_context.fs_base().get(),
             gs_base: supp_context.gs_base().get(),
@@ -292,7 +299,12 @@ impl PtraceState {
 
     /// Restores the possibly modified registers when the tracee resumes.
     pub(crate) fn restore(self, user_context: &mut UserContext, supp_context: &SuppUserContext) {
-        *user_context = self.user_context;
+        #[cfg(feature = "kernelet")]
+        user_context.restore(self.user_context);
+        #[cfg(not(feature = "kernelet"))]
+        {
+            *user_context = self.user_context;
+        }
         supp_context.fs_base().set(self.fs_base);
         supp_context.gs_base().set(self.gs_base);
         if self.is_fpu_dirty {
@@ -472,7 +484,7 @@ macro_rules! off {
 }
 
 /// Builds a [`RegRule`] for the `CUserRegsStruct` field `$reg`,
-/// which is accessed with the `UserContext` methods `$reg` and `set_$reg`.
+/// which is accessed with the `SavedUserContext` methods `$reg` and `set_$reg`.
 ///
 /// The policy is [`Policy::Set`] unless specified otherwise.
 macro_rules! rw {
@@ -483,8 +495,8 @@ macro_rules! rw {
         paste! {
             RegRule::rw(
                 off!($reg),
-                UserContext::$reg,
-                UserContext::[<set_ $reg>],
+                SavedUserContext::$reg,
+                SavedUserContext::[<set_ $reg>],
                 $policy,
             )
         }
@@ -494,9 +506,9 @@ macro_rules! rw {
 /// Defines the ptrace access rules for `CUserRegsStruct`.
 ///
 /// Each entry covers one `usize` field in `CUserRegsStruct` that is either
-/// backed by `UserContext` or fixed to an ABI-defined value.
+/// backed by `SavedUserContext` or fixed to an ABI-defined value.
 /// `orig_rax`, `fsbase`, and `gsbase` are handled separately because they are
-/// not stored in `UserContext`.
+/// not stored in `SavedUserContext`.
 const REG_RULES: &[RegRule] = &[
     rw!(rax),
     rw!(rbx),
@@ -534,20 +546,20 @@ const _: () = {
 struct RegRule {
     /// Byte offset of this register inside `CUserRegsStruct`.
     offset: usize,
-    /// Read accessor on `UserContext`, `None` for `Policy::Fixed`.
-    get: Option<fn(&UserContext) -> usize>,
-    /// Write accessor on `UserContext`, `None` for `Policy::Fixed`.
-    set: Option<fn(&mut UserContext, usize)>,
+    /// Read accessor on `SavedUserContext`, `None` for `Policy::Fixed`.
+    get: Option<fn(&SavedUserContext) -> usize>,
+    /// Write accessor on `SavedUserContext`, `None` for `Policy::Fixed`.
+    set: Option<fn(&mut SavedUserContext, usize)>,
     /// Policy for validating user input when writing this register.
     policy: Policy,
 }
 
 impl RegRule {
-    /// Builds a rule for a `UserContext`-backed register.
+    /// Builds a rule for a `SavedUserContext`-backed register.
     const fn rw(
         offset: usize,
-        get: fn(&UserContext) -> usize,
-        set: fn(&mut UserContext, usize),
+        get: fn(&SavedUserContext) -> usize,
+        set: fn(&mut SavedUserContext, usize),
         policy: Policy,
     ) -> Self {
         Self {
@@ -574,7 +586,7 @@ impl RegRule {
     }
 
     /// Applies one user-supplied register write according to this rule.
-    fn apply(&self, ctx: &mut UserContext, value: usize) -> Result<()> {
+    fn apply(&self, ctx: &mut SavedUserContext, value: usize) -> Result<()> {
         match self.policy {
             Policy::Set => {
                 (self.set.unwrap())(ctx, value);

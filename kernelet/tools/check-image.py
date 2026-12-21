@@ -19,6 +19,7 @@ KLET_BOOT_FLUSH_CURRENT = 1 << 3
 KLET_BOOT_IRQ_STACK = 1 << 4
 KLET_BOOT_DEFER_TLS = 1 << 5
 KLET_BOOT_NO_PKU = 1 << 6
+KLET_BOOT_SYSCALL_FRAME = 1 << 7
 SUPPORTED_BOOT_REQUIREMENTS = (
     KLET_BOOT_STABLE_TSC
     | KLET_BOOT_FOUR_LEVEL_PT
@@ -27,6 +28,7 @@ SUPPORTED_BOOT_REQUIREMENTS = (
     | KLET_BOOT_IRQ_STACK
     | KLET_BOOT_DEFER_TLS
     | KLET_BOOT_NO_PKU
+    | KLET_BOOT_SYSCALL_FRAME
 )
 
 
@@ -79,6 +81,8 @@ def check(path):
         raise ValueError('unsupported boot requirements')
     if not requirements & KLET_BOOT_IRQ_STACK:
         raise ValueError('image lacks the per-vCPU IRQ stack contract')
+    if not requirements & KLET_BOOT_SYSCALL_FRAME:
+        raise ValueError('image lacks the syscall frame contract')
     if not max_vcpus:
         raise ValueError('zero vCPU limit')
     if len(dynamic) != 1:

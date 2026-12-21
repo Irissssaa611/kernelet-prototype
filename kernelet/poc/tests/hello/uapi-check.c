@@ -73,6 +73,12 @@ static void refused(int ret, int err, const char *what)
 	ok(ret < 0 && errno == err, what, how);
 }
 
+// Mandatory image features from `endovisor/kernelet.h`.
+enum {
+	KLET_BOOT_IRQ_STACK = 1U << 4,
+	KLET_BOOT_SYSCALL_FRAME = 1U << 7,
+};
+
 enum {
 	ENTRY_LOCAL_START = 4 * sizeof(Elf64_Addr) + 2 * sizeof(Elf64_Word),
 	ENTRY_LOCAL_END = ENTRY_LOCAL_START + sizeof(Elf64_Addr),
@@ -130,6 +136,7 @@ static void malformed_images(int sys_fd, const char *path)
 		CLEARED_PIE,
 		ABI_RELOCATION,
 		OLD_STACK_ABI,
+		OLD_SYSCALL_FRAME_ABI,
 		WRITABLE_RELOCATIONS,
 		BAD_LOCAL_START,
 		BAD_LOCAL_ALIGN,
@@ -159,6 +166,7 @@ static void malformed_images(int sys_fd, const char *path)
 		"cleared PIE flag",
 		"relocation over entry ABI version",
 		"image without IRQ stack support",
+		"image without the syscall frame contract",
 		"writable relocation table",
 		"unaligned CPU-local template",
 		"invalid CPU-local alignment",
@@ -344,12 +352,16 @@ static void malformed_images(int sys_fd, const char *path)
 		case ABI_RELOCATION:
 			rel->r_offset = header->e_entry;
 			break;
-		case OLD_STACK_ABI: {
-			// Bit 4 opts into the stack sizes published by the carrier.
+		case OLD_STACK_ABI:
+		case OLD_SYSCALL_FRAME_ABI: {
+			// Clear one mandatory bit in the entry's boot requirements.
+			unsigned int mask = i == OLD_STACK_ABI ?
+						    KLET_BOOT_IRQ_STACK :
+						    KLET_BOOT_SYSCALL_FRAME;
 			size_t entry = ph[writable].p_offset + eh->e_entry -
 				       ph[writable].p_vaddr;
 			copy[entry + ENTRY_LOCAL_START - sizeof(Elf64_Word)] &=
-				~(1U << 4);
+				~mask;
 			break;
 		}
 		case BAD_LOCAL_START:

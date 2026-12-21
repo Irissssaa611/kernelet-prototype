@@ -2,7 +2,7 @@
 
 //! Ported from real OSTD's `task/processor.rs` at `ab9a4cfdc`.
 //!
-//! Three changes:
+//! Four changes:
 //!
 //! 1. A task switch reports a quiescent state to the shared OSTD RCU monitor.
 //! 2. "Local IRQs" are this virtual CPU's virtual interrupts, so the guard that
@@ -10,6 +10,7 @@
 //!    mask depth. Linux may switch the carrier out at any instruction.
 //! 3. `after_switching_to` also tells the endovisor which kernelet stack an
 //!    upcall may now be pushed onto.
+//! 4. Before switching stacks, save any user registers still on this carrier.
 
 use alloc::sync::Arc;
 use core::{ptr::NonNull, sync::atomic::Ordering};
@@ -54,6 +55,8 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {
     let irq_guard = crate::irq::disable_local();
 
     before_switching_to(&next_task, &irq_guard);
+    // Finish the outgoing syscall snapshot before releasing switched_to_cpu.
+    crate::arch::cpu::context::save_current_frame(&irq_guard);
 
     let next_task_ctx_ptr = next_task.ctx().get().cast_const();
 

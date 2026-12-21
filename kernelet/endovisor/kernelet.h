@@ -54,6 +54,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_IRQ_STACK BIT(4)
 #define KLET_BOOT_DEFER_TLS BIT(5)
 #define KLET_BOOT_NO_PKU BIT(6)
+#define KLET_BOOT_SYSCALL_FRAME BIT(7)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
@@ -155,17 +156,23 @@ struct klet_boot_args {
 	u8 rng_seed[32];
 };
 
-/* The eighteen general registers, in the order vOSTD's GeneralRegs has them. */
+// The first fifteen words of x86-64 pt_regs, in the same order.
+struct klet_general_regs {
+	u64 r15, r14, r13, r12, bp, bx, r11, r10, r9, r8;
+	u64 ax, cx, dx, si, di;
+};
+
+// The remaining fields of the saved frame follow OSTD's TrapFrame.
 struct klet_user_ctx {
-	u64 rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp;
-	u64 r8, r9, r10, r11, r12, r13, r14, r15;
-	u64 rip, rflags;
-	u64 trap_num;
-	u64 error_code;
+	struct klet_general_regs general;
+	u64 trap_num, error_code;
+	u64 rip, cs, rflags, rsp, ss;
+	// Points at `general` or the common register prefix of the carrier's `pt_regs`.
+	struct klet_general_regs *gp_regs;
 	u64 fault_addr;
 	u64 fs_base, gs_base;
 	u16 fsindex, gsindex;
-};
+} __aligned(16);
 
 // Shared between the carrier and its guest virtual CPU.
 struct klet_vcpu_rec {

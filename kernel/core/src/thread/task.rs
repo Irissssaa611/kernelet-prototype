@@ -131,12 +131,19 @@ pub(crate) fn create_new_user_task(
         });
     };
 
-    let user_task_func = move || user_task_entry(*user_ctx);
+    #[cfg(feature = "kernelet")]
+    let user_task_fn = {
+        // Only register values may cross the task boundary.
+        let saved = user_ctx.snapshot();
+        move || user_task_entry(saved.into())
+    };
+    #[cfg(not(feature = "kernelet"))]
+    let user_task_fn = move || user_task_entry(*user_ctx);
 
     TaskOptions::new(move || {
         // TODO: If a kernel "oops" is caught, we should kill the entire
         // process rather than just ending the thread.
-        let _ = super::oops::catch_panics_as_oops(user_task_func);
+        let _ = super::oops::catch_panics_as_oops(user_task_fn);
     })
     .data(thread_ref)
     .local_data(thread_local)
