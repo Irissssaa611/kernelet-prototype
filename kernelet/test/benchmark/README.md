@@ -116,6 +116,11 @@ gh workflow run kernelet-benchmark-trends.yml --ref main -f branch=my-branch
 The book deployment workflow also accepts `operation=measure` and the same
 `branch` input. With no `branch` input, CI benchmarks the workflow branch.
 Each run uses the code and benchmark inventory from the tested revision.
+CI currently measures all eligible LMbench and SQLite workloads, including
+`lmbench/tcp_loopback_connect_lat`, which the dashboard hides.
+To resume all eligible suites, remove the workload filter in
+the `plan` step of `kernelet-benchmark-trends.yml`.
+Local runs and historical records are unaffected.
 Workloads run serially on one x86-64 KVM runner.
 GitHub selects an online runner with the `self-hosted`, `linux` and `x64`
 labels. The host needs Docker, KVM, jq and Python 3 with PyYAML. The run record identifies

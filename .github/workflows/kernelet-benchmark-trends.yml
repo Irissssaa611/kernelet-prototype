@@ -50,7 +50,14 @@ jobs:
         run: |
           /usr/bin/python3 kernelet/test/benchmark/trends/collect.py plan evidence/run.json
           # The workflow can run on main while the checkout measures another branch.
-          jq --arg branch "$BENCH_BRANCH" '.branch = $branch' evidence/run.json > evidence/run.tmp
+          # Temporarily measure only the two displayed suites. Keep the full inventory.
+          jq --arg branch "$BENCH_BRANCH" '
+            .branch = $branch
+            | .workloads |= with_entries(
+                select(.key | startswith("lmbench/") or startswith("sqlite/"))
+              )
+            | if (.workloads | length) == 0 then error("No LMbench or SQLite workloads to measure") else . end
+          ' evidence/run.json > evidence/run.tmp
           mv evidence/run.tmp evidence/run.json
 
       - name: Prepare the benchmark environment
