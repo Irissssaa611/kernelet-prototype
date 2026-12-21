@@ -5,6 +5,9 @@ The guest uses `config.fragment` and the carrier hooks in `patches/`.
 The host, runkl manager and benchmark use the release in `version`.
 The benchmark takes its full configuration from the [Asterinas Linux image](../test/benchmark/trends/README.md).
 The smaller development and manager configurations below use the same sources.
+All three configurations disable `DEBUG_PREEMPT` and `X86_DEBUG_FPU` to avoid
+extra checks on every syscall return. The native benchmark comparator uses
+the same two settings.
 
 The endovisor requires user protection keys (PKU) to be disabled.
 The Kernelet QEMU launchers hide PKU with `-cpu ...,-pku`.

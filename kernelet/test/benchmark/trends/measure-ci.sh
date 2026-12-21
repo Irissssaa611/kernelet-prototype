@@ -26,8 +26,8 @@ docker run "${options[@]}" "$image" bash -ec '
     # Give Cargo a writable copy of the revisions cached in the development image.
     install -D kernelet/test/benchmark/trends/osdk-cargo.toml target/osdk/.cargo/config.toml
     cp Cargo.lock target/osdk/Cargo.lock
-    echo "Preparing the Kernelet host kernel and checking the cached Linux baseline configuration"
-    make -C kernelet benchmark-linux-host JOBS="$(nproc)"
+    echo "Building the Kernelet host and native Linux benchmark kernels"
+    make -C kernelet benchmark-linux-host benchmark-linux-baseline JOBS="$(nproc)"
 '
 # All groups run in this one Actions job. Restrict the whole process tree, including
 # QEMU and runsc helpers, through Docker before starting any measured process.

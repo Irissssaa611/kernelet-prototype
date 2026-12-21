@@ -41,6 +41,9 @@ endif
 boot_timeout = $(or $(USER_TIMEOUT),$(1))
 
 BENCHMARK_LINUX_IMAGE ?= /opt/linux_binary_cache/vmlinuz
+BENCHMARK_LINUX_CONFIG := $(BUILD)/benchmark-linux.config
+BENCHMARK_LINUX_DIR := $(BUILD)/benchmark-linux-$(LINUX_VERSION)
+BENCHMARK_LINUX_BZIMAGE := $(BENCHMARK_LINUX_DIR)/arch/x86/boot/bzImage
 BENCHMARK_LINUX_FRAGMENT := $(BUILD)/benchmark-linux.config.fragment
 ifneq ($(filter-out none,$(BENCHMARK)),)
 # Both collectors pass this CPU to all three VMs. Ice Lake has no AMX,
@@ -200,9 +203,9 @@ df-guard:
 	   { echo "refusing to continue with less than $(MIN_FREE_GB) GiB free"; exit 1; }
 
 # Even make -B must not unpack over a patched or locally edited tree.
-$(LINUX_DIR)/Makefile:
+$(LINUX_DIR)/Makefile $(BENCHMARK_LINUX_DIR)/Makefile:
 	@test -f "$@" || $(SUITE_MAKE) --no-print-directory df-guard
-	python3 linux/cache.py extract --tree "$(LINUX_DIR)" \
+	python3 linux/cache.py extract --tree "$(@D)" \
 	  --archive "$(LINUX_SOURCE_CACHE)/$(LINUX_TARBALL)" --url "$(LINUX_URL)"
 
 .PHONY: source
@@ -261,20 +264,31 @@ linux-build: $(PATCH_STAMP) $(CONFIG)
 	@if test "$(BZIMAGE)" -ot "$(CONFIG)"; then touch -c "$(BZIMAGE)"; fi
 	@ls -l $(BZIMAGE)
 
-# The baseline is the Asterinas image itself. Apply the two host requirements
-# to its embedded config instead of maintaining a second benchmark config.
-# Recheck the image even when a new container supplies an older file.
+# Start both benchmark kernels from the same embedded config. The cached
+# image enables two debug checks on the syscall return path.
 .PHONY: benchmark-linux-host benchmark-linux-config benchmark-linux-baseline
-benchmark-linux-baseline: $(BENCHMARK_LINUX_FRAGMENT)
+benchmark-linux-baseline: $(BENCHMARK_LINUX_BZIMAGE)
 
-$(BENCHMARK_LINUX_FRAGMENT): force-linux-config-check $(BENCHMARK_LINUX_IMAGE) | $(LINUX_DIR)/Makefile
+$(BENCHMARK_LINUX_CONFIG): force-linux-config-check $(BENCHMARK_LINUX_IMAGE) | $(LINUX_DIR)/Makefile
 	@mkdir -p "$(BUILD)"
 	@set -eu; tmp=$$(mktemp "$(BUILD)/.config.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
 	  "$(LINUX_DIR)/scripts/extract-ikconfig" "$(BENCHMARK_LINUX_IMAGE)" > "$$tmp"; \
 	  grep -Fqx "# Linux/x86 $(LINUX_VERSION).0 Kernel Configuration" "$$tmp" || \
 	    { echo "Expected the Linux $(LINUX_VERSION).0 x86 benchmark image" >&2; exit 1; }; \
-	  "$(LINUX_DIR)/scripts/config" --file "$$tmp" -e KERNELET -e RSEQ_SLICE_EXTENSION -d X86_VSYSCALL_EMULATION; \
+	  "$(LINUX_DIR)/scripts/config" --file "$$tmp" -d DEBUG_PREEMPT -d X86_DEBUG_FPU; \
 	  if ! cmp -s "$$tmp" "$@"; then mv "$$tmp" "$@"; fi
+
+# Keep the native Linux comparator in its own unpatched source tree.
+$(BENCHMARK_LINUX_BZIMAGE): $(BENCHMARK_LINUX_CONFIG) | $(BENCHMARK_LINUX_DIR)/Makefile
+	cp "$<" "$(BENCHMARK_LINUX_DIR)/.config"
+	$(MAKE) -C "$(BENCHMARK_LINUX_DIR)" ARCH=$(ARCH) olddefconfig
+	$(MAKE) -C "$(BENCHMARK_LINUX_DIR)" ARCH=$(ARCH) -j$(JOBS) bzImage
+
+$(BENCHMARK_LINUX_FRAGMENT): $(BENCHMARK_LINUX_CONFIG)
+	@set -eu; tmp=$$(mktemp "$(BUILD)/.config.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	  cp "$<" "$$tmp"; \
+	  "$(LINUX_DIR)/scripts/config" --file "$$tmp" -e KERNELET -e RSEQ_SLICE_EXTENSION -d X86_VSYSCALL_EMULATION; \
+	  mv "$$tmp" "$@"
 
 benchmark-linux-config:
 	$(SUITE_MAKE) config FRAGMENT="$(abspath $(BENCHMARK_LINUX_FRAGMENT))"

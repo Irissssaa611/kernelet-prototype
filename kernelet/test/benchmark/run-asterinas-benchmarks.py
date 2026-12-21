@@ -9,6 +9,7 @@ import math
 import re
 import subprocess
 from collections import Counter
+from functools import cache
 from pathlib import Path
 
 
@@ -46,6 +47,21 @@ def measurements(specs, log):
     serial = log.read_text(errors="replace")
     return {name: {"value": measurement(spec, serial)[0], "unit": spec["chart"]["unit"]}
             for name, spec in specs.items()}
+
+
+@cache
+def linux_baseline(source):
+    """Build the native comparator once per collection, before measuring it."""
+    make = ["make", "--no-print-directory", "-C", source / "kernelet"]
+    image = subprocess.check_output(
+        [*make, "-s", "--eval=print-baseline: ; @printf '%s\\n' '$(BENCHMARK_LINUX_BZIMAGE)'",
+         "print-baseline"], text=True,
+    ).strip()
+    # Older --source checkouts boot the cached image directly.
+    if not image:
+        return Path("/opt/linux_binary_cache/vmlinuz")
+    subprocess.run([*make, "benchmark-linux-baseline"], check=True)
+    return (source / "kernelet" / image).resolve(strict=True)
 
 
 def benchmark_settings(name, cpus):

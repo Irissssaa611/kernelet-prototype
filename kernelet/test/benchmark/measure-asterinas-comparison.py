@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -17,6 +18,9 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
+
+
+linux_baseline = runpy.run_path(str(Path(__file__).with_name("run-asterinas-benchmarks.py")))["linux_baseline"]
 
 
 def write_json(path, value):
@@ -57,7 +61,7 @@ def capture_environment(source, revision, started, guest_sample):
     # Older --source checkouts used a fixed 4 GiB VM and at least two vCPUs.
     sample = json.loads((guest_sample / "result.json").read_text())
     bzimage, profile, base_cpu, cpu = kernelet_build(source, sample["workload"])
-    linux = Path("/opt/linux_binary_cache/vmlinuz")
+    linux = linux_baseline(source)
     return {
         "started_utc": started,
         "source_revision": revision,
@@ -118,7 +122,7 @@ def collect_baselines(source, output, workload, revision):
     with combined.open("wb") as log:
         subprocess.run(
             ["timeout", "-k", "15", "1800", "bash", bench / "bench_linux_and_aster.sh", workload],
-            env={**os.environ, "BENCHMARK_QEMU_CPU": cpu},
+            env={**os.environ, "BENCHMARK_QEMU_CPU": cpu, "BENCHMARK_LINUX_KERNEL": str(linux_baseline(source))},
             stdout=log,
             stderr=subprocess.STDOUT,
             cwd=source,

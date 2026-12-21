@@ -108,7 +108,7 @@ def environment(workload):
             "qemu_cpu": vm["outer_cpu"], "qemu_machine": vm["outer_machine"],
             "runsc": output(runsc, "--version").splitlines()[0] if runsc else None,
             "platform": os.getenv("RUNSC_PLATFORM", "kvm"),
-            "linux_sha256": digest(Path("/opt/linux_binary_cache/vmlinuz")) if Path("/opt/linux_binary_cache/vmlinuz").exists() else None}
+            "linux_sha256": digest(NATIVE["linux_baseline"](ROOT))}
 
 
 def values(definitions, log):
@@ -159,6 +159,8 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
     else:
         settings["qemu_cpu"] = NATIVE["benchmark_settings"](name, cpus)["outer_cpu"]
         env = {**os.environ, "BENCHMARK_QEMU_CPU": settings["qemu_cpu"]}
+        if system == "linux":
+            env["BENCHMARK_LINUX_KERNEL"] = str(NATIVE["linux_baseline"](ROOT))
         cmd = ["bash", BENCH / "bench_linux_and_aster.sh", name, "x86-64", system]
     try:
         with log.open("wb") as transcript:

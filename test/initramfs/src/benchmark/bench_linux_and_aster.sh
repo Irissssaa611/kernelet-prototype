@@ -144,7 +144,9 @@ run_benchmark() {
     local runtime_configs_str="$3" # String with key=value pairs, one per line
 
     echo "Preparing libraries..."
-    if [[ "$single_system" != asterinas ]]; then prepare_libs; fi
+    if [[ "$single_system" != asterinas && -z "${BENCHMARK_LINUX_KERNEL:-}" ]]; then
+        prepare_libs
+    fi
 
     # Default values
     local smp_val=1
@@ -220,7 +222,7 @@ run_benchmark() {
         -m "${mem_val}"
         -machine q35,kernel-irqchip=split
         --enable-kvm
-        -kernel "${LINUX_KERNEL}"
+        -kernel "${BENCHMARK_LINUX_KERNEL:-$LINUX_KERNEL}"
         -initrd "${BENCHMARK_ROOT}/../../build/initramfs.cpio.gz"
         -drive "if=none,format=raw,id=x0,file=${BENCHMARK_ROOT}/../../build/ext2.img"
         -device "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vext2,disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,request-merging=off,backend_defaults=off,discard=off,write-zeroes=off,event_idx=off,indirect_desc=off,queue_reset=off"
