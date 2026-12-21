@@ -9,3 +9,4 @@ kernelet/0002-carrier-user-gs.patch
 kernelet/0003-rseq-start-slice.patch
 kernelet/0004-carrier-slice.patch
 kernelet/0005-carrier-only-entry.patch
+kernelet/0006-flat-syscall.patch

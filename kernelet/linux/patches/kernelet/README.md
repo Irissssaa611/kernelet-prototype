@@ -9,6 +9,13 @@ It returns a grant through the image ABI, so only native user grants need syscal
 The endovisor enables carrier grants with `slice_extension=1` at module load.
 The guest return scheduling point works with extensions disabled.
 
+`0006-flat-syscall.patch` lets native x86-64 syscall assembly call a carrier
+after the Linux entry function has returned.
+The optional `flat_entry` hook runs only for carrier-only work with kernel
+stack offset randomization inactive.
+Mixed work keeps the usual ptrace and seccomp ordering.
+The assembly entry and the ordinary C hook share Linux syscall exit processing.
+
 `0005-carrier-only-entry.patch` calls the syscall hook directly when the carrier bit is the only syscall work.
 Mixed work follows the normal Linux entry order, including ptrace and seccomp.
 If the hook declines a call, Linux finishes entry without invoking the hook again.

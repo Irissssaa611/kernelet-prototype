@@ -1,0 +1,167 @@
+x86: enter a carrier from the native syscall assembly boundary
+
+Allow a carrier to run without suspending a Linux C caller. Keep the
+usual entry work ordering and share exit processing with do_syscall_64.
+Use the existing path when the kernel stack offset is randomized.
+
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -58,6 +58,12 @@
+ 	 */
+ 	enum kernelet_irq_action (*on_kernel_return)(struct pt_regs *regs,
+ 						     unsigned long deny_mask);
++
++	// Optional assembly entry for native x86-64 carrier-only syscalls.
++	// Linux calls with RDI pointing to pt_regs just above the return address.
++	// Return the on_syscall verdict in AL. All GPRs except RSP may change.
++	// No C caller may invoke this entry.
++	void (*flat_entry)(void);
+ };
+ 
+ /*
+--- a/include/linux/entry-common.h
++++ b/include/linux/entry-common.h
+@@ -55,6 +55,25 @@
+ 
+ long syscall_trace_enter(struct pt_regs *regs, long syscall, unsigned long work);
+ 
++static __always_inline long __syscall_enter_from_user_mode_work(struct pt_regs *regs,
++							       long syscall, unsigned long work)
++{
++	if (work & SYSCALL_WORK_ENTER) {
++#ifdef CONFIG_KERNELET
++		// Mixed work must retain the usual ptrace and seccomp ordering.
++		if (work == SYSCALL_WORK_KERNELET) {
++			if (current->carrier_hooks->on_syscall(regs))
++				return -1L;
++			// Finish entry, including audit, without calling the hook twice.
++			work = 0;
++		}
++#endif
++		syscall = syscall_trace_enter(regs, syscall, work);
++	}
++
++	return syscall;
++}
++
+ /**
+  * syscall_enter_from_user_mode_work - Check and handle work before invoking
+  *				       a syscall
+@@ -82,20 +101,7 @@
+ {
+ 	unsigned long work = READ_ONCE(current_thread_info()->syscall_work);
+ 
+-	if (work & SYSCALL_WORK_ENTER) {
+-#ifdef CONFIG_KERNELET
+-		// Mixed work must retain the usual ptrace and seccomp ordering.
+-		if (work == SYSCALL_WORK_KERNELET) {
+-			if (current->carrier_hooks->on_syscall(regs))
+-				return -1L;
+-			// Finish entry, including audit, without calling the hook twice.
+-			work = 0;
+-		}
+-#endif
+-		syscall = syscall_trace_enter(regs, syscall, work);
+-	}
+-
+-	return syscall;
++	return __syscall_enter_from_user_mode_work(regs, syscall, work);
+ }
+ 
+ /**
+--- a/arch/x86/entry/syscall_64.c
++++ b/arch/x86/entry/syscall_64.c
+@@ -83,12 +83,8 @@
+ 	return false;
+ }
+ 
+-/* Returns true to return using SYSRET, or false to use IRET */
+-__visible noinstr bool do_syscall_64(struct pt_regs *regs, int nr)
++static __always_inline bool finish_syscall_64(struct pt_regs *regs, int nr)
+ {
+-	add_random_kstack_offset();
+-	nr = syscall_enter_from_user_mode(regs, nr);
+-
+ 	instrumentation_begin();
+ 
+ 	if (!do_syscall_x64(regs, nr) && !do_syscall_x32(regs, nr) && nr != -1) {
+@@ -139,3 +135,57 @@
+ 	/* Use SYSRET to exit to userspace */
+ 	return true;
+ }
++
++__visible noinstr bool do_syscall_64(struct pt_regs *regs, int nr)
++{
++	add_random_kstack_offset();
++	nr = syscall_enter_from_user_mode(regs, nr);
++	return finish_syscall_64(regs, nr);
++}
++
++#ifdef CONFIG_KERNELET
++__visible noinstr unsigned long kernelet_start_64(struct pt_regs *regs, int nr);
++__visible noinstr bool kernelet_finish_64(struct pt_regs *regs, bool handled);
++
++// Return the usual SYSRET decision (0 or 1), or an assembly entry with
++// interrupts enabled. In the latter case entry_64.S completes the syscall
++// via kernelet_finish_64 after the carrier has returned.
++__visible noinstr unsigned long kernelet_start_64(struct pt_regs *regs, int nr)
++{
++	unsigned long work;
++	void (*entry)(void);
++
++#ifdef CONFIG_RANDOMIZE_KSTACK_OFFSET
++	// A randomized offset must stay in effect for the entire syscall.
++	if (static_branch_maybe(CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT,
++				&randomize_kstack_offset))
++		return do_syscall_64(regs, nr);
++#endif
++	enter_from_user_mode(regs);
++	instrumentation_begin();
++	local_irq_enable();
++
++	work = READ_ONCE(current_thread_info()->syscall_work);
++	if (work == SYSCALL_WORK_KERNELET &&
++	    (entry = READ_ONCE(current->carrier_hooks->flat_entry))) {
++		instrumentation_end();
++		return (unsigned long)entry;
++	}
++	nr = __syscall_enter_from_user_mode_work(regs, nr, work);
++	instrumentation_end();
++	return finish_syscall_64(regs, nr);
++}
++
++__visible noinstr bool kernelet_finish_64(struct pt_regs *regs, bool handled)
++{
++	int nr = -1;
++
++	// Finish a declined call without invoking the carrier a second time.
++	if (unlikely(!handled)) {
++		instrumentation_begin();
++		nr = syscall_trace_enter(regs, (int)regs->orig_ax, 0);
++		instrumentation_end();
++	}
++	return finish_syscall_64(regs, nr);
++}
++#endif
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -118,7 +118,19 @@
+ 	UNTRAIN_RET
+ 	CLEAR_BRANCH_HISTORY
+ 
++#ifdef CONFIG_KERNELET
++	call	kernelet_start_64
++	cmpq	$1, %rax
++	jbe	.Lklet_complete
++	movq	%rsp, %rdi
++	CALL_NOSPEC rax
++	movzbl	%al, %esi
++	movq	%rsp, %rdi
++	call	kernelet_finish_64
++.Lklet_complete:
++#else
+ 	call	do_syscall_64		/* returns with IRQs disabled */
++#endif
+ 
+ 	/*
+ 	 * Try to use SYSRET instead of IRET if we're returning to
