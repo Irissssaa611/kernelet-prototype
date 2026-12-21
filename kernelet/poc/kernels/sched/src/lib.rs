@@ -33,7 +33,7 @@ use core::{
 use align_ext::AlignExt;
 use ostd::{
     arch::{
-        cpu::context::{FpuContext, FsBase, GsBase, UserContext},
+        cpu::context::{FpuContext, FsBase, GsBase, UserContext, has_active_user_frame},
         read_tsc,
     },
     boot::{boot_info, smp::register_ap_entry},
@@ -73,12 +73,20 @@ const ENTRY_POINT: Vaddr = 0x0040_1000;
 const SYS_YIELD: usize = 3000;
 const SYS_FPU_OK: usize = 3001;
 const SYS_FPU_BAD: usize = 3002;
+const SYS_MIGRATE: usize = 3003;
+const ROLE_MIGRATE: u64 = 3;
+
+// Migration stages passed in RSI by `sched.S`.
+const MIGRATE_BLOCK: usize = 0;
+const MIGRATE_SNAPSHOT: usize = 1;
+const MIGRATE_REPLACE: usize = 2;
 
 // Failure codes passed in RSI by `sched.S`.
 const REG_FAILURE_XMM: usize = 0;
 const REG_FAILURE_SELECTOR: usize = 1;
 const REG_FAILURE_FS_BASE: usize = 2;
 const REG_FAILURE_GS_BASE: usize = 3;
+const REG_FAILURE_SYSCALL_RESULT: usize = 4;
 
 const ROLE_FPU_FULL: u64 = 0x1122_3344_5566_7788;
 const ROLE_FPU_DEFERRED: u64 = 0x99aa_bbcc_ddee_ff00;
@@ -602,6 +610,7 @@ pub fn main() {
         "fair" => scenario_fair(arg_u64("tasks", 1) as usize, arg_u64("over", 0) != 0),
         "perf" => scenario_perf(),
         "fpu" => scenario_fpu(),
+        "migrate" => scenario_migrate(),
         other => {
             println!("SCHED: unknown mode {}", other);
             poweroff(ExitCode::Failure);
@@ -732,6 +741,7 @@ fn run_user_thread() {
         UserMode::new(ctx)
     };
 
+    let mut next_stage = MIGRATE_BLOCK;
     user_mode.loop_with_until(user, |user, reason, ctx| {
         // `has_kernel_event` always returns true for these tenants, so every
         // user exit reaches this callback before the next scheduling point.
@@ -743,6 +753,9 @@ fn run_user_thread() {
             registers.fpu.save();
         }
         match reason {
+            ReturnReason::UserSyscall if user.role == ROLE_MIGRATE => {
+                handle_migration(ctx, &mut next_stage)
+            }
             ReturnReason::UserSyscall => handle_syscall(info, ctx),
             ReturnReason::UserException => {
                 println!("SCHED: t{} unexpected exception, giving up", info.id);
@@ -795,9 +808,14 @@ fn handle_syscall(info: &TaskInfo, ctx: &mut UserContext) -> bool {
                 let bases = if ctx.r10() != 0 { "checked" } else { "skipped" };
                 println!("SCHED-FPU t{} FS/GS bases {}", info.id, bases);
             }
-            FPU_CHECKINS.fetch_add(1, Ordering::Relaxed);
-            ctx.set_rax(0);
+            let seed = info.user.as_ref().unwrap().role as usize;
+            assert_eq!(ctx.r12(), seed);
+            ctx.set_rax(!seed);
             Task::yield_now();
+            assert_eq!(ctx.rax(), !seed);
+            assert_eq!(ctx.r12(), seed);
+            ctx.set_rax(seed);
+            FPU_CHECKINS.fetch_add(1, Ordering::Relaxed);
             past_deadline() || now_ms() >= info.deadline_ms
         }
         SYS_FPU_BAD => {
@@ -807,6 +825,7 @@ fn handle_syscall(info: &TaskInfo, ctx: &mut UserContext) -> bool {
                 REG_FAILURE_SELECTOR => "TLS selector",
                 REG_FAILURE_FS_BASE => "FS base",
                 REG_FAILURE_GS_BASE => "GS base",
+                REG_FAILURE_SYSCALL_RESULT => "syscall result",
                 _ => "unknown register",
             };
             println!("SCHED-FPU t{} FAILED: {} changed", info.id, state);
@@ -1398,6 +1417,90 @@ fn scenario_fpu() {
             println!("SCHED-RESULT fpu OK checkins={}", checkins);
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 6: a syscall that resumes on a different carrier
+// ---------------------------------------------------------------------------
+
+static MIGRATION_OK: AtomicBool = AtomicBool::new(false);
+
+fn scenario_migrate() {
+    assert!(num_cpus() >= 2);
+    let vm = new_vm_space(include_bytes!("../sched"));
+    user_task(52, 0, None, vm, ROLE_MIGRATE, u64::MAX).start();
+    reaper(|| {
+        assert!(MIGRATION_OK.load(Ordering::Acquire));
+        println!("SCHED-RESULT migrate OK");
+    });
+}
+
+fn handle_migration(ctx: &mut UserContext, next_stage: &mut usize) -> bool {
+    assert_eq!(ctx.rax(), SYS_MIGRATE);
+    assert_eq!(ctx.rsi(), *next_stage);
+    match *next_stage {
+        MIGRATE_BLOCK => {
+            // Moving the owner and dropping an unrelated context must keep
+            // the running frame registered until the switch.
+            let mut running = core::mem::take(ctx);
+            drop(UserContext::default());
+            assert!(has_active_user_frame());
+            migrate_during_syscall(&mut running);
+            *ctx = running;
+            *next_stage = MIGRATE_SNAPSHOT;
+        }
+        MIGRATE_SNAPSHOT => {
+            assert_eq!(ctx.rdi(), 42);
+            assert_eq!(ctx.r10(), 43);
+            assert_eq!(ctx.r12(), 44);
+            let snapshot = ctx.snapshot();
+            let storage = core::ptr::from_ref(ctx.general_regs());
+            ctx.general_regs_mut().r10 = 0;
+            ctx.restore(snapshot);
+            assert_eq!(ctx.r10(), 43);
+            assert_eq!(core::ptr::from_ref(ctx.general_regs()), storage);
+            *next_stage = MIGRATE_REPLACE;
+        }
+        MIGRATE_REPLACE => {
+            // The lower-priority helper cannot run until this tenant yields.
+            static HELPER_RAN: AtomicBool = AtomicBool::new(false);
+            kernel_task(55, 1, Some(1), || {
+                HELPER_RAN.store(true, Ordering::Release);
+            })
+            .start();
+            assert!(has_active_user_frame());
+            *ctx = UserContext::default();
+            assert!(!has_active_user_frame());
+            assert!(!HELPER_RAN.load(Ordering::Acquire));
+            Task::yield_now();
+            assert!(HELPER_RAN.load(Ordering::Acquire));
+            assert_eq!(ctx.r12(), 0);
+            MIGRATION_OK.store(true, Ordering::Release);
+            return true;
+        }
+        _ => unreachable!(),
+    }
+    false
+}
+
+// The unpinned tenant follows its waker. The lower-priority local helper
+// can only start the remote waker after the tenant has actually parked.
+fn migrate_during_syscall(ctx: &mut UserContext) {
+    assert_eq!(CpuId::current_racy().as_usize(), 0);
+    ctx.set_r10(43);
+    let (waiter, waker) = Waiter::new_pair();
+    kernel_task(53, 1, Some(0), move || {
+        kernel_task(54, 2, Some(1), move || {
+            waker.wake_up();
+        })
+        .start();
+    })
+    .start();
+    waiter.wait();
+    assert_eq!(CpuId::current_racy().as_usize(), 1);
+    assert_eq!(ctx.r10(), 43);
+    assert_eq!(ctx.r12(), 44);
+    ctx.set_rax(42);
 }
 
 // ---------------------------------------------------------------------------

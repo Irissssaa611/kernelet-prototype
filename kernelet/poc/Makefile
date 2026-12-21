@@ -22,7 +22,7 @@ KERNEL_PROPER_DEP := $(CURDIR)/poc/kernels/mem/mem
 else ifeq ($(filter $(KLET_KERNEL),piecheck paniccheck),)
 $(error unknown PoC kernel $(KLET_KERNEL))
 endif
-TESTS := hello pie probe yield sched-policy sched-preempt sched-stop sched-fpu \
+TESTS := hello pie probe yield sched-policy sched-preempt sched-stop sched-fpu sched-migrate \
          mem-func mem-r2 mem-conc mem-kill mem-pressure panic-test
 
 STAGE = $(BUILD)/stage-poc
@@ -259,9 +259,9 @@ SCHED_FAIR50     := $(BUILD)/serial-sched-fair50.log
 SCHED_FAIR50O    := $(BUILD)/serial-sched-fair50o.log
 SCHED_PERF_LOG   := $(BUILD)/serial-sched-perf-
 
-.PHONY: sched-policy sched-preempt sched-stop sched-fair sched-perf sched-fpu sched
+.PHONY: sched-policy sched-preempt sched-stop sched-fair sched-perf sched-fpu sched-migrate sched
 # The sched tests; sched-fair and sched-perf are measurements, run by `bench`.
-sched: sched-policy sched-preempt sched-stop sched-fpu
+sched: sched-policy sched-preempt sched-stop sched-fpu sched-migrate
 
 # 1. The policy is obeyed, and it preempts.
 sched-policy:
@@ -274,6 +274,12 @@ sched-fpu:
 	$(SUITE_MAKE) sched-boot SCHED_MODE=fpu SCHED_RUNMODE=policy SCHED_DUR=3000 SCHED_TIMEOUT=120
 	cp $(SERIAL) $(BUILD)/serial-sched-fpu.log
 	@$(SUITE_MAKE) --no-print-directory check-sched-fpu
+
+# 6. Check syscall register ownership across a switch to another vCPU.
+sched-migrate:
+	$(SUITE_MAKE) sched-boot SCHED_MODE=migrate SCHED_VCPUS=2 SCHED_TIMEOUT=120
+	cp $(SERIAL) $(BUILD)/serial-sched-migrate.log
+	@$(SUITE_MAKE) --no-print-directory check-sched-migrate
 
 # Run the same workload and checks under each tested Linux preemption mode.
 # Check the active mode so a silently ignored boot parameter cannot pass.
@@ -302,9 +308,11 @@ sched-stop:
 	cp $(SERIAL) $(BUILD)/serial-sched-stop.log
 	@$(SUITE_MAKE) --no-print-directory check-sched-stop
 
-.PHONY: check-sched-stop
-check-sched-stop:
-	@grep -F 'SCHED-STOP peer spinning' $(SERIAL)
+.PHONY: check-sched-stop check-sched-migrate
+check-sched-stop: SCHED_EXPECTED := SCHED-STOP peer spinning
+check-sched-migrate: SCHED_EXPECTED := SCHED-RESULT migrate OK
+check-sched-stop check-sched-migrate:
+	@grep -F '$(SCHED_EXPECTED)' $(SERIAL)
 	@grep -E '^RUN-SCHED holder: sandbox [0-9]+ exited: the kernel proper powered off, exit code 0[[:space:]]*$$' $(SERIAL)
 	@grep -E '^INIT: /tests/10-sched exited 0[[:space:]]*$$' $(SERIAL)
 	@rc=0; \

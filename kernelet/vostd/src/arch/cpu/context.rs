@@ -204,6 +204,12 @@ crate::cpu_local_cell! {
     static ACTIVE_FRAME: usize = 0;
 }
 
+/// Reports whether this vCPU has a registered user frame.
+#[cfg(feature = "test-syscall-frame")]
+pub fn has_active_user_frame() -> bool {
+    ACTIVE_FRAME.load() != 0
+}
+
 /// Saves the current task's borrowed syscall frame before a task switch.
 pub(crate) fn save_current_frame(guard: &DisabledLocalIrqGuard) {
     let addr = ACTIVE_FRAME.load_with(guard);

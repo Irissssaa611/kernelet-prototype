@@ -10,6 +10,7 @@
 #   rdi = 2            the switch measurement: yield in a tight loop, timing
 #                      each yield from user mode with rdtsc, and pass the last
 #                      one's cycles to the kernel in rsi on the next yield
+#   rdi = 3            resume a blocked syscall on a different vCPU
 #   rdi = other seed   check XMM and TLS across switches. Initially
 #                      rsi selects null or nonzero selectors,
 #                      and r10 says whether Linux enabled FSGSBASE.
@@ -18,15 +19,25 @@
 #   3000  yield: give up the processor (rsi: the last yield's cycles, or 0)
 #   3001  check in (rsi: completed checks)
 #   3002  report a register failure in rsi, as decoded by handle_syscall
+#   3003  migrate, then report the registers on the new carrier
+
+	.equ	ROLE_MIGRATE, 3
+	.equ	SYS_MIGRATE, 3003
+	.equ	MIGRATE_BLOCK, 0
+	.equ	MIGRATE_SNAPSHOT, 1
+	.equ	MIGRATE_REPLACE, 2
 
 	.equ	REG_FAILURE_XMM, 0
 	.equ	REG_FAILURE_SELECTOR, 1
 	.equ	REG_FAILURE_FS_BASE, 2
 	.equ	REG_FAILURE_GS_BASE, 3
+	.equ	REG_FAILURE_SYSCALL_RESULT, 4
 
 	.global _start
 	.section .text
 _start:
+	cmpq	$ROLE_MIGRATE, %rdi
+	je	migrate
 	cmpq	$2, %rdi
 	je	pingpong
 	testq	%rdi, %rdi
@@ -36,6 +47,20 @@ _start:
 cpu_loop:
 	pause
 	jmp	cpu_loop
+
+migrate:
+	movq	$44, %r12
+	movl	$MIGRATE_BLOCK, %esi
+	movq	$SYS_MIGRATE, %rax
+	syscall
+	movq	%rax, %rdi
+	movl	$MIGRATE_SNAPSHOT, %esi
+	movq	$SYS_MIGRATE, %rax
+	syscall
+	movl	$MIGRATE_REPLACE, %esi
+	movq	$SYS_MIGRATE, %rax
+	syscall
+	ud2
 
 	# --- the switch measurement -------------------------------------------
 	# The cycles from just before a yield to just after it, read in user mode
@@ -111,6 +136,8 @@ fpu_start:
 fpu_loop:
 	movq	$3001, %rax		# check in: the kernel switches threads
 	syscall
+	cmpq	%r12, %rax		# the handler returns our seed after yielding
+	jne	syscall_result_bad
 
 	movw	%fs, %ax
 	cmpw	%bx, %ax
@@ -149,6 +176,9 @@ fpu_burn:
 	jnz	fpu_burn
 	jmp	fpu_loop
 
+syscall_result_bad:
+	movl	$REG_FAILURE_SYSCALL_RESULT, %esi
+	jmp	.Lreport_failure
 fs_bad:
 	movl	$REG_FAILURE_FS_BASE, %esi
 	jmp	.Lreport_failure
