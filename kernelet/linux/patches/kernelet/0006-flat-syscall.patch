@@ -145,7 +145,7 @@ Use the existing path when the kernel stack offset is randomized.
 +#endif
 --- a/arch/x86/entry/entry_64.S
 +++ b/arch/x86/entry/entry_64.S
-@@ -118,7 +118,19 @@
+@@ -118,7 +118,21 @@
  	UNTRAIN_RET
  	CLEAR_BRANCH_HISTORY
  
@@ -154,7 +154,9 @@ Use the existing path when the kernel stack offset is randomized.
 +	cmpq	$1, %rax
 +	jbe	.Lklet_complete
 +	movq	%rsp, %rdi
++	ANNOTATE type=ANNOTYPE_INSTR_BEGIN
 +	CALL_NOSPEC rax
++	ANNOTATE type=ANNOTYPE_INSTR_END
 +	movzbl	%al, %esi
 +	movq	%rsp, %rdi
 +	call	kernelet_finish_64
