@@ -27,7 +27,7 @@
 #include "kernelet.h"
 
 // Linux owns GS. Only the record pointer changes when carriers take turns.
-static DEFINE_PER_CPU(struct klet_vcpu_rec *, klet_current_vrec);
+DEFINE_PER_CPU(struct klet_vcpu_rec *, klet_current_vrec);
 
 int klet_publish_vrec_offset(struct klet_inst *inst)
 {

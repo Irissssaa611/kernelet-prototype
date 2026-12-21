@@ -20,6 +20,8 @@
 #include <asm/nospec-branch.h>
 #include <asm/unwind_hints.h>
 
+#include "offsets.h"
+
 .macro SAVE_CALLEE
 	pushq	%rbp
 	pushq	%rbx
@@ -39,19 +41,26 @@
 .endm
 
 // A dead coroutine leaves its stack for the last time.
-SYM_FUNC_START(klet_switch)
+SYM_CODE_START(klet_switch)
+	UNWIND_HINT_FUNC
+	ENDBR
 	SAVE_CALLEE
-	movq	%rsp, (%rdi)
+	movq	%rsp, CARRIER_CORO_SP(%rdi)
 	movq	%rsi, %rsp
 	UNWIND_HINT_UNDEFINED
+	cmpb	$0, CARRIER_FLAT(%rdi)
+	jne	.Lflat_committed
+.Lrestore_host:
 	RESTORE_CALLEE
 	UNWIND_HINT_FUNC
 	RET
-SYM_FUNC_END(klet_switch)
+SYM_CODE_END(klet_switch)
 
 // The Linux call remains on the Linux stack until this hook exits.
 // The guest stack contains an explicit continuation, never a return address.
-SYM_FUNC_START(klet_resume_user)
+SYM_CODE_START(klet_resume_user)
+	UNWIND_HINT_FUNC
+	ENDBR
 	SAVE_CALLEE
 	movq	%rsp, (%rdi)
 	movq	%rsi, %rsp
@@ -61,30 +70,74 @@ SYM_FUNC_START(klet_resume_user)
 	RESTORE_CALLEE
 	popq	%r11
 	JMP_NOSPEC r11
-SYM_FUNC_END(klet_resume_user)
+SYM_CODE_END(klet_resume_user)
+
+// Linux calls with only its return address below pt_regs. Its C entry
+// has returned, so the guest can clobber every callee-saved register.
+SYM_CODE_START(klet_flat_entry)
+	UNWIND_HINT_FUNC
+	ENDBR
+	movq	%gs:klet_current_vrec(%rip), %rsi
+	call	klet_flat_begin
+	cmpq	$1, %rax
+	jbe	.Lhandled
+	movq	%rsp, CARRIER_LINUX_SP(%rax)
+	movq	CARRIER_CORO_SP(%rax), %rsp
+	UNWIND_HINT_UNDEFINED
+	movl	$RUN_SYSCALL, %eax
+	jmp	.Lresume_guest
+.Lhandled:
+	UNWIND_HINT_FUNC
+	RET
+SYM_CODE_END(klet_flat_entry)
 
 // vOSTD jumps here with RDI = context, RSI = continuation, RSP aligned to 16.
-// Only the call to the C helper uses a guest return address. It returns
-// before we leave the guest stack, even when an interrupt cancels entry.
-SYM_FUNC_START(klet_user_run)
+// Resolve the current carrier after guest execution, since the guest task
+// may have blocked and resumed on another vCPU.
+SYM_CODE_START(klet_user_run)
 	UNWIND_HINT_UNDEFINED
+	ENDBR
+	movq	%gs:klet_current_vrec(%rip), %r10
 	pushq	%rsi
 	SAVE_CALLEE
+	testq	%r10, %r10
+	jz	.Lprepare
+	movq	CARRIER_LINUX_SP-CARRIER_VREC(%r10), %r8
+	cmpb	$0, CARRIER_FLAT-CARRIER_VREC(%r10)
+	je	.Lprepare
+	cmpq	$0, CARRIER_DEADLINE-CARRIER_VREC(%r10)
+	jne	.Lprepare
+	movq	%rdi, %rsi
+	leaq	-CARRIER_VREC(%r10), %rdi
+	movq	%rsp, %rdx
+	movq	%r8, %rsp
+.Lflat_return:
+	UNWIND_HINT_FUNC
+	leaq	8(%rsp), %rcx
+	jmp	klet_flat_end
+
+.Lprepare:
+	UNWIND_HINT_UNDEFINED
 	movq	%rsp, %rsi
 	subq	$8, %rsp
 	call	klet_prepare_user
 	addq	$8, %rsp
 	testq	%rax, %rax
 	jz	.Lpending
-	movq	%rax, %rsp
-	RESTORE_CALLEE
+	movq	CARRIER_LINUX_SP(%rax), %rsp
+	cmpb	$0, CARRIER_FLAT(%rax)
+	je	.Lrestore_host
+	movq	%rax, %rdi
+.Lflat_committed:
 	UNWIND_HINT_FUNC
-	RET
+	xorl	%esi, %esi
+	xorl	%edx, %edx
+	jmp	.Lflat_return
 .Lpending:
 	UNWIND_HINT_UNDEFINED
-	movl	$3, %eax	// KLET_RUN_KERNEL_EVENT
+	movl	$RUN_KERNEL_EVENT, %eax
 	jmp	.Lresume_guest
-SYM_FUNC_END(klet_user_run)
+SYM_CODE_END(klet_user_run)
 
 /*
  * The first thing a fresh coroutine executes. klet_carrier_new() plants this

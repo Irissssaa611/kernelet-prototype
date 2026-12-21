@@ -26,3 +26,6 @@ poc/kernels/probe/probe
 poc/kernels/yield/yield
 poc/kernels/sched/sched
 poc/kernels/mem/mem
+
+/endovisor/offsets.h
+/endovisor/offsets.s

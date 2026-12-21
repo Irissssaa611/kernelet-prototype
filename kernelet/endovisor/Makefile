@@ -12,3 +12,8 @@ endovisor-y := main.o image.o sandbox.o agent_channel.o carrier.o space.o evict.
 # objtool does not understand a function that returns on a different stack
 # than it was called on.
 OBJECT_FILES_NON_STANDARD_switch.o := y
+
+targets += offsets.s offsets.h
+$(obj)/switch.o: $(obj)/offsets.h
+$(obj)/offsets.h: $(obj)/offsets.s FORCE
+	$(call filechk,offsets,__KLET_OFFSETS_H__)

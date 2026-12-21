@@ -249,8 +249,10 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 	}
 	// Old images never import live TLS. They always use the full snapshot.
 	if ((inst->kind->boot_requirements & KLET_BOOT_DEFER_TLS) &&
-	    boot_cpu_has(X86_FEATURE_FSGSBASE))
+	    boot_cpu_has(X86_FEATURE_FSGSBASE)) {
 		c->hooks.on_syscall = klet_on_syscall;
+		c->hooks.flat_entry = klet_flat_entry;
+	}
 	klet_inst_get(inst); /* the record's, dropped when it is freed */
 	list_add_tail(&c->link, &inst->carriers);
 	atomic_inc(&inst->nr_carriers);
@@ -696,7 +698,7 @@ static void klet_enter(struct klet_carrier *c, u64 run_ret)
 static void klet_leave(struct klet_carrier *c, enum klet_cstate state)
 {
 	c->state = state;
-	klet_switch(&c->coro_sp, c->linux_sp);
+	klet_switch(c, c->linux_sp);
 }
 
 /* The body of a vCPU's bootstrap coroutine. Entered from klet_coro_trampoline. */
@@ -1299,9 +1301,9 @@ static noinline void klet_restore_captured_tls(struct klet_carrier *c)
 
 // Only take this path when the user and host selectors are null.
 // A guest task switch materializes TLS through the ordinary CpuSync hooks.
-static bool klet_on_syscall(struct pt_regs *regs)
+static __always_inline bool klet_begin_syscall(struct klet_carrier *c,
+					       struct pt_regs *regs)
 {
-	struct klet_carrier *c = klet_current_carrier();
 	struct klet_user_ctx *x = c->ctx;
 	u16 fs, gs;
 
@@ -1310,12 +1312,12 @@ static bool klet_on_syscall(struct pt_regs *regs)
 		     !c->pnotifier_on || !c->guest_tls_installed ||
 		     current->ptrace || c->host_tls.fsindex ||
 		     c->host_tls.gsindex))
-		return klet_on_syscall_slow(regs);
+		return false;
 
 	savesegment(fs, fs);
 	savesegment(gs, gs);
 	if (unlikely(fs || gs))
-		return klet_on_syscall_slow(regs);
+		return false;
 
 	// The host saves FS and GS when switching this Linux task.
 	// Publish the empty capture slot before arming the switch-out notifier.
@@ -1325,8 +1327,12 @@ static bool klet_on_syscall(struct pt_regs *regs)
 	klet_regs_to_ctx(x, regs);
 	c->user_live = false;
 	regs->orig_ax = -1;
-	klet_enter(c, KLET_RUN_SYSCALL);
+	return true;
+}
 
+static __always_inline bool klet_finish_syscall(struct klet_carrier *c,
+						struct pt_regs *regs)
+{
 	if (unlikely(c->state != KLET_USER)) {
 		klet_carrier_die(c);
 		return true;
@@ -1345,6 +1351,64 @@ static bool klet_on_syscall(struct pt_regs *regs)
 		klet_restore_captured_tls(c);
 	klet_publish_user_regs(c, regs);
 	return true;
+}
+
+static bool klet_on_syscall(struct pt_regs *regs)
+{
+	struct klet_carrier *c = klet_current_carrier();
+
+	if (!klet_begin_syscall(c, regs))
+		return klet_on_syscall_slow(regs);
+	klet_enter(c, KLET_RUN_SYSCALL);
+	return klet_finish_syscall(c, regs);
+}
+
+// Return the carrier to the assembly entry, or the usual boolean verdict
+// if the slow path has already handled or declined the call.
+unsigned long klet_flat_begin(struct pt_regs *regs, struct klet_vcpu_rec *vrec)
+{
+	struct klet_carrier *c;
+
+	if (unlikely(!vrec))
+		return klet_on_syscall_slow(regs);
+	c = container_of(vrec, struct klet_carrier, vrec);
+	if (!klet_begin_syscall(c, regs))
+		return klet_on_syscall_slow(regs);
+
+	c->state = KLET_RUNNING;
+	c->depth = 0;
+	c->flat = true;
+	return (unsigned long)c;
+}
+
+// Publish before polling so a local IRQ sees us leaving the guest.
+// A remote sender always requests a Linux resume pass.
+static __always_inline bool klet_park_user(struct klet_carrier *c,
+					   struct klet_user_ctx *ctx)
+{
+	c->ctx = ctx;
+	WRITE_ONCE(c->state, KLET_USER);
+	barrier();
+	if (unlikely(atomic_read(&c->vrec.pending))) {
+		WRITE_ONCE(c->state, KLET_RUNNING);
+		return false;
+	}
+	return true;
+}
+
+// The current carrier may be returning a different guest task.
+// A null context means that the guest already parked or exited.
+// After restoring the Linux stack, any pending event uses a normal C frame.
+bool klet_flat_end(struct klet_carrier *c, struct klet_user_ctx *ctx, void *sp,
+		   struct pt_regs *regs)
+{
+	c->flat = false;
+	if (likely(ctx)) {
+		c->coro_sp = sp;
+		if (!klet_park_user(c, ctx))
+			klet_enter(c, KLET_RUN_KERNEL_EVENT);
+	}
+	return klet_finish_syscall(c, regs);
 }
 
 static void klet_on_resume(struct pt_regs *regs)
@@ -2396,25 +2460,18 @@ static void klet_svc_fpu_load(const void *area, u64 len)
 	klet_svc_enter(KLET_SVC_FPU_LOAD, (u64)area, len, 0);
 }
 
-// A remote sender always requests a Linux resume pass. Publish the
-// state before polling so a local IRQ sees us leaving the guest.
-void *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
+// Handle a slice grant on the guest stack, while the parked Linux stack
+// is still available to the yield service.
+struct klet_carrier *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
-	// user_run normally bypasses klet_svc_body.
 	if (unlikely(READ_ONCE(c->slice_deadline_ns)))
 		klet_svc_slice_yield(c->slice_id);
-	c->ctx = ctx;
-	WRITE_ONCE(c->state, KLET_USER);
-	barrier();
-	if (atomic_read(&c->vrec.pending)) {
-		WRITE_ONCE(c->state, KLET_RUNNING);
+	if (!klet_park_user(c, ctx))
 		return NULL;
-	}
-
 	c->coro_sp = coro_sp;
-	return c->linux_sp;
+	return c;
 }
 
 /*
