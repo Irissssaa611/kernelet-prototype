@@ -19,7 +19,7 @@ pub(crate) type TrapFrame = RawUserContext;
 /// its page-fault information. `fault_addr` is an addition to real OSTD's
 /// layout, which reads CR2 instead.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RawUserContext {
     pub(crate) general: GeneralRegs,
     pub(crate) trap_num: usize,
@@ -29,25 +29,6 @@ pub struct RawUserContext {
     pub(crate) gs_base: usize,
     pub(crate) fsindex: u16,
     pub(crate) gsindex: u16,
-    pub(crate) pkru: u32,
-}
-
-impl Default for RawUserContext {
-    fn default() -> Self {
-        Self {
-            general: GeneralRegs::default(),
-            trap_num: 0,
-            error_code: 0,
-            fault_addr: 0,
-            fs_base: 0,
-            gs_base: 0,
-            fsindex: 0,
-            gsindex: 0,
-            // Match Linux at exec: allow key 0 and disable access to keys 1–15
-            // so existing threads do not gain access to keys allocated later.
-            pkru: 0x5555_5554,
-        }
-    }
 }
 
 impl RawUserContext {

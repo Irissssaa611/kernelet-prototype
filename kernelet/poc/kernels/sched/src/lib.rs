@@ -77,9 +77,8 @@ const SYS_FPU_BAD: usize = 3002;
 // Failure codes passed in RSI by `sched.S`.
 const REG_FAILURE_XMM: usize = 0;
 const REG_FAILURE_SELECTOR: usize = 1;
-const REG_FAILURE_PKRU: usize = 2;
-const REG_FAILURE_FS_BASE: usize = 3;
-const REG_FAILURE_GS_BASE: usize = 4;
+const REG_FAILURE_FS_BASE: usize = 2;
+const REG_FAILURE_GS_BASE: usize = 3;
 
 const ROLE_FPU_FULL: u64 = 0x1122_3344_5566_7788;
 const ROLE_FPU_DEFERRED: u64 = 0x99aa_bbcc_ddee_ff00;
@@ -794,15 +793,7 @@ fn handle_syscall(info: &TaskInfo, ctx: &mut UserContext) -> bool {
         SYS_FPU_OK => {
             if ctx.rsi() == 1 {
                 let bases = if ctx.r10() != 0 { "checked" } else { "skipped" };
-                let pkru = if ctx.r9() != 0 {
-                    "checked"
-                } else {
-                    "skipped (no OSPKE)"
-                };
-                println!(
-                    "SCHED-FPU t{} PKRU {}, FS/GS bases {}",
-                    info.id, pkru, bases
-                );
+                println!("SCHED-FPU t{} FS/GS bases {}", info.id, bases);
             }
             FPU_CHECKINS.fetch_add(1, Ordering::Relaxed);
             ctx.set_rax(0);
@@ -816,15 +807,6 @@ fn handle_syscall(info: &TaskInfo, ctx: &mut UserContext) -> bool {
                 REG_FAILURE_SELECTOR => "TLS selector",
                 REG_FAILURE_FS_BASE => "FS base",
                 REG_FAILURE_GS_BASE => "GS base",
-                REG_FAILURE_PKRU => {
-                    println!(
-                        "SCHED-FPU t{} FAILED: PKRU expected={:#x} actual={:#x}",
-                        info.id,
-                        ctx.r8(),
-                        ctx.rdx()
-                    );
-                    return true;
-                }
                 _ => "unknown register",
             };
             println!("SCHED-FPU t{} FAILED: {} changed", info.id, state);

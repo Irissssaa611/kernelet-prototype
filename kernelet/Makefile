@@ -46,7 +46,7 @@ ifneq ($(filter-out none,$(BENCHMARK)),)
 # Both collectors pass this CPU to all three VMs. Ice Lake has no AMX,
 # and vOSTD needs four-level paging and a stable TSC.
 ifndef QEMU_CPU
-ASTER_QEMU_CPU := Icelake-Server,-pcid,+x2apic,-la57,+invtsc
+ASTER_QEMU_CPU := Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku
 endif
 ASTER_QEMU_MACHINE := q35,kernel-irqchip=split
 ASTER_HOST_CPUS := $(or $(SMP),1)
@@ -649,8 +649,9 @@ $(BZIMAGE): $(PATCH_STAMP) $(CONFIG)
 # missing from the log. Any other status fails the boot: 124 is the timeout,
 # a guest still running after TIMEOUT seconds; anything else, with no serial
 # log, is a QEMU that did not start.
+# The endovisor requires PKU to be disabled.
 # vOSTD requires four-level paging. Its FPU layout cannot preserve AMX tile state.
-KLET_QEMU_CPU_EXCLUSIONS = ,-la57,-amx-tile,-amx-int8,-amx-bf16
+KLET_QEMU_CPU_EXCLUSIONS = ,-la57,-amx-tile,-amx-int8,-amx-bf16,-pku
 QEMU_CPU ?= host
 KLET_QEMU_CPU = $(QEMU_CPU)$(KLET_QEMU_CPU_EXCLUSIONS)
 ASTER_QEMU_CPU ?= $(KLET_QEMU_CPU),+invtsc

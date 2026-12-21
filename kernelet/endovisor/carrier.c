@@ -73,7 +73,6 @@
 #include <asm/fsgsbase.h>
 #include <asm/gsseg.h>
 #include <asm/msr.h>
-#include <asm/pkru.h>
 #include <asm/processor.h>
 #include <asm/ptrace.h>
 #include <asm/segment.h>
@@ -367,7 +366,6 @@ static void klet_exit_user_tls(struct klet_carrier *c)
 	WRITE_ONCE(c->tls_deferred, false);
 	klet_set_tls(NULL, &c->host_tls);
 	c->guest_tls_installed = false;
-	write_pkru(c->host_pkru);
 	preempt_enable();
 	c->user_live = false;
 }
@@ -825,10 +823,8 @@ klet_install_guest_tls(struct klet_carrier *c,
 
 	if (!c->guest_tls_installed)
 		c->host_tls = from;
-	c->host_pkru = read_pkru();
 	klet_set_tls(&from, &guest);
 	c->guest_tls_installed = true;
-	write_pkru(READ_ONCE(x->pkru));
 	preempt_enable();
 	return true;
 }
@@ -920,18 +916,15 @@ static __always_inline void klet_regs_to_ctx(struct klet_carrier *c,
 	}
 	x->fsindex = guest.fsindex;
 	x->gsindex = guest.gsindex;
-	x->pkru = read_pkru();
 	x->fs_base = guest.fs;
 	x->gs_base = guest.gs;
 	// With FSGSBASE, Linux preserves both user bases across scheduling.
 	// Keep them installed until the next validated context or detach.
-	// Always restore host PKRU before running guest kernel code.
 	if (!boot_cpu_has(X86_FEATURE_FSGSBASE) || guest.fsindex ||
 	    guest.gsindex || c->host_tls.fsindex || c->host_tls.gsindex) {
 		klet_set_tls(&guest, &c->host_tls);
 		c->guest_tls_installed = false;
 	}
-	write_pkru(c->host_pkru);
 	preempt_enable();
 	klet_copy_from_user_regs(x, regs, rax);
 }
@@ -1317,14 +1310,13 @@ static noinline void klet_restore_captured_tls(struct klet_carrier *c)
 	preempt_enable();
 }
 
-// Only take this path if no segment or permission change is needed.
+// Only take this path when the user and host selectors are null.
 // A guest task switch materializes TLS through the ordinary CpuSync hooks.
 static bool klet_on_syscall(struct pt_regs *regs)
 {
 	struct klet_carrier *c = klet_current_carrier();
 	struct klet_user_ctx *x = c->ctx;
 	u16 fs, gs;
-	u32 pkru;
 
 	if (unlikely(c->state != KLET_USER || !x || !c->user_live ||
 		     regs->cs != __USER_CS || in_compat_syscall() ||
@@ -1335,16 +1327,14 @@ static bool klet_on_syscall(struct pt_regs *regs)
 
 	savesegment(fs, fs);
 	savesegment(gs, gs);
-	pkru = read_pkru();
-	if (unlikely(fs || gs || pkru != c->host_pkru))
+	if (unlikely(fs || gs))
 		return klet_on_syscall_slow(regs);
 
-	// The host saves FS, GS and PKRU when switching this Linux task.
+	// The host saves FS and GS when switching this Linux task.
 	// Publish the empty capture slot before arming the switch-out notifier.
 	WRITE_ONCE(c->tls_captured, false);
 	WRITE_ONCE(c->tls_deferred, true);
 	WRITE_ONCE(c->vrec.tls_live, 1);
-	x->pkru = pkru;
 	klet_copy_from_user_regs(x, regs, regs->orig_ax);
 	c->user_live = false;
 	regs->orig_ax = -1;
@@ -1366,9 +1356,6 @@ static bool klet_on_syscall(struct pt_regs *regs)
 	}
 	if (unlikely(READ_ONCE(c->tls_captured)))
 		klet_restore_captured_tls(c);
-	c->host_pkru = read_pkru();
-	if (unlikely(READ_ONCE(c->ctx->pkru) != c->host_pkru))
-		write_pkru(READ_ONCE(c->ctx->pkru));
 	klet_publish_user_regs(c, regs);
 	return true;
 }
@@ -1889,7 +1876,6 @@ static void klet_do_vcpu_idle(struct klet_carrier *c, u64 deadline_ns)
  * AVX-512's opmask and upper halves — and only those of them the processor's XCR0
  * actually has. Deliberately *not* here:
  *
- *  - PKRU (bit 9), which Linux keeps out of its own user restore mask;
  *  - AMX and anything else behind XFD, because XRSTOR of a component whose
  *    XFD bit is armed raises #NM in kernel mode;
  *  - every supervisor state.

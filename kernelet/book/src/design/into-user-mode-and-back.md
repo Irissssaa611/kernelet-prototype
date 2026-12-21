@@ -14,7 +14,7 @@ An event pending before guest execution begins returns `3`.
 vOSTD uses this distinction to charge timer ticks to the appropriate privilege level.
 
 The endovisor reads and writes one `RawUserContext`.
-It contains the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), followed by the trap number, error code, fault address, FS and GS bases and selectors, and the user protection-key register (PKRU).
+It contains the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), followed by the trap number, error code, fault address, and the FS and GS bases and selectors.
 
 The guest jumps to `klet_user_run` with a pointer to the context in RDI and a continuation address in RSI. The assembly saves the continuation and six callee-saved registers on the guest stack, then calls a short C helper. If the carrier still has a [time slice extension](../endovisor/carrier-scheduling.md#grant-lifetime), the helper gives it back before publishing the transition to user mode. It then checks for pending interrupts.
 
@@ -149,18 +149,17 @@ The task that returns to user mode can differ from the one that issued the sysca
 
 A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
 The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.
-When loading a user context, the endovisor validates its selectors and bases before installing the selected thread's TLS and PKRU.
+When loading a user context, the endovisor validates its selectors and bases before installing the selected thread's TLS.
 If the same thread returns with its bases still live, the carrier can reuse them directly.
 On a fault, interrupt or full syscall entry, it reads the live hardware values back into the thread’s context.
 This captures changes made directly by userspace with `WRFSBASE` or `WRGSBASE`.
-The endovisor restores the carrier's PKRU before running guest kernel code.
 
 With FSGSBASE and null selectors on both sides, Linux preserves the user bases across scheduling.
 The carrier can leave those bases installed and compare them with the next thread's values on return.
 It saves its own TLS before the first installation and restores it on detach or when leaving this fast path.
 Without FSGSBASE or with nonzero selectors, it restores its own TLS on every event.
 
-On an ordinary 64-bit syscall with null selectors and matching PKRU, the carrier can keep the FS and GS bases live.
+On an ordinary 64-bit syscall with null selectors, the carrier can keep the FS and GS bases live.
 This requires FSGSBASE, an active scheduling notifier, no host tracing and a guest that advertises `KLET_BOOT_DEFER_TLS`.
 A guest access to either base imports both through the `tls_base` service with virtual interrupts masked.
 A guest task switch also imports the pair before replacing it.

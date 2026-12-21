@@ -53,8 +53,9 @@ enum klet_grant_kind {
 #define KLET_BOOT_FLUSH_CURRENT BIT(3)
 #define KLET_BOOT_IRQ_STACK BIT(4)
 #define KLET_BOOT_DEFER_TLS BIT(5)
+#define KLET_BOOT_NO_PKU BIT(6)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
-	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT)
+	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
 // Only `vm_flush` accepts this in place of a space id.
 #define KLET_SPACE_CURRENT U64_MAX
@@ -164,7 +165,6 @@ struct klet_user_ctx {
 	u64 fault_addr;
 	u64 fs_base, gs_base;
 	u16 fsindex, gsindex;
-	u32 pkru;
 };
 
 // Shared between the carrier and its guest virtual CPU.
@@ -390,7 +390,6 @@ struct klet_carrier {
 	bool tls_deferred;
 	bool tls_captured;
 	struct klet_tls deferred_tls;
-	u32 host_pkru;
 
 	/*
 	 * How deep the carrier is inside host services. Zero means the kernelet

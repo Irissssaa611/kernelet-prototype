@@ -20,7 +20,9 @@ Run `make -C kernelet benchmark-linux-host` to build the host in advance.
 
 The local comparison and CI collectors use the same QEMU CPU for the
 Asterinas kernelet, standalone Asterinas and Linux.
-The default is `Icelake-Server,-pcid,+x2apic,-la57,+invtsc`.
+The default is `Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku`.
+All three VMs hide user protection keys (PKU) because the endovisor requires
+Linux to leave them disabled.
 Disabling LA57 keeps Linux on four-level page tables.
 The invariant TSC provides the stable counter that vOSTD requires.
 The collectors pass the CPU selected by the Kernelet Makefile to both

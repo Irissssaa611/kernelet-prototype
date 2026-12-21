@@ -10,20 +10,19 @@
 #   rdi = 2            the switch measurement: yield in a tight loop, timing
 #                      each yield from user mode with rdtsc, and pass the last
 #                      one's cycles to the kernel in rsi on the next yield
-#   rdi = other seed   check XMM, TLS and PKRU across switches. Initially
-#                      rsi selects nonzero selectors and a changed PKRU,
+#   rdi = other seed   check XMM and TLS across switches. Initially
+#                      rsi selects null or nonzero selectors,
 #                      and r10 says whether Linux enabled FSGSBASE.
 #
 # System calls the kernel proper understands (its own numbers, not Linux's):
 #   3000  yield: give up the processor (rsi: the last yield's cycles, or 0)
-#   3001  check in (rsi: completed checks, r9: OSPKE enabled)
+#   3001  check in (rsi: completed checks)
 #   3002  report a register failure in rsi, as decoded by handle_syscall
 
 	.equ	REG_FAILURE_XMM, 0
 	.equ	REG_FAILURE_SELECTOR, 1
-	.equ	REG_FAILURE_PKRU, 2
-	.equ	REG_FAILURE_FS_BASE, 3
-	.equ	REG_FAILURE_GS_BASE, 4
+	.equ	REG_FAILURE_FS_BASE, 2
+	.equ	REG_FAILURE_GS_BASE, 3
 
 	.global _start
 	.section .text
@@ -75,25 +74,6 @@ fpu_start:
 	cmpl	$0xffff, %eax
 	jne	fpu_bad
 
-	# The null-selector thread keeps the initial PKRU so that its access
-	# rights can match the carrier's. Toggle key 15 on the other thread.
-	xorl	%r9d, %r9d
-	movl	$7, %eax
-	xorl	%ecx, %ecx
-	cpuid
-	testl	$0x10, %ecx		# CPUID.7.0:ECX.OSPKE
-	jz	.Lselectors
-	incl	%r9d
-	xorl	%ecx, %ecx
-	rdpkru
-	testl	%esi, %esi		# nonzero for the full-snapshot thread
-	jz	.Lkeep_pkru
-	xorl	$(1 << 30), %eax	# access-disable bit for key 15
-	xorl	%edx, %edx
-	wrpkru
-.Lkeep_pkru:
-	movl	%eax, %r8d
-.Lselectors:
 	xorl	%ebx, %ebx
 	testl	%esi, %esi
 	jz	.Lset_tls
@@ -132,13 +112,6 @@ fpu_loop:
 	movq	$3001, %rax		# check in: the kernel switches threads
 	syscall
 
-	testl	%r9d, %r9d
-	jz	.Lfpu_check_segments
-	xorl	%ecx, %ecx
-	rdpkru
-	cmpl	%r8d, %eax
-	jne	pkru_bad
-.Lfpu_check_segments:
 	movw	%fs, %ax
 	cmpw	%bx, %ax
 	jne	tls_bad
@@ -176,10 +149,6 @@ fpu_burn:
 	jnz	fpu_burn
 	jmp	fpu_loop
 
-pkru_bad:
-	movl	%eax, %edx		# observed value, expected value in r8d
-	movl	$REG_FAILURE_PKRU, %esi
-	jmp	.Lreport_failure
 fs_bad:
 	movl	$REG_FAILURE_FS_BASE, %esi
 	jmp	.Lreport_failure

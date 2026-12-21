@@ -27,42 +27,12 @@ static void wait_status(pid_t child, int expected)
 	       expected, status);
 }
 
-enum { INITIAL_PKRU = 0x55555554 };
-
-static void expect_pkru(unsigned int expected)
-{
-	unsigned int value;
-
-	__asm__ volatile("rdpkru" : "=a"(value) : "c"(0) : "edx", "memory");
-	expect(value == expected, "PKRU: expected %#x, got %#x", expected,
-	       value);
-}
-
-static void test_pkru(void)
+static void test_pku_disabled(void)
 {
 	unsigned int eax, ebx, ecx, edx;
-	pid_t child;
 
-	if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) ||
-	    !(ecx & bit_OSPKE))
-		return;
-
-	expect_pkru(INITIAL_PKRU);
-	// Fork must inherit an explicit zero, while exec restores the default.
-	__asm__ volatile("wrpkru" : : "a"(0), "c"(0), "d"(0) : "memory");
-	child = fork();
-	require_sys(child >= 0, "fork PKRU child");
-	if (!child) {
-		expect_pkru(0);
-		execl("/test/init", "init", "check-pkru", (char *)NULL);
-		require_sys(0, "exec PKRU child");
-	}
-	wait_status(child, 0);
-	expect_pkru(0);
-	__asm__ volatile("wrpkru"
-			 :
-			 : "a"(INITIAL_PKRU), "c"(0), "d"(0)
-			 : "memory");
+	if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx))
+		expect(!(ecx & bit_OSPKE), "user protection keys are enabled");
 }
 
 static volatile sig_atomic_t user_timer_fired;
@@ -447,14 +417,9 @@ static unsigned long grant_peak(void)
 	return 0;
 }
 
-int main(int argc, char **argv)
+int main(void)
 {
 	char marker[32];
-
-	if (argc == 2 && !strcmp(argv[1], "check-pkru")) {
-		expect_pkru(INITIAL_PKRU);
-		return 0;
-	}
 
 	read_marker(marker);
 	expect(getpid() == 1, "archive init: expected PID 1, got %d", getpid());
@@ -462,7 +427,7 @@ int main(int argc, char **argv)
 	test_console();
 	test_user_ticks();
 	record(1, "PORT virtual timer passed\n");
-	test_pkru();
+	test_pku_disabled();
 	test_fork();
 	record(1, "PORT fork COW and ENOENT passed\n");
 	test_local_services();

@@ -6,6 +6,12 @@ The host, runkl manager and benchmark use the release in `version`.
 The benchmark takes its full configuration from the [Asterinas Linux image](../test/benchmark/trends/README.md).
 The smaller development and manager configurations below use the same sources.
 
+The endovisor requires user protection keys (PKU) to be disabled.
+The Kernelet QEMU launchers hide PKU with `-cpu ...,-pku`.
+On a dedicated host with PKU hardware, boot Linux with `nopku`.
+This disables PKU for the entire host.
+The CPU may still report `pku` in `/proc/cpuinfo`, but `ospke` must be absent.
+
 ## The configuration
 
 `config.fragment` is what Kernelet needs of Linux v6.16 beyond

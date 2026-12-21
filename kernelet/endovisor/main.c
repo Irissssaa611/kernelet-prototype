@@ -6,7 +6,7 @@
  * handler for carrier tasks.
  *
  * Also here are the memory test hooks, the refusal
- * to load on a kernel that emulates the vsyscall page, and the counters
+ * to load with vsyscall emulation or user protection keys, and the counters
  * printed at unload, the totals of every sandbox, which end with "endovisor
  * unloaded" and which the tests read: the guest clock and virtual interrupts,
  * the kicks, STATS, MEMSTATS, the kills, the heap, the kernelet stacks and
@@ -45,6 +45,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 
+#include <asm/cpufeature.h>
 #include <asm/current.h>
 #include <asm/io.h>
 #include <asm/processor.h>
@@ -536,6 +537,15 @@ static int __init klet_init(void)
 	pr_err("kernelet: refusing to load: this kernel emulates the vsyscall page (CONFIG_X86_VSYSCALL_EMULATION=y), through which a tenant could have Linux run a system call without passing the syscall hook; build Linux with it off\n");
 	return -EINVAL;
 #endif
+
+	// User code can execute WRPKRU without entering the guest kernel.
+	// Linux still reports PKU hardware support when booted with nopku.
+	// TODO: Support PKU once the guest preserves PKRU across task switches
+	// and the carrier restores host permissions on every kernel entry.
+	if (cpu_feature_enabled(X86_FEATURE_OSPKE)) {
+		pr_err("kernelet: user protection keys are enabled, boot Linux with nopku\n");
+		return -EOPNOTSUPP;
+	}
 
 	err = klet_fpu_init();
 	if (err)

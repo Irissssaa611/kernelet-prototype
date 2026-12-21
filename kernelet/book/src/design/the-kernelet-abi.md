@@ -106,7 +106,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     max_vcpus: crate::cpu::MAX_CPUS as u32,
     cpu_local_start: core::ptr::addr_of!(crate::cpu::local::__cpu_local_start),
     cpu_local_end: core::ptr::addr_of!(crate::cpu::local::__cpu_local_end),
-    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
+    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS | KLET_BOOT_NO_PKU | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
 
@@ -138,6 +138,11 @@ When `tls_live` is set, the guest must import both bases before changing either 
 With virtual interrupts masked, `tls_base()` returns FS and places GS from the same snapshot in `tls_gs`.
 After importing both, the guest clears `tls_live`.
 An older guest continues to receive a full snapshot.
+
+Bit 6, `KLET_BOOT_NO_PKU`, requires the host to disable user protection keys.
+A user thread can change access permissions with `WRPKRU` without making a syscall.
+The guest context has no field for these permissions, so the endovisor refuses to load when Linux enables them.
+Older endovisors reject the unknown bit at image registration.
 
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.

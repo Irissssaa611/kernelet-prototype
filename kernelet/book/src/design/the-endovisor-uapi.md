@@ -445,7 +445,10 @@ struct klet_create {
 The image declares its vCPU limit and boot requirements in the entry table.
 Registration rejects a zero CPU limit, unknown requirement bits or a missing [`KLET_BOOT_IRQ_STACK` requirement](the-kernelet-abi.md#the-three-tables).
 For an image declaring eight vCPUs, `KLET_CREATE` accepts eight and rejects nine with `EINVAL`.
-vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT`; the endovisor checks the host paging mode before entering the image.
+vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT` and `KLET_BOOT_NO_PKU`.
+The endovisor checks the host paging mode before entering the image.
+It refuses to load with `EOPNOTSUPP` if Linux has enabled user protection keys.
+Boot Linux with `nopku` to disable them on a dedicated host.
 Images using the extended service table set `KLET_BOOT_AGENT_XFER`. Images using `KLET_SPACE_CURRENT` with `vm_flush` set `KLET_BOOT_FLUSH_CURRENT`.
 Asterinas also sets `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated, constant-rate, nonstop TSC that Linux considers stable, and reports `EOPNOTSUPP` if any check fails.
