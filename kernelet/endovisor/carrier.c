@@ -842,6 +842,19 @@ static_assert(offsetof(struct pt_regs, sp) == 19 * sizeof(u64));
 static_assert(offsetof(struct klet_user_ctx, gp_regs) == 22 * sizeof(u64));
 static_assert(sizeof(struct klet_user_ctx) == 224);
 
+// Enforce the host return constraints even when the guest borrowed pt_regs.
+static __always_inline void klet_finalize_user_regs(struct klet_carrier *c,
+						    struct pt_regs *regs)
+{
+	regs->flags = (regs->flags & KLET_RFLAGS_USER) | X86_EFLAGS_IF |
+		      X86_EFLAGS_FIXED;
+	regs->cs = __USER_CS;
+	regs->ss = __USER_DS;
+	/* Never let Linux's system-call restart logic fire on a carrier. */
+	regs->orig_ax = -1;
+	c->user_live = true;
+}
+
 // Publish the selected context in `pt_regs` and mark it live there.
 static __always_inline void klet_publish_user_regs(struct klet_carrier *c,
 						   struct pt_regs *regs)
@@ -854,13 +867,7 @@ static __always_inline void klet_publish_user_regs(struct klet_carrier *c,
 		regs->sp = x->rsp;
 		regs->flags = x->rflags;
 	}
-	regs->flags = (regs->flags & KLET_RFLAGS_USER) | X86_EFLAGS_IF |
-		      X86_EFLAGS_FIXED;
-	regs->cs = __USER_CS;
-	regs->ss = __USER_DS;
-	/* Never let Linux's system-call restart logic fire on a carrier. */
-	regs->orig_ax = -1;
-	c->user_live = true;
+	klet_finalize_user_regs(c, regs);
 }
 
 static noinline void
@@ -1330,6 +1337,37 @@ static __always_inline bool klet_begin_syscall(struct klet_carrier *c,
 	return true;
 }
 
+// After disarming capture, a guest TLS access needs a full installation.
+// A host switch may instead have saved a still-live guest TLS pair.
+static noinline bool klet_finish_user_context(struct klet_carrier *c,
+					      struct pt_regs *regs)
+{
+	if (unlikely(!READ_ONCE(c->vrec.tls_live))) {
+		klet_install_user_context(c, regs, NULL);
+		return true;
+	}
+	if (unlikely(READ_ONCE(c->tls_captured)))
+		klet_restore_captured_tls(c);
+	klet_publish_user_regs(c, regs);
+	return true;
+}
+
+static __always_inline bool klet_finish_user_regs(struct klet_carrier *c,
+						  struct pt_regs *regs)
+{
+	// The notifier runs synchronously on this task. Disarm it before
+	// checking whether a host switch or a guest TLS access took place.
+	WRITE_ONCE(c->tls_deferred, false);
+	barrier();
+	// A guest task switch detaches the borrowed frame before reusing it.
+	if (unlikely(!READ_ONCE(c->vrec.tls_live) ||
+		     READ_ONCE(c->tls_captured) ||
+		     c->ctx->gp_regs != (struct klet_general_regs *)regs))
+		return klet_finish_user_context(c, regs);
+	klet_finalize_user_regs(c, regs);
+	return true;
+}
+
 static __always_inline bool klet_finish_syscall(struct klet_carrier *c,
 						struct pt_regs *regs)
 {
@@ -1339,18 +1377,7 @@ static __always_inline bool klet_finish_syscall(struct klet_carrier *c,
 	}
 	if (!klet_adopt_user_space_or_die(c))
 		return true;
-	// The notifier runs synchronously on this task. Disarm it before
-	// checking whether a host switch or a guest TLS access took place.
-	WRITE_ONCE(c->tls_deferred, false);
-	barrier();
-	if (unlikely(!READ_ONCE(c->vrec.tls_live))) {
-		klet_install_user_context(c, regs, NULL);
-		return true;
-	}
-	if (unlikely(READ_ONCE(c->tls_captured)))
-		klet_restore_captured_tls(c);
-	klet_publish_user_regs(c, regs);
-	return true;
+	return klet_finish_user_regs(c, regs);
 }
 
 static bool klet_on_syscall(struct pt_regs *regs)
@@ -1396,19 +1423,31 @@ static __always_inline bool klet_park_user(struct klet_carrier *c,
 	return true;
 }
 
-// The current carrier may be returning a different guest task.
-// A null context means that the guest already parked or exited.
-// After restoring the Linux stack, any pending event uses a normal C frame.
+// A pending event resumes the guest with an ordinary Linux frame. Finish
+// with the context the guest selected, without repeating the syscall.
+static noinline bool klet_finish_flat_slow(struct klet_carrier *c,
+					   struct pt_regs *regs, bool pending)
+{
+	if (pending)
+		klet_enter(c, KLET_RUN_KERNEL_EVENT);
+	return klet_finish_syscall(c, regs);
+}
+
+// A null context means the guest already parked or exited. Otherwise
+// park first, then try to finish without calling into the scheduler or
+// adopting a new mm. Keep those calls off the borrowed-frame path.
 bool klet_flat_end(struct klet_carrier *c, struct klet_user_ctx *ctx, void *sp,
 		   struct pt_regs *regs)
 {
 	c->flat = false;
-	if (likely(ctx)) {
-		c->coro_sp = sp;
-		if (!klet_park_user(c, ctx))
-			klet_enter(c, KLET_RUN_KERNEL_EVENT);
-	}
-	return klet_finish_syscall(c, regs);
+	if (unlikely(!ctx))
+		return klet_finish_flat_slow(c, regs, false);
+	c->coro_sp = sp;
+	if (unlikely(!klet_park_user(c, ctx)))
+		return klet_finish_flat_slow(c, regs, true);
+	if (unlikely(!klet_space_current(c, READ_ONCE(c->vrec.space))))
+		return klet_finish_flat_slow(c, regs, false);
+	return klet_finish_user_regs(c, regs);
 }
 
 static void klet_on_resume(struct pt_regs *regs)
