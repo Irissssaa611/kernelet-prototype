@@ -362,12 +362,21 @@ void klet_capture_tls(struct klet_carrier *c)
 	WRITE_ONCE(c->tls_captured, true);
 }
 
+// The saved host selectors are stable until the next TLS installation.
+// Userspace can change its own selectors at any time, so read those on entry.
+static void klet_set_tls_owner(struct klet_carrier *c, bool guest)
+{
+	c->guest_tls_installed = guest;
+	c->can_defer_tls = guest && !c->host_tls.fsindex &&
+			   !c->host_tls.gsindex;
+}
+
 static void klet_exit_user_tls(struct klet_carrier *c)
 {
 	preempt_disable();
 	WRITE_ONCE(c->tls_deferred, false);
 	klet_set_tls(NULL, &c->host_tls);
-	c->guest_tls_installed = false;
+	klet_set_tls_owner(c, false);
 	preempt_enable();
 	c->user_live = false;
 }
@@ -826,7 +835,7 @@ klet_install_guest_tls(struct klet_carrier *c,
 	if (!c->guest_tls_installed)
 		c->host_tls = from;
 	klet_set_tls(&from, &guest);
-	c->guest_tls_installed = true;
+	klet_set_tls_owner(c, true);
 	preempt_enable();
 	return true;
 }
@@ -910,7 +919,7 @@ static __always_inline void klet_save_guest_tls(struct klet_carrier *c,
 	if (!boot_cpu_has(X86_FEATURE_FSGSBASE) || guest.fsindex ||
 	    guest.gsindex || c->host_tls.fsindex || c->host_tls.gsindex) {
 		klet_set_tls(&guest, &c->host_tls);
-		c->guest_tls_installed = false;
+		klet_set_tls_owner(c, false);
 	}
 	preempt_enable();
 }
@@ -1309,16 +1318,17 @@ static noinline void klet_restore_captured_tls(struct klet_carrier *c)
 // Only take this path when the user and host selectors are null.
 // A guest task switch materializes TLS through the ordinary CpuSync hooks.
 static __always_inline bool klet_begin_syscall(struct klet_carrier *c,
-					       struct pt_regs *regs)
+					       struct pt_regs *regs, bool flat)
 {
 	struct klet_user_ctx *x = c->ctx;
 	u16 fs, gs;
 
+	// entry_SYSCALL_64 pushes __USER_CS. The flat hook also requires a
+	// CPU-local record, published only while the notifier is attached.
 	if (unlikely(c->state != KLET_USER || !x || !c->user_live ||
-		     regs->cs != __USER_CS || in_compat_syscall() ||
-		     !c->pnotifier_on || !c->guest_tls_installed ||
-		     current->ptrace || c->host_tls.fsindex ||
-		     c->host_tls.gsindex))
+		     (!flat && regs->cs != __USER_CS) || in_compat_syscall() ||
+		     (!flat && !c->pnotifier_on) || !c->can_defer_tls ||
+		     current->ptrace))
 		return false;
 
 	savesegment(fs, fs);
@@ -1384,7 +1394,7 @@ static bool klet_on_syscall(struct pt_regs *regs)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
-	if (!klet_begin_syscall(c, regs))
+	if (!klet_begin_syscall(c, regs, false))
 		return klet_on_syscall_slow(regs);
 	klet_enter(c, KLET_RUN_SYSCALL);
 	return klet_finish_syscall(c, regs);
@@ -1399,7 +1409,7 @@ unsigned long klet_flat_begin(struct pt_regs *regs, struct klet_vcpu_rec *vrec)
 	if (unlikely(!vrec))
 		return klet_on_syscall_slow(regs);
 	c = container_of(vrec, struct klet_carrier, vrec);
-	if (!klet_begin_syscall(c, regs))
+	if (!klet_begin_syscall(c, regs, true))
 		return klet_on_syscall_slow(regs);
 
 	c->state = KLET_RUNNING;

@@ -393,6 +393,7 @@ struct klet_carrier {
 	struct klet_user_ctx *ctx;
 	struct klet_tls host_tls;
 	bool guest_tls_installed;
+	bool can_defer_tls;
 	// Private to the carrier. Never restore a snapshot from guest storage.
 	bool tls_deferred;
 	bool tls_captured;
