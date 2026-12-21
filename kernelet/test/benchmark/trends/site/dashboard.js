@@ -43,7 +43,6 @@ function record(i, key) {
     return {
       value: suite.scores[key],
       unit: "×",
-      cohort: suite.cohort,
       output:
         "Geometric mean relative to the Linux VM (1.00×). Each workload has equal weight.",
     };
@@ -133,8 +132,9 @@ function render() {
   $("record").href = "../runs/" + encodeURIComponent(r.id) + ".json";
   $("tableDate").textContent = date(r) + " · " + r.sha.slice(0, 7);
   $("rows").replaceChildren();
+  const linux = record(selectedRun, "linux");
   systems.forEach(([key, label], i) => {
-    const point = record(selectedRun, key);
+    const point = key === "linux" ? linux : record(selectedRun, key);
     const row = $("rows").insertRow();
     if (key === selectedSystem) {
       row.className = "activeRow";
@@ -177,27 +177,16 @@ function render() {
     });
     value.textContent = displayValue(point);
     change.textContent = "—";
-    if (point.value != null) {
-      for (let j = selectedRun - 1; j >= 0; j--) {
-        const previous = record(j, key);
-        if (previous.value == null || previous.cohort !== point.cohort)
-          continue;
-        if (previous.value !== 0) {
-          const delta = 100 * (point.value / previous.value - 1);
-          change.textContent = (delta > 0 ? "+" : "") + delta.toFixed(1) + "%";
-          if (delta)
-            change.classList.add(
-              (definitionNow.higher ? delta > 0 : delta < 0)
-                ? "faster"
-                : "slower",
-            );
-          change.title =
-            "Compared with " +
-            date(history[j]) +
-            " · " +
-            history[j].sha.slice(0, 7);
-        }
-        break;
+    if (linux.value > 0 && point.value != null) {
+      if (key === "linux") {
+        change.textContent = "Baseline";
+      } else {
+        const delta = 100 * (point.value / linux.value - 1);
+        change.textContent = (delta > 0 ? "+" : "") + delta.toFixed(1) + "%";
+        if (delta)
+          change.classList.add(
+            (definitionNow.higher ? delta > 0 : delta < 0) ? "faster" : "slower",
+          );
       }
     }
     status.textContent =

@@ -99,7 +99,7 @@
               <tr>
                 <th>System</th>
                 <th id="valueHeading" class="num">Measured value</th>
-                <th class="num">vs. previous run¹</th>
+                <th class="num">vs. Linux¹</th>
                 <th class="num">Status</th>
               </tr>
             </thead>
@@ -108,11 +108,11 @@
         </div>
       </section>
       <p class="footer">
-        ¹ Previous successful measurement with comparable settings. Percentages
-        show the change in the selected value. Suite scores require the same
-        included metrics.
+        ¹ Percentages compare each value with Linux in the selected run.
+        Positive means higher, negative means lower. A dash indicates a missing
+        value or a nonpositive Linux baseline.
       </p>
     </div>
   </main>
-  <script type="module" src="../dashboard.js?v=mean"></script>
+  <script type="module" src="../dashboard.js?v=linux"></script>
 </html>
