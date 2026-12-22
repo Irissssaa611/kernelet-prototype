@@ -115,7 +115,11 @@ pub(crate) fn dec_irq_guard_count() {
     if rec.pending.load(Ordering::Relaxed) != 0 {
         core::hint::cold_path();
         irq::set_bits(rec, IRQ_EXPLICIT);
-        vcpu::deliver_no_switch(crate::cpu::PrivilegeLevel::Kernel);
+        // An intervening upcall may have left a guard on this vCPU.
+        // Check its depth while masked so new events stay pending.
+        if irq::state(rec) & GUARD_COUNT_MASK == 0 {
+            vcpu::deliver_no_switch(crate::cpu::PrivilegeLevel::Kernel);
+        }
         irq::keep_bits(rec, GUARD_COUNT_MASK);
     }
 }
