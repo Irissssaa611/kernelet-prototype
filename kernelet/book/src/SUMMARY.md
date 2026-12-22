@@ -31,6 +31,7 @@
     - [2026-10-31 Reduce syscall overhead](design/proposals/2026-10-31-reduce-syscall-overhead.md)
     - [2026-11-08 TypedIO](design/proposals/2026-11-08-typed-io.md)
     - [2026-11-09 FPU state management](design/proposals/2026-11-09-fpu-state-management.md)
+    - [2026-11-28 Physical memory management in Kernelet](design/proposals/2026-11-28-managing-physical-pages-on-linux.md)
 
 # Endovisor
 
