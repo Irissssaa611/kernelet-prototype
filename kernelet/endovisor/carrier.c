@@ -1323,12 +1323,14 @@ static __always_inline bool klet_begin_syscall(struct klet_carrier *c,
 	struct klet_user_ctx *x = c->ctx;
 	u16 fs, gs;
 
-	// entry_SYSCALL_64 pushes __USER_CS. The flat hook also requires a
-	// CPU-local record, published only while the notifier is attached.
-	if (unlikely(c->state != KLET_USER || !x || !c->user_live ||
-		     (!flat && regs->cs != __USER_CS) || in_compat_syscall() ||
-		     (!flat && !c->pnotifier_on) || !c->can_defer_tls ||
-		     current->ptrace))
+	// A live user frame belongs to the context published by `klet_park_user`.
+	// The flat hook runs only from `entry_SYSCALL_64` with a published
+	// vCPU record. An x32 syscall can still use that entry.
+	if (unlikely(c->state != KLET_USER || !c->user_live ||
+		     (flat ? in_x32_syscall() : in_compat_syscall()) ||
+		     (!flat &&
+		      (!x || regs->cs != __USER_CS || !c->pnotifier_on)) ||
+		     !c->can_defer_tls || current->ptrace))
 		return false;
 
 	savesegment(fs, fs);
@@ -1412,8 +1414,8 @@ unsigned long klet_flat_begin(struct pt_regs *regs, struct klet_vcpu_rec *vrec)
 	if (!klet_begin_syscall(c, regs, true))
 		return klet_on_syscall_slow(regs);
 
+	// The guest parks outside host services, so `depth` is already zero.
 	c->state = KLET_RUNNING;
-	c->depth = 0;
 	c->flat = true;
 	return (unsigned long)c;
 }
