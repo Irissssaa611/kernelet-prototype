@@ -78,18 +78,19 @@ SYM_CODE_START(klet_flat_entry)
 	UNWIND_HINT_FUNC
 	ENDBR
 	movq	%gs:klet_current_vrec(%rip), %rsi
-	call	klet_flat_begin
-	cmpq	$1, %rax
-	jbe	.Lhandled
-	movq	%rsp, CARRIER_LINUX_SP(%rax)
-	movq	CARRIER_CORO_SP(%rax), %rsp
+	jmp	klet_flat_begin
+SYM_CODE_END(klet_flat_entry)
+
+// RAX is the carrier and RDI is the Linux syscall frame.
+// The flat hook runs only without a randomized kernel stack offset.
+SYM_CODE_START(klet_flat_resume)
 	UNWIND_HINT_UNDEFINED
+	leaq	-8(%rdi), %rdx
+	movq	%rdx, CARRIER_LINUX_SP(%rax)
+	movq	CARRIER_CORO_SP(%rax), %rsp
 	movl	$RUN_SYSCALL, %eax
 	jmp	.Lresume_guest
-.Lhandled:
-	UNWIND_HINT_FUNC
-	RET
-SYM_CODE_END(klet_flat_entry)
+SYM_CODE_END(klet_flat_resume)
 
 // vOSTD jumps here with RDI = context, RSI = continuation, RSP aligned to 16.
 // Resolve the current carrier after guest execution, since the guest task

@@ -100,8 +100,11 @@ On a native x86-64 syscall, Linux can finish its C entry work before entering th
 When the carrier is the only pending syscall work and kernel stack offset randomization is inactive,
 the entry assembly can call `klet_flat_entry` directly.
 The return address sits immediately below `pt_regs`.
-Once `klet_flat_begin` has prepared the carrier and returned, no Linux C caller needs its registers preserved.
-The assembly parks RSP and resumes the same guest continuation as above.
+The entry jumps to `klet_flat_begin` with that return address still in place.
+If the carrier needs the ordinary hook, that hook returns directly to Linux.
+Otherwise `klet_flat_begin` prepares the carrier and jumps to `klet_flat_resume`.
+The assembly derives the parked stack pointer from `pt_regs`, so it discards any temporary C frame before resuming the guest.
+No Linux C caller needs its registers preserved across the switch.
 
 The guest may block and resume on a different carrier.
 On the way back, `klet_user_run` locates the **current** carrier through the per-CPU record pointer.

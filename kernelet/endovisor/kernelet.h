@@ -795,7 +795,7 @@ struct klet_svc_args {
 /* switch.S */
 void klet_switch(struct klet_carrier *c, void *new_sp);
 void klet_flat_entry(void);
-unsigned long klet_flat_begin(struct pt_regs *regs, struct klet_vcpu_rec *vrec);
+bool klet_flat_begin(struct pt_regs *regs, struct klet_vcpu_rec *vrec);
 bool klet_flat_end(struct klet_carrier *c, struct klet_user_ctx *ctx, void *sp,
 		   struct pt_regs *regs);
 void klet_resume_user(void **save_sp, void *new_sp, u64 reason);

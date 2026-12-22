@@ -1402,9 +1402,10 @@ static bool klet_on_syscall(struct pt_regs *regs)
 	return klet_finish_syscall(c, regs);
 }
 
-// Return the carrier to the assembly entry, or the usual boolean verdict
-// if the slow path has already handled or declined the call.
-unsigned long klet_flat_begin(struct pt_regs *regs, struct klet_vcpu_rec *vrec)
+// The slow path returns to Linux. The fast path transfers control to
+// the suspended guest, which returns to Linux through `klet_flat_end`.
+// Keep the original return address out of function graph tracing.
+notrace bool klet_flat_begin(struct pt_regs *regs, struct klet_vcpu_rec *vrec)
 {
 	struct klet_carrier *c;
 
@@ -1417,7 +1418,11 @@ unsigned long klet_flat_begin(struct pt_regs *regs, struct klet_vcpu_rec *vrec)
 	// The guest parks outside host services, so `depth` is already zero.
 	c->state = KLET_RUNNING;
 	c->flat = true;
-	return (unsigned long)c;
+
+	// Linux placed the return address immediately below `regs`.
+	// Let the switch recover it independently of the compiler's frame.
+	asm volatile("jmp klet_flat_resume" : : "a"(c), "D"(regs) : "memory");
+	unreachable();
 }
 
 // Publish before polling so a local IRQ sees us leaving the guest.
