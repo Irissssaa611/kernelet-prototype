@@ -1457,7 +1457,7 @@ bool klet_flat_end(struct klet_carrier *c, struct klet_user_ctx *ctx, void *sp,
 	c->coro_sp = sp;
 	if (unlikely(!klet_park_user(c, ctx)))
 		return klet_finish_flat_slow(c, regs, true);
-	if (unlikely(!klet_space_current(c, READ_ONCE(c->vrec.space))))
+	if (unlikely(!klet_space_current(c)))
 		return klet_finish_flat_slow(c, regs, false);
 	return klet_finish_user_regs(c, regs);
 }

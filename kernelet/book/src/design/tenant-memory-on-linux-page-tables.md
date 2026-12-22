@@ -229,7 +229,14 @@ A cursor names its own space, even if another space is active. `TlbFlushOp::perf
 
 Two more services complete the set.
 
-**`vm_activate(space)`** only records the space in the virtual CPU's record, where the [hooks](into-user-mode-and-back.md#putting-the-registers-where-linux-will-find-them) find it, and never sleeps, because a full kernel proper, such as Asterinas's, calls `activate` from the handler it runs right after a task switch, with interrupts off, and vOSTD must allow for that.
+**`vm_activate(space)`** records the selected space and invalidates the carrier's cached adoption if the slot changes.
+Asterinas can call this service immediately after a task switch with virtual interrupts disabled, so it must never sleep.
+The [hooks](into-user-mode-and-back.md#putting-the-registers-where-linux-will-find-them) still adopt the selected space on the way to user mode.
+
+A syscall that keeps the same selection can skip comparing space IDs.
+Another virtual CPU can still destroy the space and reuse its slot.
+The carrier therefore checks that the slot is live and still names the Linux `mm` the carrier holds.
+The reference to that `mm` prevents a replacement from reusing its address.
 
 **`vm_destroy(space)`** clears the whole area, waits for calls in flight, and drops the endovisor's reference on the address space.
 

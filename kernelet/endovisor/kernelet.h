@@ -431,7 +431,8 @@ struct klet_carrier {
 
 	/* address spaces */
 	struct mm_struct *blank_mm; /* the carrier's own, empty one */
-	struct klet_space *user_space; // Last adopted slot, without a reference.
+	// Adopted slot for the active space, without a reference.
+	struct klet_space *user_space;
 
 	/*
 	 * pt_regs hold the tenant's live registers, because ctx was applied to
@@ -867,20 +868,22 @@ void klet_spaces_free(struct klet_inst *inst);
 void klet_spaces_destroy(struct klet_inst *inst);
 int klet_space_adopt_slow(struct klet_carrier *c, u64 id);
 
-static inline bool klet_space_current(struct klet_carrier *c, u64 id)
+static inline bool klet_space_current(struct klet_carrier *c)
 {
 	struct klet_space *sp = c->user_space;
 
-	// Slots live as long as the instance. The ID alone cannot detect
-	// slot reuse, but the carrier pins its current mm, so a replacement
-	// cannot reuse that address. Never dereference the slot's mm here.
-	return sp && smp_load_acquire(&sp->live) && READ_ONCE(sp->id) == id &&
-	       current->mm && READ_ONCE(sp->mm) == current->mm;
+	// Activating a different slot clears `user_space`.
+	// Teardown can still retire and reuse this slot on another vCPU.
+	// A carrier returning to userspace pins a non-null `current->mm`,
+	// so a replacement cannot reuse that address.
+	// Never dereference the slot's `mm` here.
+	return sp && smp_load_acquire(&sp->live) &&
+	       READ_ONCE(sp->mm) == current->mm;
 }
 
 static inline int klet_space_adopt(struct klet_carrier *c, u64 id)
 {
-	if (!id || klet_space_current(c, id))
+	if (!id || klet_space_current(c))
 		return 0;
 	return klet_space_adopt_slow(c, id);
 }

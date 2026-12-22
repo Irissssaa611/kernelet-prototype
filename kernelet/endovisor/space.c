@@ -590,15 +590,21 @@ s64 klet_do_vm_destroy(struct klet_carrier *c, u64 id)
  * handler, with interrupts off. */
 s64 klet_do_vm_activate(struct klet_carrier *c, u64 id)
 {
-	struct klet_space *sp;
+	struct klet_space *sp = NULL;
 
-	if (id != 0) {
+	if (id) {
 		sp = klet_space_get(c->inst, id);
 		if (!sp)
 			return -KLET_INVALID;
-		klet_space_put(sp);
 	}
+
+	// Invalidate the previous adoption before publishing a new selection.
+	// Keep the slot pinned until teardown can see the published ID.
+	if (c->user_space != sp)
+		c->user_space = NULL;
 	WRITE_ONCE(c->vrec.space, id);
+	if (sp)
+		klet_space_put(sp);
 	return 0;
 }
 
