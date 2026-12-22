@@ -165,6 +165,7 @@ impl RawUserContext {
     #[inline(always)]
     pub(super) unsafe fn run(&self) -> u64 {
         crate::sync::r2::assert_no_spin_lock("user_run");
+        crate::task::preempt::cpu_local::assert_user_entry();
         let reason;
         // SAFETY: The image ABI saves the continuation and all callee-saved
         // registers on this stack. The carrier resumes it with the same RSP

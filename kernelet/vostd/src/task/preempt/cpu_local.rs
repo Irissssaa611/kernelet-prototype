@@ -82,6 +82,15 @@ pub(crate) fn unmask_without_delivery() {
     }
 }
 
+/// Checks the state left by the last user-entry hook, including in release builds.
+#[inline(always)]
+pub(crate) fn assert_user_entry() {
+    let rec = vcpu::vrec();
+    // SAFETY: this vCPU owns the counter. A reschedule request may stay pending.
+    let state = unsafe { rec.preempt_info.get().read_volatile() };
+    assert!(state & GUARD_COUNT_MASK == 0 && irq::state(rec) == 1);
+}
+
 /// Takes a guard and reports whether it masked an enabled vCPU.
 #[inline]
 pub(crate) fn inc_irq_guard_count(rec: &VcpuRec) -> bool {
@@ -109,6 +118,25 @@ pub(crate) fn dec_irq_guard_count() {
         return;
     }
 
+    release_last_irq_guard(rec);
+}
+
+/// Consumes the guard held across a normal syscall return.
+///
+/// # Safety
+///
+/// The caller must pass the sole guard checked by `assert_user_entry`.
+/// No callbacks, guest switches or IRQ mask changes may intervene.
+#[inline(always)]
+pub(crate) unsafe fn consume_user_irq_guard(guard: crate::irq::DisabledLocalIrqGuard) {
+    let rec = vcpu::vrec();
+    debug_assert_eq!(irq::state(rec), 1);
+    core::mem::forget(guard);
+    release_last_irq_guard(rec);
+}
+
+#[inline(always)]
+fn release_last_irq_guard(rec: &VcpuRec) {
     // Release the last guard before polling. An upcall that wins this
     // race drains the same pending bits and resumes the interrupted task.
     irq::replace(rec, 0);

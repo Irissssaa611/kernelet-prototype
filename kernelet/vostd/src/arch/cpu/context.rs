@@ -479,7 +479,13 @@ impl UserContextApiInternal for UserContext {
         guard: DisabledLocalIrqGuard,
     ) -> Option<ReturnReason> {
         match self.return_reason {
-            KLET_RUN_SYSCALL => Some(ReturnReason::UserSyscall),
+            KLET_RUN_SYSCALL => {
+                // SAFETY: run checked the sole guard after the user hook. The carrier
+                // resumes this continuation with IRQs still masked. No guest code
+                // outside vOSTD runs before this arm consumes that same guard.
+                unsafe { crate::task::preempt::cpu_local::consume_user_irq_guard(guard) };
+                Some(ReturnReason::UserSyscall)
+            }
             KLET_RUN_EXCEPTION => {
                 let frame = self.as_trap_frame();
                 // SAFETY: run finished and we exclusively own the context.
