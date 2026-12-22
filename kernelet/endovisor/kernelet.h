@@ -399,6 +399,8 @@ struct klet_carrier {
 	bool tls_captured;
 	// Only the assembly entry parks a return address without a C register frame.
 	bool flat;
+	// Zero forces full validation on the next flat return.
+	u64 adopted_epoch;
 	struct klet_tls deferred_tls;
 
 	/*
@@ -601,6 +603,8 @@ struct klet_inst {
 
 	/* address spaces, and their shared records */
 	struct mutex spaces_lock;
+	// Teardown invalidates every cached return without visiting carriers.
+	u64 space_epoch;
 	struct klet_space *spaces;
 	unsigned int nr_spaces;
 	struct klet_space_rec *space_recs;

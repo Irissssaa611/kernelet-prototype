@@ -1246,11 +1246,17 @@ static void klet_carrier_doom(struct klet_carrier *c, u64 op)
 // The caller must return immediately on `false`.
 static __always_inline bool klet_adopt_user_space_or_die(struct klet_carrier *c)
 {
+	// Sample before validating the slot. A concurrent teardown then
+	// either makes adoption fail or leaves the cached epoch stale.
+	u64 epoch = smp_load_acquire(&c->inst->space_epoch);
 	u64 id = READ_ONCE(c->vrec.space);
 	int err = klet_space_adopt(c, id);
 
-	if (likely(!err))
+	if (likely(!err)) {
+		WRITE_ONCE(c->adopted_epoch,
+			   id && epoch != U64_MAX ? epoch : 0);
 		return true;
+	}
 	pr_err("kernelet: pid %d cannot adopt address space %#llx: %d\n",
 	       current->pid, id, err);
 	klet_stop_instance(c->inst, 1);
@@ -1365,16 +1371,17 @@ static noinline bool klet_finish_user_context(struct klet_carrier *c,
 }
 
 static __always_inline bool klet_finish_user_regs(struct klet_carrier *c,
-						  struct pt_regs *regs)
+						  struct pt_regs *regs,
+						  struct klet_user_ctx *ctx)
 {
 	// The notifier runs synchronously on this task. Disarm it before
 	// checking whether a host switch or a guest TLS access took place.
 	WRITE_ONCE(c->tls_deferred, false);
 	barrier();
-	// A guest task switch detaches the borrowed frame before reusing it.
+	// The guest can detach the borrowed frame even without a switch.
 	if (unlikely(!READ_ONCE(c->vrec.tls_live) ||
 		     READ_ONCE(c->tls_captured) ||
-		     c->ctx->gp_regs != (struct klet_general_regs *)regs))
+		     ctx->gp_regs != (struct klet_general_regs *)regs))
 		return klet_finish_user_context(c, regs);
 	klet_finalize_user_regs(c, regs);
 	return true;
@@ -1389,7 +1396,7 @@ static __always_inline bool klet_finish_syscall(struct klet_carrier *c,
 	}
 	if (!klet_adopt_user_space_or_die(c))
 		return true;
-	return klet_finish_user_regs(c, regs);
+	return klet_finish_user_regs(c, regs, c->ctx);
 }
 
 static bool klet_on_syscall(struct pt_regs *regs)
@@ -1462,9 +1469,12 @@ bool klet_flat_end(struct klet_carrier *c, struct klet_user_ctx *ctx, void *sp,
 	c->coro_sp = sp;
 	if (unlikely(!klet_park_user(c, ctx)))
 		return klet_finish_flat_slow(c, regs, true);
-	if (unlikely(!klet_space_current(c)))
+	// Local activation clears the cached epoch.
+	// Teardown on any vCPU advances the instance's epoch.
+	if (unlikely(READ_ONCE(c->adopted_epoch) !=
+		     READ_ONCE(c->inst->space_epoch)))
 		return klet_finish_flat_slow(c, regs, false);
-	return klet_finish_user_regs(c, regs);
+	return klet_finish_user_regs(c, regs, ctx);
 }
 
 static void klet_on_resume(struct pt_regs *regs)

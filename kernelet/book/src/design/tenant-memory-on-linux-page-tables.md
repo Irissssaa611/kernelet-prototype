@@ -233,10 +233,17 @@ Two more services complete the set.
 Asterinas can call this service immediately after a task switch with virtual interrupts disabled, so it must never sleep.
 The [hooks](into-user-mode-and-back.md#putting-the-registers-where-linux-will-find-them) still adopt the selected space on the way to user mode.
 
-A syscall that keeps the same selection can skip comparing space IDs.
-Another virtual CPU can still destroy the space and reuse its slot.
-The carrier therefore checks that the slot is live and still names the Linux `mm` the carrier holds.
-The reference to that `mm` prevents a replacement from reusing its address.
+When validating a cached adoption, the carrier checks that the slot is live and still names the Linux `mm` it holds.
+Its reference prevents a replacement from reusing that address.
+
+The flat syscall path can reuse this validation across calls.
+Before checking the selected space, the carrier reads the instance's address space epoch.
+On success it remembers that epoch for a nonzero space ID.
+Activating a space invalidates the carrier's saved epoch, even if the guest selects the same space again.
+Destroying any space advances the instance's epoch after marking the slot dead.
+This also invalidates carriers on other virtual CPUs without requiring a lock on syscall return.
+The next return with a mismatched epoch takes the full validation path, even if the destroyed space belonged to another process.
+The counter stops at its maximum value, which carriers never cache.
 
 **`vm_destroy(space)`** clears the whole area, waits for calls in flight, and drops the endovisor's reference on the address space.
 

@@ -525,6 +525,10 @@ static void klet_space_teardown(struct klet_inst *inst, struct klet_space *sp)
 	unsigned int i, held = 0;
 
 	WRITE_ONCE(sp->live, false);
+	// Publish retirement before any carrier can validate a new epoch.
+	// Writers hold `spaces_lock`. Saturation disables caching.
+	if (inst->space_epoch != U64_MAX)
+		smp_store_release(&inst->space_epoch, inst->space_epoch + 1);
 	WRITE_ONCE(sp->dying, true);
 	wake_up_all(&sp->wq);
 	/* Drop the space's own reference and wait for the calls in flight. */
@@ -602,6 +606,7 @@ s64 klet_do_vm_activate(struct klet_carrier *c, u64 id)
 	// Keep the slot pinned until teardown can see the published ID.
 	if (c->user_space != sp)
 		c->user_space = NULL;
+	WRITE_ONCE(c->adopted_epoch, 0);
 	WRITE_ONCE(c->vrec.space, id);
 	if (sp)
 		klet_space_put(sp);
@@ -652,6 +657,7 @@ void klet_spaces_wake_all(struct klet_inst *inst)
 int klet_spaces_init(struct klet_inst *inst)
 {
 	mutex_init(&inst->spaces_lock);
+	inst->space_epoch = 1;
 	/* A fork-heavy workload may keep an address space per guest task. */
 	inst->nr_spaces = clamp_t(u64, inst->max_tasks, 64, KLET_MAX_SPACES);
 	inst->spaces = kvcalloc(inst->nr_spaces, sizeof(*inst->spaces),
@@ -727,6 +733,7 @@ void klet_leave_space(struct klet_carrier *c)
 
 	mmget(c->blank_mm);
 	old = kernelet_switch_mm(c->blank_mm);
+	WRITE_ONCE(c->adopted_epoch, 0);
 	c->user_space = NULL;
 	if (old && old != c->blank_mm)
 		mmput(old);
