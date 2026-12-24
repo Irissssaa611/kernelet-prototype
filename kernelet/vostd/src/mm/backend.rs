@@ -97,6 +97,23 @@ impl Backend {
         }
     }
 
+    /// Exchanges a known present frame and synchronously invalidates its TLB entry.
+    pub(crate) fn replace(&self, va: Vaddr, old: HostPaddr, new: Paddr, prot: u32) {
+        sleeping("vm_replace");
+        // SAFETY: the cursor pins both frames. The host validates the new
+        // grant and compares the old PFN under the PTE lock before committing.
+        let r = unsafe {
+            (svc().vm_replace)(
+                self.id,
+                va as u64,
+                old.0 as u64,
+                meta::to_host(new).1 as u64,
+                prot,
+            )
+        };
+        assert_eq!(r, 0, "vm_replace({:#x}) failed with {}", va, r);
+    }
+
     /// Clears and flushes. The count of what it cleared is the caller's, from
     /// its own walk: `zap_vma_ptes()` reports none.
     pub(crate) fn unmap(&self, va: Vaddr, len: usize) {

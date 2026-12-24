@@ -703,6 +703,39 @@ impl<'a> CursorMut<'a> {
         self.core.va += PAGE_SIZE;
     }
 
+    /// Replaces the current mapping and advances by one page.
+    ///
+    /// The exclusive cursor keeps the old frame pinned until the host
+    /// finishes invalidating translations. Lockless readers also need a
+    /// grace period before we can drop the old mapping's reference.
+    pub fn replace_page(&mut self, frame: UFrame, prop: PageProperty) {
+        let va = self.core.va;
+        assert!(va < self.core.range.end);
+        let space = self.core.space;
+        let Some(old) = page_table::walk(space.root(), va).filter(|_| {
+            prop.flags.contains(PageFlags::R) && !MAP_TEST_SLEEP.load(Ordering::Relaxed)
+        }) else {
+            // Withheld entries have no corresponding host PTE.
+            assert_eq!(self.unmap(PAGE_SIZE), 1);
+            self.jump(va).unwrap();
+            self.map(frame, prop);
+            return;
+        };
+
+        // SAFETY: The exclusive cursor pins the old mapping.
+        let old_paddr = unsafe { meta::from_host(old.host_paddr) };
+        space
+            .backend()
+            .replace(va, old.host_paddr, frame.paddr(), prot_bits(&prop));
+        let _ = frame.into_raw();
+        super::rcu::synchronize();
+        // SAFETY: under the exclusive range lock the replaced entry owned
+        // one reference to this frame. The TLB and readers are drained.
+        drop(unsafe { UFrame::from_raw(old_paddr) });
+        self.flusher.dispatch_tlb_flush();
+        self.core.va += PAGE_SIZE;
+    }
+
     /// Clears the mappings in the next `len` bytes and returns how many there
     /// were. Flushes before it returns, as the tree's does; the frames are
     /// released after the flush and a grace period.

@@ -556,15 +556,30 @@ impl VmMapping {
                         cursor.protect_next(PAGE_SIZE, |flags, _cache| {
                             *flags |= new_flags;
                         });
-                        cursor.flusher().issue_tlb_flush(TlbFlushOp::for_range(va));
-                        cursor.flusher().dispatch_tlb_flush();
+                        // As in Linux x86 wp_page_reuse(), a stale translation
+                        // of the same frame can only cause another write fault.
+                        // The fault handler above handles an already writable PTE.
+                        // No permission is revoked and no frame is retired here.
+                        let lazy_upgrade = cfg!(all(feature = "kernelet", target_arch = "x86_64"))
+                            && !self.map_mode.is_shared()
+                            && self.perms.contains(VmPerms::WRITE)
+                            && prop.flags & PageFlags::RW == PageFlags::R;
+                        if !lazy_upgrade {
+                            cursor.flusher().issue_tlb_flush(TlbFlushOp::for_range(va));
+                            cursor.flusher().dispatch_tlb_flush();
+                        }
                     } else {
                         // Perform COW if it is a write access to a private mapping.
                         let new_frame = duplicate_frame(&frame)?;
                         prop.flags |= new_flags;
-                        cursor.unmap(PAGE_SIZE);
-                        cursor.jump(va.start).unwrap();
-                        cursor.map(new_frame.into(), prop);
+                        #[cfg(feature = "kernelet")]
+                        cursor.replace_page(new_frame.into(), prop);
+                        #[cfg(not(feature = "kernelet"))]
+                        {
+                            cursor.unmap(PAGE_SIZE);
+                            cursor.jump(va.start).unwrap();
+                            cursor.map(new_frame.into(), prop);
+                        }
                         // FIXME: Linux re-classifies the page from `File` to `Anon` in RSS,
                         // when a COW on a file-backed mapping happens.
                         // We currently do not support this re-classification,

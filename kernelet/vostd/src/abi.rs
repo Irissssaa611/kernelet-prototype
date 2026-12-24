@@ -50,6 +50,7 @@ const KLET_BOOT_DEFER_TLS: u32 = 1 << 5;
 const KLET_BOOT_NO_PKU: u32 = 1 << 6;
 const KLET_BOOT_SYSCALL_FRAME: u32 = 1 << 7;
 const KLET_BOOT_FIXED_GRANT: u32 = 1 << 8;
+const KLET_BOOT_VM_REPLACE: u32 = 1 << 10;
 const KLET_BOOT_VM_COPY_BATCH: u32 = 1 << 11;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
@@ -262,6 +263,9 @@ pub struct Services {
     /// frame references stay held until return. Returns the installed prefix
     /// or a negative error if no child PTE was installed. May sleep.
     pub(crate) vm_copy_batch: unsafe extern "C" fn(u64, *const VmPage, u64, u64) -> i64,
+    /// Replaces a present special PTE after checking its old frame, then
+    /// returns zero. Errors leave the entry untouched. May sleep.
+    pub(crate) vm_replace: unsafe extern "C" fn(u64, u64, u64, u64, u32) -> i64,
 }
 
 /// Maximum number of entries in one map or fork request.
@@ -401,6 +405,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_NO_PKU
         | KLET_BOOT_SYSCALL_FRAME
         | KLET_BOOT_FIXED_GRANT
+        | KLET_BOOT_VM_REPLACE
         | KLET_BOOT_VM_COPY_BATCH
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC

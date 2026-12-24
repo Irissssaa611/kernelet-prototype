@@ -878,6 +878,73 @@ s64 klet_do_vm_unmap(struct klet_carrier *c, u64 id, u64 va, u64 len)
 	return 0;
 }
 
+struct klet_replace_ctx {
+	struct mm_struct *mm;
+	unsigned long old_pfn;
+	pte_t entry;
+	bool done;
+};
+
+// Called with the PTE lock held. Both frames stay pinned through the flush.
+// No operation after the clear can fail or require a new page-table page.
+static int klet_pte_replace(pte_t *pte, unsigned long addr, void *data)
+{
+	struct klet_replace_ctx *ctx = data;
+	pte_t old = ptep_get(pte);
+
+	if (!pte_present(old) || !pte_special(old) ||
+	    pte_pfn(old) != ctx->old_pfn)
+		return -EINVAL;
+
+	ptep_get_and_clear(ctx->mm, addr, pte);
+	flush_tlb_mm_range(ctx->mm, addr, addr + PAGE_SIZE, PAGE_SHIFT, false);
+	set_pte_at(ctx->mm, addr, pte, ctx->entry);
+	ctx->done = true;
+	return 0;
+}
+
+s64 klet_do_vm_replace(struct klet_carrier *c, u64 id, u64 va, u64 old, u64 new,
+		       u32 prot)
+{
+	struct klet_replace_ctx ctx = {};
+	struct klet_space *sp;
+	struct vm_area_struct *vma;
+	pgprot_t pgprot;
+	struct page *page;
+	s64 err = -KLET_INVALID;
+
+	if (((va | old) & ~PAGE_MASK) || klet_prot_to_pgprot(prot, &pgprot))
+		return -KLET_INVALID;
+	sp = klet_space_get(c->inst, id);
+	if (!sp)
+		return -KLET_INVALID;
+	if (va < sp->start || va >= sp->end)
+		goto out;
+	page = klet_grant_data_page(sp->inst, new);
+	if (!page) {
+		err = -KLET_NOT_OWNED;
+		goto out;
+	}
+	vma = klet_space_lock_area(sp);
+	if (!vma)
+		goto out;
+	if (va >= vma->vm_start && va < vma->vm_end) {
+		ctx.mm = sp->mm;
+		ctx.old_pfn = old >> PAGE_SHIFT;
+		ctx.entry = pte_mkspecial(pfn_pte(page_to_pfn(page), pgprot));
+		klet_space_ptes(sp->mm, va, PAGE_SIZE, klet_pte_replace, &ctx);
+		if (ctx.done) {
+			KSTAT_INC(c->inst, maps);
+			KSTAT_INC(c->inst, unmaps);
+			err = 0;
+		}
+	}
+	mmap_read_unlock(sp->mm);
+out:
+	klet_space_put(sp);
+	return err;
+}
+
 /* ------------------------------------------------------------------ */
 /* vm_protect: one page, rewritten in place, not flushed              */
 /* ------------------------------------------------------------------ */

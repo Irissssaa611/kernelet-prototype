@@ -2035,6 +2035,11 @@ void klet_svc_body(struct klet_svc_args *args)
 			c, args->a0, (const struct klet_vm_page *)args->a1,
 			args->a2, args->a3);
 		break;
+	case KLET_SVC_VM_REPLACE:
+		args->ret = (u64)klet_do_vm_replace(c, args->a0, args->a1,
+						    args->a2, args->a3,
+						    (u32)args->a4);
+		break;
 	case KLET_SVC_VM_FLUSH:
 		args->ret =
 			(u64)klet_do_vm_flush(c, args->a0, args->a1, args->a2);
@@ -2208,6 +2213,12 @@ static s64 klet_svc_vm_copy_batch(u64 space, const struct klet_vm_page *entries,
 				    count, parent, 0);
 }
 
+static s64 klet_svc_vm_replace(u64 space, u64 va, u64 old, u64 new, u32 prot)
+{
+	return (s64)klet_svc_enter5(KLET_SVC_VM_REPLACE, space, va, old, new,
+				    prot);
+}
+
 static s64 klet_svc_vm_flush(u64 space, u64 va, u64 len)
 {
 	return (s64)klet_svc_enter(KLET_SVC_VM_FLUSH, space, va, len);
@@ -2348,5 +2359,6 @@ const struct klet_services klet_services = {
 	.agent_xfer = klet_svc_agent_xfer,
 	.slice_yield = klet_svc_slice_yield,
 	.tls_base = klet_svc_tls_base,
+	.vm_replace = klet_svc_vm_replace,
 	.vm_copy_batch = klet_svc_vm_copy_batch,
 };

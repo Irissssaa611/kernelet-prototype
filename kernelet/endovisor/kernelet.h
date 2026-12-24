@@ -56,6 +56,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_NO_PKU BIT(6)
 #define KLET_BOOT_SYSCALL_FRAME BIT(7)
 #define KLET_BOOT_FIXED_GRANT BIT(8)
+#define KLET_BOOT_VM_REPLACE BIT(10)
 #define KLET_BOOT_VM_COPY_BATCH BIT(11)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
@@ -293,6 +294,8 @@ struct klet_services {
 	// Returns the installed prefix. A short copy is fatal to this fork.
 	s64 (*vm_copy_batch)(u64 space, const struct klet_vm_page *entries,
 			     u64 count, u64 parent);
+	// Match the old PFN, replace the entry and flush the old translation.
+	s64 (*vm_replace)(u64 space, u64 va, u64 old, u64 new, u32 prot);
 };
 
 struct klet_entry_table {
@@ -791,6 +794,7 @@ enum klet_svc_op {
 	KLET_SVC_CONSOLE_WRITE,
 	KLET_SVC_AGENT_XFER,
 	KLET_SVC_SLICE_YIELD,
+	KLET_SVC_VM_REPLACE,
 	KLET_SVC_VM_COPY_BATCH,
 };
 
@@ -912,6 +916,8 @@ s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 host_paddr,
 		   u32 prot, u64 page_index);
 s64 klet_do_vm_unmap(struct klet_carrier *c, u64 id, u64 va, u64 len);
 s64 klet_do_vm_protect(struct klet_carrier *c, u64 id, u64 va, u32 prot);
+s64 klet_do_vm_replace(struct klet_carrier *c, u64 id, u64 va, u64 old, u64 new,
+		       u32 prot);
 s64 klet_do_vm_copy_batch(struct klet_carrier *c, u64 id,
 			  const struct klet_vm_page *entries, u64 count,
 			  u64 parent);
