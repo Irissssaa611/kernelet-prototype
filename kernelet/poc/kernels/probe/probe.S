@@ -19,7 +19,7 @@ _start:
 	movq	$8, %rdx
 	syscall
 
-	# 1b. Request a buffer beyond the host heap's per-allocation limit.
+	# 1b. Request a buffer larger than the sandbox's fixed grant.
 	# The kernel proper returns -ENOMEM and the tenant can continue.
 	movq	$1, %rax			# write(1, 0x900000, 2 GiB)
 	movq	$1, %rdi

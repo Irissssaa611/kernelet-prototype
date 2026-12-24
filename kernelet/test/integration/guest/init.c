@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <cpuid.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -400,21 +401,27 @@ static void read_marker(char marker[32])
 static unsigned long grant_peak(void)
 {
 	char line[128];
-	unsigned long peak;
+	unsigned long peak = 0, total = 0, available = ULONG_MAX, slab = 0;
 	FILE *info;
 
 	require_sys(mount("proc", "/proc", "proc", 0, NULL) == 0, "mount proc");
 	info = fopen("/proc/meminfo", "r");
 	require_sys(info != NULL, "open meminfo");
-	while (fgets(line, sizeof(line), info))
-		if (sscanf(line, "KerneletGrantPeak: %lu kB", &peak) == 1) {
-			fclose(info);
-			return peak;
-		}
+	while (fgets(line, sizeof(line), info)) {
+		sscanf(line, "MemTotal: %lu kB", &total);
+		sscanf(line, "MemFree: %lu kB", &available);
+		sscanf(line, "Slab: %lu kB", &slab);
+		sscanf(line, "KerneletGrantPeak: %lu kB", &peak);
+	}
 	require_sys(!ferror(info), "read /proc/meminfo");
 	fclose(info);
-	expect(0, "/proc/meminfo lacks KerneletGrantPeak");
-	return 0;
+	// Each 4 KiB grant page has a 64-byte slot in the reserved prefix.
+	expect(total == GRANT_BYTES / 1024 * 63 / 64, "MemTotal %lu", total);
+	expect(available < total && slab > 0 && slab <= peak &&
+		       total - available <= peak && peak <= total,
+	       "MemFree %lu Slab %lu KerneletGrantPeak %lu", available, slab,
+	       peak);
+	return peak;
 }
 
 int main(void)

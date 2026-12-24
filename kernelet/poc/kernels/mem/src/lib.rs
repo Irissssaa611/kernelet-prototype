@@ -62,8 +62,8 @@ use ostd::{
     klet::{self, MemStats},
     mm::{
         CachePolicy, CursorMut, FallibleVmRead, FallibleVmWrite, FrameAllocOptions, HasPaddr,
-        PAGE_SIZE, PageFlags, PageProperty, UFrame, Vaddr, VmIo, VmQueriedItem, VmReader, VmSpace,
-        VmWriter, tlb::TlbFlushOp,
+        HasSize, PAGE_SIZE, PageFlags, PageProperty, UFrame, Vaddr, VmIo, VmQueriedItem, VmReader,
+        VmSpace, VmWriter, frame::allocator, tlb::TlbFlushOp,
     },
     power::{ExitCode, poweroff},
     prelude::*,
@@ -827,8 +827,106 @@ fn check_irq_activation(restore: &Arc<VmSpace>) {
     );
 }
 
+/// The single-vCPU fixture grants 4 MiB, including 16 pages of metadata.
+fn check_grant() {
+    let total = allocator::total_frames();
+    assert_eq!(total, 1008);
+    let options = FrameAllocOptions::new();
+    let before = allocator::frames_in_use();
+    assert!(options.alloc_segment(0).is_err());
+    assert!(options.alloc_segment(usize::MAX).is_err());
+    assert!(options.alloc_segment(total + 1).is_err());
+    assert_eq!(allocator::frames_in_use(), before);
+
+    check_frame_references(&options);
+    check_heap_growth(total);
+    check_unmap_at_exhaustion(&options, total);
+}
+
+fn check_frame_references(options: &FrameAllocOptions) {
+    use core::alloc::Layout;
+
+    use ostd::{
+        FrameAllocator,
+        mm::{Frame, frame::GlobalFrameAllocator},
+    };
+
+    let before = allocator::frames_in_use();
+    let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
+    let raw = FrameAllocator.alloc(layout).unwrap();
+    let frame = Frame::from_unused(raw, ()).unwrap();
+    assert_eq!(allocator::frames_in_use(), before + 1);
+    drop(frame);
+    assert_eq!(allocator::frames_in_use(), before);
+
+    let segment = options.alloc_segment(3).unwrap();
+    let start = segment.paddr();
+    segment.write_bytes(PAGE_SIZE - 2, &[1, 2, 3, 4]).unwrap();
+    let mut bytes = [0; 4];
+    segment.read_bytes(PAGE_SIZE - 2, &mut bytes).unwrap();
+    assert_eq!(bytes, [1, 2, 3, 4]);
+    for (i, frame) in segment.into_iter().enumerate() {
+        assert_eq!(frame.paddr(), start + i * PAGE_SIZE);
+        let reference = Frame::from_in_use(frame.paddr()).unwrap();
+        assert_eq!(reference.reference_count(), 2);
+    }
+    assert!(Frame::from_in_use(start).is_err());
+    assert_eq!(allocator::frames_in_use(), before);
+
+    // A live reference in the middle separates two reclaimable runs.
+    let segment = options.alloc_segment(8).unwrap();
+    let middle = Frame::from_in_use(segment.paddr() + 3 * PAGE_SIZE).unwrap();
+    drop(segment);
+    assert_eq!(middle.reference_count(), 1);
+    assert_eq!(allocator::frames_in_use(), before + 1);
+    drop(middle);
+    assert_eq!(allocator::frames_in_use(), before);
+}
+
+fn check_heap_growth(total: usize) {
+    let before = allocator::frames_in_use();
+    let mut buf = core::hint::black_box(vec![0u8; 3 * PAGE_SIZE]);
+    assert!(buf.iter().all(|&byte| byte == 0));
+    assert_eq!(allocator::frames_in_use(), before + 3);
+    buf[0] = 42;
+    assert!(buf.try_reserve_exact(total * PAGE_SIZE).is_err());
+    assert_eq!(buf[0], 42);
+    drop(buf);
+    assert_eq!(allocator::frames_in_use(), before);
+}
+
+fn check_unmap_at_exhaustion(options: &FrameAllocOptions, total: usize) {
+    // Leave more than one batch of frames reachable only through PTEs.
+    // Unmapping them must still work when the heap cannot grow.
+    const MAPPED: usize = 67;
+    let space = VmSpace::new();
+    let mut held = Vec::with_capacity(total);
+    map_frames(&space, REGION_A, &new_frames(MAPPED), rw());
+    let before = allocator::frames_in_use();
+    while let Ok(frame) = options.alloc_frame() {
+        held.push(frame);
+    }
+    let full = allocator::frames_in_use();
+    assert_eq!(full, before + held.len());
+    let mut heap = Vec::<u8>::new();
+    assert!(heap.try_reserve_exact(PAGE_SIZE).is_err());
+    assert_eq!(unmap_pages(&space, REGION_A, MAPPED), MAPPED);
+    assert_eq!(allocator::frames_in_use(), full - MAPPED);
+    heap.try_reserve_exact(PAGE_SIZE).unwrap();
+    drop(heap);
+    held.clear();
+    assert_eq!(allocator::frames_in_use(), before - MAPPED);
+    drop(held);
+    expect(
+        "shared grant exhaustion and recovery",
+        full == total,
+        format_args!("in_use={full} usable={total}"),
+    );
+}
+
 /// The functional tests of tenant memory, in one tenant process.
 fn func_main() {
+    check_grant();
     // No space is active yet. Only the cursor has a target to flush.
     {
         let space = VmSpace::new();
@@ -1411,11 +1509,30 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static SPACE_S: SpinLock<Option<Arc<VmSpace>>> = SpinLock::new(None);
 static SPACE_D: SpinLock<Option<Arc<VmSpace>>> = SpinLock::new(None);
 static POOL_SIG: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
+static REMOTE_READY: AtomicBool = AtomicBool::new(false);
+static REQUESTED_PAGES: AtomicUsize = AtomicUsize::new(0);
+static RETURNED_PAGES: AtomicUsize = AtomicUsize::new(0);
+static RETURNED_START: AtomicUsize = AtomicUsize::new(0);
 
+const SHORT_PAGES: usize = 3;
+const REMOTE_PAGES: usize = 8;
 const E8_PAGES: usize = 64;
+const GENERATION_BITS: u32 = 28;
+const GENERATION_MASK: u64 = (1 << GENERATION_BITS) - 1;
+const SIG_KEY: u64 = 0x5a5a_0000_0000_0000;
+
+fn page_number(paddr: usize) -> u64 {
+    // Remove sign extension from the four-level sandbox address.
+    (paddr as u64 & ((1 << 48) - 1)) / PAGE_SIZE as u64
+}
 
 fn sig(paddr: usize, generation: u64) -> u64 {
-    ((paddr as u64) << 20) ^ generation ^ 0x5a5a_0000_0000_0000
+    (page_number(paddr) << GENERATION_BITS) ^ (generation & GENERATION_MASK) ^ SIG_KEY
+}
+
+fn decode_sig(word: u64) -> (u64, u64) {
+    let value = word ^ SIG_KEY;
+    (value >> GENERATION_BITS, value & GENERATION_MASK)
 }
 
 fn fill_sig(f: &UFrame, generation: u64) {
@@ -1454,9 +1571,101 @@ fn s_space() -> Arc<VmSpace> {
     SPACE_S.lock().clone().unwrap()
 }
 
+// The three distinct sizes identify successive requests. The peer cannot
+// overwrite the address until we have read it and sent the next request.
+fn request_remote_free(pages: usize) -> usize {
+    REQUESTED_PAGES.store(pages, Ordering::Release);
+    while RETURNED_PAGES.load(Ordering::Acquire) != pages {
+        core::hint::spin_loop();
+    }
+    RETURNED_START.load(Ordering::Relaxed)
+}
+
+fn free_when_requested<T: HasPaddr + HasSize>(block: T, free_fn: impl FnOnce(T)) {
+    let pages = block.size() / PAGE_SIZE;
+    let start = block.paddr();
+    while REQUESTED_PAGES.load(Ordering::Acquire) != pages {
+        core::hint::spin_loop();
+    }
+    free_fn(block);
+    RETURNED_START.store(start, Ordering::Relaxed);
+    RETURNED_PAGES.store(pages, Ordering::Release);
+}
+
+fn check_remote_free() {
+    let total = allocator::total_frames();
+    let mut held = Vec::with_capacity(total);
+    let options = FrameAllocOptions::new();
+    // All three allocations on vCPU 1 must be live before we exhaust the grant.
+    while !REMOTE_READY.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    while let Ok(frame) = options.alloc_frame() {
+        held.push(frame);
+    }
+    assert_eq!(allocator::frames_in_use(), total);
+    assert_eq!(allocator::peak_frames_in_use(), total);
+
+    let last = request_remote_free(1);
+    assert_eq!(allocator::frames_in_use(), total - 1);
+    let frame = options.alloc_frame().unwrap();
+    assert_eq!(allocator::frames_in_use(), total);
+
+    // A three-page segment must be reusable without a fourth free page.
+    let short_start = request_remote_free(SHORT_PAGES);
+    assert_eq!(allocator::frames_in_use(), total - SHORT_PAGES);
+    assert_eq!(allocator::peak_frames_in_use(), total);
+    let short = options.alloc_segment(SHORT_PAGES).unwrap();
+    assert_eq!(allocator::frames_in_use(), total);
+
+    let start = request_remote_free(REMOTE_PAGES);
+    assert_eq!(allocator::frames_in_use(), total - REMOTE_PAGES);
+    assert_eq!(allocator::peak_frames_in_use(), total);
+    let segment = options.alloc_segment(REMOTE_PAGES).unwrap();
+    assert_eq!(allocator::frames_in_use(), total);
+    let allocated = segment.paddr();
+    drop(segment);
+
+    // A refill must not hide the last few pages or count them as in use.
+    for free in (1..=REMOTE_PAGES).rev() {
+        assert_eq!(allocator::frames_in_use(), total - free);
+        held.push(options.alloc_frame().unwrap());
+    }
+    assert_eq!(allocator::frames_in_use(), total);
+    drop(held);
+    expect(
+        "last grant page returned by another vCPU",
+        frame.paddr() == last,
+        format_args!("returned={last:#x} allocated={:#x}", frame.paddr()),
+    );
+    expect(
+        "three-page grant segment returned by another vCPU",
+        short.paddr() == short_start,
+        format_args!("returned={short_start:#x} allocated={:#x}", short.paddr()),
+    );
+    expect(
+        "contiguous grant pages returned by another vCPU",
+        allocated == start,
+        format_args!("returned={start:#x} allocated={allocated:#x}"),
+    );
+}
+
+fn release_remote_frames() {
+    let options = FrameAllocOptions::new();
+    let last = options.alloc_frame().unwrap();
+    let short = options.alloc_segment(SHORT_PAGES).unwrap();
+    let segment = options.alloc_segment(REMOTE_PAGES).unwrap();
+    REMOTE_READY.store(true, Ordering::Release);
+    free_when_requested(last, drop);
+    free_when_requested(short, drop);
+    // Force the peer to coalesce pages from the single-page cache.
+    free_when_requested(segment, |run| run.into_iter().for_each(drop));
+}
+
 /// Virtual CPU 0: maps and unmaps in a loop (E8.1), holds a cursor while
 /// sleeping in vm_map (E8.2), then exits a process under a copy (E11).
 fn conc_a() {
+    check_remote_free();
     let dur = arg_u64("dur", 3000);
     let space = s_space();
     space.activate(&ostd::irq::disable_local());
@@ -1616,7 +1825,7 @@ fn conc_a() {
     );
     expect(
         "E11: no frame released before the grace period; the space retired with interrupts off and drained later",
-        corrupted == 0 && n == E8_PAGES && deferred == 1 && reaped >= 1,
+        reused > 0 && corrupted == 0 && n == E8_PAGES && deferred == 1 && reaped >= 1,
         format_args!(
             "(corrupted {}, deferred {}, reaped {})",
             corrupted, deferred, reaped
@@ -1752,6 +1961,8 @@ fn conc_b() {
     );
     let space = s_space();
     space.activate(&ostd::irq::disable_local());
+    release_remote_frames();
+
     wait_phase(1);
     let pool: Vec<usize> = POOL_SIG.lock().clone();
     let mut buf = vec![0u8; PAGE_SIZE];
@@ -1774,24 +1985,17 @@ fn conc_b() {
                         if torn <= 4 {
                             let other =
                                 u64::from_le_bytes(buf[at * 8..at * 8 + 8].try_into().unwrap());
-                            let dec = |w: u64| {
-                                let x = w ^ 0x5a5a_0000_0000_0000;
-                                (x >> 20, x & 0xfffff)
-                            };
                             println!(
                                 "MEM-TORN va={:#x} first={:#x} {:?} word {} = {:#x} {:?}",
                                 va,
                                 first,
-                                dec(first),
+                                decode_sig(first),
                                 at,
                                 other,
-                                dec(other)
+                                decode_sig(other)
                             );
                         }
-                    } else if !pool
-                        .iter()
-                        .any(|&p| (first ^ 0x5a5a_0000_0000_0000) >> 20 == p as u64)
-                    {
+                    } else if !pool.iter().any(|&p| decode_sig(first).0 == page_number(p)) {
                         bad_frame += 1;
                     } else {
                         ok += 1;

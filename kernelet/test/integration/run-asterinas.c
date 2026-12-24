@@ -18,7 +18,6 @@
 #include "sandbox.h"
 
 enum {
-	GRANT_BYTES = 4U << 20,
 	PROGRESS_TIMEOUT_MS = 90000,
 	CONSOLE_SCAN_INTERVAL_MS = 10,
 	SCAN_BATCH_RECORDS = 32,

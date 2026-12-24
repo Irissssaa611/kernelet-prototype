@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ostd::{
     boot::boot_info,
+    mm::{Frame, FrameAllocOptions, PAGE_SIZE, frame::allocator},
     panic::{abort, begin_panic, catch_unwind, print_stack_trace},
     power::{ExitCode, poweroff},
     prelude::*,
@@ -54,6 +55,48 @@ fn raise_panic() {
     panic!("intentional panic");
 }
 
+fn check_segment_unwind() {
+    static META_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct PageTag(Option<usize>);
+    ostd::impl_frame_meta_for!(PageTag);
+
+    impl Drop for PageTag {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0 {
+                assert!(Frame::from_unused(previous, ()).is_err());
+            }
+            META_DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    for panic_at in [0, 2] {
+        let before = allocator::frames_in_use();
+        let mut initialized = 0;
+        let payload = catch_unwind(|| {
+            FrameAllocOptions::new().alloc_segment_with(5, |addr| {
+                assert!(Frame::from_unused(addr, ()).is_err());
+                assert!(Frame::from_unused(addr + PAGE_SIZE, ()).is_err());
+                if initialized == panic_at {
+                    EXPECTED_PANIC.store(true, Ordering::Relaxed);
+                    panic!("intentional panic during frame initialization");
+                }
+                initialized += 1;
+                PageTag((initialized > 1).then(|| addr - PAGE_SIZE))
+            })
+        })
+        .expect_err("metadata panic must be caught");
+        assert_eq!(*payload.downcast::<u32>().unwrap(), 42);
+        assert_eq!(initialized, panic_at);
+        assert_eq!(META_DROPS.swap(0, Ordering::Relaxed), initialized);
+        assert_eq!(allocator::frames_in_use(), before);
+        println!(
+            "PANIC-CHECK recovered segment after {} initialized frames",
+            initialized
+        );
+    }
+}
+
 fn check() {
     assert!(ostd::task::Task::current().is_some());
     if boot_info().kernel_cmdline == "irq-overflow" {
@@ -82,6 +125,7 @@ fn check() {
         assert_eq!(DROPS.load(Ordering::Relaxed), expected_drops);
     }
     println!("PANIC-CHECK recovered twice with destructors");
+    check_segment_unwind();
     poweroff(ExitCode::Success);
 }
 

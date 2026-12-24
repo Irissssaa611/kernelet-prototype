@@ -624,7 +624,7 @@ asterinas-command-test:
 # count at 0, read once; init's delete_module succeeded (it prints
 # "delete_module endovisor failed" if not); the endovisor printed its counters
 # on the way out (kernelet: STATS); init got to the end; and nothing the
-# endovisor allocated for the sandbox is left: no heap block, no kernelet
+# endovisor allocated for the sandbox is left: no grant page, no kernelet
 # stack, no carrier record ("0 live" in each count).
 CHECK_UNLOAD = \
 	if grep -qF 'delete_module endovisor failed' $(1) || \
@@ -640,15 +640,13 @@ CHECK_UNLOAD = \
 	if grep -qE ': no carrier left \(module references: 0\)' $(1); then \
 	  echo "  ok      $$(basename $(1)): no carrier left, module references 0, once the holder was done"; \
 	else echo "  BAD     $$(basename $(1)): $$(grep -oE 'no carrier left.*' $(1) | head -1 | tr -d '\r')"; rc=1; fi; \
-	for what in 'heap: [0-9]+ blocks allocated, [0-9]+ freed by the kernelet, [0-9]+ freed at teardown, 0 live' \
+	for what in 'grant: [1-9][0-9]* pages allocated, [1-9][0-9]* released, 0 live' \
 	            'kernelet stacks: [0-9]+ made, [0-9]+ returned, 0 live' \
 	            'carrier records: [0-9]+ made, [0-9]+ freed, 0 live'; do \
 	  if grep -qE "kernelet: $$what" $(1); then \
 	    echo "  ok      $$(basename $(1)): $$(grep -oE "$$what" $(1) | head -1)"; \
 	  else echo "  BAD     $$(basename $(1)): not $$what: $$(grep -oE "kernelet: $${what%%:*}: .*" $(1) | head -1 | tr -d '\r')"; rc=1; fi; \
-	done; \
-	if grep -qF 'mem_free call(s) refused' $(1); then \
-	  echo "  BAD     $$(basename $(1)): $$(grep -oE 'heap: [0-9]+ mem_free call.*' $(1) | head -1 | tr -d '\r')"; rc=1; fi
+	done
 
 # --- boot ---------------------------------------------------------------
 

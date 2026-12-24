@@ -77,6 +77,7 @@ static void refused(int ret, int err, const char *what)
 enum {
 	KLET_BOOT_IRQ_STACK = 1U << 4,
 	KLET_BOOT_SYSCALL_FRAME = 1U << 7,
+	KLET_BOOT_FIXED_GRANT = 1U << 8,
 };
 
 enum {
@@ -137,6 +138,7 @@ static void malformed_images(int sys_fd, const char *path)
 		ABI_RELOCATION,
 		OLD_STACK_ABI,
 		OLD_SYSCALL_FRAME_ABI,
+		OLD_GRANT_ABI,
 		WRITABLE_RELOCATIONS,
 		BAD_LOCAL_START,
 		BAD_LOCAL_ALIGN,
@@ -167,6 +169,7 @@ static void malformed_images(int sys_fd, const char *path)
 		"relocation over entry ABI version",
 		"image without IRQ stack support",
 		"image without the syscall frame contract",
+		"image without the fixed grant contract",
 		"writable relocation table",
 		"unaligned CPU-local template",
 		"invalid CPU-local alignment",
@@ -353,15 +356,21 @@ static void malformed_images(int sys_fd, const char *path)
 			rel->r_offset = header->e_entry;
 			break;
 		case OLD_STACK_ABI:
-		case OLD_SYSCALL_FRAME_ABI: {
+		case OLD_SYSCALL_FRAME_ABI:
+		case OLD_GRANT_ABI: {
 			// Clear one mandatory bit in the entry's boot requirements.
-			unsigned int mask = i == OLD_STACK_ABI ?
-						    KLET_BOOT_IRQ_STACK :
-						    KLET_BOOT_SYSCALL_FRAME;
+			static const Elf64_Word masks[] = {
+				[OLD_STACK_ABI] = KLET_BOOT_IRQ_STACK,
+				[OLD_SYSCALL_FRAME_ABI] =
+					KLET_BOOT_SYSCALL_FRAME,
+				[OLD_GRANT_ABI] = KLET_BOOT_FIXED_GRANT,
+			};
 			size_t entry = ph[writable].p_offset + eh->e_entry -
 				       ph[writable].p_vaddr;
-			copy[entry + ENTRY_LOCAL_START - sizeof(Elf64_Word)] &=
-				~mask;
+			Elf64_Word *requirements =
+				(void *)(copy + entry + ENTRY_LOCAL_START -
+					 sizeof(Elf64_Word));
+			*requirements &= ~masks[i];
 			break;
 		}
 		case BAD_LOCAL_START:
@@ -1079,8 +1088,8 @@ int main(int argc, char **argv)
 		if (ioctl(sys_fd, KLET_KIND_UNREGISTER, &(__u32){ large }))
 			setup_failed("unregister large CPU-local template");
 	}
-	// The 4 GiB grant needs an 8 MiB page table. Exercise rollback
-	// both while building that table and while allocating its pages.
+	// The 4 GiB grant needs an 8 MiB array of page pointers.
+	// Exercise rollback while allocating the array and the backing pages.
 	large_grant_cleanup(sys_fd, kind, KLET_GRANT_MAX, 4UL << 20);
 	large_grant_cleanup(sys_fd, kind, 128UL << 20, 64UL << 20);
 	large_grant_cleanup(sys_fd, kind, 128UL << 20, 256UL << 20);

@@ -526,6 +526,7 @@ check-mem-log:
 mem-func:
 	$(SUITE_MAKE) mem-boot MEM_ARGS="mode=func" MEM_LOG=func
 	@grep -qF 'MEM-CHECK ok IRQ replaces the active space under a preemption guard' $(MEM_LOGDIR)/func.log
+	@grep -qF 'MEM-CHECK ok shared grant exhaustion and recovery' $(MEM_LOGDIR)/func.log
 	@$(SUITE_MAKE) --no-print-directory check-mem-log MEM_LOG=func
 
 # E5: Linux sleeps during vm_map while the guest task retains its spin lock.
@@ -544,6 +545,9 @@ mem-conc:
 	$(SUITE_MAKE) mem-boot MEM_VCPUS=2 MEM_ARGS="mode=conc dur=3000" \
 	  MEM_MODPARAMS="klet_test_hooks=1" MEM_LOG=conc
 	@$(SUITE_MAKE) --no-print-directory check-mem-log MEM_LOG=conc
+	@grep -qF 'MEM-CHECK ok last grant page returned by another vCPU' $(MEM_LOGDIR)/conc.log
+	@grep -qF 'MEM-CHECK ok three-page grant segment returned by another vCPU' $(MEM_LOGDIR)/conc.log
+	@grep -qF 'MEM-CHECK ok contiguous grant pages returned by another vCPU' $(MEM_LOGDIR)/conc.log
 
 # E11's second half, and the carriers as Linux tasks: vCPU 1's carrier of a
 # two-thread process is preempted (a competitor on its processor), sent
@@ -865,7 +869,7 @@ check-probe-seccomp:
 	exit $$rc
 
 # uapi-check's checks, every one of which must pass (poc/tests/hello/uapi-check.c).
-UAPI_CHECKS := 141
+UAPI_CHECKS := 142
 # The probe ended by KLET_KILL: the sandbox is marked dying first, so the
 # return hook and the eviction sweep can both catch the spinning carrier.
 check-probe-klet-kill:
@@ -905,9 +909,9 @@ check-log:
 	stub=$$(grep -o 'service stub: [0-9]* cycles through the stack switch, [0-9]* for the service body alone' $(SERIAL) | head -1); \
 	if [ -n "$$stub" ]; then echo "  ok      $$stub"; \
 	else echo "  MISSING the service stub measurement"; rc=1; fi; \
-	heap=$$(grep -o 'heap: a 64-byte allocation and its free, [0-9]* cycles the pair' $(SERIAL) | head -1); \
-	if [ -n "$$heap" ]; then echo "  ok      $$heap"; \
-	else echo "  MISSING the heap measurement"; rc=1; fi; \
+	if grep -qF 'RUN-TEST: /hello.log: vOSTD: 1008 usable grant pages,' $(SERIAL); then \
+	  echo "  ok      4 MiB grant, 16 metadata pages"; \
+	else echo "  BAD     grant layout"; rc=1; fi; \
 	u=$$(grep -oE 'UAPI-CHECK: done: [0-9]+ ok, [0-9]+ failed' $(SERIAL) | head -1); \
 	if [ "$$u" = "UAPI-CHECK: done: $(UAPI_CHECKS) ok, 0 failed" ]; then echo "  ok      $$u"; \
 	else echo "  BAD     uapi-check: $${u:-no summary}, expected $(UAPI_CHECKS) ok"; \
