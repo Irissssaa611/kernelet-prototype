@@ -177,6 +177,7 @@ dependencies = [
  "inventory",
  "io-util",
  "jhash",
+ "kernelet-allocators",
  "keyable-arc",
  "logo-ascii-art",
  "loongArch64",
@@ -454,6 +455,7 @@ dependencies = [
  "aster-rights-proc",
  "bitvec",
  "inherit-methods-macro",
+ "kernelet-allocators",
  "osdk-heap-allocator",
  "ostd",
  "ostd-pod",
@@ -1096,6 +1098,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "078e285eafdfb6c4b434e0d31e8cfcb5115b651496faca5749b88fafd4f23bfd"
 
 [[package]]
+name = "kernelet-allocators"
+version = "0.1.0"
+dependencies = [
+ "vostd",
+]
+
+[[package]]
 name = "keyable-arc"
 version = "0.1.0"
 
@@ -1305,9 +1314,7 @@ dependencies = [
 name = "osdk-heap-allocator"
 version = "0.19.0"
 dependencies = [
- "log",
  "ostd",
- "vostd",
 ]
 
 [[package]]

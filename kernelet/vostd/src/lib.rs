@@ -2,15 +2,10 @@
 
 //! vOSTD: the OSTD-shaped API, virtualized.
 //!
-//! This crate's library name is `ostd`. It exposes the same paths, generics and
-//! signatures as Asterinas's `ostd` at commit `ab9a4cfdc`, for everything the
-//! example kernels use, plus a few members of the same
-//! interface that none of them calls but a kernel written against OSTD would
-//! reasonably reach for, kept for completeness: `Task::need_yield`,
-//! `CpuId::bsp`, `SpinLock::try_lock`, `WaitQueue::wake_one`,
-//! `VmSpace::reader_writer`, and `UserContext::general_regs` and
-//! `general_regs_mut`. The 100-line Hello World kernel (`../hello/src/lib.rs`)
-//! is compiled against it without a single edit.
+//! Kernels import this crate as `ostd`. It implements a subset of Asterinas's
+//! OSTD API and shares the frame and heap implementations with OSTD.
+//! The [`klet`] module and fixed-grant statistics in [`mm::frame::allocator`]
+//! are specific to kernelets.
 //!
 //! Where real OSTD talks to hardware, vOSTD talks to the host through the service
 //! table of [`abi`]. It never calls a Linux symbol.
@@ -20,9 +15,21 @@
 //! what is virtualized is the machine beneath them. See [`vcpu`].
 
 #![no_std]
-#![feature(allocator_ext, linkage, negative_impls, sync_unsafe_cell)]
+#![feature(
+    alloc_error_handler,
+    linkage,
+    negative_impls,
+    ptr_metadata,
+    sync_unsafe_cell
+)]
 
 extern crate alloc;
+
+macro_rules! __log_prefix {
+    () => {
+        "vOSTD: "
+    };
+}
 
 pub mod abi;
 pub mod agent_channel;
@@ -36,8 +43,6 @@ pub mod irq;
 pub mod klet;
 pub mod log;
 pub mod mm;
-// The shared module also defines PanicGuard::forget for native RCU users.
-#[expect(dead_code)]
 pub mod panic;
 mod panic_dispatch;
 pub mod power;
@@ -51,7 +56,10 @@ pub mod util;
 pub(crate) mod utils;
 pub(crate) mod vcpu;
 
-pub use ostd_macros::{early_cmdline_parser, main, panic_handler};
+pub use ostd_macros::{
+    early_cmdline_parser, global_frame_allocator, global_heap_allocator,
+    global_heap_allocator_slot_map, main, panic_handler,
+};
 
 pub use self::{error::Error, prelude::Result};
 
@@ -91,17 +99,9 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     task::preempt::cpu_local::unmask_without_delivery();
 
     time::init(args.tsc_khz);
-    // SAFETY: The host retains the immutable page table until all carriers exit.
-    let grant = unsafe {
-        core::slice::from_raw_parts(
-            args.grant_pages_ptr as *const usize,
-            args.grant_len as usize / mm::PAGE_SIZE,
-        )
-    };
-    // SAFETY: the endovisor grants exclusive use of each aligned page and sorts
-    // the physical addresses before starting the guest.
-    unsafe { mm::frame::allocator::init(grant) };
-    mm::heap::init();
+    // SAFETY: Only the boot CPU enters here. The endovisor retains the exclusive
+    // mapping and all descriptor links until the last carrier exits.
+    unsafe { mm::frame::meta::init(args) };
     arch::cpu::context::init_fpu(args.fpu_area_size as usize);
 
     // The sandbox's command line, once the heap can hold it.
@@ -141,7 +141,11 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     if !cmdline.is_empty() {
         crate::early_println!("vOSTD: command line \"{}\"", cmdline);
     }
-    mm::heap::report();
+    crate::early_println!(
+        "vOSTD: {} usable grant pages, {} in use including heap",
+        mm::frame::allocator::total_frames(),
+        mm::frame::allocator::frames_in_use()
+    );
 
     // SAFETY: only the bootstrap vCPU enters here, once, after the heap is ready.
     unsafe { constructors::invoke() };

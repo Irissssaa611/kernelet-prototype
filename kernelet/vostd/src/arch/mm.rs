@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 
 use crate::{
     abi,
-    mm::{Paddr, PagingConstsTrait, PagingLevel},
+    mm::{HostPaddr, PagingConstsTrait, PagingLevel},
     task::preempt::cpu_local::with_irqs_masked,
     vcpu,
 };
@@ -44,8 +44,8 @@ pub(crate) fn is_current_space(id: u64) -> bool {
     vcpu::try_vrec().map_or(0, |rec| rec.space.load(Ordering::Relaxed)) == id
 }
 
-pub(crate) fn root_is_active(root: Paddr) -> bool {
+pub(crate) fn root_is_active(root: HostPaddr) -> bool {
     with_current_space(|id| {
-        id != 0 && abi::space_rec(id).root_paddr.load(Ordering::Relaxed) as Paddr == root
+        id != 0 && abi::space_rec(id).root_paddr.load(Ordering::Relaxed) == root.0 as u64
     })
 }

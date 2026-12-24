@@ -13,7 +13,7 @@
 //! The walk is the four-level x86-64 one; vOSTD refuses to start on a host
 //! that uses five levels.
 
-use super::{PAGE_SIZE, Paddr, PageFlags, Vaddr, paddr_to_vaddr};
+use super::{HostPaddr, PAGE_SIZE, PageFlags, Vaddr, host_paddr_to_vaddr};
 
 /// x86-64 page table entry bits.
 #[allow(dead_code)]
@@ -44,11 +44,11 @@ fn level_size(level: u32) -> usize {
 
 /// Reads entry `idx` of the table page at `node`, with one load.
 #[inline(always)]
-fn read_entry(node: Paddr, idx: usize) -> u64 {
+fn read_entry(node: HostPaddr, idx: usize) -> u64 {
     // SAFETY: `node` is a page-table page that cannot be freed under us (the
     // endovisor's reference on the address space holds off `exit_mmap()`), so
     // its direct-map alias is valid for reads, and `idx < 512`.
-    unsafe { core::ptr::read_volatile((paddr_to_vaddr(node) as *const u64).add(idx)) }
+    unsafe { core::ptr::read_volatile((host_paddr_to_vaddr(node) as *const u64).add(idx)) }
 }
 
 /// The table one entry above level 1 points to, or `None` if it is absent or a
@@ -56,18 +56,18 @@ fn read_entry(node: Paddr, idx: usize) -> u64 {
 /// permissions come from the leaf only, because under PTI the kernel's copy of
 /// a user PGD entry carries NX (arch/x86/mm/pti.c:157-159).
 #[inline(always)]
-fn child(e: u64) -> Option<Paddr> {
+fn child(e: u64) -> Option<HostPaddr> {
     if e & pte::PRESENT == 0 || e & pte::HUGE != 0 {
         None
     } else {
-        Some((e & pte::ADDR_MASK) as Paddr)
+        Some(HostPaddr((e & pte::ADDR_MASK) as usize))
     }
 }
 
 /// What a present leaf says.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Leaf {
-    pub(crate) paddr: Paddr,
+    pub(crate) host_paddr: HostPaddr,
     pub(crate) flags: PageFlags,
 }
 
@@ -89,7 +89,7 @@ fn leaf_of(e: u64) -> Option<Leaf> {
         flags |= PageFlags::DIRTY;
     }
     Some(Leaf {
-        paddr: (e & pte::ADDR_MASK) as Paddr,
+        host_paddr: HostPaddr((e & pte::ADDR_MASK) as usize),
         flags,
     })
 }
@@ -97,8 +97,8 @@ fn leaf_of(e: u64) -> Option<Leaf> {
 /// Walks the table at `root` for `va`. A leaf is returned only if every level
 /// is present and the user's.
 #[inline]
-pub(crate) fn walk(root: Paddr, va: Vaddr) -> Option<Leaf> {
-    if root == 0 {
+pub(crate) fn walk(root: HostPaddr, va: Vaddr) -> Option<Leaf> {
+    if root.0 == 0 {
         return None;
     }
     let mut node = root;
@@ -109,7 +109,7 @@ pub(crate) fn walk(root: Paddr, va: Vaddr) -> Option<Leaf> {
 }
 
 /// The first present leaf in `[va, end)`, skipping absent subtrees whole.
-pub(crate) fn next_present(root: Paddr, va: Vaddr, end: Vaddr) -> Option<Vaddr> {
+pub(crate) fn next_present(root: HostPaddr, va: Vaddr, end: Vaddr) -> Option<Vaddr> {
     let mut found = None;
     for_each_present_until(root, va, end, &mut |v, _| {
         found = Some(v);
@@ -118,21 +118,14 @@ pub(crate) fn next_present(root: Paddr, va: Vaddr, end: Vaddr) -> Option<Vaddr> 
     found
 }
 
-/// Calls `f` for every present leaf in `[va, end)`, in address order.
-pub(crate) fn for_each_present(root: Paddr, va: Vaddr, end: Vaddr, f: &mut dyn FnMut(Vaddr, Leaf)) {
-    for_each_present_until(root, va, end, &mut |v, l| {
-        f(v, l);
-        true
-    });
-}
-
-fn for_each_present_until(
-    root: Paddr,
+/// Visits present leaves in address order until the callback returns false.
+pub(super) fn for_each_present_until(
+    root: HostPaddr,
     va: Vaddr,
     end: Vaddr,
     f: &mut dyn FnMut(Vaddr, Leaf) -> bool,
 ) {
-    if root == 0 || va >= end {
+    if root.0 == 0 || va >= end {
         return;
     }
     visit(root, NR_LEVELS, 0, va, end, f);
@@ -141,7 +134,7 @@ fn for_each_present_until(
 /// Visits the part of `[va, end)` the table at `node` (covering from `base`)
 /// maps. Returns false to stop.
 fn visit(
-    node: Paddr,
+    node: HostPaddr,
     level: u32,
     base: Vaddr,
     va: Vaddr,

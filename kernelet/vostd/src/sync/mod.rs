@@ -4,9 +4,6 @@
 
 mod guard;
 mod mutex;
-// The native frame allocator uses the crate-private RcuDrop::into_inner.
-// vOSTD retains that shared RCU source and uses its own allocator.
-#[allow(dead_code)]
 mod rcu;
 mod rwarc;
 mod rwlock;

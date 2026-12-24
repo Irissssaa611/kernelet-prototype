@@ -17,8 +17,8 @@ pub struct CpuLocal<T> {
     slots: UnsafeCell<[T; MAX_CPUS]>,
 }
 
-// SAFETY: each virtual CPU only ever touches its own slot, and a caller must
-// hold a guard that pins it to that virtual CPU.
+// SAFETY: A local borrow pins the caller to the owning vCPU. Other vCPUs
+// may borrow the slot only when T is Sync.
 unsafe impl<T: Send> Sync for CpuLocal<T> {}
 
 impl<T> CpuLocal<T> {
@@ -32,8 +32,8 @@ impl<T> CpuLocal<T> {
     /// Returns this virtual CPU's copy.
     pub fn get_with<'a>(&'a self, guard: &'a crate::irq::DisabledLocalIrqGuard) -> &'a T {
         let index = super::PinCurrentCpu::current_cpu(guard).as_usize();
-        // SAFETY: the guard pins the current task to this virtual CPU, so
-        // nothing else touches this slot.
+        // SAFETY: The guard pins the caller to this slot's vCPU. Concurrent
+        // remote borrows require T: Sync and are also shared references.
         unsafe { &(*self.slots.get())[index] }
     }
 }

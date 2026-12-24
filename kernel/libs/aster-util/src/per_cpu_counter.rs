@@ -4,6 +4,9 @@
 
 use core::sync::atomic::{AtomicIsize, Ordering};
 
+#[cfg(feature = "kernelet")]
+use kernelet_allocators::{CpuLocalBox, alloc_cpu_local};
+#[cfg(feature = "native")]
 use osdk_heap_allocator::{CpuLocalBox, alloc_cpu_local};
 use ostd::cpu::{CpuId, all_cpus};
 

@@ -9,7 +9,7 @@
  * to load with vsyscall emulation or user protection keys, and the counters
  * printed at unload, the totals of every sandbox, which end with "endovisor
  * unloaded" and which the tests read: the guest clock and virtual interrupts,
- * the kicks, STATS, MEMSTATS, the kills, the heap, the kernelet stacks and
+ * the kicks, STATS, MEMSTATS, the kills, the grant, the kernelet stacks and
  * the carrier records.
  */
 
@@ -643,22 +643,16 @@ static void __exit klet_exit(void)
 		atomic_read(&t->n.kills_in_service),
 		atomic_read(&t->n.kills_in_kernelet));
 	{
-		s64 allocs = atomic64_read(&t->heap_allocs);
-		s64 frees = atomic64_read(&t->heap_frees);
-		s64 reaped = atomic64_read(&t->heap_reaped);
-		s64 bad = atomic64_read(&t->heap_bad_frees);
+		s64 allocated = atomic64_read(&t->grant_allocated);
+		s64 released = atomic64_read(&t->grant_released);
 
-		pr_info("kernelet: heap: %lld blocks allocated, %lld freed by the kernelet, %lld freed at teardown, %lld live\n",
-			allocs, frees, reaped, allocs - frees - reaped);
-		if (bad)
-			pr_warn("kernelet: heap: %lld mem_free call(s) refused: not a block mem_alloc handed out\n",
-				bad);
-		pr_info("kernelet: kernelet stacks: %d made, %d returned, %d live\n",
-			atomic_read(&t->kstack_total),
-			atomic_read(&t->kstack_returned),
-			atomic_read(&t->kstack_total) -
-				atomic_read(&t->kstack_returned));
+		pr_info("kernelet: grant: %lld pages allocated, %lld released, %lld live\n",
+			allocated, released, allocated - released);
 	}
+	pr_info("kernelet: kernelet stacks: %d made, %d returned, %d live\n",
+		atomic_read(&t->kstack_total), atomic_read(&t->kstack_returned),
+		atomic_read(&t->kstack_total) -
+			atomic_read(&t->kstack_returned));
 	pr_info("kernelet: carrier records: %d made, %d freed, %d live\n",
 		atomic_read(&t->carriers_made), atomic_read(&t->carriers_freed),
 		atomic_read(&t->carriers_made) -

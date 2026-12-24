@@ -11,7 +11,7 @@ path = "src/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
-ostd = { package = "vostd", path = "../../../vostd" }
+ostd.workspace = true
 
 [lints]
 workspace = true

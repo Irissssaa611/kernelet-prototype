@@ -771,15 +771,14 @@ static int klet_prot_to_pgprot(u32 prot, pgprot_t *out)
 
 /* Called with the area's read lock held. */
 static s64 klet_space_insert(struct klet_space *sp, struct vm_area_struct *vma,
-			     u64 va, u64 paddr, pgprot_t pgprot)
+			     u64 va, u64 host_paddr, u64 page_index,
+			     pgprot_t pgprot)
 {
-	unsigned long pfn = paddr >> PAGE_SHIFT;
+	unsigned long pfn = host_paddr >> PAGE_SHIFT;
 	struct klet_pte_ctx ctx = { .done = false };
 	vm_fault_t ret;
 
-	/* The grant check: the frame must be this kernelet's. */
-	if ((paddr & ~PAGE_MASK) || !pfn_valid(pfn) ||
-	    !klet_owns_frame(sp->inst, paddr))
+	if (!klet_owns_frame(sp->inst, host_paddr, page_index))
 		return -KLET_NOT_OWNED;
 	if ((va & ~PAGE_MASK) || va < sp->start || va >= sp->end)
 		return -KLET_INVALID;
@@ -809,7 +808,8 @@ static void klet_test_sleep(u32 prot)
 		msleep(klet_test_sleep_ms);
 }
 
-s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 paddr, u32 prot)
+s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 host_paddr,
+		   u32 prot, u64 page_index)
 {
 	struct vm_area_struct *vma;
 	struct klet_space *sp;
@@ -829,7 +829,7 @@ s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 paddr, u32 prot)
 		klet_space_put(sp);
 		return -KLET_INVALID;
 	}
-	err = klet_space_insert(sp, vma, va, paddr, pgprot);
+	err = klet_space_insert(sp, vma, va, host_paddr, page_index, pgprot);
 	mmap_read_unlock(sp->mm);
 	klet_space_put(sp);
 	return err;

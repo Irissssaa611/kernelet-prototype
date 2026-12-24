@@ -2,6 +2,7 @@
 
 //! Recoverable user-copy faults delivered to the guest memory manager.
 
+use super::HostPaddr;
 use crate::arch::cpu::context::{CpuException, PageFaultErrorCode, RawPageFaultInfo};
 
 /// Guest memory policy invoked when a kernel copy faults on a guest virtual address.
@@ -20,7 +21,7 @@ pub(super) enum Access {
 }
 
 pub(super) struct Fault {
-    pub root: usize,
+    pub root: HostPaddr,
     pub address: usize,
     pub present: bool,
     pub access: Access,

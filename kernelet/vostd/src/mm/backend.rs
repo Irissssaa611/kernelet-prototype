@@ -10,7 +10,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Paddr, Vaddr};
+use super::{HasPaddr, HostPaddr, Paddr, UFrame, Vaddr, frame::meta};
 use crate::{abi, abi::svc, sync::r2};
 
 /// `vm_map` cannot fail on the tree (`vm_space.rs:365`): a page-table page
@@ -70,8 +70,8 @@ impl Backend {
 
     /// The physical address of Linux's `mm->pgd`.
     #[inline]
-    pub(crate) fn root(&self) -> Paddr {
-        self.rec.root_paddr.load(Ordering::Relaxed) as Paddr
+    pub(crate) fn root(&self) -> HostPaddr {
+        HostPaddr(self.rec.root_paddr.load(Ordering::Relaxed) as usize)
     }
 
     #[inline]
@@ -85,10 +85,13 @@ impl Backend {
     }
 
     /// Maps one frame. Ends the kernelet if the host cannot.
-    pub(crate) fn map(&self, va: Vaddr, paddr: Paddr, prot: u32) {
+    pub(super) fn map(&self, va: Vaddr, frame: &UFrame, prot: u32) {
+        let paddr = frame.paddr();
+        let (host, index) = meta::to_host(paddr);
         sleeping("vm_map");
-        // SAFETY: the endovisor checks the frame against the grant.
-        let r = unsafe { (svc().vm_map)(self.id, va as u64, paddr as u64, prot) };
+        // SAFETY: The caller retains the frame until the host checks the
+        // physical address against its private grant array and maps the page.
+        let r = unsafe { (svc().vm_map)(self.id, va as u64, host.0 as u64, prot, index as u64) };
         if r < 0 {
             map_failed(va, paddr, r);
         }

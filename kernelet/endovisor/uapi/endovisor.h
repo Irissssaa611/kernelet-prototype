@@ -128,8 +128,8 @@ struct klet_kind_list {
 // `kind` identifies the registered image (`ENOENT` for an unknown kind).
 // `nr_vcpus` must be in the inclusive range from one through
 // `min(image_max_vcpus, KLET_MAX_VCPUS)`.
-// `memory_initial` is what the kernelet is given before it boots;
-// `memory_max` is the ceiling for memory granted in response to the kernelet's own requests.
+// `memory_initial` sets the fixed grant for frame metadata, frames and the heap.
+// `memory_max` bounds that grant at creation.
 // Both are in bytes, rounded up to whole 2 MiB units.
 // `max_tasks` bounds the kernelet's own tasks,
 // each of which costs the host a kernelet stack.
@@ -138,7 +138,8 @@ struct klet_kind_list {
 // Currently, `flags` must be zero.
 //
 // The ioctl fails with `EINVAL` if `nr_vcpus` is out of range,
-// `memory_initial` exceeds `memory_max`, `cmdline_len` exceeds `KLET_CMDLINE_MAX`,
+// `memory_initial` is zero or exceeds 4 GiB or `memory_max` after rounding,
+// either memory size overflows during rounding, `cmdline_len` exceeds `KLET_CMDLINE_MAX`,
 // or `flags` is nonzero.
 // It fails with `ENOSPC` if the endovisor's table of sandboxes is full.
 //

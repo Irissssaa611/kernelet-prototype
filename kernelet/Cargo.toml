@@ -1,12 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["vostd", "poc/kernels/hello", "poc/kernels/probe", "poc/kernels/yield", "poc/kernels/sched", "poc/kernels/mem", "poc/kernels/pie", "poc/kernels/panic"]
+members = ["vostd", "allocators", "poc/kernels/ostd", "poc/kernels/hello", "poc/kernels/probe", "poc/kernels/yield", "poc/kernels/sched", "poc/kernels/mem", "poc/kernels/pie", "poc/kernels/panic"]
 
 [workspace.package]
 edition = "2024"
 
 [workspace.dependencies]
 align_ext = { path = "../ostd/libs/align_ext" }
+ostd = { package = "poc-ostd", path = "poc/kernels/ostd" }
 
 # The one lint setting of the Asterinas workspace the kernels need: OSTD's
 # `#[ostd::main]` expands to code under `cfg(ktest)`, Asterinas's test

@@ -24,9 +24,9 @@ use ostd_pod::Pod;
 pub use traits::{FallibleVmRead, FallibleVmWrite, VmIo, VmIoFill, VmIoOnce};
 
 use super::{
-    PAGE_SIZE, Paddr, Vaddr,
+    HostPaddr, PAGE_SIZE, Vaddr,
     fault::{Access, Fault},
-    paddr_to_vaddr, page_table,
+    host_paddr_to_vaddr, page_table,
 };
 use crate::{Error, prelude::Result};
 
@@ -39,12 +39,12 @@ pub struct Fallible;
 /// Where the bytes are.
 #[derive(Clone, Copy)]
 enum Region {
-    /// A run of host kernel virtual addresses; always the linear map here.
+    /// A run of kernel virtual addresses, including sandbox memory.
     Kernel { cursor: usize, end: usize },
     /// A run of tenant virtual addresses, to be walked through the page table
     /// whose root is `root`.
     User {
-        root: Paddr,
+        root: HostPaddr,
         cursor: Vaddr,
         end: Vaddr,
     },
@@ -57,7 +57,7 @@ impl Region {
         }
     }
 
-    fn root(&self) -> Option<Paddr> {
+    fn root(&self) -> Option<HostPaddr> {
         match *self {
             Self::Kernel { .. } => None,
             Self::User { root, .. } => Some(root),
@@ -101,7 +101,7 @@ impl Region {
                     .ok_or(fault)?;
                 let offset = cursor % PAGE_SIZE;
                 Ok((
-                    (paddr_to_vaddr(leaf.paddr) + offset) as *mut u8,
+                    (host_paddr_to_vaddr(leaf.host_paddr) + offset) as *mut u8,
                     (PAGE_SIZE - offset).min(end - cursor),
                 ))
             }
@@ -298,9 +298,9 @@ impl VmReader<'_, Fallible> {
     ///
     /// # Safety
     ///
-    /// `root` must be the root of a page table of one of this kernelet's spaces, and
-    /// `vaddr..vaddr + len` must be a user-space range.
-    pub(crate) unsafe fn from_space(root: Paddr, vaddr: Vaddr, len: usize) -> Self {
+    /// The caller must keep the owning `VmSpace` and its page-table root
+    /// alive for the entire borrow. `vaddr..vaddr + len` must be a user range.
+    pub(crate) unsafe fn from_space(root: HostPaddr, vaddr: Vaddr, len: usize) -> Self {
         Self {
             region: Region::User {
                 root,
@@ -480,7 +480,7 @@ impl VmWriter<'_, Fallible> {
     /// # Safety
     ///
     /// As [`VmReader::from_space`].
-    pub(crate) unsafe fn from_space(root: Paddr, vaddr: Vaddr, len: usize) -> Self {
+    pub(crate) unsafe fn from_space(root: HostPaddr, vaddr: Vaddr, len: usize) -> Self {
         Self {
             region: Region::User {
                 root,

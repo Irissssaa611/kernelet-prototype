@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! OSDK frame allocation over a fixed grant shared by all vCPUs.
+
+use core::alloc::Layout;
+
+use ostd::{
+    cpu::{self, PinCurrentCpu},
+    cpu_local, irq,
+    mm::{
+        PAGE_SIZE, Paddr,
+        frame::{GlobalFrameAllocator, allocator},
+    },
+    sync::{LocalIrqDisabled, SpinLock},
+    util::id_set::Id,
+};
+
+use crate::{cache::LocalAllocator, pools};
+
+/// Allocates data pages from the sandbox's fixed grant.
+pub struct FrameAllocator;
+
+// Keep adjacent vCPUs' local allocators on separate cache lines.
+#[repr(align(64))]
+struct Local(SpinLock<LocalAllocator, LocalIrqDisabled>);
+
+cpu_local! {
+    static LOCAL: Local = Local(SpinLock::new(LocalAllocator::new()));
+}
+
+impl GlobalFrameAllocator for FrameAllocator {
+    fn alloc(&self, layout: Layout) -> Option<Paddr> {
+        let size = layout.size();
+        if size == 0 || !size.is_multiple_of(PAGE_SIZE) {
+            return None;
+        }
+
+        let guard = irq::disable_local();
+        let addr = LOCAL.get_with(&guard).0.lock().alloc(layout);
+        let addr = addr.or_else(|| reclaim_and_alloc(&guard, layout))?;
+        allocator::report_allocated(size / PAGE_SIZE);
+        Some(addr)
+    }
+
+    fn dealloc(&self, addr: Paddr, size: usize) {
+        let guard = irq::disable_local();
+        let mut local = LOCAL.get_with(&guard).0.lock();
+        // Stop charging the pages before another vCPU can acquire them.
+        allocator::report_deallocated(size / PAGE_SIZE);
+        local.dealloc(addr, size);
+    }
+
+    fn add_free_memory(&self, addr: Paddr, size: usize) {
+        pools::add_free_memory(addr, size);
+    }
+}
+
+/// Reassemble free runs even if their pages are cached by idle vCPUs.
+///
+/// Enter with no pool locks.
+/// Take local locks in ascending CPU order before the global pool.
+/// Keep them through the retry so no peer can refill.
+#[cold]
+fn reclaim_and_alloc(guard: &irq::DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
+    let mut locals = [const { None }; cpu::MAX_CPUS];
+    for cpu in cpu::all_cpus() {
+        locals[cpu.as_usize()] = Some(LOCAL.get_on_cpu(cpu).0.lock());
+    }
+    // A cached three-page run can satisfy the request even when there
+    // is no aligned four-page buddy from which to carve it.
+    for local in locals.iter_mut().flatten() {
+        if let Some(addr) = local.alloc(layout) {
+            return Some(addr);
+        }
+    }
+    for local in locals.iter_mut().flatten() {
+        local.drain();
+    }
+    locals[guard.current_cpu().as_usize()]
+        .as_mut()
+        .unwrap()
+        .alloc(layout)
+}

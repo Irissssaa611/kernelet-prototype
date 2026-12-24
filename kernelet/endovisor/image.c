@@ -398,12 +398,13 @@ static int klet_image_entry(struct klet_kind *kind)
 		      ~KLET_BOOT_PLATFORM_REQUIREMENTS;
 	unsupported &= ~(KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT |
 			 KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS |
-			 KLET_BOOT_SYSCALL_FRAME);
-	// Both sides must agree on the task stack size and the user context
-	// layout before the first carrier starts.
+			 KLET_BOOT_SYSCALL_FRAME | KLET_BOOT_FIXED_GRANT);
+	// Reject incompatible task, user context and grant layouts
+	// before the first carrier starts.
 	if (!entry->max_vcpus || unsupported ||
 	    !(entry->boot_requirements & KLET_BOOT_IRQ_STACK) ||
-	    !(entry->boot_requirements & KLET_BOOT_SYSCALL_FRAME))
+	    !(entry->boot_requirements & KLET_BOOT_SYSCALL_FRAME) ||
+	    !(entry->boot_requirements & KLET_BOOT_FIXED_GRANT))
 		return -ENOEXEC;
 	kind->max_vcpus = entry->max_vcpus;
 	kind->boot_requirements = entry->boot_requirements;

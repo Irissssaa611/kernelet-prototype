@@ -49,6 +49,7 @@ const KLET_BOOT_IRQ_STACK: u32 = 1 << 4;
 const KLET_BOOT_DEFER_TLS: u32 = 1 << 5;
 const KLET_BOOT_NO_PKU: u32 = 1 << 6;
 const KLET_BOOT_SYSCALL_FRAME: u32 = 1 << 7;
+const KLET_BOOT_FIXED_GRANT: u32 = 1 << 8;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -65,10 +66,14 @@ pub(crate) const KLET_RUN_KERNEL_EVENT: u64 = 3;
 pub struct BootArgs {
     /// Must equal [`KLET_VERSION`].
     pub abi_version: u64,
-    /// Pointer to the sorted immutable physical address of each granted page.
-    pub grant_pages_ptr: u64,
+    /// First sandbox physical address, also the base of the metadata array.
+    pub grant_base: u64,
     /// The length of the grant in bytes.
     pub grant_len: u64,
+    /// Address of Linux's descriptor for host PFN zero.
+    pub vmemmap_base: u64,
+    /// Stride of the host's `struct page` array, in bytes.
+    pub sizeof_struct_page: u64,
     /// The base of the host's linear (direct) map: `vaddr = base + paddr`.
     pub linear_map_base: u64,
     /// The number of virtual CPUs the sandbox has.
@@ -176,10 +181,6 @@ pub struct Services {
     /// Writes one line of the kernel log: vOSTD's own lines. No trailing
     /// newline.
     pub log_write: unsafe extern "C" fn(ptr: *const u8, len: u64),
-    /// Allocates `size` bytes aligned to `align` from the host's heap.
-    pub mem_alloc: unsafe extern "C" fn(size: u64, align: u64) -> *mut u8,
-    /// Frees a block from [`Services::mem_alloc`].
-    pub mem_free: unsafe extern "C" fn(ptr: *mut u8, size: u64, align: u64),
     /// Jump target for user entry. Never call this as a Rust or C function.
     /// RDI holds the raw context and RSI the continuation on the guest stack.
     /// The continuation receives the reason in RAX.
@@ -196,8 +197,16 @@ pub struct Services {
     /// Records the vCPU's current space (0: none), which the carrier adopts on
     /// its way to user mode. Never sleeps.
     pub vm_activate: unsafe extern "C" fn(space: u64) -> i64,
-    /// Maps one frame of the grant. Sleeps when a page-table page is needed.
-    pub vm_map: unsafe extern "C" fn(space: u64, va: u64, paddr: u64, prot: u32) -> i64,
+    /// Maps a data frame whose host physical address is `host_paddr`.
+    /// `page_index` counts from the grant base, including the reserved metadata pages.
+    /// Sleeps when a page-table page is needed.
+    pub vm_map: unsafe extern "C" fn(
+        space: u64,
+        va: u64,
+        host_paddr: u64,
+        prot: u32,
+        page_index: u64,
+    ) -> i64,
     /// Clears every present entry of a range (clipped to the area) and flushes
     /// it before returning. The count is vOSTD's own. Sleeps.
     pub vm_unmap: unsafe extern "C" fn(space: u64, va: u64, len: u64) -> i64,
@@ -373,6 +382,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_DEFER_TLS
         | KLET_BOOT_NO_PKU
         | KLET_BOOT_SYSCALL_FRAME
+        | KLET_BOOT_FIXED_GRANT
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

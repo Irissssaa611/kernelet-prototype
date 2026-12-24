@@ -32,12 +32,8 @@
  * before returning. Guest guards stay with the vCPU across these calls and
  * across Linux context switches.
  *
- * Also here, because they belong to the sandbox and end with its carriers: the
- * kernelet-stack pool, and the kernelet's heap, kmalloc with a table of every
- * block mem_alloc handed out and mem_free has not taken back. When the last
- * carrier's lifeline closes, klet_sandbox_gone() frees the sandbox's address
- * spaces, every block still in the table and the whole stack pool, so that
- * nothing the kernelet held outlives the sandbox's carriers.
+ * When the last carrier's lifeline closes, klet_sandbox_gone() releases
+ * the sandbox's address spaces and kernelet-stack pool.
  */
 
 #include <linux/cgroup.h>
@@ -412,26 +408,17 @@ static void klet_detach(struct klet_carrier *c)
 	}
 }
 
-/*
- * The sandbox's last carrier is gone: everything the kernelet held goes back to
- * Linux now. Its address spaces; whatever the kernelet still held on its heap,
- * which is all of it for a kernelet that was stopped or evicted in mid-flight;
- * and the whole kernelet-stack pool, the stacks of the tasks it never ended
- * included. No kernelet code can be running, since every carrier that could
- * run it has died, and nothing of the endovisor's still points into any of
- * it. The rest (the grant, the exec files, the console and log, the control
- * group) goes when the sandbox is destroyed (sandbox.c).
- */
+// Remove all tenant mappings once the last carrier has gone.
+// The grant, including the guest heap, survives until the last descriptor
+// closes and `klet_sandbox_destroy()` releases the backing pages.
 void klet_sandbox_gone(struct klet_inst *inst)
 {
-	unsigned long blocks, bytes;
 	unsigned int stacks, busy;
 
 	klet_spaces_destroy(inst);
-	blocks = klet_heap_destroy(inst, &bytes);
 	stacks = klet_kstack_pool_destroy(inst, &busy);
-	pr_info("kernelet: sandbox %d is gone: %lu heap block(s) the kernelet still held freed (%lu bytes), %u kernelet stack(s) returned to vmalloc (%u still in use)\n",
-		inst->slot, blocks, bytes, stacks, busy);
+	pr_info("kernelet: sandbox %d is gone: %u kernelet stack(s) returned to vmalloc (%u still in use)\n",
+		inst->slot, stacks, busy);
 }
 
 /* The lifeline was closed: this is the death notice. */
@@ -1637,228 +1624,6 @@ static void klet_do_out_write(struct klet_inst *inst, struct klet_out *out,
 		       out == &inst->log ? "\n" : "");
 }
 
-/*
- * The kernelet's heap uses kvmalloc, and it is the sandbox's: every block is
- * recorded in inst->heap from mem_alloc to mem_free, so that whatever the
- * kernelet still holds when the sandbox ends (its tasks, its address spaces,
- * its run queues, everything a Box, Vec or Arc kept alive at the stop or the
- * eviction) is freed then, and uncharged from the sandbox's memory cgroup,
- * rather than leaked for good.
- *
- * The record is the endovisor's, outside the blocks: a table of the blocks
- * kvmalloc returned, indexed by a small number, with a stack of the numbers
- * not in use, so that recording a block and forgetting it are each a few
- * instructions under a spin lock. A block's number is written in the eight
- * bytes below the address the kernelet is given, and mem_free trusts it no
- * further than as a guess: it frees only if the table holds a block under that
- * number and that block's address for the kernelet, computed again, is the
- * pointer being freed. A pointer mem_alloc did not hand out, or one whose
- * number the kernelet overwrote, is refused instead of passed to kvfree, and
- * the endovisor never writes through anything it read from a block.
- *
- * The table doubles when it is full, allocated outside the lock; it never
- * shrinks while the sandbox lives, and it stops at KLET_HEAP_MAX blocks live
- * at once, beyond which mem_alloc fails: 2^24 blocks, a 256 MiB table of
- * addresses and sizes and a 64 MiB stack of numbers, far more than any kernel proper
- * here holds, and well short of the sizes at which kvmalloc() itself would
- * refuse with a warning.
- *
- * Every allocation the kernelet causes here is __GFP_NOWARN: what it asks for
- * is the kernelet's business, often the tenant's (the hello kernel allocates
- * a buffer of whatever length a tenant passes to write), and a failure is an
- * answer the kernelet gets, as NULL, not a fault of the host to warn about.
- */
-#define KLET_HEAP_FIRST 256
-#define KLET_HEAP_MAX (1u << 24)
-#define KLET_HEAP_GFP (GFP_KERNEL_ACCOUNT | __GFP_NOWARN)
-
-void klet_heap_init(struct klet_inst *inst)
-{
-	spin_lock_init(&inst->heap.lock);
-}
-
-/*
- * Where in a block the kernelet's address is: past the block's number, and
- * aligned. kmalloc aligns every block to 8 at least, so that is at most
- * `align` bytes in, and a block of size + align bytes always has room.
- */
-static void *klet_heap_ptr(void *base, u64 align)
-{
-	return PTR_ALIGN((char *)base + sizeof(u64), align);
-}
-
-static u64 klet_heap_align(u64 align)
-{
-	return align < sizeof(u64) ? sizeof(u64) : align;
-}
-
-/* Called with the heap's lock held, and returns with it held. */
-static int klet_heap_grow(struct klet_heap *h)
-{
-	while (!h->nr_free) {
-		u32 old = h->size, size = old ? old * 2 : KLET_HEAP_FIRST, n;
-		struct klet_heap_block *block, *old_block;
-		u32 *free, *old_free;
-
-		if (old >= KLET_HEAP_MAX)
-			return -ENOMEM;
-		spin_unlock(&h->lock);
-		block = kvcalloc(size, sizeof(*block), KLET_HEAP_GFP);
-		free = kvmalloc_array(size, sizeof(*free), KLET_HEAP_GFP);
-		spin_lock(&h->lock);
-		if (!block || !free || h->size != old) {
-			/* No memory, or another carrier grew it meanwhile. */
-			spin_unlock(&h->lock);
-			kvfree(block);
-			kvfree(free);
-			spin_lock(&h->lock);
-			if (h->size == old)
-				return -ENOMEM;
-			continue;
-		}
-		if (old) {
-			memcpy(block, h->block, old * sizeof(*block));
-			/* Other carriers may have freed slots while we allocated. */
-			memcpy(free, h->free, h->nr_free * sizeof(*free));
-		}
-		/* The new numbers, lowest on top. */
-		for (n = size; n > old; n--)
-			free[h->nr_free++] = n - 1;
-		old_block = h->block;
-		old_free = h->free;
-		h->block = block;
-		h->free = free;
-		h->size = size;
-		spin_unlock(&h->lock);
-		kvfree(old_block);
-		kvfree(old_free);
-		spin_lock(&h->lock);
-	}
-	return 0;
-}
-
-static void *klet_do_mem_alloc(struct klet_inst *inst, u64 size, u64 align)
-{
-	struct klet_heap *h = &inst->heap;
-	void *base, *ptr;
-	u32 n;
-
-	// kvmalloc accepts at most INT_MAX bytes. Include the header and
-	// alignment padding before passing the caller's request to Linux.
-	align = klet_heap_align(align);
-	if (!is_power_of_2(align) || align > INT_MAX || size > INT_MAX - align)
-		return NULL;
-
-	/*
-	 * Charged to the memory cgroup of the calling carrier, the sandbox's,
-	 * and so is the table.
-	 */
-	base = kvmalloc(size + align, KLET_HEAP_GFP);
-	if (!base)
-		return NULL;
-
-	spin_lock(&h->lock);
-	if (unlikely(!h->nr_free) && klet_heap_grow(h)) {
-		spin_unlock(&h->lock);
-		kvfree(base);
-		return NULL;
-	}
-	n = h->free[--h->nr_free];
-	h->block[n].base = base;
-	h->block[n].bytes = size + align;
-	spin_unlock(&h->lock);
-
-	ptr = klet_heap_ptr(base, align);
-	((u64 *)ptr)[-1] = n;
-	atomic64_inc(&inst->heap_allocs);
-	return ptr;
-}
-
-static void klet_do_mem_free(struct klet_inst *inst, void *ptr, u64 align)
-{
-	struct klet_heap *h = &inst->heap;
-	void *base = NULL;
-	u64 n;
-
-	if (!ptr)
-		return;
-	/*
-	 * The number is read without trusting the pointer: one that is not a
-	 * block's, say a kernelet stack's base just past vmalloc's guard page,
-	 * may have nothing mapped below it, and a plain load would oops the
-	 * host. get_kernel_nofault() refuses user addresses as well.
-	 *
-	 * What the table cannot catch is a double free after kmalloc has handed
-	 * the same address out again for a later block: the number and the
-	 * address then match the new block, and the second free frees it, so
-	 * that the kernelet goes on using memory kmalloc may give to Linux.
-	 * Safe Rust cannot free twice; only a bug in vOSTD's unsafe code can,
-	 * and such a bug can corrupt the host whatever this function does. The
-	 * table guards against a pointer that was never a block, not against
-	 * that.
-	 */
-	if (get_kernel_nofault(n, (u64 *)ptr - 1))
-		n = U64_MAX;
-
-	spin_lock(&h->lock);
-	if (n < h->size && h->block[n].base &&
-	    klet_heap_ptr(h->block[n].base, klet_heap_align(align)) == ptr) {
-		base = h->block[n].base;
-		h->block[n].base = NULL;
-		h->free[h->nr_free++] = n;
-	}
-	spin_unlock(&h->lock);
-
-	if (!base) {
-		atomic64_inc(&inst->heap_bad_frees);
-		pr_warn_ratelimited(
-			"kernelet: mem_free of %px, which mem_alloc did not hand out\n",
-			ptr);
-		return;
-	}
-	kvfree(base);
-	atomic64_inc(&inst->heap_frees);
-}
-
-/*
- * Frees every block the kernelet did not, when the sandbox ends: no carrier is
- * left, so no kernelet code can run, and nothing the endovisor still holds
- * points into the heap (a carrier's register context, the one pointer it
- * keeps there between calls, went with the carrier). Returns how many blocks
- * it freed, and their size in *bytes. The heap is left empty and usable.
- */
-unsigned long klet_heap_destroy(struct klet_inst *inst, unsigned long *bytes)
-{
-	struct klet_heap *h = &inst->heap;
-	unsigned long count = 0, sum = 0;
-	struct klet_heap_block *block;
-	u32 *free, size, n;
-
-	spin_lock(&h->lock);
-	block = h->block;
-	free = h->free;
-	size = h->size;
-	h->block = NULL;
-	h->free = NULL;
-	h->size = 0;
-	h->nr_free = 0;
-	spin_unlock(&h->lock);
-
-	for (n = 0; n < size; n++) {
-		if (!block[n].base)
-			continue;
-		sum += block[n].bytes;
-		kvfree(block[n].base);
-		count++;
-	}
-	kvfree(block);
-	kvfree(free);
-	atomic64_add(count, &inst->heap_reaped);
-	if (bytes)
-		*bytes = sum;
-	return count;
-}
-
 static s64 klet_do_console_read_byte(struct klet_inst *inst)
 {
 	bool was_full, got_byte;
@@ -2205,12 +1970,6 @@ void klet_svc_body(struct klet_svc_args *args)
 	case KLET_SVC_CONSOLE_READ_BYTE:
 		args->ret = klet_do_console_read_byte(c->inst);
 		break;
-	case KLET_SVC_MEM_ALLOC:
-		args->ret = (u64)klet_do_mem_alloc(c->inst, args->a0, args->a1);
-		break;
-	case KLET_SVC_MEM_FREE:
-		klet_do_mem_free(c->inst, (void *)args->a0, args->a2);
-		break;
 	case KLET_SVC_KSTACK_ALLOC:
 		args->ret = klet_kstack_alloc(c->inst, KLET_TASK_STACK_SIZE);
 		break;
@@ -2261,7 +2020,7 @@ void klet_svc_body(struct klet_svc_args *args)
 		break;
 	case KLET_SVC_VM_MAP:
 		args->ret = (u64)klet_do_vm_map(c, args->a0, args->a1, args->a2,
-						(u32)args->a3);
+						(u32)args->a3, args->a4);
 		break;
 	case KLET_SVC_VM_UNMAP:
 		args->ret =
@@ -2301,8 +2060,8 @@ void klet_svc_body(struct klet_svc_args *args)
 
 /*
  * The stub proper, on the kernelet stack: find the carrier, pack the arguments,
- * and run the service body on the Linux stack. klet_svc_enter5 is the same for
- * the one service with more than three arguments.
+ * and run the service body on the Linux stack. klet_svc_enter5 handles
+ * services with more than three arguments.
  */
 static u64 klet_svc_enter5(u64 op, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
 {
@@ -2405,16 +2164,6 @@ static s64 klet_svc_console_read_byte(void)
 	return (s64)klet_svc_enter(KLET_SVC_CONSOLE_READ_BYTE, 0, 0, 0);
 }
 
-static void *klet_svc_mem_alloc(u64 size, u64 align)
-{
-	return (void *)klet_svc_enter(KLET_SVC_MEM_ALLOC, size, align, 0);
-}
-
-static void klet_svc_mem_free(void *ptr, u64 size, u64 align)
-{
-	klet_svc_enter(KLET_SVC_MEM_FREE, (u64)ptr, size, align);
-}
-
 static s64 klet_svc_vm_create(void)
 {
 	return (s64)klet_svc_enter(KLET_SVC_VM_CREATE, 0, 0, 0);
@@ -2430,9 +2179,11 @@ static s64 klet_svc_vm_activate(u64 space)
 	return (s64)klet_svc_enter(KLET_SVC_VM_ACTIVATE, space, 0, 0);
 }
 
-static s64 klet_svc_vm_map(u64 space, u64 va, u64 paddr, u32 prot)
+static s64 klet_svc_vm_map(u64 space, u64 va, u64 host_paddr, u32 prot,
+			   u64 page_index)
 {
-	return (s64)klet_svc_enter5(KLET_SVC_VM_MAP, space, va, paddr, prot, 0);
+	return (s64)klet_svc_enter5(KLET_SVC_VM_MAP, space, va, host_paddr,
+				    prot, page_index);
 }
 
 static s64 klet_svc_vm_unmap(u64 space, u64 va, u64 len)
@@ -2561,8 +2312,6 @@ static void klet_svc_stop(u64 code)
 const struct klet_services klet_services = {
 	.abi_version = KLET_VERSION,
 	.log_write = klet_svc_log_write,
-	.mem_alloc = klet_svc_mem_alloc,
-	.mem_free = klet_svc_mem_free,
 	.user_run = klet_user_run,
 	.vm_create = klet_svc_vm_create,
 	.vm_destroy = klet_svc_vm_destroy,

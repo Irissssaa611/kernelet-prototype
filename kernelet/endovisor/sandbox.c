@@ -17,8 +17,6 @@
 
 #include <linux/anon_inodes.h>
 #include <linux/binfmts.h>
-#include <linux/bsearch.h>
-#include <linux/sort.h>
 #include <linux/cgroup.h>
 #include <linux/cred.h>
 #include <linux/file.h>
@@ -28,6 +26,7 @@
 #include <linux/kfifo.h>
 #include <linux/memcontrol.h>
 #include <linux/mm.h>
+#include <linux/nospec.h>
 #include <linux/random.h>
 #include <linux/sched/mm.h>
 #include <linux/module.h>
@@ -334,7 +333,6 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	max = round_up(cr.memory_max, KLET_GRANT_UNIT);
 	if (initial > max)
 		return -EINVAL;
-	/* The image receives an immutable table of physical frame addresses. */
 	if (initial == 0 || initial > KLET_GRANT_MAX)
 		return -EINVAL;
 
@@ -375,7 +373,6 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	INIT_DELAYED_WORK(&inst->proxy_watch, klet_watch_proxy);
 	spin_lock_init(&inst->console.lock);
 	spin_lock_init(&inst->log.lock);
-	klet_heap_init(inst);
 	inst->nr_vcpus = cr.nr_vcpus;
 	inst->memory_initial = initial;
 	inst->memory_max = max;
@@ -663,31 +660,58 @@ static int klet_sample_boot_clock(struct klet_inst *inst)
 	return -EAGAIN;
 }
 
-static int compare_paddr(const void *a, const void *b)
-{
-	u64 x = *(const u64 *)a, y = *(const u64 *)b;
+// vOSTD computes the host PFN from `vmemmap` and follows the reverse
+// pointer in the fourth owner word of each ordinary Linux page.
+static_assert(IS_ENABLED(CONFIG_SPARSEMEM_VMEMMAP));
+static_assert(PAGE_SIZE == 4096);
+static_assert(offsetof(struct page, __folio_index) == 32);
+static_assert(sizeof_field(struct page, __folio_index) == sizeof(void *));
 
-	return (x > y) - (x < y);
+// Only data pages may appear in tenant page tables.
+// Compare the exact address to the private array so that neither an
+// untrusted PFN nor a guest-provided pointer is ever dereferenced.
+bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
+		     u64 page_index)
+{
+	unsigned long total = inst->memory_initial >> PAGE_SHIFT;
+	unsigned long first =
+		DIV_ROUND_UP(total * sizeof(struct klet_meta_slot), PAGE_SIZE);
+
+	if (page_index < first || page_index >= total)
+		return false;
+	page_index = array_index_nospec(page_index, total);
+	return page_to_phys(inst->grant_pages[page_index]) == host_paddr;
 }
 
-bool klet_owns_frame(struct klet_inst *inst, u64 paddr)
+// Roll back an unpublished grant or release one after tenant teardown.
+// Clear both links while the slot array is mapped, then flush the kernel
+// aliases before returning any backing page to Linux.
+static void free_grant(struct page **pages, struct klet_meta_slot *meta,
+		       unsigned long count)
 {
-	return bsearch(&paddr, inst->grant_pages,
-		       inst->memory_initial >> PAGE_SHIFT, sizeof(paddr),
-		       compare_paddr) != NULL;
-}
+	unsigned long i;
 
-static void free_grant(u64 *pages, unsigned long count)
-{
-	while (count) {
-		__free_page(pfn_to_page(PHYS_PFN(pages[--count])));
+	if (!pages)
+		return;
+	if (meta) {
+		for (i = 0; i < count; i++) {
+			pages[i]->__folio_index = 0;
+			meta[i].page = NULL;
+			cond_resched();
+		}
+		vunmap(meta);
+		vm_unmap_aliases();
+	}
+	for (i = count; i > 0; i--) {
+		__free_page(pages[i - 1]);
 		cond_resched();
 	}
+	atomic64_add(count, &klet_totals.grant_released);
 	kvfree(pages);
 }
 
-// Prefer contiguous runs so the guest can allocate multi-page segments.
-// Under fragmentation smaller runs still provide individually mappable frames.
+// The sandbox sees consecutive addresses regardless of host fragmentation.
+// Allocate in batches and split each run into individually owned pages.
 static int alloc_grant(struct klet_inst *inst)
 {
 	unsigned long total = inst->memory_initial >> PAGE_SHIFT, done = 0;
@@ -696,42 +720,63 @@ static int alloc_grant(struct klet_inst *inst)
 	gfp_t gfp = GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_NOWARN |
 		    __GFP_NORETRY;
 	unsigned int max_order = get_order(KLET_GRANT_UNIT);
-	u64 *pages = kvmalloc_array(total, sizeof(*pages),
-				    GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL |
-					    __GFP_NOWARN);
+	struct klet_meta_slot *meta = NULL;
+	struct page **pages;
+	unsigned long i;
+	int err = -ENOMEM;
 
+	pages = kvmalloc_array(total, sizeof(*pages),
+			       GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL |
+				       __GFP_NOWARN);
 	if (!pages)
 		return -ENOMEM;
 	while (done < total) {
 		unsigned int order =
 			min_t(unsigned int, max_order, ilog2(total - done));
 		struct page *page;
-		unsigned int i;
 
 		if (READ_ONCE(inst->dying) || fatal_signal_pending(current)) {
-			free_grant(pages, done);
-			return -EINTR;
+			err = -EINTR;
+			goto fail;
 		}
 		page = alloc_pages(gfp, order);
 		if (!page) {
-			if (!order) {
-				free_grant(pages, done);
-				return -ENOMEM;
-			}
+			if (!order)
+				goto fail;
 			max_order = order - 1;
 			continue;
 		}
 		if (order)
 			split_page(page, order);
+		atomic64_add(1U << order, &klet_totals.grant_allocated);
 		for (i = 0; i < 1U << order; i++)
-			pages[done++] = page_to_phys(page + i);
+			pages[done++] = page + i;
 		cond_resched();
 	}
-	sort(pages, total, sizeof(*pages), compare_paddr, NULL);
+	meta = vmap(pages, total, VM_MAP, PAGE_KERNEL);
+	if (!meta)
+		goto fail;
+	for (i = 0; i < total; i++) {
+		meta[i].page = pages[i];
+		pages[i]->__folio_index = (unsigned long)&meta[i];
+		cond_resched();
+	}
+
+	// Publish the entire grant together for `KLET_GET_STATS`.
 	spin_lock(&inst->lock);
+	if (inst->dying || fatal_signal_pending(current)) {
+		spin_unlock(&inst->lock);
+		err = -EINTR;
+		goto fail;
+	}
+	inst->grant_meta = meta;
 	inst->grant_pages = pages;
 	spin_unlock(&inst->lock);
 	return 0;
+
+fail:
+	free_grant(pages, meta, done);
+	return err;
 }
 
 // Charge the retained pages to the sandbox even if its carrier was moved.
@@ -768,13 +813,18 @@ int klet_sandbox_start(struct klet_inst *inst)
 	err = wait_for_random_bytes();
 	if (err)
 		return err;
+	err = klet_publish_vrec_offset(inst);
+	if (err)
+		return err;
 	err = klet_alloc_instance_memory(inst);
 	if (err)
 		return err;
 
 	inst->boot.abi_version = KLET_VERSION;
-	inst->boot.grant_pages_ptr = (unsigned long)inst->grant_pages;
+	inst->boot.grant_base = (unsigned long)inst->grant_meta;
 	inst->boot.grant_len = inst->memory_initial;
+	inst->boot.vmemmap_base = (unsigned long)vmemmap;
+	inst->boot.sizeof_struct_page = sizeof(struct page);
 	inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
 	inst->boot.nr_vcpus = inst->nr_vcpus;
 	inst->boot.fpu_area_size = klet_fpu_area_size();
@@ -784,9 +834,6 @@ int klet_sandbox_start(struct klet_inst *inst)
 	inst->boot.image_text_lo = inst->text_lo;
 	inst->boot.image_text_hi = inst->text_hi;
 	inst->boot.pgtable_levels = pgtable_l5_enabled() ? 5 : 4;
-	err = klet_publish_vrec_offset(inst);
-	if (err)
-		return err;
 	pr_info("kernelet: sandbox %d prepared: kind \"%s\" loaded as its instance (%zu bytes of private data), grant %llu KiB, charged to its control group\n",
 		inst->slot, inst->kind->name, inst->kind->data_size,
 		inst->boot.grant_len >> 10);
@@ -914,10 +961,6 @@ static void klet_fold_counters(struct klet_inst *inst)
 	if (mfrom)
 		for (i = 0; i < sizeof(t->mem) / sizeof(atomic64_t); i++)
 			atomic64_add(atomic64_read(&mfrom[i]), &mto[i]);
-	atomic64_add(atomic64_read(&inst->heap_allocs), &t->heap_allocs);
-	atomic64_add(atomic64_read(&inst->heap_frees), &t->heap_frees);
-	atomic64_add(atomic64_read(&inst->heap_reaped), &t->heap_reaped);
-	atomic64_add(atomic64_read(&inst->heap_bad_frees), &t->heap_bad_frees);
 	atomic_add(inst->kstack_total, &t->kstack_total);
 	atomic_add(inst->kstack_returned, &t->kstack_returned);
 }
@@ -945,10 +988,10 @@ static long klet_sandbox_destroy(struct klet_inst *inst)
 	klet_agent_put(inst->agent_sockets);
 	klet_out_free(&inst->console);
 	klet_out_free(&inst->log);
-	if (inst->grant_pages)
-		free_grant(inst->grant_pages,
-			   inst->memory_initial >> PAGE_SHIFT);
+	free_grant(inst->grant_pages, inst->grant_meta,
+		   inst->memory_initial >> PAGE_SHIFT);
 	inst->grant_pages = NULL;
+	inst->grant_meta = NULL;
 	kvfree((void *)inst->boot.initramfs_ptr);
 	klet_image_stop(inst);
 	for (i = 0; i < inst->nr_vcpus; i++)

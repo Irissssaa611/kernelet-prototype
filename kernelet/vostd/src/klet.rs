@@ -64,7 +64,7 @@ pub struct MemStats {
     /// vOSTD: grace periods, and those that found a reader to wait for.
     pub grace_periods: u64,
     pub grace_waits: u64,
-    /// vOSTD: `Frame::from_raw` ownership checks performed.
+    /// vOSTD: ownership checks when resolving a host page to a sandbox frame.
     pub owner_checks: u64,
     /// vOSTD: dropped spaces pushed on the retire list, and drained from it.
     pub retired: u64,
@@ -137,7 +137,7 @@ pub fn mem_stats() -> MemStats {
     m.lock_waits = l(&vm_space::LOCK_WAITS);
     m.grace_periods = l(&rcu::GRACE_PERIODS);
     m.grace_waits = l(&rcu::GRACE_WAITS);
-    m.owner_checks = l(&frame::OWNER_CHECKS);
+    m.owner_checks = l(&frame::meta::OWNER_CHECKS);
     m.retired = l(&vm_space::RETIRED);
     m.drained = l(&vm_space::DRAINED);
     m.withheld_in = l(&vm_space::WITHHELD_IN);

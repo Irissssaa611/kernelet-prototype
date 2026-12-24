@@ -55,6 +55,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_DEFER_TLS BIT(5)
 #define KLET_BOOT_NO_PKU BIT(6)
 #define KLET_BOOT_SYSCALL_FRAME BIT(7)
+#define KLET_BOOT_FIXED_GRANT BIT(8)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
@@ -129,10 +130,22 @@ struct klet_mem_stats {
 	atomic64_t spaces; /* spaces created */
 };
 
+// The grant begins with one slot per 4 KiB page, including the array itself.
+// Only the endovisor writes `page`. vOSTD owns the remaining bytes.
+struct klet_meta_slot {
+	u8 vostd[56];
+	struct page *page;
+};
+
+static_assert(sizeof(struct klet_meta_slot) == 64);
+static_assert(offsetof(struct klet_meta_slot, page) == 56);
+
 struct klet_boot_args {
 	u64 abi_version;
-	u64 grant_pages_ptr;
+	u64 grant_base;
 	u64 grant_len;
+	u64 vmemmap_base;
+	u64 sizeof_struct_page;
 	u64 linear_map_base;
 	u64 nr_vcpus;
 	// Linux GS displacement of the pointer to the running vCPU record.
@@ -231,15 +244,14 @@ struct klet_vcpu_rec {
 struct klet_services {
 	u64 abi_version;
 	void (*log_write)(const char *ptr, u64 len);
-	void *(*mem_alloc)(u64 size, u64 align);
-	void (*mem_free)(void *ptr, u64 size, u64 align);
 	// Jump with the context in RDI and the guest continuation in RSI.
 	void (*user_run)(void);
 	/* Tenant memory: a VmSpace is a Linux address space (space.c). */
 	s64 (*vm_create)(void);
 	s64 (*vm_destroy)(u64 space);
 	s64 (*vm_activate)(u64 space);
-	s64 (*vm_map)(u64 space, u64 va, u64 paddr, u32 prot);
+	s64 (*vm_map)(u64 space, u64 va, u64 host_paddr, u32 prot,
+		      u64 page_index);
 	s64 (*vm_unmap)(u64 space, u64 va, u64 len);
 	s64 (*vm_protect)(u64 space, u64 va, u32 prot);
 	s64 (*vm_flush)(u64 space, u64 va, u64 len);
@@ -583,8 +595,9 @@ struct klet_inst {
 	u64 memory_initial, memory_max, max_tasks;
 	struct cgroup *cgrp; /* the sandbox's control group, held */
 
-	/* the grant */
-	u64 *grant_pages;
+	// Keep the ownership records private even when a guest dies mid-update.
+	struct page **grant_pages;
+	struct klet_meta_slot *grant_meta;
 	struct klet_boot_args boot;
 
 	unsigned int nr_vcpus;
@@ -626,27 +639,6 @@ struct klet_inst {
 	unsigned int kstack_made; /* the pool's size, against its bound */
 	unsigned int kstack_total; /* stacks made over the sandbox's life */
 	unsigned int kstack_returned; /* ... and given back to vmalloc */
-
-	/*
-	 * The kernelet's heap: every block mem_alloc handed out that mem_free
-	 * has not taken back, by number (carrier.c, klet_do_mem_alloc). What is
-	 * left in it when the sandbox ends is freed then.
-	 */
-	struct klet_heap {
-		spinlock_t lock;
-		struct klet_heap_block {
-			void *base;
-			size_t bytes;
-		} *block;
-		u32 *free; /* the numbers not in use, a stack */
-		u32 nr_free;
-		u32 size; /* entries in block[] and free[] */
-	} heap;
-	atomic64_t heap_allocs; /* blocks handed out */
-	atomic64_t heap_frees; /* ... freed by the kernelet */
-	atomic64_t heap_reaped; /* ... freed when the sandbox ended */
-	atomic64_t
-		heap_bad_frees; /* mem_free of an address that is not a block */
 
 	// `klet_end()` records the first exit reason under `lock` before
 	// publishing `dying`. No new carriers may arrive after that point.
@@ -699,7 +691,7 @@ s64 klet_agent_xfer(struct klet_inst *inst, u64 channel, u64 send, void *buf,
 struct klet_totals {
 	struct klet_counters n;
 	atomic_t sweeps;
-	atomic64_t heap_allocs, heap_frees, heap_reaped, heap_bad_frees;
+	atomic64_t grant_allocated, grant_released;
 	atomic_t kstack_total, kstack_returned;
 	/* Carrier records allocated and freed: equal once every carrier is gone. */
 	atomic_t carriers_made, carriers_freed;
@@ -739,7 +731,8 @@ static inline bool klet_in_kernelet(struct klet_carrier *c)
 	       READ_ONCE(c->depth) == 0 && !READ_ONCE(c->idle) && !c->evicted;
 }
 
-bool klet_owns_frame(struct klet_inst *inst, u64 paddr);
+bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
+		     u64 page_index);
 
 // Is `ip` inside this sandbox's executable image mapping?
 static inline bool klet_in_image_text(struct klet_inst *inst, unsigned long ip)
@@ -754,8 +747,6 @@ static inline bool klet_in_image_text(struct klet_inst *inst, unsigned long ip)
 enum klet_svc_op {
 	KLET_SVC_NOP, /* nothing; with a count, the stub measurement */
 	KLET_SVC_LOG_WRITE,
-	KLET_SVC_MEM_ALLOC,
-	KLET_SVC_MEM_FREE,
 	KLET_SVC_KSTACK_ALLOC,
 	KLET_SVC_KSTACK_FREE,
 	KLET_SVC_VCPU_BOOT,
@@ -895,7 +886,8 @@ void klet_leave_space(struct klet_carrier *c);
 s64 klet_do_vm_create(struct klet_carrier *c);
 s64 klet_do_vm_destroy(struct klet_carrier *c, u64 id);
 s64 klet_do_vm_activate(struct klet_carrier *c, u64 id);
-s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 paddr, u32 prot);
+s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 host_paddr,
+		   u32 prot, u64 page_index);
 s64 klet_do_vm_unmap(struct klet_carrier *c, u64 id, u64 va, u64 len);
 s64 klet_do_vm_protect(struct klet_carrier *c, u64 id, u64 va, u32 prot);
 s64 klet_do_vm_flush(struct klet_carrier *c, u64 id, u64 va, u64 len);
@@ -921,10 +913,6 @@ enum kernelet_irq_action klet_on_kernel_return(struct pt_regs *regs,
 void klet_kstack_put(struct klet_inst *inst, u64 base);
 unsigned int klet_kstack_pool_destroy(struct klet_inst *inst,
 				      unsigned int *busy);
-
-/* the heap, in carrier.c */
-void klet_heap_init(struct klet_inst *inst);
-unsigned long klet_heap_destroy(struct klet_inst *inst, unsigned long *bytes);
 
 /* slice.c */
 enum klet_slice_end_reason {

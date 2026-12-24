@@ -1,8 +1,6 @@
 # vOSTD: the OSTD-shaped API that the kernel proper is compiled against.
 #
-# The library is named `ostd` so that `hello` can depend on it as
-# `ostd = { package = "vostd", ... }` and keep its source byte-identical to the
-# Asterinas template.
+# The teaching kernels use poc-ostd to register the same allocators as Asterinas.
 
 [package]
 name = "vostd"

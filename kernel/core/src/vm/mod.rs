@@ -13,31 +13,37 @@ pub mod page_cache;
 pub(crate) mod perms;
 pub mod vmar;
 
-// vOSTD allocates frames from the sandbox grant and obtains its heap from the host.
-// Native OSTD registers the machine frame and slab allocators here.
+#[cfg(feature = "kernelet")]
+use kernelet_allocators::{self as heap_allocator, FrameAllocator, HeapAllocator};
+#[cfg(feature = "native")]
+use osdk_frame_allocator::FrameAllocator;
+#[cfg(feature = "native")]
+use osdk_heap_allocator::{self as heap_allocator, HeapAllocator};
+
+#[ostd::global_frame_allocator]
+static FRAME_ALLOCATOR: FrameAllocator = FrameAllocator;
+
+#[ostd::global_heap_allocator]
+static HEAP_ALLOCATOR: HeapAllocator = HeapAllocator;
+
+#[ostd::global_heap_allocator_slot_map]
+const fn slot_type_from_layout(layout: core::alloc::Layout) -> Option<ostd::mm::heap::SlotInfo> {
+    heap_allocator::type_from_layout(layout)
+}
+
+/// Total bytes committed to slab caches, reported as `Slab` in `/proc/meminfo`.
+pub(crate) fn mem_slab() -> usize {
+    heap_allocator::load_total_slab_size()
+}
+
 cfg_select! {
     feature = "kernelet" => {
         #[path = "../../../../kernelet/asterinas/memory.rs"]
         mod kernelet;
-        pub(crate) use kernelet::{mem_free, mem_grant_peak_bytes, mem_slab, mem_total};
+        pub(crate) use kernelet::{mem_free, mem_grant_peak_bytes, mem_total};
     }
     _ => {
-        use osdk_frame_allocator::FrameAllocator;
         pub(crate) use osdk_frame_allocator::load_total_free_size as mem_free;
-        use osdk_heap_allocator::{HeapAllocator, type_from_layout};
-
-        #[ostd::global_frame_allocator]
-        static FRAME_ALLOCATOR: FrameAllocator = FrameAllocator;
-
-        #[ostd::global_heap_allocator]
-        static HEAP_ALLOCATOR: HeapAllocator = HeapAllocator;
-
-        #[ostd::global_heap_allocator_slot_map]
-        const fn slot_type_from_layout(
-            layout: core::alloc::Layout,
-        ) -> Option<ostd::mm::heap::SlotInfo> {
-            type_from_layout(layout)
-        }
 
         /// Total physical memory in the entire system in bytes.
         pub(crate) fn mem_total() -> usize {
@@ -49,13 +55,6 @@ cfg_select! {
                 .filter(|region| region.typ() == MemoryRegionType::Usable)
                 .map(|region| region.len())
                 .sum::<usize>()
-        }
-
-        /// Total memory (in bytes) committed to the kernel slab caches.
-        ///
-        /// This corresponds to the `Slab` field in `/proc/meminfo`.
-        pub(crate) fn mem_slab() -> usize {
-            osdk_heap_allocator::load_total_slab_size()
         }
     }
 }
