@@ -11,7 +11,7 @@
 
 ## Summary
 
-We propose to give Asterinas a [contiguous physical address space](#setting-up-sandbox-physical-memory) of a fixed size. Linux can supply host pages at startup or [on demand](#cooperative-physical-memory-management). Asterinas manages the free memory, heap and frame references within that space. Linux can supply different pages on [restore](#checkpoint-and-restore) without changing the addresses Asterinas uses.
+We propose a fixed [sandbox physical address space](#setting-up-sandbox-physical-memory) with a [variable number of host pages](#cooperative-physical-memory-management). vOSTD requests more pages as Asterinas runs low. Under host memory pressure, Linux asks vOSTD to return unused pages. Asterinas keeps the same addresses even if Linux supplies different host pages on [restore](#checkpoint-and-restore).
 
 vOSTD keeps one 64-byte `MetaSlot` per sandbox page. A new `page` field in each slot points to the Linux descriptor of the current host page or holds `NULL` when the sandbox page has no backing.
 
@@ -29,7 +29,7 @@ We want Asterinas to manage the [physical memory Linux grants each sandbox](../t
 
 At sandbox creation, the endovisor reserves a contiguous range of host kernel virtual addresses. vOSTD uses this range as the sandbox's physical address space. Each sandbox physical address (`Paddr`) is numerically equal to its corresponding host kernel virtual address (`Vaddr`).
 
-The reserved range determines the sandbox's maximum physical memory size. At vOSTD's request, the endovisor maps Linux physical pages into this range or unmaps and releases them. The underlying physical pages can be scattered, and the amount of memory allocated by Linux can grow or shrink while the sandbox runs.
+The size of this range sets the sandbox's memory limit. The endovisor can map scattered host pages at consecutive sandbox addresses and [change how much memory backs the range](#cooperative-physical-memory-management) without moving live allocations.
 
 <figure class="diagram" id="grant-layout">
 
@@ -46,9 +46,11 @@ In the figure above, sandbox pages 8 and 9 have consecutive `Paddr` values, `bas
 
 This proposal covers ordinary 4 KiB pages on native Linux v6.12 x86-64. It does not guarantee host physical contiguity for DMA or huge mappings.
 
-Like native OSTD, vOSTD maintains an array of `MetaSlot` entries, one for each sandbox physical page. At startup, the endovisor maps the array and initializes each slot's `page` pointer. vOSTD initializes the remaining fields and gives the buddy allocator only free pages that already have host backing.
+**Sizing the metadata array.** Even an unmapped sandbox page needs a `MetaSlot` so the [balloon](#balloon-data-structure) can track it. vOSTD therefore sizes the array for the sandbox's maximum capacity (`memory_max`). With one 64-byte slot per 4 KiB page, the [2 MiB example](#proposed-change) needs 512 slots. They occupy the first eight pages (32 KiB), which the endovisor keeps mapped throughout the sandbox's lifetime.
 
-In the [2 MiB example](#proposed-change), the 512 entries occupy the first eight pages (32 KiB) at 64 bytes per entry. The endovisor keeps these eight pages mapped and supplies host pages for the remaining 504 sandbox pages [on demand](#cooperative-physical-memory-management).
+**Checking the initial grant.** [`KLET_CREATE`](../the-endovisor-uapi.md#klet_create) rounds both `memory_max` and the initial grant (`memory_initial`) up to multiples of 2 MiB. The array occupies `memory_max / 64` bytes of that grant. We propose that `KLET_CREATE` return `-EINVAL` if the remaining memory is insufficient to boot the kernelet. For example, with `memory_max = 16 GiB`, the array alone needs 256 MiB, so an initial grant of 128 MiB is too small.
+
+At startup, the endovisor maps the array and initializes each slot's `page` pointer. vOSTD initializes the remaining fields and gives the buddy allocator only free pages that already have host backing. The array itself stays out of the buddy allocator.
 
 For ordinary kernel loads and stores, the CPU translates `Paddr` through the host kernel page tables. When [constructing a user PTE](#translating-addresses-for-hardware-mappings), vOSTD must obtain the frame's `HostPaddr` explicitly.
 
@@ -108,152 +110,60 @@ Before using the slot, vOSTD checks that `back_ptr` points to an entry in this s
 
 ### Cooperative physical memory management
 
-**Motivation.** A sandbox's memory demand varies throughout its lifetime. We want Linux to allocate physical pages as the sandbox's demand grows and reclaim them as demand falls. However, when Asterinas frees a page, it returns the page to its own buddy allocator. Linux still considers the page allocated to the sandbox. Kernelet therefore needs a mechanism to transfer physical pages between the two allocators.
-
-**Demand paging.** Linux could allocate a host page when the kernel first reads or writes an unbacked sandbox page and triggers a page fault. But [`cursor.map()`](#translating-addresses-for-hardware-mappings) needs the host PFN to build a user PTE, even if the kernel has never accessed the page's contents.
-
-**Our approach.** We co-design vOSTD and the endovisor to adjust the sandbox's memory use without relying on kernel-mode page faults. As Asterinas allocates and frees frames, vOSTD tracks how many free pages remain in the buddy allocator. When free pages run low, vOSTD asks the endovisor to allocate and map more host pages. When there is a surplus, vOSTD takes pages out of the buddy allocator and asks the endovisor to return their backing pages to Linux.
+Asterinas can [map a frame into user space](#translating-addresses-for-hardware-mappings) before the kernel touches its contents. Waiting for a kernel page fault to allocate the host page would be too late. When Asterinas frees the frame, Linux still sees a page assigned to the sandbox. vOSTD and the endovisor therefore coordinate both allocation and reclaim explicitly.
 
 #### Overview
 
-We propose to implement a **memory balloon** inside vOSTD. At startup, Linux supplies only the host pages needed to initialize the sandbox. vOSTD gives the buddy allocator only free pages that already have host backing. The balloon holds the remaining unbacked pages, keeping them out of the buddy allocator.
+At startup, Linux backs [`memory_initial` bytes](#setting-up-sandbox-physical-memory). vOSTD gives the buddy allocator the free pages in this region. A **memory balloon** holds the remaining sandbox addresses, which have no host pages yet.
 
-This ensures that every frame the buddy allocator returns already has a host page mapped at its sandbox address.
-
-The balloon adjusts the amount of physical memory available to Asterinas through two operations.
-
-- **Deflation (growing memory).** The balloon requests host pages from the endovisor. Once the endovisor maps them into the sandbox's address space, the balloon releases the corresponding sandbox pages to the buddy allocator.
-- **Inflation (shrinking memory).** The balloon takes free pages from the buddy allocator and asks the endovisor to unmap and return their backing pages to Linux. The balloon retains the corresponding sandbox pages until Asterinas needs more memory.
+- **Growth (deflation).** When the buddy allocator runs low, vOSTD takes addresses from the balloon. The endovisor maps host pages there **before** vOSTD gives the pages to the allocator.
+- **Reclaim (inflation).** Under host memory pressure, Linux calls the [endovisor's shrinker](#registering-a-linux-shrinker). The endovisor asks vOSTD for a number of pages. vOSTD takes free pages from the allocator and returns their addresses to the balloon **only after** Linux releases the host pages.
 
 <figure class="diagram" id="balloon-architecture">
 
-[![vOSTD calls the FrameAllocator registered by Asterinas for ordinary frame requests. The balloon uses the free page count to decide when to request or release host pages through the endovisor.](../../images/balloon-architecture.png)](../../images/balloon-architecture.png)
+[![When free pages fall below the low watermark, vOSTD calls mem_assign() to grow the sandbox. Under host memory pressure, the endovisor's shrinker selects a sandbox and sends a virtual interrupt. vOSTD takes free pages from the buddy allocator and submits their ranges through mem_reclaim().](../../images/balloon-architecture.png)](../../images/balloon-architecture.png)
 
-<figcaption>Ordinary frame allocations and deallocations take place entirely within the kernelet. Only when <a href="#automatic-balloon-resizing">resizing the balloon</a> does vOSTD <a href="#interaction-with-linux">interact with the endovisor</a> to acquire or release host physical pages.</figcaption>
+<figcaption>vOSTD initiates <a href="#automatic-balloon-resizing">growth</a>. During <a href="#registering-a-linux-shrinker">reclaim</a>, Linux decides how many pages to request and vOSTD chooses which pages to return.</figcaption>
 </figure>
 
 #### Balloon data structure
 
-The balloon can access a sandbox page's metadata even when the page has no host backing. The [`MetaSlot` array](#setting-up-sandbox-physical-memory) stays mapped throughout the sandbox's lifetime.
+Like the [buddy allocator](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/osdk/deps/frame-allocator/src/chunk.rs#L110-L130), the balloon groups consecutive sandbox pages into blocks. It stores one list node, `Link<BalloonMeta>`, in the first page's [`MetaSlot`](#setting-up-sandbox-physical-memory). The slot stays accessible even when the page itself has no mapping.
 
-Like Asterinas's [buddy allocator](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/osdk/deps/frame-allocator/src/chunk.rs#L110-L130), the balloon groups consecutive sandbox pages into blocks and maintains a linked list of these blocks. It stores each block's list node, `Link<BalloonMeta>`, in the first page's `MetaSlot`. A 2 MiB block containing 512 pages therefore requires only one list node.
-
-*Proposed vOSTD metadata for one block.*
+*Proposed vOSTD data structures.*
 
 ```rust
-struct BalloonMeta {
-    /// Number of consecutive sandbox pages in this block.
-    nr_pages: usize,
+struct Balloon {
+    available: SpinLock<BalloonBlocks, LocalIrqDisabled>,
+    resizing: AtomicBool, // Only one vCPU responds to the low watermark.
+    shared: &'static BalloonShared,
+}
 
-    /// Whether the balloon acquired this block from the buddy allocator.
-    from_allocator: bool,
+struct BalloonBlocks {
+    blocks: LinkedList<BalloonMeta>, // Only blocks ready for deflation.
+}
+
+struct BalloonMeta {
+    nr_pages: usize,      // Length of this block in sandbox pages.
+    from_allocator: bool,  // True if the balloon obtained it through alloc().
 }
 
 impl_frame_meta_for!(BalloonMeta);
 ```
 
-**Why record the block's origin?** Once the endovisor maps the pages, `from_allocator` tells vOSTD which [`GlobalFrameAllocator` method](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/allocator.rs#L156-L175) to call.
+**Why record the block's origin?** The [`GlobalFrameAllocator` contract](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/allocator.rs#L156-L175) allows `add_free_memory()` only once for a given page. After mapping a block, vOSTD uses `add_free_memory()` for pages held since startup and `dealloc()` for pages it previously took through `alloc()`.
 
-- If the balloon has held the pages **since startup** (`false`), vOSTD calls `add_free_memory()` to add them to the buddy allocator for the first time.
-- If the balloon acquired the pages through `alloc()` **during inflation** (`true`), vOSTD returns them with `dealloc()`. The allocator forbids adding the same pages twice.
+##### Page ownership
 
-**Tracking available blocks.** Each `BalloonMeta` describes one block. In the proposed vOSTD design, `BalloonBlocks` links all the blocks available for deflation.
+The [list](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/linked_list.rs#L31-L34) owns a `UniqueFrame` for the block's first page (`REF_COUNT_UNIQUE`). vOSTD marks every other page `REF_COUNT_BALLOON`. Otherwise, [`Frame::from_unused()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/mod.rs#L114-L126) could claim an unmapped page by address without consulting the allocator.
 
-```rust
-struct BalloonBlocks {
-    /// One list node per block.
-    blocks: LinkedList<BalloonMeta>,
+[`get_from_unused()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/meta.rs#L233-L248) already requires `REF_COUNT_UNUSED`. vOSTD must also make [`get_from_in_use()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/meta.rs#L267-L300) reject `REF_COUNT_BALLOON` as busy.
 
-    /// Total number of pages in the list.
-    nr_pages: usize,
-}
-```
+When vOSTD removes a list node, it must keep the unmapped page reserved. Native [`UniqueFrame::drop()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/unique.rs#L160-L169) and [`reset_as_unused()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/unique.rs#L110-L117) cannot run here because they [construct a `VmReader`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/meta.rs#L414-L435) that [requires readable memory](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/io/mod.rs#L384-L393).
 
-For example, suppose the balloon holds two blocks.
+##### Splitting and merging balloon blocks
 
-| Sandbox pages | List node | `BalloonMeta.nr_pages` |
-| --- | --- | ---: |
-| 100–199 | `meta[100]` | 100 |
-| 300–319 | `meta[300]` | 20 |
-
-The list has two nodes. `BalloonBlocks.nr_pages` stores the total of 120 pages, so vOSTD can check how many pages are available without traversing the list.
-
-**Pages under reclaim stay off the list.** A vCPU can take any listed block for deflation. To prevent it from reusing an address while Linux is still unmapping it, vOSTD keeps those ranges in a [shared reclaim request](#interaction-with-linux) until Linux finishes.
-
-Each sandbox has one request. vOSTD and the endovisor share a single atomic byte, `ReclaimRequest.state`, to coordinate its use.
-
-*Proposed vOSTD balloon and reclaim request states.*
-
-```rust
-struct Balloon {
-    /// Prevents multiple vCPUs from acting on the same watermark at once.
-    resizing: AtomicBool,
-
-    /// Protects the list and its page count.
-    available: SpinLock<BalloonBlocks, LocalIrqDisabled>,
-
-    /// Tracks one asynchronous reclaim request shared with the endovisor.
-    reclaim: &'static ReclaimRequest,
-}
-
-#[repr(u8)]
-enum ReclaimState {
-    Empty = 0, // A vCPU can claim the request.
-    Busy  = 1, // A vCPU is preparing the batch or Linux is reclaiming it.
-    Done  = 2, // Linux has released the host pages.
-}
-```
-
-| Transition | Who changes the state and when |
-| --- | --- |
-| `Empty → Busy` | A vCPU claims the request with `compare_exchange()` before taking pages from the buddy allocator. |
-| `Busy → Done` | The Linux worker releases the last host page in the batch and signals completion. |
-| `Done → Empty` | The first `inflate()` or `deflate()` call to observe `Done` adds the ranges to the balloon list and resets the request under the balloon lock. |
-| `Busy → Empty` | If the batch is empty or submission fails, the caller resets the request after returning any pages it took. |
-
-**Why keep `resizing` separate?** `resizing` prevents two vCPUs from responding to the same [watermark](#automatic-balloon-resizing) at once. `ReclaimRequest.state` tracks only the reclaim request. As soon as a vCPU submits the request, it clears `resizing`. While the request is `Busy`, another vCPU skips inflation but can still deflate the balloon using available blocks.
-
-vOSTD releases the list lock before calling the buddy allocator or the endovisor.
-
-#### Page ownership
-
-**Why mark every page in a balloon block?** Suppose the balloon holds pages 100–199. Its [linked list](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/linked_list.rs#L31-L34) holds a `UniqueFrame` only for page 100. If page 150 still carried `REF_COUNT_UNUSED`, [`Frame::from_unused()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/mod.rs#L114-L126) could claim it by address without consulting the buddy allocator. The first access to the frame's data would trigger a kernel-mode page fault because page 150 has no host backing.
-
-vOSTD therefore marks pages 101–199 with `REF_COUNT_BALLOON` to prevent callers from acquiring them as frames.
-
-| Page | `MetaSlot.ref_count` |
-| --- | --- |
-| 100 | `REF_COUNT_UNIQUE` |
-| 101–199 | `REF_COUNT_BALLOON` |
-
-**Changes to frame acquisition.** `Frame::from_unused()` calls [`MetaSlot::get_from_unused()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/meta.rs#L233-L248), which already accepts only `REF_COUNT_UNUSED`. [`Frame::from_in_use()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/mod.rs#L135-L146) calls [`MetaSlot::get_from_in_use()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/meta.rs#L267-L300). We extend this method to reject `REF_COUNT_BALLOON` before treating the value as a reference count.
-
-*Proposed vOSTD pseudocode for the state check in `MetaSlot::get_from_in_use()`.*
-
-```rust
-match slot.ref_count.load(Relaxed) {
-    REF_COUNT_BALLOON => return Err(Busy), // New
-    REF_COUNT_UNUSED => return Err(Unused),
-    REF_COUNT_UNIQUE => return Err(Unique),
-    0 => return Err(Busy),
-    count => try_increment(count),
-}
-```
-
-**Protecting pages during inflation.** Suppose vOSTD takes pages 180–199 from the buddy allocator. Another caller could still claim page 185 by address through `Frame::from_unused()`. Before calling [`mem_reclaim()`](#interaction-with-linux), vOSTD atomically changes each page's `ref_count` from `REF_COUNT_UNUSED` to `REF_COUNT_BALLOON`. If any claim fails, vOSTD undoes its own claims and submits no request.
-
-All 20 pages keep this marking while Linux unmaps and releases their host pages. Once vOSTD observes `Done`, it adds the range to the balloon list. If the range forms a separate block, only page 180 becomes a list node.
-
-| Page | During reclaim | After joining the list as a separate block |
-| --- | --- | --- |
-| 180 | `REF_COUNT_BALLOON` | `REF_COUNT_UNIQUE` |
-| 181–199 | `REF_COUNT_BALLOON` | `REF_COUNT_BALLOON` |
-
-#### Splitting and merging balloon blocks
-
-**Taking pages for deflation.** When the balloon needs only part of a block, it takes pages from the end so the list node in the first page stays in place.
-
-Suppose the first block covers pages 100–199 and vOSTD needs 20 pages. It takes pages 180–199 and reduces `nr_pages` from 100 to 80. Page 179 becomes the new tail, so vOSTD stores the address of page 100 in `meta[179]`. If vOSTD takes the whole block, it removes the list node.
+vOSTD takes pages from the end of a block so the list node stays in place. Taking pages 180–199 from block 100–199 leaves 80 pages. For a multi-page block, the last slot holds `BalloonTailMeta { head: Paddr }`. The new tail, `meta[179]`, records the address of page 100. Taking the entire block removes the node.
 
 <figure class="diagram" id="balloon-deflation">
 
@@ -262,153 +172,57 @@ Suppose the first block covers pages 100–199 and vOSTD needs 20 pages. It take
 <figcaption>Taking pages 180–199 from the balloon reserves their addresses. vOSTD gives them to the buddy allocator only after <code>mem_assign()</code> maps them.</figcaption>
 </figure>
 
-**Deflating the balloon.** To make more memory available to the buddy allocator, vOSTD performs three steps.
+If [`mem_assign()`](#interaction-with-linux) maps only pages 190–199, vOSTD gives those ten pages to the allocator and returns pages 180–189 to the balloon. The tail record in `meta[179]` points to the block starting at 100, so vOSTD can merge the two ranges into 100–189.
 
-1. **Reserve sandbox addresses.** Under the balloon lock, vOSTD takes a range of pages from the balloon and records its [`from_allocator` flag](#balloon-data-structure).
-2. **Allocate host pages.** vOSTD releases the lock and calls [`mem_assign()`](#interaction-with-linux). The endovisor allocates host pages, maps them at the reserved addresses and sets [both metadata pointers](#translating-addresses-for-hardware-mappings).
-3. **Hand mapped pages to the buddy allocator.** vOSTD calls `add_free_memory()` for pages held since startup or `dealloc()` for pages previously taken from the allocator. It returns any unmapped pages to the balloon.
+**Merge only adjacent blocks with the same origin.** Under the list lock, vOSTD checks [list membership](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/linked_list.rs#L146-L151), current length and `from_allocator`. A tail record alone cannot prove adjacency. If another vCPU took pages 160–179, the block starting at 100 now ends at 159.
 
-Each vCPU reserves a disjoint range before releasing the lock, so multiple vCPUs can call `mem_assign()` concurrently.
+#### Growing the sandbox {#automatic-balloon-resizing}
 
-*Proposed vOSTD pseudocode for step 1. The caller holds the balloon lock.*
+OSTD's `FrameAllocOptions` calls `GlobalFrameAllocator::alloc()` in both [`alloc_frame_with()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/allocator.rs#L54-L68) and [`alloc_segment_with()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/allocator.rs#L79-L104). In vOSTD, both methods make that call through a private helper. The `GlobalFrameAllocator` interface and Asterinas's `FrameAllocator` implementation stay unchanged.
+
+*Proposed vOSTD helper in `FrameAllocOptions`.*
 
 ```rust
-// Takes up to `want` pages for deflation.
-fn take(want: usize) -> Pages {
-    let block = list.first();
-    if block.nr_pages <= want {
-        // Take the whole block.
-        list.remove(block);
-        return block.pages();
-    }
-    // Take the last `want` pages. The list node in the first page stays put.
-    let taken = block.last_pages(want);
-    block.shrink_by(want);
-    taken
+fn alloc_pages(layout: Layout) -> Result<Paddr> {
+    let allocator = get_global_frame_allocator();
+    let n = layout.size() / PAGE_SIZE;
+    let paddr = match allocator.alloc(layout) {
+        Some(addr) => addr,
+        None => {
+            deflate(n);
+            allocator.alloc(layout).ok_or(Error::NoMemory)?
+        }
+    };
+
+    balloon.shared.free_pages.fetch_sub(n, Relaxed);
+    check_low_watermark();
+    Ok(paddr)
 }
 ```
 
-**Merging adjacent blocks.** vOSTD adds pages to the balloon list when `mem_assign()` leaves them unmapped or when Linux completes a reclaim request.
+**On allocation failure**, vOSTD calls `deflate(n)` without waiting for another vCPU's refill. It retries once and returns `Error::NoMemory` if the allocator still cannot satisfy the layout. Even a [single-page request](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/osdk/deps/frame-allocator/src/cache.rs#L17-L21) can require [eight consecutive pages to refill an empty per-CPU cache](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/osdk/deps/frame-allocator/src/cache.rs#L46-L68).
 
-Suppose vOSTD requests pages 180–199 and [`mem_assign()`](#interaction-with-linux) maps only pages 190–199. vOSTD gives those ten pages to the buddy allocator and returns pages 180–189 to the balloon. If pages 100–179 are still on the list and have the same [`from_allocator` flag](#balloon-data-structure), vOSTD merges the two ranges into one block covering pages 100–189.
+**After a successful allocation**, vOSTD checks the low watermark (`low`). At startup it sets `low` and a higher refill target (`target`) based on `memory_max`. The gap lets the allocator serve more requests between refills.
 
-Merging reduces fragmentation so the balloon can supply larger contiguous ranges of sandbox addresses on the next deflation.
+If `free_pages < low`, one vCPU claims `resizing` with `compare_exchange()`, rechecks the count and refills toward `target` if needed. It clears the flag even on failure. Other vCPUs continue without waiting, and the original allocation remains valid.
 
-**Finding adjacent blocks.** When pages 180–189 return to the balloon, vOSTD can check page 190 directly for a list node. On the other side, page 179 is the last page of the preceding block. Its list node is on page 100.
+**Counting free pages.** [`GlobalFrameAllocator`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/allocator.rs#L144-L176) does not expose the [allocator's free count](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/osdk/deps/frame-allocator/src/lib.rs#L48-L56). vOSTD subtracts pages after successful allocation and counts them **before** `dealloc()` or `add_free_memory()` makes them available to other vCPUs. Balloon transfers update this same count without triggering another watermark check.
 
-For each multi-page block, vOSTD stores the first page's sandbox address in the last page's `MetaSlot`. In this example, `meta[179]` gives vOSTD the address of page 100 in constant time, without a list traversal.
-
-*Proposed vOSTD layout for the last page of a multi-page block.*
-
-```rust
-struct BalloonTailMeta {
-    /// Sandbox address of the first page in this block.
-    head: Paddr,
-}
-```
-
-A single-page block needs only its list node.
-
-**When can two blocks merge?** vOSTD checks two conditions under the balloon lock.
-
-- **The neighbor is still on the list and adjacent.** Suppose another vCPU takes pages 160–179. The old tail record may still point to page 100, and [`list.contains()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/linked_list.rs#L146-L151) still finds that node. Its current `nr_pages` is 60, so the block ends at page 159. Merging it with pages 180–189 would include pages 160–179, which the other vCPU owns.
-- **Both blocks have the same origin.** A merged block has one [`from_allocator` flag](#balloon-data-structure). It determines whether vOSTD calls `add_free_memory()` or `dealloc()` for the entire block.
-
-*Proposed vOSTD pseudocode. The caller holds the balloon lock. `end` is the address just past a range.*
-
-```rust
-fn listed_block(head: Paddr) -> Option<Block> {
-    if !list.contains(head) {
-        return None;
-    }
-    Some(list.block_at(head))
-}
-
-fn insert(mut pages: Pages) {
-    // The preceding page may be a list node or hold a readable tail record.
-    // Check the candidate's current length before merging.
-    if let Some(prev) = candidate_before(pages.start).and_then(listed_block)
-        && prev.start + prev.nr_pages * PAGE_SIZE == pages.start
-        && prev.from_allocator == pages.from_allocator
-    {
-        pages.start = prev.start;
-        list.remove(prev);
-    }
-
-    // The following block must start exactly at pages.end.
-    if let Some(next) = listed_block(pages.end)
-        && next.from_allocator == pages.from_allocator
-    {
-        pages.end = next.start + next.nr_pages * PAGE_SIZE;
-        list.remove(next);
-    }
-
-    // Record the new head and, for a multi-page block, the new tail.
-    list.push(pages);
-}
-```
-
-#### Interaction with Linux
-
-vOSTD uses two proposed [endovisor services](../the-kernelet-abi.md#the-three-tables) to resize the sandbox.
-
-- **`mem_assign()`** synchronously allocates host pages and maps them at the requested sandbox addresses.
-- **`mem_reclaim()`** asks Linux to unmap the specified sandbox pages and release their backing host pages asynchronously.
-
-Both services can process several disjoint address ranges in one request, so vOSTD enters Linux only once per batch. Concurrent requests must also cover disjoint sandbox addresses.
-
-**Address ranges.** Both services use `MemoryRange` to describe consecutive sandbox pages. For example, a request for pages 100–199 and 300–319 needs two entries, one for 100 pages and one for 20.
-
-```rust
-#[repr(C)]
-struct MemoryRange {
-    /// Sandbox physical address of the first page.
-    start: Paddr,
-    /// Number of consecutive 4 KiB pages.
-    nr_pages: usize,
-}
-```
-
-**`mem_assign()`** borrows the caller's ranges only until it returns. `Ok(n)` reports how many pages the endovisor mapped, which may be fewer than requested. `Err` means it mapped none.
-
-```rust
-fn mem_assign(ranges: &[MemoryRange]) -> Result<usize>;
-```
-
-**`mem_reclaim()`** takes no arguments because the endovisor already knows the address of the sandbox's shared [`ReclaimRequest`](#balloon-data-structure). Only the vCPU that claims the request writes `nr_ranges` and `ranges` before calling `mem_reclaim()`. The call returns `Ok(())` if Linux accepts the batch. The shared request remains accessible after the call returns, so vOSTD can check for completion when the Linux worker sets `state` to `Done`.
-
-```rust
-fn mem_reclaim() -> Result<()>;
-
-#[repr(C)]
-struct ReclaimRequest {
-    /// Shared ReclaimState, initially Empty.
-    state: AtomicU8,
-    /// Number of valid entries in ranges.
-    nr_ranges: SyncUnsafeCell<usize>,
-    /// Sandbox address ranges submitted for reclaim.
-    ranges: SyncUnsafeCell<[MemoryRange; RECLAIM_MAX_RANGES]>,
-}
-```
-
-**Deflation is synchronous.** The buddy allocator can use a page as soon as it receives it. For each page it reports as ready, `mem_assign()` must first establish the mapping and set [both metadata pointers](#translating-addresses-for-hardware-mappings). Installing a mapping in an empty PTE requires no TLB invalidation on other CPUs.
-
-**Handling partial allocation.** `mem_assign()` processes ranges in array order and stops at the first failure. Within each range, it maps pages **from high to low sandbox addresses**. This keeps any unmapped pages next to the rest of the [original balloon block](#splitting-and-merging-balloon-blocks).
-
-Suppose vOSTD takes pages 180–199 from the block covering pages 100–199. If Linux runs out of memory after mapping ten pages, `mem_assign()` returns `Ok(10)`. vOSTD gives pages 190–199 to the buddy allocator and returns pages 180–189 to the balloon. If pages 100–179 are still available, the balloon can merge the two ranges into a single block covering pages 100–189.
+**Frame deallocation.** When [`Frame::drop()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/mod.rs#L259-L275) or [`UniqueFrame::drop()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/unique.rs#L160-L169) returns a page to the allocator, its host page stays mapped. Only a [Linux reclaim request](#registering-a-linux-shrinker) can trigger inflation.
 
 <details>
-<summary>How vOSTD divides a partly mapped batch</summary>
+<summary>How deflation handles a partially mapped batch</summary>
 
-*Proposed vOSTD pseudocode. Each caller keeps its own fixed-size batch and the origin of each range.*
+A vCPU reserves ranges under the list lock and saves their origins. It releases the lock before calling the endovisor or the allocator, so vCPUs can grow disjoint ranges in parallel. Only pages mapped by [`mem_assign()`](#interaction-with-linux) become `REF_COUNT_UNUSED`.
+
+*Proposed vOSTD pseudocode.*
 
 ```rust
 fn deflate(want: usize) {
-    // Reserve disjoint blocks before releasing the lock.
     let batch = {
         let mut b = balloon.available.lock();
         collect_completed_request(&mut b);
-        b.take_batch(want) // Repeatedly call take() while blocks are available.
+        b.take_batch(want)
     };
     if batch.is_empty() {
         return;
@@ -428,281 +242,232 @@ fn deflate(want: usize) {
 
 </details>
 
-**Why asynchronous inflation?** On Linux v6.12 x86-64, [`flush_tlb_kernel_range()`](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/tlb.c#L1060-L1078) [requires local interrupts to be enabled on entry](https://github.com/torvalds/linux/blob/v6.12/kernel/smp.c#L1030-L1043) and [spins while waiting for other CPUs](https://github.com/torvalds/linux/blob/v6.12/kernel/smp.c#L879-L886). The caller may have interrupts disabled, so `mem_reclaim()` queues the request and returns, leaving a [Linux worker](#managing-kernel-mappings) to wait for the flush before releasing the host pages.
+#### Reclaiming memory under host pressure {#registering-a-linux-shrinker}
 
-If `mem_reclaim()` succeeds, the submitting vCPU leaves `state` unchanged because the Linux worker may already have set it to `Done`. On failure, Linux has queued no work. vOSTD returns the pages to the buddy allocator and then resets `state` to `Empty`.
+<div class="background">
 
-**When do pages rejoin the balloon list?** For sandbox pages 180–199, the Linux worker removes the mappings, flushes the TLB and releases the host pages. It then sets `ReclaimRequest.state` to `Done`. The sandbox addresses remain in the request.
+**Linux: shrinkers.** A [shrinker](https://github.com/torvalds/linux/blob/v6.12/include/linux/shrinker.h#L60-L89) gives Linux two callbacks. During memory reclaim, [`shrink_slab()`](https://github.com/torvalds/linux/blob/v6.12/mm/shrinker.c#L652-L671) walks the registered shrinkers. For each one, Linux [calls `count_objects()`](https://github.com/torvalds/linux/blob/v6.12/mm/shrinker.c#L371-L386) to estimate how many objects it can reclaim. Linux then decides [whether to call `scan_objects()` and how many objects to scan](https://github.com/torvalds/linux/blob/v6.12/mm/shrinker.c#L407-L444).
 
-Both `inflate()` and `deflate()` start by calling `collect_completed_request()` under the balloon lock. The first vCPU to observe `Done` adds pages 180–199 to the list and resets the request to `Empty`. Since Linux has already freed the host pages, vOSTD can wait until the next resize to collect the ranges without a callback or a dedicated task.
+</div>
 
-| Stage | Host page | Where vOSTD tracks the sandbox page |
-| --- | --- | --- |
-| Before inflation | Mapped | In use by Asterinas or free in the buddy allocator |
-| Reclaim in progress (`Busy`) | Linux may still be removing the mapping | Reclaim request |
-| Reclaim complete (`Done`) | Released | Reclaim request |
-| After collection | None | Balloon list, available for deflation |
+**Registration.** We propose **one [global shrinker](https://github.com/torvalds/linux/blob/v6.12/mm/shrinker.c#L595-L630) for all sandboxes**. This lets the endovisor divide a single Linux reclaim request among them. Reclaim confined to a non-root memory cgroup does not invoke it.
+
+After creating the [reclaim workqueue](#managing-kernel-mappings), `klet_init()` in `endovisor/main.c` calls `klet_shrinker_init()`. Following the [virtio-balloon driver](https://github.com/torvalds/linux/blob/v6.12/drivers/virtio/virtio_balloon.c#L927-L945), this helper [allocates the shrinker](https://github.com/torvalds/linux/blob/v6.12/mm/shrinker.c#L678-L696), sets its callbacks and [registers it with Linux](https://github.com/torvalds/linux/blob/v6.12/mm/shrinker.c#L738-L759).
+
+*Proposed endovisor pseudocode.*
+
+```c
+static struct shrinker *klet_shrinker;
+
+static int klet_shrinker_init(void)
+{
+    klet_shrinker = shrinker_alloc(0, "kernelet");
+    if (!klet_shrinker)
+        return -ENOMEM;
+
+    klet_shrinker->count_objects = klet_count_objects;
+    klet_shrinker->scan_objects = klet_scan_objects;
+    shrinker_register(klet_shrinker);
+    return 0;
+}
+```
+
+On module unload, `klet_exit()` calls [`shrinker_free(klet_shrinker)`](https://github.com/torvalds/linux/blob/v6.12/mm/shrinker.c#L769-L811) to wait for active callbacks before draining and destroying the queue. The same order applies if initialization fails after registration.
+
+**Selecting sandboxes.** Both callbacks skip sandboxes that are starting or stopping, lack a ready vCPU 0, or already have a pending request or a batch in progress. Each object represents one 4 KiB page.
+
+- **`count_objects()` estimates the total.** For each eligible sandbox, the endovisor reads [`BalloonShared`](#interaction-with-linux) and counts free pages above `low`. It returns [`SHRINK_EMPTY`](https://github.com/torvalds/linux/blob/v6.12/include/linux/shrinker.h#L63-L70) if the total is zero.
+- **`scan_objects()` requests pages.** The estimate reserves nothing, so the endovisor rechecks the counts in round-robin order. It requests at most [`sc->nr_to_scan` pages](https://github.com/torvalds/linux/blob/v6.12/mm/shrinker.c#L430-L437) across all sandboxes. Only the scan that atomically posts a count sends a [virtual interrupt](../virtual-interrupts.md#bits-in-a-record) to vCPU 0.
+
+**The scan [returns zero](https://github.com/torvalds/linux/blob/v6.12/include/linux/shrinker.h#L72-L78)** because it only sends requests. A [Linux worker](#managing-kernel-mappings) releases the pages asynchronously.
+
+<details>
+<summary>How the callbacks divide a scan among sandboxes</summary>
+
+*Proposed callback bodies. The scan holds a reference to each vCPU 0 carrier while posting the request.*
+
+```c
+// klet_count_objects()
+unsigned long total = 0;
+for_each_eligible_sandbox(inst)
+    total += pages_above_low(inst);
+return total ? total : SHRINK_EMPTY;
+```
+
+```c
+// klet_scan_objects()
+unsigned long remaining = sc->nr_to_scan;
+unsigned int start = READ_ONCE(next_slot);
+for_each_eligible_sandbox_from(inst, vcpu0, start) {
+    if (!remaining)
+        break;
+    unsigned long n = min3(remaining, pages_above_low(inst), RECLAIM_MAX_PAGES);
+    if (!n || !try_post_count(&inst->balloon_shared->reclaim, n))
+        continue;
+
+    klet_virq_raise(vcpu0, KLET_VIRQ_BALLOON);
+    remaining -= n;
+    WRITE_ONCE(next_slot, (inst->slot + 1) % KLET_MAX_SANDBOXES);
+}
+return 0;
+```
+
+</details>
 
 <figure class="diagram" id="balloon-inflation">
 
-[![vOSTD claims the request by changing Empty to Busy and submits pages 180–199. The Linux worker unmaps the pages, flushes the TLB, releases the host pages and sets Done. vOSTD adds the pages to the balloon list and resets the state to Empty.](../../images/balloon-reclaim.png)](../../images/balloon-reclaim.png)
+[![Under memory pressure, the endovisor's shrinker requests 20 pages in BalloonShared and interrupts vCPU 0. vOSTD rechecks the free page count and submits pages 180–199. A Linux worker unmaps them, flushes the TLB, releases the host pages and signals Done. On the next resize, vOSTD adds the range to the balloon list.](../../images/balloon-reclaim.png)](../../images/balloon-reclaim.png)
 
-<figcaption>The submitting vCPU can continue as soon as <code>mem_reclaim()</code> returns. Any vCPU can collect the completed request on the next resize.</figcaption>
+<figcaption>Linux asks for 20 pages. vOSTD selects pages 180–199. Once the worker signals <code>Done</code>, the next resize moves those addresses onto the balloon list.</figcaption>
 </figure>
 
-*Proposed vOSTD pseudocode. `request` refers to `balloon.reclaim`. The state names denote their [`u8` values](#balloon-data-structure).*
+**vCPU 0 selects one batch.** The proposed `KLET_VIRQ_BALLOON` uses bit 4, which [stays pending while masked](../virtual-interrupts.md#when-a-bit-is-delivered). On delivery, `run_handlers()` calls `inflate()`. It rechecks `free_pages` because other vCPUs may have allocated pages since the scan.
+
+**vOSTD reserves each page before submission.** A caller could still [claim a page by address](#page-ownership) after the balloon takes it from the allocator. `prepare_batch()` atomically changes each selected slot from `REF_COUNT_UNUSED` to `REF_COUNT_BALLOON`. It fails if no pages are available or any claim fails. vOSTD then undoes only its own claims and submits nothing.
+
+*Proposed vOSTD pseudocode. The handler can submit a partial batch. It never waits for the worker.*
 
 ```rust
-fn inflate(want: usize) {
-    {
-        let mut b = balloon.available.lock();
-        collect_completed_request(&mut b);
-    }
+fn inflate() {
+    let request = &balloon.shared.reclaim;
+    collect_completed_request(&mut balloon.available.lock());
+    let Some(want) = request.try_claim() else { return };
 
-    if request.state.compare_exchange(Empty, Busy, Acquire, Relaxed).is_err() {
+    let limit = want.min(pages_above_low());
+    if limit == 0 {
+        request.state.store(pack(Empty, 0), Release);
         return;
     }
 
-    // Start with an empty batch and record only pages claimed this time.
-    if !request.fill_from_buddy(want) || mem_reclaim().is_err() {
+    // Start a fresh batch and reserve each selected page.
+    if !request.prepare_batch(limit) || mem_reclaim().is_err() {
         request.return_claimed_pages_to_buddy();
-        request.state.store(Empty, Release);
+        request.state.store(pack(Empty, 0), Release);
     }
 }
+```
 
-// Both inflation and deflation call this under the balloon lock.
+**After acceptance, the handler must not write the state again.** The worker may already have published `Done`. Until vOSTD sees `Done`, the ranges stay in the request and off the balloon list so no vCPU can reuse an address that Linux is still unmapping.
+
+#### Interaction with Linux
+
+The two proposed [endovisor services](../the-kernelet-abi.md#the-three-tables) operate on batches of sandbox addresses. Ranges must be disjoint within a batch and across concurrent calls.
+
+*Proposed vOSTD interfaces.*
+
+```rust
+#[repr(C)]
+struct MemoryRange {
+    start: Paddr,     // First sandbox page, page-aligned.
+    nr_pages: usize,  // Number of consecutive 4 KiB pages.
+}
+
+fn mem_assign(ranges: &[MemoryRange]) -> Result<usize>;
+fn mem_reclaim() -> Result<()>;
+```
+
+**`mem_assign()` is synchronous.** It borrows the ranges for the call, processes them in order and stops at the first failure. Within each range it maps pages from high to low addresses so any unmapped pages remain adjacent to the [original block](#splitting-and-merging-balloon-blocks). `Ok(n)` reports how many pages now have a mapping and [both metadata pointers](#translating-addresses-for-hardware-mappings). `Err` means no pages were mapped.
+
+**`mem_reclaim()` submits the ranges in `BalloonShared.reclaim`.** The endovisor copies 1 to `RECLAIM_MAX_RANGES` entries into a preallocated buffer in `klet_inst`. It checks that the ranges are disjoint and cover only backed data pages in this sandbox with no live tenant mappings. Validation and submission must not sleep. `Ok(())` means the batch was accepted. On `Err`, nothing was queued and vOSTD returns the pages to the allocator.
+
+**Shared memory.** At creation the endovisor stores the address of `BalloonShared` in `inst->balloon_shared` and passes it to vOSTD through a new [`BootArgs` field](../the-kernelet-abi.md#the-three-tables), `pub balloon_shared: u64`. vOSTD initializes the record before the shrinker can select the sandbox. Only vOSTD updates `free_pages`.
+
+*Proposed shared layout.*
+
+```rust
+#[repr(C)]
+struct BalloonShared {
+    free_pages: AtomicUsize,
+    low: AtomicUsize,
+    reclaim: ReclaimRequest,
+}
+
+#[repr(C)]
+struct ReclaimRequest {
+    state: AtomicUsize,
+    nr_ranges: SyncUnsafeCell<usize>,
+    ranges: SyncUnsafeCell<[MemoryRange; RECLAIM_MAX_RANGES]>,
+}
+```
+
+**Why combine the phase and count?** Each sandbox has one request. Linux can post the next count while the previous batch still occupies `ranges`. The low two bits of `state` encode the phase (`Empty = 0`, `Busy = 1`, `Done = 2`). The upper bits hold the unclaimed page count. The initial state is `(Empty, 0)`.
+
+| Operation | Atomic transition |
+| --- | --- |
+| The shrinker posts `n` pages before raising the interrupt. | `(Empty, 0) → (Empty, n)` or `(Done, 0) → (Done, n)` |
+| vCPU 0 claims the request and gains exclusive access to fill `ranges`. | `(Empty, n) → (Busy, 0)` |
+| The worker releases the host pages and publishes completion. | `(Busy, 0) → (Done, 0)` |
+| vOSTD adds the completed ranges to the balloon list. | `(Done, n) → (Empty, n)`, including `n = 0` |
+
+`try_post_count()` and `try_claim()` each use a compare-and-exchange on the whole word with `n > 0`. An empty or rejected batch returns to `(Empty, 0)`.
+
+**Collect each batch once.** Both `inflate()` and `deflate()` check for `Done` under the list lock. The first vCPU to see it adds the completed ranges to the list and clears only the phase bits, preserving any new count.
+
+*Proposed vOSTD pseudocode. The caller holds the list lock.*
+
+```rust
 fn collect_completed_request(b: &mut BalloonBlocks) {
-    if request.state.load(Acquire) != Done {
+    let request = &balloon.shared.reclaim;
+    const PHASE_MASK: usize = 0b11;
+    if request.state.load(Acquire) & PHASE_MASK != Done as usize {
         return;
     }
     for range in request.ranges() {
         b.insert(Pages::from_buddy(range)); // from_allocator = true
     }
-    request.state.store(Empty, Release);
+    request.state.fetch_and(!PHASE_MASK, Release);
 }
 ```
 
-<details>
-<summary>How the endovisor accepts a batch</summary>
+#### Managing kernel mappings
 
-The endovisor trusts vOSTD to keep the submitted ranges unchanged. It copies them once into a preallocated buffer in `klet_inst` so the Linux worker uses exactly the ranges the endovisor validated. The worker signals completion through the shared `ReclaimRequest.state`.
+**Reserving the range.** The endovisor reserves [`memory_max` bytes](../the-endovisor-uapi.md#klet_create) with [`get_vm_area()`](https://github.com/torvalds/linux/blob/v6.12/mm/vmalloc.c#L3145-L3162) and [`VM_SPARSE`](https://github.com/torvalds/linux/blob/v6.12/include/linux/vmalloc.h#L40). It keeps the resulting [`struct vm_struct *`](https://github.com/torvalds/linux/blob/v6.12/include/linux/vmalloc.h#L52-L64) in `klet_inst.grant_area` and passes `grant_area->addr` and `memory_max` to vOSTD.
 
-*Proposed endovisor pseudocode.*
+**Preparing kernel page tables.** Asterinas's heap allocator may [request a frame](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/heap/slab.rs#L95-L101) with [local interrupts disabled](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/osdk/deps/heap-allocator/src/allocator.rs#L292-L304), so [`mem_assign()` must not sleep](../what-vostd-adds-on-top.md#the-rule-about-sleeping). Linux [allocates kernel PTE tables with `GFP_KERNEL`](https://github.com/torvalds/linux/blob/v6.12/include/asm-generic/pgalloc.h#L7-L26), which [can put the caller to sleep](https://docs.kernel.org/6.12/core-api/memory-allocation.html#get-free-page-flags).
+
+The proposed `kernelet_reserve_memory()` helper in `mm/vmalloc.c` therefore calls [`apply_to_page_range()`](https://github.com/torvalds/linux/blob/v6.12/mm/memory.c#L2979-L2988) on `init_mm` for the entire range at startup. A [`NULL` callback](https://github.com/torvalds/linux/blob/v6.12/mm/memory.c#L2798-L2822) leaves the PTEs empty. The endovisor maps only `memory_initial` bytes and keeps the page tables until shutdown.
+
+**Assigning a page.** The endovisor [checks the 4 KiB PTE](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/pat/set_memory.c#L709-L746) and uses [`GFP_NOWAIT`](https://docs.kernel.org/6.12/core-api/memory-allocation.html#get-free-page-flags) to avoid direct reclaim. It excludes concurrent lookups and changes until [the mapping](https://github.com/torvalds/linux/blob/v6.12/mm/vmalloc.c#L497-L512) and both pointers are in place.
+
+*Proposed endovisor pseudocode for sandbox page `i` at `addr = base + i * PAGE_SIZE`.*
 
 ```c
-int mem_reclaim(struct klet_inst *inst)
-{
-    size_t n = inst->reclaim_req->nr_ranges;
-    if (!n || n > RECLAIM_MAX_RANGES)
-        return -EINVAL;
+unsigned int level;
+pte_t *pte = lookup_address(addr, &level);
+if (!pte || level != PG_LEVEL_4K)
+    return -EINVAL;
+if (!pte_none(ptep_get(pte)) || meta[i].page)
+    return -EINVAL;
 
-    // Reserve the sandbox's preallocated slot until the worker finishes.
-    if (!try_claim_reclaim_slot(inst))
-        return -EBUSY;
-
-    memcpy(inst->reclaim_ranges, inst->reclaim_req->ranges,
-           n * sizeof(inst->reclaim_ranges[0]));
-
-    // Check that the ranges are disjoint and cover only backed data pages
-    // in this sandbox with no live tenant mappings.
-    if (!validate_ranges(inst, inst->reclaim_ranges, n)) {
-        release_reclaim_slot(inst);
-        return -EINVAL;
-    }
-
-    queue_reclaim(inst, n);
-    return 0;
-}
-```
-
-</details>
-
-#### Automatic balloon resizing
-
-**Checking watermarks.** vOSTD uses the number of free pages in the buddy allocator to decide when to grow or shrink the sandbox.
-
-vOSTD already calls [`GlobalFrameAllocator::alloc()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/allocator.rs#L54-L59) to allocate frames and [`dealloc()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/mod.rs#L260-L271) to return them. It checks the low watermark after a successful allocation and the high watermark after a release. This keeps resizing decisions inside vOSTD without adding a background thread or changing OSTD's public interfaces.
-
-**Counting free pages.** Asterinas's buddy allocator already [tracks its free memory](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/osdk/deps/frame-allocator/src/lib.rs#L48-L56), but the [`GlobalFrameAllocator` interface](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/allocator.rs#L144-L176) does not expose this information.
-
-To preserve the existing interface, vOSTD maintains one `free_pages` counter of type `AtomicUsize` per sandbox. All vCPUs share this counter and update it as pages enter or leave the buddy allocator.
-
-**Memory watermarks.** To avoid frequent resizing as memory demand fluctuates, vOSTD uses two thresholds inspired by [Linux's memory watermarks](https://docs.kernel.org/mm/physical_memory.html#zone-structure). At startup, vOSTD sets `low` and `high` based on the sandbox's maximum memory capacity.
-
-- **When `free_pages < low`**, vOSTD deflates the balloon to obtain more physical pages from Linux.
-- **When `free_pages > high`**, vOSTD inflates the balloon to return excess physical pages to Linux.
-
-Both operations aim to bring `free_pages` back to `(low + high) / 2`. This leaves room for subsequent allocations and releases without immediately triggering another resize.
-
-**Concurrent watermark checks.** Several vCPUs may notice that `free_pages` has crossed a watermark and each try to resize the sandbox by the same amount.
-
-To avoid duplicate requests, vOSTD uses the atomic flag [`Balloon.resizing`](#balloon-data-structure). Only the vCPU that sets it with `compare_exchange()` rechecks `free_pages` and initiates a resize if needed. Other vCPUs skip this watermark check. The vCPU that set the flag clears it before returning, even on failure.
-
-**Frame allocation.** OSTD's `FrameAllocOptions` calls `GlobalFrameAllocator::alloc()` in both [`alloc_frame_with()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/allocator.rs#L54-L68) and [`alloc_segment_with()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/allocator.rs#L79-L104). In vOSTD, both methods make that call through a private helper. The `GlobalFrameAllocator` interface and Asterinas's `FrameAllocator` implementation stay unchanged.
-
-- **On success**, vOSTD checks the low watermark. The caller keeps its allocation even if vOSTD cannot replenish the free pages.
-- **On failure**, vOSTD bypasses `resizing` and tries to [deflate the balloon](#splitting-and-merging-balloon-blocks). It requests enough pages for the allocation plus any shortfall below the target, then retries the same layout once.
-
-*Proposed vOSTD pseudocode. The single-page path is shown in full. `alloc_segment_with()` passes its multi-page layout to the same helper before calling `Segment::from_unused()`.*
-
-```rust
-impl FrameAllocOptions {
-    pub fn alloc_frame_with<M: AnyFrameMeta>(&self, metadata: M) -> Result<Frame<M>> {
-        let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
-        let paddr = Self::alloc_pages(layout)?;
-        let frame = Frame::from_unused(paddr, metadata).unwrap();
-        if self.zeroed {
-            zero(paddr, 1);
-        }
-        Ok(frame)
-    }
-
-    fn alloc_pages(layout: Layout) -> Result<Paddr> {
-        let allocator = get_global_frame_allocator();
-        let n = layout.size() / PAGE_SIZE;
-        let paddr = match allocator.alloc(layout) {
-            Some(addr) => addr,
-            None => {
-                let target = (low + high) / 2;
-                let free = free_pages.load(Relaxed);
-                deflate(n + target.saturating_sub(free));
-                allocator.alloc(layout).ok_or(Error::NoMemory)?
-            }
-        };
-
-        free_pages.fetch_sub(n, Relaxed);
-        check_low_watermark();
-        Ok(paddr)
-    }
-}
-```
-
-The balloon uses the allocator directly for its own transfers. These transfers update `free_pages` without triggering another watermark check.
-
-**Frame deallocation.** Linux keeps a reference to the host page even while it is free in the sandbox. vOSTD therefore uses `MetaSlot.ref_count` to track its own references. Before returning a page to the buddy allocator, vOSTD must ensure that no previous user can still access it through a mapping, cached translation, reference or pin.
-
-In OSTD, [`Frame::drop()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/mod.rs#L259-L275) returns a page only when it drops the last reference. [`UniqueFrame::drop()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/unique.rs#L160-L169) already owns the page exclusively. In vOSTD, both call `dealloc_page()` after destroying the frame's metadata. [`Segment::drop()`](https://github.com/asterinas/asterinas/blob/7f10233479e2731f9af493c7b20ba8eff142b880/ostd/src/mm/frame/segment.rs#L52-L69) already drops each frame individually, so it needs no change.
-
-*Proposed vOSTD pseudocode for returning one page to the buddy allocator.*
-
-```rust
-fn dealloc_page(paddr: Paddr) {
-    // Count the page before another vCPU can allocate it.
-    free_pages.fetch_add(1, Relaxed);
-    get_global_frame_allocator().dealloc(paddr, PAGE_SIZE);
-    check_high_watermark();
-}
-```
-
-If `free_pages` exceeds `high`, vOSTD tries to inflate the balloon. For example, with 220 free pages and a target of 150, the balloon requests 70 pages and [asks Linux to reclaim them asynchronously](#interaction-with-linux). **The allocator chooses which pages to return**, so the batch need not include the page just freed.
-
-### Managing kernel mappings
-
-**Reserving the address range.** At sandbox creation, the endovisor reserves a contiguous range of [`memory_max` bytes](../the-endovisor-uapi.md#klet_create) in the host kernel virtual address space. It initially backs only `memory_initial` bytes of that range with host physical pages.
-
-The entire range stays reserved for the sandbox's lifetime. The endovisor can then add or remove host pages without changing the `Paddr` of any live allocation.
-
-Linux uses [`struct vm_struct`](https://github.com/torvalds/linux/blob/v6.12/include/linux/vmalloc.h#L52-L64) to describe the reserved kernel virtual address range. We propose adding a `struct vm_struct *grant_area` field to `struct klet_inst`, which represents one sandbox in the endovisor.
-
-*Proposed endovisor pseudocode for reserving the range before mapping the initial pages.*
-
-```c
-inst->grant_area = kernelet_reserve_memory(inst->memory_max);
-if (!inst->grant_area)
+struct page *page = alloc_page(GFP_NOWAIT | __GFP_ZERO | __GFP_ACCOUNT);
+if (!page)
     return -ENOMEM;
 
-base = (unsigned long)inst->grant_area->addr;
+set_pte_at(&init_mm, addr, pte, mk_pte(page, PAGE_KERNEL));
+flush_cache_vmap(addr, addr + PAGE_SIZE);
+
+page->index = (unsigned long)&meta[i];
+meta[i].page = page;
+return 0;
 ```
 
-The endovisor reads the range's starting address (`base`) from `grant_area->addr` and passes `base` and `memory_max` to vOSTD.
+**Reclaiming pages asynchronously.** A kernel TLB flush can [wait for other CPUs](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/tlb.c#L1060-L1078). To let the interrupt handler return promptly, the endovisor queues the batch on a shared [`WQ_MEM_RECLAIM` workqueue](https://docs.kernel.org/6.12/core-api/workqueue.html#flags).
 
-**Preparing kernel page tables.** `mem_assign()` may run while its caller holds a spinlock, so it must not sleep. Linux [uses `GFP_KERNEL` to allocate pages for kernel PTEs](https://github.com/torvalds/linux/blob/v6.12/include/asm-generic/pgalloc.h#L7-L26), which [can put the caller to sleep](https://docs.kernel.org/6.12/core-api/memory-allocation.html#get-free-page-flags).
+1. Prevent new allocations, mappings and host page lookups for the selected pages. Wait for existing users and lookups to finish.
+2. Remove the kernel mappings and **finish the TLB flush before releasing any host page**.
+3. For each page, clear [`meta[i].page` and `page->index`](#translating-addresses-for-hardware-mappings), then call `__free_page()`.
+4. Call `release_reclaim_slot()` before publishing `Done` with release ordering. The next request can arrive as soon as Linux sees `Done`, so the private buffer must already be reusable.
 
-The endovisor therefore prepares kernel page tables for **the entire `memory_max` range** at sandbox creation. PTEs for pages without physical backing remain empty. As the sandbox grows, `mem_assign()` can fill these PTEs without allocating additional page tables.
+The endovisor keeps `klet_inst` and `BalloonShared` alive until the worker finishes, even during [shutdown](#reclaiming-memory-at-sandbox-shutdown).
 
-*Proposed Linux helper in `mm/vmalloc.c`, in pseudocode.*
+<details>
+<summary>How sandboxes can share a TLB flush</summary>
 
-```c
-struct vm_struct *kernelet_reserve_memory(unsigned long size)
-{
-    struct vm_struct *area = get_vm_area(size, VM_SPARSE);
-    if (!area)
-        return NULL;
+All sandboxes share the host kernel address space. The worker can group pending requests and flush once for the entire batch. Linux's [`vunmap_range()`](https://github.com/torvalds/linux/blob/v6.12/mm/vmalloc.c#L479-L484) flushes after every range, so we propose a helper in `mm/vmalloc.c` that calls [`vunmap_range_noflush()`](https://github.com/torvalds/linux/blob/v6.12/mm/vmalloc.c#L430-L468) for each validated range.
 
-    if (apply_to_page_range(&init_mm, (unsigned long)area->addr,
-                            size, NULL, NULL)) {
-        free_vm_area(area);
-        return NULL;
-    }
-    return area;
-}
-```
+The helper clears PTEs **only in the requested ranges**. A [single flush](https://github.com/torvalds/linux/blob/v6.12/mm/vmalloc.c#L2257-L2268) covers the lowest start address through the highest end address. Mappings in the gaps stay intact. On x86, Linux may choose a [full flush](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/tlb.c#L1060-L1078) for a large span.
 
-[`get_vm_area()`](https://github.com/torvalds/linux/blob/v6.12/mm/vmalloc.c#L3145-L3162) reserves the kernel virtual address range with [`VM_SPARSE`](https://github.com/torvalds/linux/blob/v6.12/include/linux/vmalloc.h#L40), allowing individual pages to remain unmapped.
-
-[`apply_to_page_range()`](https://github.com/torvalds/linux/blob/v6.12/mm/memory.c#L2979-L2988) allocates missing page tables in the kernel address space (`init_mm`). Passing a [`NULL` callback](https://github.com/torvalds/linux/blob/v6.12/mm/memory.c#L2798-L2822) leaves the PTEs in the newly reserved range empty.
-
-**Assigning host pages.** For each sandbox page `i` requested through [`mem_assign()`](#interaction-with-linux), the endovisor performs three steps.
-
-1. **Find the empty PTE.** [Look up `base + i × PAGE_SIZE`](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/pat/set_memory.c#L709-L746) in the kernel page tables. Verify that the 4 KiB PTE is empty and `meta[i].page` is `NULL`.
-2. **Allocate and map a host page.** Request a zeroed physical page using [`GFP_NOWAIT`](https://docs.kernel.org/6.12/core-api/memory-allocation.html#get-free-page-flags) to avoid direct reclaim. If allocation succeeds, [install the mapping](https://github.com/torvalds/linux/blob/v6.12/mm/vmalloc.c#L497-L512) in the existing PTE.
-3. **Link the metadata.** Set `meta[i].page` to point to the host page's `struct page` and store a [back pointer](#translating-addresses-for-hardware-mappings) to `meta[i]` in `page->index`.
-
-*Proposed endovisor pseudocode for one page. The caller validates the sandbox data address and excludes concurrent lookups and changes to this assignment.*
-
-```c
-int assign_page(struct klet_inst *inst, unsigned long addr)
-{
-    unsigned long base = (unsigned long)inst->grant_area->addr;
-    unsigned long i = (addr - base) / PAGE_SIZE;
-    struct klet_meta_slot *meta = (void *)base;
-
-    // 1. Find the empty PTE.
-    unsigned int level;
-    pte_t *pte = lookup_address(addr, &level);
-    if (!pte || level != PG_LEVEL_4K)
-        return -EINVAL;
-    if (!pte_none(ptep_get(pte)) || meta[i].page)
-        return -EINVAL;
-
-    // 2. Allocate and map a host page.
-    struct page *page = alloc_page(GFP_NOWAIT | __GFP_ZERO | __GFP_ACCOUNT);
-    if (!page)
-        return -ENOMEM;
-
-    set_pte_at(&init_mm, addr, pte, mk_pte(page, PAGE_KERNEL));
-    flush_cache_vmap(addr, addr + PAGE_SIZE);
-
-    // 3. Link the metadata.
-    page->index = (unsigned long)&meta[i];
-    meta[i].page = page;
-    return 0;
-}
-```
-
-**vOSTD can hand a page to the buddy allocator only after all three steps succeed.** If allocation fails partway through a batch, `mem_assign()` [returns the number of pages successfully assigned](#interaction-with-linux).
-
-**Reclaiming host pages asynchronously.** Once the balloon takes free pages from the buddy allocator, Asterinas no longer needs to access their contents. The endovisor can therefore reclaim the underlying host pages asynchronously.
-
-Removing kernel mappings requires [invalidating cached translations across CPUs](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/tlb.c#L1060-L1078). To let the requesting vCPU continue without waiting for the TLB flush, the endovisor delegates this work to its existing Linux workqueue (`klet_wq` in `endovisor/main.c`).
-
-[`mem_reclaim()`](#interaction-with-linux) returns success as soon as the endovisor accepts the request. The Linux worker sets `request.state` to `Done` only after it has removed the mappings, flushed the TLB and released the host pages.
-
-While reclamation is pending, vOSTD blocks new allocations, mappings and host page lookups for the requested pages. **Only after reading `Done` with an `Acquire` load can vOSTD return their addresses to the [balloon list](#balloon-data-structure) for future expansion.**
-
-**Sharing a reclaim queue.** Each sandbox occupies a distinct range in the same host kernel address space. The endovisor can therefore batch reclaim requests from multiple sandboxes and perform a single TLB flush for the entire batch.
-
-The endovisor maintains a global reclaim queue with at most one [pending request](#interaction-with-linux) per sandbox. It schedules the same work item (`reclaim_work`) on `klet_wq` for every submission, so [only one worker drains the queue at a time](https://docs.kernel.org/6.12/core-api/workqueue.html#non-reentrance-conditions).
-
-**One TLB flush per batch.** The worker collects all pending reclaim requests into a batch under the queue's spinlock, then releases the lock. Requests arriving later form the next batch.
-
-The worker clears PTEs **only within the requested ranges**. Following [Linux's handling of deferred `vmap` invalidations](https://github.com/torvalds/linux/blob/v6.12/mm/vmalloc.c#L2257-L2268), it issues a single TLB flush covering the span from the lowest start address to the highest end address. Mappings in the gaps remain intact.
-
-On x86, a sufficiently large span may trigger a [full TLB flush](https://github.com/torvalds/linux/blob/v6.12/arch/x86/mm/tlb.c#L1060-L1078).
-
-Linux's [`vunmap_range()`](https://github.com/torvalds/linux/blob/v6.12/mm/vmalloc.c#L479-L484) flushes the TLB after each range it unmaps. We propose adding `kernelet_unmap_ranges()` to `mm/vmalloc.c` so it can reuse the [internal `vunmap_range_noflush()` helper](https://github.com/torvalds/linux/blob/v6.12/mm/vmalloc.c#L430-L468) and defer the TLB flush until it has unmapped every range in the batch.
-
-*Proposed Linux helper in pseudocode. The worker supplies the validated ranges.*
+*Proposed Linux helper in pseudocode.*
 
 ```c
 void kernelet_unmap_ranges(ranges)
@@ -711,58 +476,26 @@ void kernelet_unmap_ranges(ranges)
 
     for_each_range(r, ranges) {
         unsigned long limit = r.start + r.nr_pages * PAGE_SIZE;
-
-        // Remove mappings without flushing the TLB.
         flush_cache_vunmap(r.start, limit);
         vunmap_range_noflush(r.start, limit);
 
-        // Track the address span of the entire batch.
         start = min(start, r.start);
         end = max(end, limit);
     }
 
-    // Flush the TLB once for the entire batch.
     if (start < end)
         flush_tlb_kernel_range(start, end);
 }
 ```
 
-**Completing each request.** After the TLB flush completes, the worker processes each sandbox's request separately. For each page, it clears both metadata pointers (`meta[i].page` and `page->index`) and releases the host page. Once it has released all pages in the request, it sets `request.state` to `Done`.
+</details>
 
-The kernel page tables remain allocated for future `mem_assign()` calls.
+#### Reclaiming memory at sandbox shutdown
 
-*Proposed endovisor worker in pseudocode.*
+The endovisor maintains `MetaSlot.page` for every sandbox page, so it can recover all remaining host pages even after a [forced shutdown](https://github.com/Plucky923/asterinas/blob/9e94cd9ef37989911afa4d916f5d6ba98117ea7a/kernelet/book/src/design/proposals/2026-11-28-linux-mm-invariants.md#sandbox-shutdown).
 
-```c
-// Unmap the entire batch and wait for the shared TLB flush.
-batch = take_pending_requests();
-wait_for_outstanding_users_and_lookups(batch);
-kernelet_unmap_ranges(validated_ranges(batch));
-
-// Complete each sandbox's request separately.
-while ((inst = pop_request(&batch))) {
-    struct klet_meta_slot *meta = inst->grant_area->addr;
-
-    for_each_requested_page(i, inst) {
-        struct page *page = meta[i].page;
-        meta[i].page = NULL;
-        page->index = 0;
-        __free_page(page);
-    }
-
-    smp_store_release(&inst->reclaim_req->state, RECLAIM_DONE);
-    release_reclaim_slot(inst);
-}
-```
-
-### Reclaiming memory at sandbox shutdown
-
-A [forced shutdown](https://github.com/Plucky923/asterinas/blob/9e94cd9ef37989911afa4d916f5d6ba98117ea7a/kernelet/book/src/design/proposals/2026-11-28-linux-mm-invariants.md#sandbox-shutdown) can stop Asterinas before it releases its memory. Since the endovisor maintains `MetaSlot.page` for every sandbox page, it can scan `MetaSlot[]` to find every remaining host page in the grant without relying on Asterinas's memory allocators.
-
-The endovisor reclaims sandbox memory in three steps.
-
-1. **Stop memory operations.** Stop all vCPUs, remove any queued reclaim request for this sandbox and wait for ongoing assignments and reclamation to finish.
-2. **Release data pages.** Remove the remaining data mappings, flush the TLB and wait for outstanding users. For each data page with a non-`NULL` `meta[i].page`, clear [both metadata pointers](#translating-addresses-for-hardware-mappings) and release the host page.
+1. **Stop memory operations.** Exclude the sandbox from new shrinker requests. Stop its vCPUs and cancel any queued reclaim request for this sandbox. Wait for active shrinker callbacks, reclaim work and other memory operations to finish before freeing [`BalloonShared`](#interaction-with-linux).
+2. **Release data pages.** Remove the remaining data mappings, flush the TLB and wait for outstanding users. Scan `MetaSlot[]` for data pages with a non-`NULL` `meta[i].page`. For each one, clear [both metadata pointers](#translating-addresses-for-hardware-mappings) and release the host page.
 3. **Release the metadata array.** Keep `MetaSlot[]` mapped until the scan is complete. Release the pages holding the array last, then free the reserved kernel virtual address range.
 
 ## Open questions
