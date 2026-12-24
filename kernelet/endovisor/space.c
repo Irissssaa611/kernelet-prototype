@@ -1170,6 +1170,35 @@ static s64 klet_install_batch(struct klet_pte_batch *batch,
 	return batch->next;
 }
 
+s64 klet_do_vm_map_batch(struct klet_carrier *c, u64 id,
+			 const struct klet_vm_page *entries, u64 count,
+			 u32 prot)
+{
+	struct klet_pte_batch batch;
+	struct klet_space *dst;
+	pgprot_t pgprot;
+	unsigned int i;
+	s64 ret;
+
+	if (klet_prot_to_pgprot(prot, &pgprot))
+		return -KLET_INVALID;
+	dst = klet_space_get(c->inst, id);
+	if (!dst)
+		return -KLET_INVALID;
+	ret = klet_load_batch(&batch, dst, entries, count);
+	if (ret)
+		goto out;
+	for (i = 0; i < count; i++) {
+		unsigned long pfn = batch.entries[i].paddr >> PAGE_SHIFT;
+
+		batch.entries[i].child = pte_mkspecial(pfn_pte(pfn, pgprot));
+	}
+	ret = klet_install_batch(&batch, dst, count);
+out:
+	klet_space_put(dst);
+	return ret;
+}
+
 // Both exclusive cursors and the cloned frame references stay live until
 // return. Never nest two mmap locks or PTLs. A short copy is terminal and
 // conveys exactly the installed prefix, even if more parents lost write.

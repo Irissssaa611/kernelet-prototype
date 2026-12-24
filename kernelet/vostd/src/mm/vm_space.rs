@@ -703,6 +703,103 @@ impl<'a> CursorMut<'a> {
         self.core.va += PAGE_SIZE;
     }
 
+    /// Reports which successive pages are mapped, starting at the current
+    /// address. Includes mappings without host PTEs. Does not advance.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the slice covers pages beyond the locked range.
+    pub fn query_mapped(&self, mapped: &mut [bool]) {
+        let start = self.core.va;
+        assert!(mapped.len() <= (self.core.range.end - start) / PAGE_SIZE);
+        let end = start + mapped.len() * PAGE_SIZE;
+        let space = self.core.space;
+
+        mapped.fill(false);
+        page_table::for_each_present_until(space.root(), start, end, &mut |va, _| {
+            mapped[(va - start) / PAGE_SIZE] = true;
+            true
+        });
+        for (&va, _) in space.withheld.lock().range(start..end) {
+            mapped[(va - start) / PAGE_SIZE] = true;
+        }
+    }
+
+    /// Tries to install frames in successive empty slots with common permissions.
+    ///
+    /// Each `None` skips one address. Advances past the entire slice, including
+    /// holes. Returns the number installed and takes only those frames, in
+    /// order. On a short batch the caller retains the remaining frames.
+    /// All successful mappings are visible when this returns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the slice exceeds the locked range or the properties are
+    /// unsupported. Callers must only supply frames for empty slots.
+    #[must_use]
+    pub fn map_batch(&mut self, frames: &mut [Option<UFrame>], prop: PageProperty) -> usize {
+        let start = self.core.va;
+        assert!(frames.len() <= (self.core.range.end - start) / PAGE_SIZE);
+        let end = start + frames.len() * PAGE_SIZE;
+        let space = self.core.space;
+        let mut installed = 0;
+
+        // Withheld mappings have no host PTE. The test hook also needs
+        // the ordinary single-page path.
+        if !prop.flags.contains(PageFlags::R) || MAP_TEST_SLEEP.load(Ordering::Relaxed) {
+            for frame in frames {
+                if let Some(frame) = frame.take() {
+                    self.map(frame, prop);
+                    installed += 1;
+                } else {
+                    self.core.va += PAGE_SIZE;
+                }
+            }
+            return installed;
+        }
+
+        let prot = prot_bits(&prop);
+        let mut entries = [abi::VmPage::default(); abi::VM_BATCH_MAX];
+        for chunk in frames.chunks_mut(entries.len()) {
+            let mut n = 0;
+            for slot in chunk.iter() {
+                if let Some(frame) = slot {
+                    entries[n] = abi::VmPage {
+                        va: self.core.va as u64,
+                        page_index: meta::to_host(frame.paddr()).1 as u64,
+                    };
+                    n += 1;
+                }
+                self.core.va += PAGE_SIZE;
+            }
+            if n == 0 {
+                continue;
+            }
+            // The range lock excludes overlapping edits. Do not hold the
+            // withheld lock across a sleeping service.
+            {
+                let withheld = space.withheld.lock();
+                assert!(
+                    withheld.is_empty()
+                        || entries[..n]
+                            .iter()
+                            .all(|e| !withheld.contains_key(&(e.va as Vaddr)))
+                );
+            }
+            let done = space.backend().map_batch(&entries[..n], prot);
+            // A prefix counts populated slots, not virtual pages.
+            for frame in chunk.iter_mut().filter_map(Option::take).take(done) {
+                let _ = frame.into_raw();
+            }
+            installed += done;
+            if done < n {
+                self.core.va = end;
+                break;
+            }
+        }
+        installed
+    }
+
     /// Replaces the current mapping and advances by one page.
     ///
     /// The exclusive cursor keeps the old frame pinned until the host

@@ -59,6 +59,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_VM_REPLACE BIT(10)
 #define KLET_BOOT_VM_COPY_BATCH BIT(11)
 #define KLET_BOOT_VM_COLLECT BIT(12)
+#define KLET_BOOT_VM_MAP_BATCH BIT(13)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
@@ -301,6 +302,9 @@ struct klet_services {
 	s64 (*vm_replace)(u64 space, u64 va, u64 old, u64 new, u32 prot);
 	// Returns a borrowed report or NULL if nothing was attempted.
 	const struct kernelet_zap_report *(*vm_collect)(u64 space);
+	// Install a sorted list into empty slots and return the installed prefix.
+	s64 (*vm_map_batch)(u64 space, const struct klet_vm_page *entries,
+			    u64 count, u32 prot);
 };
 
 struct klet_entry_table {
@@ -807,6 +811,7 @@ enum klet_svc_op {
 	KLET_SVC_VM_REPLACE,
 	KLET_SVC_VM_COPY_BATCH,
 	KLET_SVC_VM_COLLECT,
+	KLET_SVC_VM_MAP_BATCH,
 };
 
 /*
@@ -931,6 +936,9 @@ const struct kernelet_zap_report *klet_do_vm_collect(struct klet_carrier *c,
 s64 klet_do_vm_protect(struct klet_carrier *c, u64 id, u64 va, u32 prot);
 s64 klet_do_vm_replace(struct klet_carrier *c, u64 id, u64 va, u64 old, u64 new,
 		       u32 prot);
+s64 klet_do_vm_map_batch(struct klet_carrier *c, u64 id,
+			 const struct klet_vm_page *entries, u64 count,
+			 u32 prot);
 s64 klet_do_vm_copy_batch(struct klet_carrier *c, u64 id,
 			  const struct klet_vm_page *entries, u64 count,
 			  u64 parent);

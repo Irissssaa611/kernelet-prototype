@@ -102,6 +102,22 @@ impl Backend {
         }
     }
 
+    /// Returns the number of frames installed before the first failure.
+    pub(super) fn map_batch(&self, entries: &[abi::VmPage], prot: u32) -> usize {
+        sleeping("vm_map_batch");
+        assert!(!entries.is_empty() && entries.len() <= abi::VM_BATCH_MAX);
+        self.cleared.store(false, Ordering::Relaxed);
+        // SAFETY: The request and its frames live through this synchronous call.
+        // The host checks each address and grant before installing any entries.
+        let done =
+            unsafe { (svc().vm_map_batch)(self.id, entries.as_ptr(), entries.len() as u64, prot) };
+        if done < 0 {
+            return 0;
+        }
+        assert!(done as usize <= entries.len());
+        done as usize
+    }
+
     /// Exchanges a known present frame and synchronously invalidates its TLB entry.
     pub(crate) fn replace(&self, va: Vaddr, old: HostPaddr, new: Paddr, prot: u32) {
         sleeping("vm_replace");

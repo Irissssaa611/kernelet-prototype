@@ -2033,6 +2033,11 @@ void klet_svc_body(struct klet_svc_args *args)
 	case KLET_SVC_VM_COLLECT:
 		args->ret = (u64)klet_do_vm_collect(c, args->a0);
 		break;
+	case KLET_SVC_VM_MAP_BATCH:
+		args->ret = (u64)klet_do_vm_map_batch(
+			c, args->a0, (const struct klet_vm_page *)args->a1,
+			args->a2, (u32)args->a3);
+		break;
 	case KLET_SVC_VM_COPY_BATCH:
 		args->ret = (u64)klet_do_vm_copy_batch(
 			c, args->a0, (const struct klet_vm_page *)args->a1,
@@ -2214,6 +2219,13 @@ static const struct kernelet_zap_report *klet_svc_vm_collect(u64 space)
 	return (const void *)klet_svc_enter(KLET_SVC_VM_COLLECT, space, 0, 0);
 }
 
+static s64 klet_svc_vm_map_batch(u64 space, const struct klet_vm_page *entries,
+				 u64 count, u32 prot)
+{
+	return (s64)klet_svc_enter5(KLET_SVC_VM_MAP_BATCH, space, (u64)entries,
+				    count, prot, 0);
+}
+
 static s64 klet_svc_vm_copy_batch(u64 space, const struct klet_vm_page *entries,
 				  u64 count, u64 parent)
 {
@@ -2370,4 +2382,5 @@ const struct klet_services klet_services = {
 	.vm_replace = klet_svc_vm_replace,
 	.vm_copy_batch = klet_svc_vm_copy_batch,
 	.vm_collect = klet_svc_vm_collect,
+	.vm_map_batch = klet_svc_vm_map_batch,
 };
