@@ -33,6 +33,9 @@ impl Vmar {
             let mut rss_delta = RssDelta::new(&new_vmar);
             let mut remaining = inner.vm_mappings.len();
 
+            #[cfg(feature = "kernelet")]
+            let mut pending = PendingCopies::new(remaining);
+
             // Clone mappings.
             for vm_mapping in inner.vm_mappings.iter() {
                 remaining -= 1;
@@ -49,6 +52,21 @@ impl Vmar {
                 #[cfg(not(feature = "kernelet"))]
                 let refault = false;
                 new_inner.insert_without_try_merge(&new_vmar, new_mapping, rmap.as_deref_mut());
+
+                #[cfg(feature = "kernelet")]
+                let refault = {
+                    // Keep reverse-mapped VMOs on the synchronous path so
+                    // invalidation cannot pass an empty child before the copy.
+                    let defer = !refault && rmap.is_none();
+                    if defer {
+                        pending.ranges.push((range.clone(), 0));
+                        pending.types.push(vm_mapping.rss_type());
+                    }
+                    if pending.ranges.len() == MAX_RANGES || remaining == 0 {
+                        pending.copy(vmar, &new_vmar, &mut rss_delta);
+                    }
+                    refault || defer
+                };
 
                 // The last range still supplies the parent's TLB flusher.
                 if refault && remaining != 0 {
@@ -83,6 +101,46 @@ impl Vmar {
     }
 }
 
+#[cfg(feature = "kernelet")]
+const MAX_RANGES: usize = 128;
+
+#[cfg(feature = "kernelet")]
+struct PendingCopies {
+    ranges: alloc::vec::Vec<(core::ops::Range<usize>, usize)>,
+    types: alloc::vec::Vec<super::RssType>,
+}
+
+#[cfg(feature = "kernelet")]
+impl PendingCopies {
+    fn new(count: usize) -> Self {
+        let count = count.min(MAX_RANGES);
+        Self {
+            ranges: alloc::vec::Vec::with_capacity(count),
+            types: alloc::vec::Vec::with_capacity(count),
+        }
+    }
+
+    fn copy(&mut self, parent: &Vmar, child: &Vmar, rss: &mut RssDelta<'_>) {
+        let Some((first, _)) = self.ranges.first() else {
+            return;
+        };
+        let span = first.start..self.ranges.last().unwrap().0.end;
+        let guard = disable_preempt();
+        let mut src = parent.vm_space().cursor_mut(&guard, &span).unwrap();
+        let mut dst = child.vm_space().cursor_mut(&guard, &span).unwrap();
+        if !dst.try_copy_cow_ranges_from(&mut src, &mut self.ranges) {
+            for (range, count) in &mut self.ranges {
+                src.jump(range.start).unwrap();
+                dst.jump(range.start).unwrap();
+                *count = cow_copy_pt(&mut src, &mut dst, range.len());
+            }
+        }
+        for ((_, count), kind) in self.ranges.drain(..).zip(self.types.drain(..)) {
+            rss.add(kind, count as isize);
+        }
+    }
+}
+
 /// Sets mappings in the source page table as read-only to trigger COW, and
 /// copies the mappings to the destination page table.
 ///
@@ -91,6 +149,11 @@ impl Vmar {
 ///
 /// The number of physical frames copied is returned.
 fn cow_copy_pt(src: &mut CursorMut<'_>, dst: &mut CursorMut<'_>, size: usize) -> usize {
+    #[cfg(feature = "kernelet")]
+    if let Some(copied) = dst.try_copy_cow_from(src, size) {
+        return copied;
+    }
+
     let start_va = src.virt_addr();
     let end_va = start_va + size;
     let mut remain_size = size;

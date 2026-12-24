@@ -114,6 +114,23 @@ impl Backend {
         assert!(r == 1, "vm_protect({:#x}) failed with {}", va, r);
     }
 
+    /// Write-protect and copy a bounded set of parent PTEs.
+    pub(crate) fn copy_batch(&self, src: &Self, entries: &[abi::VmPage]) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        sleeping("vm_copy_batch");
+        assert!(entries.len() <= abi::VM_BATCH_MAX);
+        // SAFETY: the immutable slice and both spaces remain live for the
+        // synchronous call. The caller owns the locks and cloned references.
+        let done = unsafe {
+            (svc().vm_copy_batch)(self.id, entries.as_ptr(), entries.len() as u64, src.id)
+        };
+        assert!(done >= 0, "vm_copy_batch failed with {}", done);
+        assert!(done as usize <= entries.len());
+        done as usize
+    }
+
     /// `len == usize::MAX`: everything. Never sleeps.
     pub(crate) fn flush(&self, va: Vaddr, len: usize) {
         Self::flush_space(self.id, va, len);

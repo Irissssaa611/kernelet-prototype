@@ -668,19 +668,25 @@ static_assert(offsetof(struct page, __folio_index) == 32);
 static_assert(sizeof_field(struct page, __folio_index) == sizeof(void *));
 
 // Only data pages may appear in tenant page tables.
-// Compare the exact address to the private array so that neither an
-// untrusted PFN nor a guest-provided pointer is ever dereferenced.
-bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
-		     u64 page_index)
+// Resolve the index against the instance's private array.
+struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index)
 {
 	unsigned long total = inst->memory_initial >> PAGE_SHIFT;
 	unsigned long first =
 		DIV_ROUND_UP(total * sizeof(struct klet_meta_slot), PAGE_SIZE);
 
 	if (page_index < first || page_index >= total)
-		return false;
+		return NULL;
 	page_index = array_index_nospec(page_index, total);
-	return page_to_phys(inst->grant_pages[page_index]) == host_paddr;
+	return inst->grant_pages[page_index];
+}
+
+bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
+		     u64 page_index)
+{
+	struct page *page = klet_grant_data_page(inst, page_index);
+
+	return page && page_to_phys(page) == host_paddr;
 }
 
 // Roll back an unpublished grant or release one after tenant teardown.

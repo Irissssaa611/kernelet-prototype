@@ -530,7 +530,116 @@ pub struct CursorMut<'a> {
     core: Core<'a>,
 }
 
+/// Owns every cloned frame until the host has installed its mapping.
+struct CopyBatch {
+    maps: [abi::VmPage; abi::VM_BATCH_MAX],
+    frames: [Option<UFrame>; abi::VM_BATCH_MAX],
+    num_maps: usize,
+}
+
+impl CopyBatch {
+    fn new() -> Self {
+        Self {
+            maps: [abi::VmPage::default(); abi::VM_BATCH_MAX],
+            frames: [const { None }; abi::VM_BATCH_MAX],
+            num_maps: 0,
+        }
+    }
+
+    fn submit(&mut self, src: &VmSpace, dst: &VmSpace) {
+        let mapped = dst
+            .backend()
+            .copy_batch(src.backend(), &self.maps[..self.num_maps]);
+        for frame in &mut self.frames[..mapped] {
+            // Transfer exactly the completed prefix even if a later map failed.
+            let _ = frame.take().unwrap().into_raw();
+        }
+        assert_eq!(mapped, self.num_maps, "partial mapping batch");
+        self.num_maps = 0;
+    }
+}
+
 impl<'a> CursorMut<'a> {
+    /// Copies present pages into an empty range at the same address in another
+    /// space, removing write access in both spaces. Returns the number of pages
+    /// copied and advances both cursors. The caller must flush the source before
+    /// publishing the child. Ranges with withheld pages need the ordinary cursor
+    /// path, so return `None` without changing either cursor in that case.
+    pub fn try_copy_cow_from(&mut self, src: &mut CursorMut<'_>, len: usize) -> Option<usize> {
+        let start = src.core.va;
+        assert_eq!(start, self.core.va);
+        assert!(len <= src.core.range.end - start);
+        let end = start + len;
+        let mut ranges = [(start..end, 0)];
+        if !self.try_copy_cow_ranges_from(src, &mut ranges) {
+            return None;
+        }
+        src.core.va = end;
+        self.core.va = end;
+        Some(ranges[0].1)
+    }
+
+    /// Copies sorted, disjoint ranges into empty slots at the same addresses.
+    /// Both cursors stay in place. Counts are written per range. The caller
+    /// must flush the parent before publishing the child. A withheld source
+    /// page returns false before any page or count is changed.
+    pub fn try_copy_cow_ranges_from(
+        &mut self,
+        src: &mut CursorMut<'_>,
+        ranges: &mut [(Range<Vaddr>, usize)],
+    ) -> bool {
+        let parent = src.core.space;
+        let child = self.core.space;
+        assert!(!core::ptr::eq(parent, child));
+        let mut prev = src.core.range.start.max(self.core.range.start);
+        let limit = src.core.range.end.min(self.core.range.end);
+        for (range, _) in ranges.iter() {
+            assert!(prev <= range.start && range.start <= range.end && range.end <= limit);
+            assert!(range.start.is_multiple_of(PAGE_SIZE) && range.end.is_multiple_of(PAGE_SIZE));
+            prev = range.end;
+        }
+        {
+            let withheld = parent.withheld.lock();
+            if !withheld.is_empty()
+                && ranges
+                    .iter()
+                    .any(|(range, _)| withheld.range(range.clone()).next().is_some())
+            {
+                return false;
+            }
+        }
+        for (range, _) in ranges.iter() {
+            assert!(self.core.next_mapped(range.start, range.end).is_none());
+        }
+
+        let mut batch = CopyBatch::new();
+        for (range, count) in ranges {
+            let (start, end) = (range.start, range.end);
+            let mut copied = 0;
+            page_table::for_each_present_until(parent.root(), start, end, &mut |va, leaf| {
+                // SAFETY: the source PTE owns a user frame reference and the
+                // exclusive source cursor keeps it live through the clone.
+                let paddr = unsafe { meta::from_host(leaf.host_paddr) };
+                // SAFETY: The same lock keeps the mapping alive until cloned.
+                let frame = unsafe { FrameRef::<dyn AnyUFrameMeta>::borrow_paddr(paddr) };
+                batch.maps[batch.num_maps] = abi::VmPage {
+                    va: va as u64,
+                    page_index: meta::to_host(paddr).1 as u64,
+                };
+                batch.frames[batch.num_maps] = Some((*frame).clone());
+                batch.num_maps += 1;
+                copied += 1;
+                if batch.num_maps == abi::VM_BATCH_MAX {
+                    batch.submit(parent, child);
+                }
+                true
+            });
+            *count = copied;
+        }
+        batch.submit(parent, child);
+        true
+    }
+
     /// Queries the mapping at the current virtual address.
     pub fn query(&mut self) -> Result<(Range<Vaddr>, Option<VmQueriedItem<'_>>)> {
         self.core.query()

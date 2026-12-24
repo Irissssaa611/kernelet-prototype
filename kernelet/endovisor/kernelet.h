@@ -56,6 +56,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_NO_PKU BIT(6)
 #define KLET_BOOT_SYSCALL_FRAME BIT(7)
 #define KLET_BOOT_FIXED_GRANT BIT(8)
+#define KLET_BOOT_VM_COPY_BATCH BIT(11)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
@@ -241,6 +242,21 @@ struct klet_vcpu_rec {
 #define KLET_VIRQ_LINES (1u << 2)
 #define KLET_VIRQ_CONSOLE (1u << 3)
 
+#define KLET_VM_BATCH_MAX 60
+
+// The guest supplies a virtual address and a grant index.
+// The host resolves each index in its private copy before touching any PTE.
+struct klet_vm_page {
+	u64 va;
+	union {
+		u64 page_index;
+		u64 paddr;
+		pte_t child;
+	};
+};
+
+static_assert(sizeof(struct klet_vm_page) == 16);
+
 struct klet_services {
 	u64 abi_version;
 	void (*log_write)(const char *ptr, u64 len);
@@ -273,6 +289,10 @@ struct klet_services {
 	s64 (*agent_xfer)(u64 channel, u64 send, void *buf, u64 size);
 	void (*slice_yield)(u64 grant);
 	u64 (*tls_base)(void);
+	// Write-protect parent entries and copy them to empty child slots.
+	// Returns the installed prefix. A short copy is fatal to this fork.
+	s64 (*vm_copy_batch)(u64 space, const struct klet_vm_page *entries,
+			     u64 count, u64 parent);
 };
 
 struct klet_entry_table {
@@ -731,6 +751,7 @@ static inline bool klet_in_kernelet(struct klet_carrier *c)
 	       READ_ONCE(c->depth) == 0 && !READ_ONCE(c->idle) && !c->evicted;
 }
 
+struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index);
 bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
 		     u64 page_index);
 
@@ -770,6 +791,7 @@ enum klet_svc_op {
 	KLET_SVC_CONSOLE_WRITE,
 	KLET_SVC_AGENT_XFER,
 	KLET_SVC_SLICE_YIELD,
+	KLET_SVC_VM_COPY_BATCH,
 };
 
 /*
@@ -890,6 +912,9 @@ s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 host_paddr,
 		   u32 prot, u64 page_index);
 s64 klet_do_vm_unmap(struct klet_carrier *c, u64 id, u64 va, u64 len);
 s64 klet_do_vm_protect(struct klet_carrier *c, u64 id, u64 va, u32 prot);
+s64 klet_do_vm_copy_batch(struct klet_carrier *c, u64 id,
+			  const struct klet_vm_page *entries, u64 count,
+			  u64 parent);
 s64 klet_do_vm_flush(struct klet_carrier *c, u64 id, u64 va, u64 len);
 s64 klet_do_vm_wait(struct klet_carrier *c, u64 id, u32 stripe, u64 expected);
 s64 klet_do_vm_wake(struct klet_carrier *c, u64 id, u32 stripe);

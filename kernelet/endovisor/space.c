@@ -917,6 +917,179 @@ s64 klet_do_vm_protect(struct klet_carrier *c, u64 id, u64 va, u32 prot)
 	return 1;
 }
 
+// Only the host constructs PTEs. The caller supplies frame addresses.
+struct klet_pte_batch {
+	struct klet_vm_page entries[KLET_VM_BATCH_MAX];
+	struct vm_area_struct *vma;
+	unsigned int next;
+	unsigned int protected;
+};
+
+static int klet_copy_source(pte_t *pte, unsigned long addr, void *data)
+{
+	struct klet_pte_batch *batch = data;
+	struct klet_vm_page *entry = &batch->entries[batch->next];
+	pte_t old = ptep_get(pte);
+
+	if (entry->va != addr || !pte_present(old) || !pte_special(old) ||
+	    !(pte_flags(old) & _PAGE_USER) ||
+	    pte_pfn(old) != entry->paddr >> PAGE_SHIFT)
+		return -EINVAL;
+
+	if (pte_write(old)) {
+		ptep_set_wrprotect(batch->vma->vm_mm, addr, pte);
+		batch->protected ++;
+	}
+	// Preserve the already validated parent PFN, PAT and execute permissions.
+	// A/D updates racing with the snapshot only belong to the parent.
+	entry->child = pte_mkyoung(pte_mkclean(pte_wrprotect(old)));
+	batch->next++;
+	return 0;
+}
+
+static int klet_install_pte(pte_t *pte, unsigned long addr, void *data)
+{
+	struct klet_pte_batch *batch = data;
+	struct klet_vm_page *entry = &batch->entries[batch->next];
+
+	if (entry->va != addr || !pte_none(ptep_get(pte)))
+		return -EINVAL;
+	set_pte_at(batch->vma->vm_mm, addr, pte, entry->child);
+	update_mmu_cache(batch->vma, addr, pte);
+	batch->next++;
+	return 0;
+}
+
+// apply_to_page_range() allocates missing destination tables and holds the
+// PTE lock across a run. Do not allocate a missing source or fill holes.
+static int klet_walk_runs(struct klet_pte_batch *batch, struct klet_space *sp,
+			  struct vm_area_struct *vma, unsigned int count,
+			  bool source)
+{
+	batch->vma = vma;
+	while (batch->next < count) {
+		unsigned int first = batch->next, last = first + 1;
+		unsigned long va = batch->entries[first].va;
+		unsigned long len;
+		int ret;
+
+		while (last < count &&
+		       batch->entries[last].va ==
+			       va + (last - first) * PAGE_SIZE &&
+		       (batch->entries[last].va & PMD_MASK) == (va & PMD_MASK))
+			last++;
+		len = (last - first) * PAGE_SIZE;
+		if (source)
+			ret = klet_space_ptes(sp->mm, va, len, klet_copy_source,
+					      batch);
+		else
+			ret = apply_to_page_range(sp->mm, va, len,
+						  klet_install_pte, batch);
+		if (ret || batch->next != last)
+			return -EINVAL;
+	}
+	return 0;
+}
+
+// Snapshot the array once. Verify the entire request before changing a PTE.
+static int klet_load_batch(struct klet_pte_batch *batch, struct klet_space *dst,
+			   const struct klet_vm_page *entries, u64 count)
+{
+	unsigned int i;
+
+	if (!count || count > KLET_VM_BATCH_MAX || !entries ||
+	    (u64)entries + count * sizeof(*entries) < (u64)entries ||
+	    copy_from_kernel_nofault(batch->entries, entries,
+				     count * sizeof(*entries)))
+		return -KLET_INVALID;
+
+	for (i = 0; i < count; i++) {
+		struct klet_vm_page *e = &batch->entries[i];
+		struct page *page;
+
+		if ((e->va & ~PAGE_MASK) ||
+		    (i && e->va <= batch->entries[i - 1].va) ||
+		    e->va < dst->start || e->va >= dst->end)
+			return -KLET_INVALID;
+		page = klet_grant_data_page(dst->inst, e->page_index);
+		if (!page)
+			return -KLET_NOT_OWNED;
+		e->paddr = page_to_phys(page);
+	}
+	return 0;
+}
+
+// A failure after some insertions still transfers exactly those references.
+static s64 klet_install_batch(struct klet_pte_batch *batch,
+			      struct klet_space *dst, unsigned int count)
+{
+	struct vm_area_struct *vma = klet_space_lock_area(dst);
+	int err;
+
+	if (!vma)
+		return -KLET_INVALID;
+	if (vma->vm_start != dst->start || vma->vm_end != dst->end) {
+		mmap_read_unlock(dst->mm);
+		return -KLET_INVALID;
+	}
+	batch->next = 0;
+	err = klet_walk_runs(batch, dst, vma, count, false);
+	mmap_read_unlock(dst->mm);
+	if (!batch->next)
+		return err;
+	atomic64_add(batch->next, &dst->inst->mem_stats->maps);
+	return batch->next;
+}
+
+// Both exclusive cursors and the cloned frame references stay live until
+// return. Never nest two mmap locks or PTLs. A short copy is terminal and
+// conveys exactly the installed prefix, even if more parents lost write.
+s64 klet_do_vm_copy_batch(struct klet_carrier *c, u64 id,
+			  const struct klet_vm_page *entries, u64 count,
+			  u64 parent)
+{
+	struct klet_pte_batch batch;
+	struct klet_space *src, *dst;
+	struct vm_area_struct *vma;
+	s64 err = -KLET_INVALID;
+
+	if (parent == id)
+		return err;
+	src = klet_space_get(c->inst, parent);
+	if (!src)
+		return err;
+	dst = klet_space_get(c->inst, id);
+	if (!dst)
+		goto put_src;
+	err = klet_load_batch(&batch, dst, entries, count);
+	if (err)
+		goto out;
+	// klet_load_batch checked that the addresses are strictly increasing.
+	err = -KLET_INVALID;
+	if (batch.entries[0].va < src->start ||
+	    batch.entries[count - 1].va >= src->end)
+		goto out;
+	vma = klet_space_lock_area(src);
+	if (!vma)
+		goto out;
+	batch.next = 0;
+	batch.protected = 0;
+	if (vma->vm_start == src->start && vma->vm_end == src->end)
+		err = klet_walk_runs(&batch, src, vma, count, true);
+	mmap_read_unlock(src->mm);
+	if (batch.protected) {
+		atomic64_add(batch.protected, &c->inst->mem_stats->protects);
+		atomic64_add(batch.protected, &c->inst->mem_stats->protected_);
+	}
+	if (!err)
+		err = klet_install_batch(&batch, dst, count);
+out:
+	klet_space_put(dst);
+put_src:
+	klet_space_put(src);
+	return err;
+}
+
 /* ------------------------------------------------------------------ */
 /* vm_flush: synchronous, never sleeps                                */
 /* ------------------------------------------------------------------ */
