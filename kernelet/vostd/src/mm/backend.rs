@@ -8,7 +8,7 @@
 //! locks and preemption guards. Sleeping memory services require virtual
 //! interrupts to be enabled.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{HasPaddr, HostPaddr, Paddr, UFrame, Vaddr, frame::meta};
 use crate::{abi, abi::svc, sync::r2};
@@ -44,6 +44,9 @@ fn sleeping(name: &str) {
 
 /// One Linux-native address space: its id and its shared record.
 pub(crate) struct Backend {
+    // A complete unmap holds all stripes. A later insertion invalidates
+    // the proof before publishing any PTE, including on a short batch.
+    cleared: AtomicBool,
     id: u64,
     rec: &'static abi::SpaceRec,
 }
@@ -63,6 +66,7 @@ impl Backend {
         let id = unsafe { (svc().vm_create)() };
         assert!(id > 0, "vm_create failed with {}", id);
         Self {
+            cleared: AtomicBool::new(false),
             id: id as u64,
             rec: abi::space_rec(id as u64),
         }
@@ -89,6 +93,7 @@ impl Backend {
         let paddr = frame.paddr();
         let (host, index) = meta::to_host(paddr);
         sleeping("vm_map");
+        self.cleared.store(false, Ordering::Relaxed);
         // SAFETY: The caller retains the frame until the host checks the
         // physical address against its private grant array and maps the page.
         let r = unsafe { (svc().vm_map)(self.id, va as u64, host.0 as u64, prot, index as u64) };
@@ -114,6 +119,24 @@ impl Backend {
         assert_eq!(r, 0, "vm_replace({:#x}) failed with {}", va, r);
     }
 
+    /// Returns the mappings removed by the host and whether it cleared the range.
+    ///
+    /// # Safety
+    ///
+    /// Exclude all other operations on this space until the slice is consumed.
+    /// Release each reported mapping's reference exactly once after a grace period.
+    pub(super) unsafe fn collect(&self) -> (&[usize], bool) {
+        sleeping("vm_collect");
+        // SAFETY: The caller pins the space and excludes another collection.
+        // A null response leaves all entries intact.
+        let Some(report) = (unsafe { (svc().vm_collect)(self.id).as_ref() }) else {
+            return (&[], false);
+        };
+        let complete = report.more == 0;
+        self.cleared.store(complete, Ordering::Relaxed);
+        (&report.pages[..report.count], complete)
+    }
+
     /// Clears and flushes. The count of what it cleared is the caller's, from
     /// its own walk: `zap_vma_ptes()` reports none.
     pub(crate) fn unmap(&self, va: Vaddr, len: usize) {
@@ -121,6 +144,15 @@ impl Backend {
         // SAFETY: the service clears entries of this kernelet's space.
         let r = unsafe { (svc().vm_unmap)(self.id, va as u64, len as u64) };
         assert!(r >= 0, "vm_unmap({:#x}, {:#x}) failed with {}", va, len, r);
+        if va == 0 && len == super::MAX_USERSPACE_VADDR {
+            self.cleared.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // Only queried after the last VmSpace owner has gone. The full-range
+    // cursor and the retire queue provide the required synchronization.
+    pub(super) fn was_cleared(&self) -> bool {
+        self.cleared.load(Ordering::Relaxed)
     }
 
     /// Rewrites one present entry. Not flushed.
@@ -137,6 +169,7 @@ impl Backend {
             return 0;
         }
         sleeping("vm_copy_batch");
+        self.cleared.store(false, Ordering::Relaxed);
         assert!(entries.len() <= abi::VM_BATCH_MAX);
         // SAFETY: the immutable slice and both spaces remain live for the
         // synchronous call. The caller owns the locks and cloned references.

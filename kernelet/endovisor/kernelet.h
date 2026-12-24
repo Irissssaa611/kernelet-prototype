@@ -58,6 +58,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_FIXED_GRANT BIT(8)
 #define KLET_BOOT_VM_REPLACE BIT(10)
 #define KLET_BOOT_VM_COPY_BATCH BIT(11)
+#define KLET_BOOT_VM_COLLECT BIT(12)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
@@ -258,6 +259,8 @@ struct klet_vm_page {
 
 static_assert(sizeof(struct klet_vm_page) == 16);
 
+struct kernelet_zap_report;
+
 struct klet_services {
 	u64 abi_version;
 	void (*log_write)(const char *ptr, u64 len);
@@ -296,6 +299,8 @@ struct klet_services {
 			     u64 count, u64 parent);
 	// Match the old PFN, replace the entry and flush the old translation.
 	s64 (*vm_replace)(u64 space, u64 va, u64 old, u64 new, u32 prot);
+	// Returns a borrowed report or NULL if nothing was attempted.
+	const struct kernelet_zap_report *(*vm_collect)(u64 space);
 };
 
 struct klet_entry_table {
@@ -395,6 +400,9 @@ struct klet_space {
 	unsigned int id; /* slot + 1; 0 is "no space" */
 	bool live;
 	bool dying;
+	// Only a full zap under mmap_write_lock can set this. A mapping
+	// service clears it under mmap_read_lock before installing a PTE.
+	bool cleared;
 	struct mm_struct
 		*mm; /* the endovisor's mm_users reference, until vm_destroy */
 	struct file *file; /* the endovisor's reference */
@@ -405,6 +413,8 @@ struct klet_space {
 	/* The range lock's slow path: carriers waiting for a lock word. */
 	wait_queue_head_t wq;
 	struct klet_space_rec *rec;
+	// Allocated lazily under the mmap write lock. Freed at teardown.
+	struct kernelet_zap_report *report;
 };
 
 // Segment selectors and their live user bases on one pinned carrier.
@@ -796,6 +806,7 @@ enum klet_svc_op {
 	KLET_SVC_SLICE_YIELD,
 	KLET_SVC_VM_REPLACE,
 	KLET_SVC_VM_COPY_BATCH,
+	KLET_SVC_VM_COLLECT,
 };
 
 /*
@@ -915,6 +926,8 @@ s64 klet_do_vm_activate(struct klet_carrier *c, u64 id);
 s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 host_paddr,
 		   u32 prot, u64 page_index);
 s64 klet_do_vm_unmap(struct klet_carrier *c, u64 id, u64 va, u64 len);
+const struct kernelet_zap_report *klet_do_vm_collect(struct klet_carrier *c,
+						     u64 id);
 s64 klet_do_vm_protect(struct klet_carrier *c, u64 id, u64 va, u32 prot);
 s64 klet_do_vm_replace(struct klet_carrier *c, u64 id, u64 va, u64 old, u64 new,
 		       u32 prot);

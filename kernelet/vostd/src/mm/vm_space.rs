@@ -825,6 +825,24 @@ fn unmap_present(backend: &Backend, range: Range<Vaddr>) -> usize {
     const BATCH_PAGES: usize = 64;
     let mut frames = [0; BATCH_PAGES];
     let mut total = 0;
+    if range == (0..MAX_USERSPACE_VADDR) {
+        // SAFETY: The full cursor or retired space excludes all other edits.
+        let (removed, complete) = unsafe { backend.collect() };
+        if !removed.is_empty() {
+            super::rcu::synchronize();
+            for &host in removed {
+                // SAFETY: Each flushed PTE transferred one live grant reference.
+                // Aliases appear once per PTE. Prior readers have finished.
+                let paddr = unsafe { meta::from_host(HostPaddr(host)) };
+                // SAFETY: The cleared mapping owned this forgotten reference.
+                drop(unsafe { UFrame::from_raw(paddr) });
+            }
+            total = removed.len();
+        }
+        if complete {
+            return total;
+        }
+    }
     let mut start = range.start;
     while start < range.end {
         let mut count = 0;
@@ -965,7 +983,7 @@ pub(crate) mod retire {
     /// period, the withheld set's included, then `vm_destroy`.
     fn destroy(mut node: Node) {
         let backend = node.backend.take().unwrap();
-        if unmap_present(&backend, 0..MAX_USERSPACE_VADDR) == 0 {
+        if backend.was_cleared() || unmap_present(&backend, 0..MAX_USERSPACE_VADDR) == 0 {
             // No batch waited for readers of the old page table.
             super::super::rcu::synchronize();
         }

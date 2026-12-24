@@ -461,6 +461,7 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 	WRITE_ONCE(sp->mm, mm);
 	sp->file = file;
 	sp->dying = false;
+	sp->cleared = false;
 	sp->rec = &inst->space_recs[i];
 	init_waitqueue_head(&sp->wq);
 	memset(sp->rec->lock, 0, sizeof(sp->rec->lock));
@@ -555,9 +556,13 @@ static void klet_space_teardown(struct klet_inst *inst, struct klet_space *sp)
 	}
 	spin_unlock(&inst->lock);
 
-	if (mm)
+	// All in-flight operations are drained. Never trust a guest claim
+	// that the space is empty, including on forced sandbox teardown.
+	if (mm && !READ_ONCE(sp->cleared))
 		klet_space_zap_all(sp);
 
+	kfree(sp->report);
+	sp->report = NULL;
 	WRITE_ONCE(sp->rec->root_paddr, 0);
 	WRITE_ONCE(sp->mm, NULL);
 	sp->file = NULL;
@@ -829,10 +834,48 @@ s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 host_paddr,
 		klet_space_put(sp);
 		return -KLET_INVALID;
 	}
+	WRITE_ONCE(sp->cleared, false);
 	err = klet_space_insert(sp, vma, va, host_paddr, page_index, pgprot);
 	mmap_read_unlock(sp->mm);
 	klet_space_put(sp);
 	return err;
+}
+
+/* ------------------------------------------------------------------ */
+// A full-range exclusive cursor pins the space until the caller copies
+// the report. Never write through a caller-supplied pointer. A NULL result
+// means that the ordinary unmap path can run without any prior changes.
+const struct kernelet_zap_report *klet_do_vm_collect(struct klet_carrier *c,
+						     u64 id)
+{
+	struct kernelet_zap_report *report = NULL;
+	struct klet_space *sp;
+	struct vm_area_struct *vma;
+
+	static_assert(sizeof(*report) == PAGE_SIZE);
+	sp = klet_space_get(c->inst, id);
+
+	if (!sp)
+		return NULL;
+	mmap_write_lock(sp->mm);
+	vma = vma_lookup(sp->mm, sp->start);
+	if (!vma || vma->vm_file != sp->file || !(vma->vm_flags & VM_PFNMAP) ||
+	    vma->vm_start != sp->start || vma->vm_end != sp->end)
+		goto out;
+
+	if (!sp->report)
+		sp->report = kzalloc(sizeof(*sp->report), GFP_KERNEL);
+	report = sp->report;
+	if (!report)
+		goto out;
+
+	KSTAT_INC(c->inst, unmaps);
+	kernelet_zap_collect_page(vma, report);
+	WRITE_ONCE(sp->cleared, !report->more);
+out:
+	mmap_write_unlock(sp->mm);
+	klet_space_put(sp);
+	return report;
 }
 
 /* ------------------------------------------------------------------ */
@@ -866,6 +909,24 @@ s64 klet_do_vm_unmap(struct klet_carrier *c, u64 id, u64 va, u64 len)
 	if (va >= end) {
 		klet_space_put(sp);
 		return 0;
+	}
+	if (va == sp->start && end == sp->end) {
+		s64 ret = -KLET_INVALID;
+
+		// Exclude every mapping service until the zap and its synchronous
+		// flush have completed. Only publish the proof for the exact VMA.
+		mmap_write_lock(sp->mm);
+		vma = vma_lookup(sp->mm, va);
+		if (vma && vma->vm_file == sp->file &&
+		    (vma->vm_flags & VM_PFNMAP) && vma->vm_start == va &&
+		    vma->vm_end == end) {
+			zap_vma_ptes(vma, va, end - va);
+			WRITE_ONCE(sp->cleared, true);
+			ret = 0;
+		}
+		mmap_write_unlock(sp->mm);
+		klet_space_put(sp);
+		return ret;
 	}
 	vma = klet_space_lock_area(sp);
 	if (!vma) {
@@ -1100,6 +1161,7 @@ static s64 klet_install_batch(struct klet_pte_batch *batch,
 		return -KLET_INVALID;
 	}
 	batch->next = 0;
+	WRITE_ONCE(dst->cleared, false);
 	err = klet_walk_runs(batch, dst, vma, count, false);
 	mmap_read_unlock(dst->mm);
 	if (!batch->next)

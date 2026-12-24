@@ -52,6 +52,7 @@ const KLET_BOOT_SYSCALL_FRAME: u32 = 1 << 7;
 const KLET_BOOT_FIXED_GRANT: u32 = 1 << 8;
 const KLET_BOOT_VM_REPLACE: u32 = 1 << 10;
 const KLET_BOOT_VM_COPY_BATCH: u32 = 1 << 11;
+const KLET_BOOT_VM_COLLECT: u32 = 1 << 12;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -266,6 +267,16 @@ pub struct Services {
     /// Replaces a present special PTE after checking its old frame, then
     /// returns zero. Errors leave the entry untouched. May sleep.
     pub(crate) vm_replace: unsafe extern "C" fn(u64, u64, u64, u64, u32) -> i64,
+    /// Synchronously clears a bounded prefix of a whole space. The report
+    /// lasts until the next collection or destruction of this space.
+    pub(crate) vm_collect: unsafe extern "C" fn(u64) -> *const ZapReport,
+}
+
+#[repr(C)]
+pub(crate) struct ZapReport {
+    pub(crate) count: usize,
+    pub(crate) more: usize,
+    pub(crate) pages: [usize; crate::mm::PAGE_SIZE / size_of::<usize>() - 2],
 }
 
 /// Maximum number of entries in one map or fork request.
@@ -407,6 +418,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_FIXED_GRANT
         | KLET_BOOT_VM_REPLACE
         | KLET_BOOT_VM_COPY_BATCH
+        | KLET_BOOT_VM_COLLECT
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {
