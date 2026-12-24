@@ -158,22 +158,31 @@ Every carrier holds one reference on the space it is in, which the endovisor dro
 
 Everything the kernel proper's cursor does to a space is one of four services. Each of the first three takes the address space's lock, finds the area afresh (the discipline Linux's own code follows, rather than trusting a stored pointer), checks its arguments, and calls one Linux function.
 
-**`vm_map(space, va, host_paddr, prot, page_index)`.** vOSTD supplies the page's host physical address and its index from the [start of the grant](the-kernelet-abi.md#the-grant-and-the-direct-map). For example, in a 2 MiB grant the first eight pages hold metadata, so the first data page has index 8. The endovisor checks both bounds before looking up the page in its private array. The address must match the start of that exact page. The check never follows a pointer supplied by the kernelet.
+**`vm_map(space, va, host_paddr, prot, page_index)`.** vOSTD supplies the page's host physical address and its index from the [start of the grant](the-kernelet-abi.md#the-grant-and-the-direct-map). For example, in a 2 MiB grant the first eight pages hold metadata, so the first data page has index 8. `klet_grant_data_page` checks both bounds before looking up the page in the endovisor's private array. `klet_owns_frame` then checks that the address matches the start of that exact page. The check never follows a pointer supplied by the kernelet.
 
-*Unchanged from `endovisor/sandbox.c`: `klet_owns_frame`.*
+*Unchanged from `endovisor/sandbox.c`: `klet_grant_data_page` and `klet_owns_frame`.*
 
 ```c
-bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
-		     u64 page_index)
+// Only data pages may appear in tenant page tables.
+// Resolve the index against the instance's private array.
+struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index)
 {
 	unsigned long total = inst->memory_initial >> PAGE_SHIFT;
 	unsigned long first =
 		DIV_ROUND_UP(total * sizeof(struct klet_meta_slot), PAGE_SIZE);
 
 	if (page_index < first || page_index >= total)
-		return false;
+		return NULL;
 	page_index = array_index_nospec(page_index, total);
-	return page_to_phys(inst->grant_pages[page_index]) == host_paddr;
+	return inst->grant_pages[page_index];
+}
+
+bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
+		     u64 page_index)
+{
+	struct page *page = klet_grant_data_page(inst, page_index);
+
+	return page && page_to_phys(page) == host_paddr;
 }
 ```
 

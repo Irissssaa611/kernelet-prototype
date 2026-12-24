@@ -241,14 +241,16 @@ A helper task to do the work later is not available. A task spawned before the k
 
 The wrappers for sleeping memory services and `vcpu_idle` check the list. A virtual CPU can drain it when virtual interrupts are enabled and it holds no preemption guard or spin lock. Only one virtual CPU drains the list at a time. A sandbox that never reaches such a point keeps its retired spaces, bounded by its address-space pool.
 
-For each retired space, the drain uses the same bounded batches as `unmap`. If there were no present pages, it still waits for readers before releasing the withheld set. It then calls `vm_destroy` to release the host address space.
+For each retired space, `destroy` checks whether a previous `unmap` cleared the entire page table. If no new mappings have appeared since then, `destroy` can skip the walk. Otherwise, it calls `unmap_present` to remove any remaining mappings.
+
+`unmap_present` waits for a grace period after each batch it removes. If `destroy` skips the walk or finds no present pages, no batch has waited for readers of the old page table. In either case, `destroy` waits for those readers before releasing the withheld set and calling `vm_destroy`.
 
 *Unchanged from `vostd/src/mm/vm_space.rs`: `destroy`.*
 
 ```rust
     fn destroy(mut node: Node) {
         let backend = node.backend.take().unwrap();
-        if unmap_present(&backend, 0..MAX_USERSPACE_VADDR) == 0 {
+        if backend.was_cleared() || unmap_present(&backend, 0..MAX_USERSPACE_VADDR) == 0 {
             // No batch waited for readers of the old page table.
             super::super::rcu::synchronize();
         }
