@@ -112,6 +112,7 @@ jobs:
 
       - name: Save diagnostic logs
         if: always() && steps.plan.outcome == 'success'
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: benchmark-logs
