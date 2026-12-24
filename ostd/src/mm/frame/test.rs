@@ -307,11 +307,12 @@ mod segment {
     }
 
     #[ktest]
-    #[should_panic]
     fn max_segment_creation() {
-        // Upstream FrameAllocator panics when attempting to allocate a segment with usize::MAX frames
-        let max_frames = usize::MAX;
-        let _ = FrameAllocOptions::new().alloc_segment(max_frames);
+        let options = FrameAllocOptions::new();
+        // Check both an unrepresentable layout and a byte count that overflows.
+        for count in [usize::MAX / PAGE_SIZE, usize::MAX] {
+            assert!(matches!(options.alloc_segment(count), Err(Error::NoMemory)));
+        }
     }
 
     #[ktest]

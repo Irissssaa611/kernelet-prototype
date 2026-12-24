@@ -2,13 +2,14 @@
 
 //! A contiguous range of frames.
 
-use core::{fmt::Debug, mem::ManuallyDrop, ops::Range};
+use core::{fmt::Debug, mem::ManuallyDrop, ops::Range, sync::atomic::Ordering};
 
 use super::{
-    Frame, inc_frame_ref_count,
-    meta::{AnyFrameMeta, GetFrameError},
+    Frame, allocator, inc_frame_ref_count,
+    meta::{AnyFrameMeta, GetFrameError, MetaSlot},
+    metadata,
 };
-use crate::mm::{AnyUFrameMeta, HasPaddr, HasSize, PAGE_SIZE, Paddr, Split};
+use crate::mm::{AnyUFrameMeta, HasPaddr, HasSize, PAGE_SIZE, Paddr, Split, paddr_to_vaddr};
 
 /// A contiguous range of homogeneous physical memory frames.
 ///
@@ -20,10 +21,8 @@ use crate::mm::{AnyUFrameMeta, HasPaddr, HasSize, PAGE_SIZE, Paddr, Split};
 /// would be meaningless. All constructors and slicing/splitting operations
 /// reject empty ranges.
 ///
-/// The ownership is achieved by the reference counting mechanism of frames.
-/// When constructing a [`Segment`], the frame handles are created then
-/// forgotten, leaving the reference count. When dropping a it, the frame
-/// handles are restored and dropped, decrementing the reference count.
+/// A segment holds one reference to each frame.
+/// Frames with other owners remain in use after the segment is dropped.
 ///
 /// All the metadata of the frames are homogeneous, i.e., they are of the same
 /// type.
@@ -49,6 +48,24 @@ impl<M: AnyFrameMeta + ?Sized> Debug for Segment<M> {
 /// The usage of this frame will not be changed while this object is alive.
 pub type USegment = Segment<dyn AnyUFrameMeta>;
 
+// Each slot in this run is busy with no live metadata. Keep it reserved
+// across callbacks, including when unwinding a partially built segment.
+struct ReservedFrames(Range<Paddr>);
+
+impl Drop for ReservedFrames {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        for addr in self.0.clone().step_by(PAGE_SIZE) {
+            let slot = metadata::get_slot(addr).unwrap();
+            // SAFETY: The run contains only exclusively reserved slots.
+            unsafe { slot.mark_unused() };
+        }
+        allocator::get_global_frame_allocator().dealloc(self.0.start, self.0.len());
+    }
+}
+
 impl<M: AnyFrameMeta + ?Sized> Drop for Segment<M> {
     fn drop(&mut self) {
         // SAFETY: For each frame there would be a forgotten handle
@@ -62,10 +79,25 @@ impl<M: AnyFrameMeta + ?Sized> Drop for Segment<M> {
 /// The caller must ensure that it owns and can drop the frames in `range`
 /// and that the metadata type of those frames is `M`.
 unsafe fn release_frames<M: AnyFrameMeta + ?Sized>(range: &Range<Paddr>) {
-    for paddr in range.clone().step_by(PAGE_SIZE) {
-        // SAFETY: The safety is upheld by the caller.
-        drop(unsafe { Frame::<M>::from_raw(paddr) });
+    // The iterator releases the untouched suffix if a destructor unwinds.
+    let mut remaining = IntoIter::<M> {
+        range: range.clone(),
+        _marker: core::marker::PhantomData,
+    };
+    let mut unused = ReservedFrames(range.start..range.start);
+    for frame in remaining.by_ref() {
+        let frame = ManuallyDrop::new(frame);
+        // SAFETY: We consume that handle here, suppressing Frame::drop.
+        if unsafe { frame.slot().release_ref() } {
+            unused.0.end += PAGE_SIZE;
+        } else {
+            // Return the preceding run without including the shared page.
+            let next = unused.0.end + PAGE_SIZE;
+            drop(unused);
+            unused = ReservedFrames(next..next);
+        }
     }
+    drop(unused);
 }
 
 impl<M: AnyFrameMeta + ?Sized> Clone for Segment<M> {
@@ -84,6 +116,41 @@ impl<M: AnyFrameMeta + ?Sized> Clone for Segment<M> {
 }
 
 impl<M: AnyFrameMeta> Segment<M> {
+    /// Takes ownership of a nonempty run supplied by the frame allocator.
+    pub(super) fn from_allocated(
+        range: Range<Paddr>,
+        zeroed: bool,
+        mut metadata_fn: impl FnMut(Paddr) -> M,
+    ) -> Self {
+        // A callback can try to acquire any page by its physical address.
+        // Reserve the entire run before invoking the first callback.
+        let mut pending = ReservedFrames(range.start..range.start);
+        for addr in range.clone().step_by(PAGE_SIZE) {
+            MetaSlot::claim(addr).expect("allocator returned a frame that is not unused");
+            pending.0.end += PAGE_SIZE;
+        }
+        if zeroed {
+            let ptr = paddr_to_vaddr(range.start) as *mut u8;
+            // SAFETY: All slots are exclusively reserved and no frame has
+            // been published. The run covers the whole region being zeroed.
+            unsafe { core::ptr::write_bytes(ptr, 0, range.len()) };
+        }
+
+        Self::from_frames(range, |addr| {
+            let metadata = metadata_fn(addr);
+            let slot = metadata::get_slot(addr).unwrap();
+            // SAFETY: This is the first reserved slot in the pending suffix.
+            unsafe { slot.write_meta(metadata) };
+            slot.ref_count.store(1, Ordering::Release);
+            pending.0.start += PAGE_SIZE;
+            Ok(Frame {
+                ptr: slot,
+                _marker: core::marker::PhantomData,
+            })
+        })
+        .unwrap()
+    }
+
     /// Creates a new [`Segment`] from unused frames.
     ///
     /// The caller must provide a closure to initialize metadata for all the frames.
@@ -108,23 +175,18 @@ impl<M: AnyFrameMeta> Segment<M> {
             return Err(GetFrameError::OutOfBound);
         }
         assert!(range.start < range.end);
+        Self::from_frames(range, |addr| Frame::from_unused(addr, metadata_fn(addr)))
+    }
+
+    fn from_frames(
+        range: Range<Paddr>,
+        mut frame_fn: impl FnMut(Paddr) -> Result<Frame<M>, GetFrameError>,
+    ) -> Result<Self, GetFrameError> {
         let mut paddr_iter = range.step_by(PAGE_SIZE);
-        // Construct a segment early to recycle previously forgotten frames if
-        // the subsequent operations fails in the middle.
-        let mut segment = {
-            // A `Segment` keeps the invariant of being non-empty (see the
-            // struct), so the loop below must start with a segment of one
-            // frame instead of an empty one.
-            //
-            // The range is checked to be non-empty above, so it has a first page.
-            let first_paddr = paddr_iter.next().unwrap();
-            Self::from(Frame::<M>::from_unused(
-                first_paddr,
-                metadata_fn(first_paddr),
-            )?)
-        };
+        // Own the initialized prefix even if a subsequent callback unwinds.
+        let mut segment = Self::from(frame_fn(paddr_iter.next().unwrap())?);
         for paddr in paddr_iter {
-            let frame = Frame::<M>::from_unused(paddr, metadata_fn(paddr))?;
+            let frame = frame_fn(paddr)?;
             let _ = ManuallyDrop::new(frame);
             segment.range.end = paddr + PAGE_SIZE;
         }
@@ -358,8 +420,8 @@ mod iter {
     /// Dropping the iterator releases the frames that have not been consumed
     /// yet.
     pub struct IntoIter<M: AnyFrameMeta + ?Sized> {
-        range: Range<Paddr>,
-        _marker: PhantomData<M>,
+        pub(super) range: Range<Paddr>,
+        pub(super) _marker: PhantomData<M>,
     }
 
     impl<M: AnyFrameMeta + ?Sized> Iterator for IntoIter<M> {
@@ -382,6 +444,9 @@ mod iter {
 
     impl<M: AnyFrameMeta + ?Sized> Drop for IntoIter<M> {
         fn drop(&mut self) {
+            if self.range.is_empty() {
+                return;
+            }
             // SAFETY: For each frame there would be a forgotten handle
             // when creating the `Segment` object.
             unsafe { super::release_frames::<M>(&self.range) };

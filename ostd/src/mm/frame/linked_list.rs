@@ -11,12 +11,12 @@ use core::{
     marker::PhantomData,
     ops::{Deref, DerefMut},
     ptr::NonNull,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::Ordering,
 };
 
 use super::{
     Frame, mapping,
-    meta::{AnyFrameMeta, get_slot},
+    meta::{AnyFrameMeta, AtomicListId, ListId, get_slot},
     unique::UniqueFrame,
     untyped::AnyUFrameMeta,
 };
@@ -88,7 +88,7 @@ where
     size: usize,
     /// A lazily initialized ID, used to check whether a frame is in the list.
     /// 0 means uninitialized.
-    list_id: u64,
+    list_id: ListId,
     item_marker: PhantomData<F>,
 }
 
@@ -237,11 +237,9 @@ where
         self.size += 1;
     }
 
-    fn lazy_get_id(&mut self) -> u64 {
-        // FIXME: Self-incrementing IDs may overflow, while `core::pin::Pin`
-        // is not compatible with locks. Think about a better solution.
-        static LIST_ID_ALLOCATOR: AtomicU64 = AtomicU64::new(1);
-        const MAX_LIST_ID: u64 = i64::MAX as u64;
+    fn lazy_get_id(&mut self) -> ListId {
+        static LIST_ID_ALLOCATOR: AtomicListId = AtomicListId::new(1);
+        const MAX_LIST_ID: ListId = ListId::MAX / 2;
 
         if self.list_id == 0 {
             let id = LIST_ID_ALLOCATOR.fetch_add(1, Ordering::Relaxed);

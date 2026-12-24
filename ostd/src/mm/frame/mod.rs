@@ -31,9 +31,11 @@
 //! as well, leaving the handle only a pointer to the metadata slot. Users
 //! can create custom metadata types by implementing the [`AnyFrameMeta`] trait.
 
+mod alloc_api;
 pub mod allocator;
 pub mod linked_list;
 pub mod meta;
+mod metadata;
 pub mod segment;
 pub mod unique;
 pub mod untyped;
@@ -54,7 +56,7 @@ use core::{
 };
 
 pub use allocator::GlobalFrameAllocator;
-use meta::{AnyFrameMeta, GetFrameError, MetaSlot, REF_COUNT_UNUSED, mapping};
+use meta::{AnyFrameMeta, GetFrameError, MetaSlot, mapping};
 pub use segment::Segment;
 use untyped::{AnyUFrameMeta, UFrame};
 
@@ -195,9 +197,7 @@ impl<M: AnyFrameMeta + ?Sized> Frame<M> {
     /// reference count can be changed by other threads at any time including
     /// potentially between calling this method and acting on the result.
     pub fn reference_count(&self) -> u64 {
-        let refcnt = self.slot().ref_count.load(Ordering::Relaxed);
-        debug_assert!(refcnt < meta::REF_COUNT_MAX);
-        refcnt
+        self.slot().reference_count()
     }
 
     /// Borrows a reference from the given frame.
@@ -275,17 +275,10 @@ impl<M: AnyFrameMeta + ?Sized> Clone for Frame<M> {
 
 impl<M: AnyFrameMeta + ?Sized> Drop for Frame<M> {
     fn drop(&mut self) {
-        let last_ref_cnt = self.slot().ref_count.fetch_sub(1, Ordering::Release);
-        debug_assert!(last_ref_cnt != 0 && last_ref_cnt != REF_COUNT_UNUSED);
-
-        if last_ref_cnt == 1 {
-            // A fence is needed here with the same reasons stated in the implementation of
-            // `Arc::drop`: <https://doc.rust-lang.org/std/sync/struct.Arc.html#method.drop>.
-            core::sync::atomic::fence(Ordering::Acquire);
-
-            // SAFETY: This is the last reference and is about to be dropped.
-            unsafe { self.slot().drop_last_in_place() };
-
+        // SAFETY: Dropping this handle consumes exactly its own reference.
+        if unsafe { self.slot().release_ref() } {
+            // SAFETY: The last release left this slot busy and uninitialized.
+            unsafe { self.slot().mark_unused() };
             allocator::get_global_frame_allocator().dealloc(self.paddr(), PAGE_SIZE);
         }
     }
