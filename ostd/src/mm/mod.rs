@@ -58,6 +58,12 @@ pub type Vaddr = usize;
 /// Physical addresses.
 pub type Paddr = usize;
 
+/// Recovers the physical address of a byte in the kernel's linear mapping.
+pub(crate) fn vaddr_to_paddr(addr: Vaddr) -> Paddr {
+    debug_assert!(kspace::LINEAR_MAPPING_VADDR_RANGE.contains(&addr));
+    addr - kspace::LINEAR_MAPPING_BASE_VADDR
+}
+
 /// Device addresses.
 pub type Daddr = usize;
 

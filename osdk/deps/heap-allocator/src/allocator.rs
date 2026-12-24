@@ -89,12 +89,19 @@ pub const fn type_from_layout(layout: Layout) -> Option<SlotInfo> {
     if let Some(class) = CommonSizeClass::from_layout(layout) {
         return Some(SlotInfo::SlabSlot(class as usize));
     }
-    if layout.size() > PAGE_SIZE / 2 && layout.align() <= PAGE_SIZE {
-        return Some(SlotInfo::LargeSlot(
-            layout.size().div_ceil(PAGE_SIZE) * PAGE_SIZE,
-        ));
+    large_slot_from_layout(layout)
+}
+
+const fn large_slot_from_layout(layout: Layout) -> Option<SlotInfo> {
+    // A small object can still need a whole page for alignment.
+    if layout.size() == 0 || layout.align() > PAGE_SIZE {
+        return None;
     }
-    None
+    // Check that rounding to whole pages still fits in a Rust allocation.
+    let Ok(pages) = layout.align_to(PAGE_SIZE) else {
+        return None;
+    };
+    Some(SlotInfo::LargeSlot(pages.pad_to_align().size()))
 }
 
 struct Heap {
@@ -292,8 +299,8 @@ pub struct HeapAllocator;
 impl GlobalHeapAllocator for HeapAllocator {
     fn alloc(&self, layout: Layout) -> Result<HeapSlot, AllocError> {
         let Some(class) = CommonSizeClass::from_layout(layout) else {
-            let size = layout.size().div_ceil(PAGE_SIZE) * PAGE_SIZE;
-            return HeapSlot::alloc_large(size);
+            let slot = large_slot_from_layout(layout).ok_or(AllocError)?;
+            return HeapSlot::alloc_large(slot.size());
         };
 
         let irq_guard = irq::disable_local();

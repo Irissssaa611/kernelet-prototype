@@ -80,7 +80,8 @@ fn slot_size_from_layout(layout: Layout) -> Option<SlotInfo> {
 
 macro_rules! abort_with_message {
     ($($arg:tt)*) => {
-        crate::error!($($arg)*);
+        // A registered logger may itself need the heap.
+        crate::early_println!($($arg)*);
         crate::panic::abort();
     };
 }
@@ -100,7 +101,7 @@ struct AllocDispatch;
 unsafe impl GlobalAlloc for AllocDispatch {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let Some(required_slot) = slot_size_from_layout(layout) else {
-            abort_with_message!("Heap allocation size not found for layout = {:#x?}", layout);
+            return core::ptr::null_mut();
         };
 
         let res = get_global_heap_allocator().alloc(layout);
