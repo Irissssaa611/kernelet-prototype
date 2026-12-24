@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::{borrow::Cow, format};
+#[cfg(feature = "kernelet")]
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{
     cmp::{max, min},
     fmt::{Debug, Formatter, Result as FmtResult},
@@ -82,6 +84,14 @@ pub(crate) struct VmMapping {
     /// Whether the mapping needs to handle surrounding pages when handling
     /// page fault.
     handle_page_faults_around: bool,
+    /// Like an anon_vma association, this survives splits and permission changes.
+    /// Set before publishing the first anonymous page, including a private COW.
+    #[cfg(feature = "kernelet")]
+    has_anon_pages: AtomicBool,
+    /// Preserve the boundary of a formerly writable private file range
+    /// after mprotect, e.g. when the loader makes RELRO read-only.
+    #[cfg(feature = "kernelet")]
+    was_writable: bool,
     /// The permissions of pages in the mapping.
     ///
     /// All pages within the same `VmMapping` have the same permissions.
@@ -127,14 +137,28 @@ impl VmMapping {
             file,
             map_mode,
             handle_page_faults_around,
+            #[cfg(feature = "kernelet")]
+            has_anon_pages: AtomicBool::new(false),
+            #[cfg(feature = "kernelet")]
+            was_writable: perms.contains(VmPerms::WRITE),
             perms,
         }
+    }
+
+    /// Device mappings can carry special PTEs. Other mappings without
+    /// anonymous pages can be reconstructed through the normal fault path.
+    #[cfg(feature = "kernelet")]
+    pub(super) fn can_refault_on_fork(&self) -> bool {
+        !matches!(&self.mapped_mem, MappedMemory::Device(_))
+            && !self.has_anon_pages.load(Ordering::Acquire)
     }
 
     pub(super) fn new_fork(&self) -> VmMapping {
         VmMapping {
             mapped_mem: self.mapped_mem.dup(),
             file: self.file.clone(),
+            #[cfg(feature = "kernelet")]
+            has_anon_pages: AtomicBool::new(self.has_anon_pages.load(Ordering::Acquire)),
             ..*self
         }
     }
@@ -152,6 +176,8 @@ impl VmMapping {
             map_to_addr: va,
             mapped_mem: self.mapped_mem.dup_at_offset(offset_in_mapping),
             file: self.file.clone(),
+            #[cfg(feature = "kernelet")]
+            has_anon_pages: AtomicBool::new(self.has_anon_pages.load(Ordering::Acquire)),
             ..*self
         }
     }
@@ -522,6 +548,10 @@ impl VmMapping {
 
                     let new_flags = PageFlags::W | PageFlags::ACCESSED | PageFlags::DIRTY;
 
+                    #[cfg(feature = "kernelet")]
+                    if !self.is_shared() {
+                        self.has_anon_pages.store(true, Ordering::Release);
+                    }
                     if self.map_mode.is_shared() || only_reference {
                         cursor.protect_next(PAGE_SIZE, |flags, _cache| {
                             *flags |= new_flags;
@@ -584,6 +614,12 @@ impl VmMapping {
                     }
                     let map_prop = PageProperty::new_user(page_flags, CachePolicy::Writeback);
 
+                    // Every private writable frame is anonymous. Private
+                    // zero-fill pages are anonymous even on a read fault.
+                    #[cfg(feature = "kernelet")]
+                    if !self.is_shared() && !is_readonly {
+                        self.has_anon_pages.store(true, Ordering::Release);
+                    }
                     cursor.map(frame, map_prop);
                     rss_delta.add(self.rss_type(), 1);
                 }
@@ -763,6 +799,8 @@ impl VmMapping {
             map_to_addr: self.map_to_addr,
             mapped_mem: l_mapped_mem,
             file: self.file.clone(),
+            #[cfg(feature = "kernelet")]
+            has_anon_pages: AtomicBool::new(self.has_anon_pages.load(Ordering::Acquire)),
             ..self
         };
         let right = Self {
@@ -899,7 +937,12 @@ impl VmMapping {
         cursor.flusher().dispatch_tlb_flush();
         cursor.flusher().sync_tlb_flush();
 
-        Self { perms, ..self }
+        Self {
+            #[cfg(feature = "kernelet")]
+            was_writable: self.was_writable || perms.contains(VmPerms::WRITE),
+            perms,
+            ..self
+        }
     }
 }
 
@@ -1081,6 +1124,11 @@ impl Drop for MappedVmo {
 ///
 /// [`Vmar`]: crate::vm::vmar::Vmar
 fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {
+    #[cfg(feature = "kernelet")]
+    if left.file.is_some() && !left.is_shared() && left.was_writable != right.was_writable {
+        return None;
+    }
+
     let is_adjacent = left.map_end() == right.map_to_addr();
     let is_type_equal = left.map_mode == right.map_mode
         && left.handle_page_faults_around == right.handle_page_faults_around
@@ -1125,6 +1173,11 @@ fn try_merge(left: &VmMapping, right: &VmMapping) -> Option<VmMapping> {
         map_size,
         mapped_mem,
         file: left.file.clone(),
+        #[cfg(feature = "kernelet")]
+        has_anon_pages: AtomicBool::new(
+            left.has_anon_pages.load(Ordering::Acquire)
+                || right.has_anon_pages.load(Ordering::Acquire),
+        ),
         ..*left
     })
 }

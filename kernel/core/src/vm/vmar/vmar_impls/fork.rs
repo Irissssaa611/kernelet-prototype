@@ -22,7 +22,12 @@ impl Vmar {
         let new_vmar = VmarHandle::new(ProcessVm::fork_from(&vmar.process_vm, &heap_guard));
 
         {
+            #[cfg(not(feature = "kernelet"))]
             let inner = vmar.inner.read();
+            // Keep faults from changing the private-page state between
+            // selecting a range and copying its resident pages.
+            #[cfg(feature = "kernelet")]
+            let inner = vmar.inner.write();
             let mut new_inner = new_vmar.inner.write();
 
             let mut rss_delta = RssDelta::new(&new_vmar);
@@ -39,20 +44,29 @@ impl Vmar {
 
                 // Clone the `VmMapping` to the new VMAR.
                 let new_mapping = vm_mapping.new_fork();
+                #[cfg(feature = "kernelet")]
+                let refault = new_mapping.can_refault_on_fork();
+                #[cfg(not(feature = "kernelet"))]
+                let refault = false;
                 new_inner.insert_without_try_merge(&new_vmar, new_mapping, rmap.as_deref_mut());
 
+                // The last range still supplies the parent's TLB flusher.
+                if refault && remaining != 0 {
+                    continue;
+                }
+
                 let preempt_guard = disable_preempt();
-                let new_vmspace = new_vmar.vm_space();
-                let mut new_cursor = new_vmspace.cursor_mut(&preempt_guard, &range).unwrap();
                 let cur_vmspace = vmar.vm_space();
                 let mut cur_cursor = cur_vmspace.cursor_mut(&preempt_guard, &range).unwrap();
-
-                // Protect the mapping and copy to the new page table for COW.
-                cur_cursor.jump(base).unwrap();
-                new_cursor.jump(base).unwrap();
-
-                let num_copied =
-                    cow_copy_pt(&mut cur_cursor, &mut new_cursor, vm_mapping.map_size());
+                if !refault {
+                    let new_vmspace = new_vmar.vm_space();
+                    let mut new_cursor = new_vmspace.cursor_mut(&preempt_guard, &range).unwrap();
+                    cur_cursor.jump(base).unwrap();
+                    new_cursor.jump(base).unwrap();
+                    let num_copied =
+                        cow_copy_pt(&mut cur_cursor, &mut new_cursor, vm_mapping.map_size());
+                    rss_delta.add(vm_mapping.rss_type(), num_copied as isize);
+                }
 
                 // We need to ensure that no writes can be performed to COW
                 // pages only after `fork()` returns. So we can perform a full
@@ -62,8 +76,6 @@ impl Vmar {
                     cur_cursor.flusher().dispatch_tlb_flush();
                     cur_cursor.flusher().sync_tlb_flush();
                 }
-
-                rss_delta.add(vm_mapping.rss_type(), num_copied as isize);
             }
         }
 
