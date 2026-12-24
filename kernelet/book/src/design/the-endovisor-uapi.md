@@ -389,8 +389,8 @@ struct klet_kind_list {
 // `kind` identifies the registered image (`ENOENT` for an unknown kind).
 // `nr_vcpus` must be in the inclusive range from one through
 // `min(image_max_vcpus, KLET_MAX_VCPUS)`.
-// `memory_initial` is what the kernelet is given before it boots;
-// `memory_max` is the ceiling for memory granted in response to the kernelet's own requests.
+// `memory_initial` sets the fixed grant for frame metadata, frames and the heap.
+// `memory_max` bounds that grant at creation.
 // Both are in bytes, rounded up to whole 2 MiB units.
 // `max_tasks` bounds the kernelet's own tasks,
 // each of which costs the host a kernelet stack.
@@ -399,7 +399,8 @@ struct klet_kind_list {
 // Currently, `flags` must be zero.
 //
 // The ioctl fails with `EINVAL` if `nr_vcpus` is out of range,
-// `memory_initial` exceeds `memory_max`, `cmdline_len` exceeds `KLET_CMDLINE_MAX`,
+// `memory_initial` is zero or exceeds 4 GiB or `memory_max` after rounding,
+// either memory size overflows during rounding, `cmdline_len` exceeds `KLET_CMDLINE_MAX`,
 // or `flags` is nonzero.
 // It fails with `ENOSPC` if the endovisor's table of sandboxes is full.
 //
@@ -443,7 +444,7 @@ struct klet_create {
 ##### Per-image vCPU limit
 
 The image declares its vCPU limit and boot requirements in the entry table.
-Registration rejects a zero CPU limit, unknown requirement bits or a missing [`KLET_BOOT_IRQ_STACK` requirement](the-kernelet-abi.md#the-three-tables).
+Registration rejects a zero CPU limit, unknown requirement bits or a missing [mandatory requirement](the-kernelet-abi.md#the-three-tables). Every image must set `KLET_BOOT_IRQ_STACK`, `KLET_BOOT_SYSCALL_FRAME` and `KLET_BOOT_FIXED_GRANT`.
 For an image declaring eight vCPUs, `KLET_CREATE` accepts eight and rejects nine with `EINVAL`.
 vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT` and `KLET_BOOT_NO_PKU`.
 The endovisor checks the host paging mode before entering the image.
@@ -694,6 +695,10 @@ struct klet_exit {
 ```
 
 #### `KLET_GET_STATS`
+
+`memory_granted` stays zero until the endovisor publishes the complete [grant](the-kernelet-abi.md#the-grant-and-the-direct-map). From then on, even in `KLET_STATE_EXITED`, it reports the rounded size in bytes, including the metadata array. Allocating or freeing a frame inside the sandbox leaves this number unchanged.
+
+Inside an Asterinas sandbox, `/proc/meminfo` reports memory in KiB. `MemTotal` excludes the pages reserved for metadata. `MemFree` and `MemAvailable` both count the remaining free frames. Heap pages count as allocated, and `Slab` reports the memory committed to slab caches. `KerneletGrantPeak` records the largest amount of usable memory allocated at any one time since boot, including heap pages.
 
 *Unchanged from `endovisor/uapi/endovisor.h`: `klet_stats`, `klet_vcpu_stat`, `KLET_GET_STATS`.*
 

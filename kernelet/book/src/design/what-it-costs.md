@@ -6,7 +6,7 @@ The commands use the kernel selected by `linux/version` (Linux 6.16). The tables
 
 ## The crossing
 
-On the first log write, the endovisor times an empty service through the stub and [both stack switches](two-stacks.md#services-run-on-the-linux-stack). It also times just the service prologue and epilogue in a loop on the Linux stack. Each measurement takes the cheapest of seven rounds of 2,000 iterations with interrupts off. These three rows come from the `make -C poc hello` boot in the [Hello World boot log](into-user-mode-and-back.md#hello-world).
+On the first log write, the endovisor times an empty service through the stub and [both stack switches](two-stacks.md#services-run-on-the-linux-stack). It also times just the service prologue and epilogue in a loop on the Linux stack. Each measurement takes the cheapest of seven rounds of 2,000 iterations with interrupts off. The [Hello World boot log](into-user-mode-and-back.md#hello-world) shows these measurements for a separate Linux 6.16 boot. The table reports the Linux 6.12 run.
 
 | | cycles |
 |---|---|
@@ -16,7 +16,7 @@ On the first log write, the endovisor times an empty service through the stub an
 
 The endovisor divides each round's elapsed ticks by 2,000 using integer division. A reported zero means the round averaged less than one tick per iteration. The eight ticks include the call and service dispatch, so this measurement cannot isolate the two stack switches.
 
-The heap pair is two crossings, Linux's `kmalloc` and `kfree`, and the endovisor's [table of blocks](the-kernelet-abi.md#three-small-services). It is timed by vOSTD with interrupts on in seven rounds of 1,000 pairs, the cheapest kept.
+The Linux 6.12 run used a host heap service. The 277 cycles included two crossings, Linux's `kmalloc` and `kfree` and the endovisor's bookkeeping. vOSTD kept the cheapest of seven rounds of 1,000 pairs with interrupts on. The current [heap](the-kernelet-abi.md#frames-and-the-heap) allocates from the grant without crossing into Linux. The current Hello World test has no corresponding heap measurement.
 
 ## Tasks
 
@@ -57,7 +57,7 @@ The extra task repeatedly holds a guest preemption guard for 10 ms. Linux can st
 
 ## Memory
 
-Measured by the memory test kernel (`make -C poc mem-perf`), with a tenant program that times each access with the cycle counter.
+The memory test kernel (`make -C poc mem-perf`) runs a tenant program that times each access with the cycle counter. These Linux 6.12 measurements predate the current [grant check](tenant-memory-on-linux-page-tables.md#the-four-edits) and [batched unmap](what-vostd-adds-on-top.md#who-holds-the-frame).
 
 | | median | worst 99th percentile (cycles) |
 |---|---|---|

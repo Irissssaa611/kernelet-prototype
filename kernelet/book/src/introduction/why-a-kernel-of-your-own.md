@@ -79,7 +79,7 @@ Whether a kernelet can corrupt the host, and through it another tenant, then com
 
 That covers corruption, and reads the program asks for. Side channels, by which code learns what it may not read through timing or speculative execution, are not stopped by the language; this book treats them as out of scope.
 
-A kernelet reaches the host in only a few fixed ways, because its boundary is the language, not a hardware mode. What the kernel proper can call or refer to is only what is linked into its image: its own crates; Rust's `core`, `alloc` and `compiler_builtins`; the library crates it depends on; and vOSTD. The image calls no symbol of the host's. What vOSTD can ask of the host is a fixed list of functions, the **service table**, that it is handed when it starts. Besides those calls, vOSTD touches the host's memory only where the host hands it a place: the arguments it is started with; the memory its services hand it; a few words of the host's own; one shared record per virtual CPU (one of the fixed number of processors a kernelet is given) and per tenant address space; the tenant's page tables, which the host keeps; and the host's direct map, its mapping of all physical memory, through which vOSTD reaches the tenant's pages and must reach nothing else. The chapter on the kernelet ABI lists them.
+A kernel proper can call only code linked into its image, including vOSTD and its Rust libraries. At startup the host gives vOSTD a fixed list of functions it may call, the **service table**. The host also grants access to specific memory. This includes the boot arguments, the sandbox's RAM and its page descriptors, buffers returned by services, a shared record for each virtual CPU and tenant address space, and the tenant's page tables. vOSTD can read those tables and copy tenant data through the host's mapping of RAM. The [kernelet ABI](../design/the-kernelet-abi.md#the-grant-and-the-direct-map) explains how vOSTD identifies the pages it may access.
 
 Safe Rust allows a kernelet to loop forever. Keeping it from starving its neighbors is the host's job.
 The [carrier scheduling contract](../endovisor/carrier-scheduling.md) gives Linux a scheduling point
@@ -87,13 +87,13 @@ before it resumes guest kernel code, even if the guest holds a preemption guard 
 
 ## What the book builds
 
-Any kernel that implements the service table and hands over those places could host kernelets; in this book the host is **Linux**. Hosting kernelets costs it a small patch, two configuration settings, and the endovisor as one kernel module. The operator rebuilds Linux 6.12 for x86-64 with the patch's option on and with vsyscall emulation off, which would otherwise let a tenant have Linux run a system call the endovisor never sees; runs it with four-level page tables and without indirect branch tracking, since the image carries no branch-target markers; and loads the module.
+The host in this book is **Linux**. The project builds Linux 6.16 for x86-64 with the carrier hooks enabled and loads the endovisor as a kernel module. The build disables vsyscall emulation, which would otherwise let a tenant have Linux run a system call the endovisor never sees. The teaching setup uses four-level page tables and disables kernel indirect branch tracking and user protection keys.
 
 The book runs five small teaching kernels as kernelets inside that Linux. Through them it exercises the hardest parts of OSTD's interface with the real Linux mechanisms. The first is a teaching example from the Asterinas project, run **with its source unchanged**: a kernel of about a hundred lines of safe Rust that runs one user program and serves its two system calls, `write` and `exit`. The other four, written for Kernelet, exercise what the hundred lines do not reach: a scheduler of the kernelet's own, the host taking a processor back from kernel code, exceptions and being stopped, and a tenant address space under load. A sixth kernel tests the PIE image format by running concurrent instances with shared code and private state.
 
-The endovisor gives each sandbox a fixed grant of 2 or 4 MiB of physical memory and has no devices. Its PIE image format lets sandboxes of the same kind run concurrently, sharing physical code pages through separate virtual mappings while keeping their writable data private. The tests exercise this separation; they do not constitute a proof of isolation against every possible kernel bug.
+The endovisor gives each sandbox a fixed **grant** of RAM at startup. It rounds the holder's request up to a multiple of 2 MiB and accepts grants up to 4 GiB. The grant holds the sandbox's page metadata, kernel heap and tenant data pages. The kernel image has its own mapping. Sandboxes of the same kind can run concurrently, sharing physical code pages while keeping their writable data private. The tests exercise this separation without proving isolation against every possible kernel bug. Device attachment remains unsupported.
 
-Its kernels and vOSTD are smaller than Asterinas's. Its vOSTD offers the part of OSTD's interface that its kernels use, plus a small instrumentation module, outside OSTD's interface, that one test kernel uses to read counters and to slow one service down. None of its kernels is Asterinas's full, Linux-compatible kernel proper, which has not yet run as a kernelet.
+The teaching kernels and the Asterinas kernel use the same OSDK frame and heap allocators with vOSTD. The memory test kernel also uses a small instrumentation module to read counters and slow one service down.
 
 ## The words
 
@@ -109,7 +109,7 @@ These are used in one sense throughout the book.
 | **endovisor** | the component of the host kernel that creates, serves and destroys kernelets. *Endo-* because it sits inside the host kernel, beside the kernelets, where a hypervisor sits beneath its guests. In this book, a Linux kernel module |
 | **vOSTD** | the framework inside a kernelet: OSTD's interface with a different implementation underneath |
 | **service table** | the fixed list of host functions vOSTD may call; its only way to call the host |
-| **grant** | the physical memory a kernelet has been given, from which it maps its tenant's pages |
+| **grant** | a sandbox's fixed RAM allocation, shared by its page metadata, heap and frame allocations |
 | **[virtual CPU](../design/tasks-and-virtual-cpus.md)** | one of the fixed number of processors a kernelet is given when it is created; the kernelet schedules its tasks on them as a kernel does on real processors |
 | **[carrier](../design/carriers.md)** | a Linux task (Linux's word for a thread) that carries one of a kernelet's virtual CPUs: Linux schedules the task, and the kernelet runs its own code and the tenant's programs on it |
 | **[kernelet runtime](../design/the-endovisor-uapi.md#the-holder-runtime)** | the host program that creates and configures sandboxes, as a container runtime does |

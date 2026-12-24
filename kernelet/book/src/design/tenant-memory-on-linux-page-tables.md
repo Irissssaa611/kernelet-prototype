@@ -158,47 +158,41 @@ Every carrier holds one reference on the space it is in, which the endovisor dro
 
 Everything the kernel proper's cursor does to a space is one of four services. Each of the first three takes the address space's lock, finds the area afresh (the discipline Linux's own code follows, rather than trusting a stored pointer), checks its arguments, and calls one Linux function.
 
-**`vm_map(space, va, paddr, prot)`.** The protection crosses as three bits, readable, writable, executable; the endovisor builds Linux's page protection from its own constants and never from bits the kernelet supplies, because one such bit, *global*, would make a translation visible to every process on the machine.
+**`vm_map(space, va, host_paddr, prot, page_index)`.** vOSTD supplies the page's host physical address and its index from the [start of the grant](the-kernelet-abi.md#the-grant-and-the-direct-map). For example, in a 2 MiB grant the first eight pages hold metadata, so the first data page has index 8. The endovisor checks both bounds before looking up the page in its private array. The address must match the start of that exact page. The check never follows a pointer supplied by the kernelet.
 
-*Simplified from `endovisor/space.c`: `klet_prot_to_pgprot`, `klet_space_insert`, `klet_do_vm_map`.*
+*Unchanged from `endovisor/sandbox.c`: `klet_owns_frame`.*
 
 ```c
-static int klet_prot_to_pgprot(u32 prot, pgprot_t *out)
+bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
+		     u64 page_index)
 {
-	unsigned long vm_flags = VM_SHARED | VM_READ;
-	if (!(prot & KLET_PROT_READ)) return -KLET_INVALID;     /* a page without read permission has no entry: next chapter */
-	if (prot & KLET_PROT_WRITE) vm_flags |= VM_WRITE;
-	if (prot & KLET_PROT_EXEC)  vm_flags |= VM_EXEC;
-	*out = vm_get_page_prot(vm_flags);                         /* Linux's own idea of a user page with these rights */
-	return 0;
-}
+	unsigned long total = inst->memory_initial >> PAGE_SHIFT;
+	unsigned long first =
+		DIV_ROUND_UP(total * sizeof(struct klet_meta_slot), PAGE_SIZE);
 
-static s64 klet_space_insert(struct klet_space *sp, struct vm_area_struct *vma, u64 va, u64 paddr, pgprot_t pgprot)
-{
-	if (!klet_owns_frame(sp->inst, paddr))            /* THE check: the frame must be the kernelet's */
-		return -KLET_NOT_OWNED;
-	if (va < sp->start || va >= sp->end)
-		return -KLET_INVALID;
-	ret = vmf_insert_pfn_prot(vma, va, paddr >> PAGE_SHIFT, pgprot);
-	if (ret & VM_FAULT_OOM) return -KLET_LIMIT;                /* Linux could not allocate a page-table page */
-	/* insert_pfn() leaves an existing entry alone and still reports success, so look: */
-	if (!slot_holds(sp->mm, va, paddr)) return -KLET_INVALID;  /* a vOSTD bug: two maps of one page */
-	return 0;
-}
-
-s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 paddr, u32 prot)
-{
-	klet_prot_to_pgprot(prot, &pgprot);
-	sp = klet_space_get(c->inst, id);
-	vma = klet_space_lock_area(sp);                            /* mmap_read_lock, then vma_lookup */
-	err = klet_space_insert(sp, vma, va, paddr, pgprot);
-	mmap_read_unlock(sp->mm);
-	klet_space_put(sp);
-	return err;
+	if (page_index < first || page_index >= total)
+		return false;
+	page_index = array_index_nospec(page_index, total);
+	return page_to_phys(inst->grant_pages[page_index]) == host_paddr;
 }
 ```
 
-`vmf_insert_pfn_prot()` may sleep, when a page-table page must be allocated; the next chapter says why that is allowed although the kernel proper calls `map` under a preemption guard.
+The endovisor returns `-KLET_NOT_OWNED` for a metadata page, an index outside the grant or an address that fails the comparison. This establishes that the page belongs to the sandbox's data area. vOSTD separately keeps a [live frame reference](what-vostd-adds-on-top.md#who-holds-the-frame) for each mapping.
+
+The endovisor builds Linux's page protection from the requested read, write and execute permissions. This keeps the kernelet from setting a hardware bit such as *global*, which would make a translation visible to every process on the machine. Pages without read permission stay in [vOSTD's withheld set](what-vostd-adds-on-top.md#a-page-without-read-permission).
+
+*Unchanged from `endovisor/space.c`: part of `klet_space_insert`.*
+
+```c
+	if (!klet_owns_frame(sp->inst, host_paddr, page_index))
+		return -KLET_NOT_OWNED;
+	if ((va & ~PAGE_MASK) || va < sp->start || va >= sp->end)
+		return -KLET_INVALID;
+
+	ret = vmf_insert_pfn_prot(vma, va, pfn, pgprot);
+```
+
+Linux can report success even if an existing entry prevented insertion, so the endovisor checks the resulting frame number under the page-table lock. `vmf_insert_pfn_prot()` may sleep while allocating a page-table page. The [next chapter](what-vostd-adds-on-top.md#the-rule-about-sleeping) explains why a preemption guard in the kernelet allows this.
 
 **`vm_unmap(space, va, len)`** clips the range to the area and calls `zap_vma_ptes()`, which clears every present entry and **flushes the TLB** before it returns, through Linux's own gather-and-finish. It reports no count; the number of pages that were mapped is vOSTD's own, from a walk it makes before the call.
 

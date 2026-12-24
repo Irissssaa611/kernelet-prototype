@@ -1,14 +1,10 @@
 # mem: tenant memory, tested and measured
 
-A kernel proper that exercises vOSTD's `VmSpace`, which is a Linux address
-space: the endovisor writes its page table through the `vm_*` services and
-vOSTD reads it through the direct map. Where it does what Asterinas's own
-kernel does, it does it the same way: fault-around maps a 64 KiB window under
-one cursor, fork is the tree's `cow_copy_pt`, a protection change is a
-`protect_next` loop followed by one flush. What it reads beyond the OSTD API
-comes from `ostd::klet`: counter deltas around each test (Linux faults counted
-in the area's fault handler, service calls, range-lock waits, grace periods)
-and the one test hook, which makes `vm_map` sleep in the host.
+This kernel exercises vOSTD's `VmSpace`, backed by a Linux address space. The endovisor writes the page table through the `vm_*` services and vOSTD reads it through the direct map. The kernel follows Asterinas's memory operations. Fault-around maps a 64 KiB window under one cursor, fork uses `cow_copy_pt`, and protection changes use a `protect_next` loop followed by one flush. `ostd::klet` supplies counters for Linux faults, service calls, range-lock waits and grace periods, plus a test hook that makes `vm_map` sleep in the host.
+
+The `func` scenario starts with `check_grant`. It checks that the 4 MiB grant leaves 1,008 usable pages after reserving frame metadata, verifies contiguous segments and frame references, and checks that a failed heap reallocation preserves the original buffer. It then exhausts the grant, unmaps tenant pages and checks that the heap can reuse the released pages.
+
+The `conc` scenario also tests cross-vCPU reclamation. While vCPU 0 exhausts the grant, vCPU 1 holds a single page, a three-page segment and an eight-page segment. On successive requests it returns the single page, drops the three-page segment intact, then releases the eight pages individually. Each time, vCPU 0 must recover the same range at its original address before requesting the next release. This tests whether three pages can be reused without a fourth free page and whether eight individually released pages can be coalesced while vCPU 1 waits. The test checks current and peak usage and finally reuses the eight pages one at a time.
 
 The tests go by E-numbers in the code and the logs:
 

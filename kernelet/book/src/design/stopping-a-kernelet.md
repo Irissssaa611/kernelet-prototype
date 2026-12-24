@@ -6,9 +6,10 @@ However a kernelet ends, every carrier stops, everything the kernelet held goes 
 
 1. The endovisor records the first exit reason and **marks** the sandbox dying under the same lock.
 2. Every carrier is **stopped**, at a point where it holds nothing of Linux's.
-3. When no carrier is left, the sandbox has **exited**: what the kernelet held goes back and the holder can read the exit record from the sandbox descriptor.
+3. When no carrier is left, the endovisor removes the tenant mappings, releases the address spaces and returns the kernelet stacks. It marks the sandbox **exited** and wakes readers of the exit record.
+4. Once the sandbox has exited and the last reference to its sandbox file is gone, the endovisor **destroys** the sandbox. This releases the [grant](the-kernelet-abi.md#the-grant-and-the-direct-map) and the private image mapping. For a managed sandbox, [`KLET_RETIRE`](the-endovisor-uapi.md#the-holder-runtime) releases the reference held by the endovisor itself.
 
-A kernelet's state is abandoned, not tidied: nothing is unwound and no destructor runs, because tidying would mean running the tenant's kernel on the host's behalf at the moment it is least trusted. Once a carrier has left the image for good, no code from it runs on that carrier again, and the endovisor never runs kernelet code on the host's behalf. What the endovisor gave the kernelet it takes back as a whole, without looking inside: the address spaces, every heap block the kernelet still held, which the endovisor tracks in a table of its own, and the pool of kernelet stacks.
+The guest may have stopped in the middle of an allocation. The endovisor can reclaim every grant page using its private array of pointers to Linux page descriptors without invoking guest destructors or reading the guest's allocator state. `free_grant` in `endovisor/sandbox.c` clears both pointers linking each page descriptor and metadata slot while the slots are still mapped. It removes the grant's kernel mapping, flushes cached translations and returns the backing pages to Linux, with the metadata pages last.
 
 ## Stopping from inside
 
@@ -66,7 +67,7 @@ void klet_carrier_lifeline_closed(struct klet_carrier *c)
 	if (live)
 		klet_end(inst, KLET_END_KILLED, 0, KLET_KILLED_CARRIER_LOST);   /* a carrier's death is the sandbox's death */
 	else if (claim)
-		klet_sandbox_exited(inst);               // Release the address spaces, heap blocks and stack pool; wake exit-record readers.
+		klet_sandbox_exited(inst);               // Release the spaces and stack pool, then wake readers.
 	if (c->task == current) {                    /* undo its attachment, which only its own task may do */
 		current->carrier_hooks = NULL;
 		klet_sched_detach(c);
@@ -108,7 +109,7 @@ A virtual CPU left spinning in guest kernel code may never reach a service or re
 The [carrier scheduling contract](../endovisor/carrier-scheduling.md#eligible-interrupt-returns)
 also requires the endovisor to check for a stop or fatal signal before a physical interrupt returns to guest code.
 
-The last carrier's death is the sandbox's exit. It releases what the kernelet held, makes the sandbox descriptor readable, and wakes the holder waiting for its exit record.
+The last carrier's death makes the sandbox descriptor readable and wakes the holder waiting for its exit record. A holder that keeps the descriptor open can still read the size of the retained grant with [`KLET_GET_STATS`](the-endovisor-uapi.md#klet_get_stats).
 
 A carrier killed in user mode before any mark never detaches, so its lifeline's release is where its records are freed and the sandbox is told to die. Such a carrier passes through the resume hook once more, since the signal counts as pending work, but the hook, finding no mark and (usually) no virtual interrupt pending, steps aside; Linux kills the task, and `klet_detach` never runs for it. (With a tick pending, the hook enters the kernelet, a service dooms the carrier, and it dies by the route of the next paragraph instead.) The lifeline's release frees what the detach would have: this is why the death notice, not the detach, is the place where a carrier's records are finally released, and, since the sandbox was running, where the rest of the sandbox is told to die.
 
@@ -222,6 +223,6 @@ In `make -C poc sched-stop`, one vCPU requests a normal shutdown of the entire s
 
 <div class="recap">
 
-**Recap.** A kernelet ends by the `stop` service or by the death of any of its carriers; either marks the instance and sends `SIGKILL` to every carrier. A carrier in user mode dies by Linux's own exit path, after a hook sees the mark and detaches it; one asleep in a killable service is woken and leaves for good on its way back, as does one that was running a service. A carrier running kernelet code is evicted: the interrupt return hook or the sweep finds the interrupted instruction in the image's text at depth 0 and points it at an exit stub, which leaves through the stack switch for good. The last lifeline's release is the sandbox's end, and returns everything the kernelet held.
+**Recap.** A stop request or the death of a carrier marks the sandbox dying. The interrupt return hook or eviction sweep can redirect a carrier running guest kernel code to the exit stub. After the last carrier exits, the endovisor tears down the tenant address spaces and stack pool. Once the sandbox has exited and the last file reference is gone, it releases the entire grant, including the guest heap.
 
 </div>

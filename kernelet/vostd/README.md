@@ -1,21 +1,8 @@
 # vostd: the OSTD-shaped API, virtualized
 
-vOSTD is the library a kernel proper is compiled against when it runs as a
-kernelet on Linux. Its crate is `vostd` and its library name is `ostd`, so a
-kernel proper says `ostd = { package = "vostd", ... }` and its source does not
-change: the 100-line kernel in `../poc/kernels/hello` is compiled against it byte for
-byte. It exposes the same paths, types and signatures as Asterinas's OSTD at
-commit `ab9a4cfdc` for everything the kernels in this repository use, plus a
-few members of the same interface that no kernel here calls but a kernel
-written against OSTD would reasonably reach for, kept for completeness:
-`Task::need_yield`, `CpuId::bsp`, `SpinLock::try_lock`, `WaitQueue::wake_one`,
-`VmSpace::reader_writer`, and `UserContext::general_regs` and
-`general_regs_mut`. Three more blocks carry `#[allow(dead_code)]` because they
-describe a format whole although only part of it is read: the
-`PagingConstsTrait` in `src/mm/mod.rs` (the shape OSTD gives the trait; only
-`BASE_PAGE_SIZE` is read), the `pte` bits in `src/mm/page_table.rs` (every x86-64
-entry bit; the walk reads a few), and the constants of `PageFaultErrorCode` in
-`src/arch/cpu/context.rs` (every bit of the hardware's error code).
+vOSTD provides the OSTD API for kernels running as kernelets on Linux. Asterinas depends on the `vostd` package and registers the OSDK frame and heap allocators in [`aster-core`](../../kernel/core/src/vm/mod.rs). The teaching kernels use [`poc-ostd`](../poc/kernels/ostd/README.md) as `ostd`. It reexports vOSTD and registers the same allocators, so the [100-line kernel](../poc/kernels/hello/README.md) builds unchanged.
+
+vOSTD implements a subset of Asterinas's OSTD API. The shared frame and heap code provides the same allocation and ownership interfaces on both platforms. The `ostd::klet` module exposes kernelet-specific services and test hooks. The fixed-grant counters `total_frames`, `frames_in_use` and `peak_frames_in_use` in `ostd::mm::frame::allocator` are also vOSTD extensions.
 
 Where real OSTD talks to hardware, vOSTD talks to the endovisor through the
 image ABI (`src/abi.rs`): a table of services the kernelet may call, a table
@@ -77,9 +64,9 @@ switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 | `src/task/scheduler/` | scheduler injection, `might_preempt`, `reschedule`, `vcpu_idle_loop`, the default FIFO scheduler, and OSTD's shared task scheduling information | [Tasks and virtual CPUs] |
 | `src/task/utils.rs` | task helper shared with OSTD | – |
 | `src/timer/mod.rs`, `src/timer/jiffies.rs` | tick callbacks, run by the TICK virtual interrupt; `Jiffies` computed from the clock | [Virtual interrupts] |
-| `src/mm/mod.rs` | address types, `paddr_to_vaddr`: every access to tenant memory goes through the host's direct map | [Kernelet ABI] |
-| `src/mm/frame.rs` | frames of the grant, reference-counted: `Frame::into_raw`, `from_raw`, `FrameRef` | [Kernelet ABI], [vOSTD memory management] |
-| `src/mm/heap.rs` | the Rust heap, on the `mem_alloc` and `mem_free` services, and the one-off measurement of an allocation and its free | [Kernelet ABI] |
+| [`src/mm/mod.rs`](src/mm/README.md) | sandbox addresses (`Paddr`) in the fixed grant and host physical addresses (`HostPaddr`) in Linux page tables | [Kernelet ABI] |
+| [`src/mm/frame/`](src/mm/frame/README.md) | grant layout, page metadata, frame ownership, allocation and accounting | [Kernelet ABI], [vOSTD memory management] |
+| [`src/mm/heap/`](src/mm/heap/README.md) | OSTD's Rust allocation dispatcher, slabs and heap slots backed by grant pages | [Kernelet ABI] |
 | `src/mm/backend.rs` | `Backend`: one Linux address space, and the `vm_*` services that change it | [Tenant memory] |
 | `src/mm/vm_space.rs` | `VmSpace`, `Cursor`, `CursorMut`; the range lock, the withheld set, the retire list | [Tenant memory], [vOSTD memory management] |
 | `src/mm/page_table.rs` | the lockless walk of a Linux page table through the direct map | [vOSTD memory management] |

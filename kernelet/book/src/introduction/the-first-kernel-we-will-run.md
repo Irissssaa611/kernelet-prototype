@@ -91,7 +91,7 @@ fn create_vm_space(program: &[u8]) -> VmSpace {
 
 Three framework ideas appear here.
 
-**Frames.** The kernel holds physical memory only through handles; a physical address gives it no way to touch the frames. `FrameAllocOptions::new().alloc_segment(n)` allocates `n` physically contiguous pages of RAM and returns a `Segment`, a handle to them. `write_bytes` copies the program into them. Iterating a `Segment` yields its frames one by one, and `.into()` turns each into an *untyped* frame, one holding plain bytes rather than a kernel object, the only kind a user mapping may hold.
+**Frames.** The kernel accesses physical memory through handles. `FrameAllocOptions::new().alloc_segment(n)` returns a `Segment` covering `n` consecutive pages in the kernel's physical address space. For a kernelet these are [sandbox addresses](../design/the-kernelet-abi.md#the-grant-and-the-direct-map). Linux can supply scattered host pages for the segment. `write_bytes` copies the program into the segment. Iteration yields its frames one by one, and `.into()` turns each into an *untyped* frame that holds plain bytes and can be mapped into user space.
 
 **The address space.** An address space, `VmSpace`, is edited only through a **cursor** over a range of virtual addresses. `VmSpace::new()` creates an empty one; on a machine, that is, when OSTD runs the hardware itself, that is a fresh page table. `cursor_mut` opens a cursor, and each `map` call puts one frame at the cursor's address, with the given permissions, and advances the cursor one page. `PageProperty::new_user` with `PageFlags::RWX` makes the pages readable, writable and executable from user mode. `CachePolicy::Writeback` makes them ordinary cached memory.
 
@@ -213,9 +213,9 @@ Here is everything the hundred-line kernel needs, with what OSTD does on a machi
 | the kernel uses | on a machine, OSTD | inside Linux, vOSTD must |
 |---|---|---|
 | `#[ostd::main]` | boots, then calls `main` and yields to the first task | vOSTD's entry, which the endovisor calls, sets up and then calls the same generated `__ostd_main` (*The kernelet ABI*) |
-| `Arc`, `vec!` (the heap) | a heap in the machine's RAM | ask Linux for memory (*The kernelet ABI*) |
+| `Arc`, `vec!` (the heap) | a heap in the machine's RAM | allocate heap objects from pages of the sandbox's grant (*The kernelet ABI*) |
 | `unwrap`, `unimplemented!` (a panic) | prints and halts | print to the host and stop the sandbox (*The kernelet ABI*) |
-| `FrameAllocOptions`, `Segment`, `write_bytes` | allocates from the machine's RAM and writes through its own map of it | allocate from a grant of memory Linux hands it, and write through Linux's direct map, the range of kernel addresses through which all physical memory is reachable (*The kernelet ABI*) |
+| `FrameAllocOptions`, `Segment`, `write_bytes` | allocates from the machine's RAM and writes through its own map of it | allocate frames from the same grant and write through its contiguous kernel mapping (*The kernelet ABI*) |
 | `VmSpace::new`, `cursor_mut`, `map` | writes a hardware page table the processor walks | ask Linux to put the page in a Linux page table (*Tenant memory on Linux's page tables*) |
 | `VmSpace::activate` | loads the page-table register | remember which address space this virtual CPU is in, and switch the carrier to its Linux address space (*Tenant memory on Linux's page tables*) |
 | `TaskOptions`, `Task::run`, `Task::current` | its own tasks, stacks and scheduler | OSTD's code, ported with small changes, on stacks the endovisor allocates for the kernelet's tasks (*Two stacks*; *Tasks and virtual CPUs*) |

@@ -2,11 +2,7 @@
 
 This kernel uses the same API as the 100-line kernel to exercise three mechanisms:
 
-1. **demand paging**: only the program's text is mapped; the program stores
-   to an unmapped page, the area's fault handler reports the fault to the
-   kernelet as a page-fault exception, the kernel maps a fresh frame there,
-   and the store is retried. A 2 GiB write exceeds the host heap's per-allocation limit.
-   The endovisor refuses the buffer and the kernel proper returns `-ENOMEM`.
+1. **Demand paging and allocation failure.** Initially only the program's text is mapped. When the program stores to an unmapped page, the area's fault handler reports a page fault to the kernelet. The kernel maps a fresh frame and retries the store. A subsequent 2 GiB `write` requires a buffer larger than the sandbox's fixed 4 MiB grant. The guest heap cannot satisfy `Vec::try_reserve_exact`, so the kernel returns `-ENOMEM`.
 2. **three exceptions other than page faults**: `ud2` (trap 6), twice in a
    row, which Linux turns into `SIGILL` and the resume hook into a
    `CpuException::InvalidOpcode` (the second shows that a fault signal the
