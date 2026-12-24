@@ -1,24 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 
+//! Callers provide exclusive access to their local buddy pool. Allocation
+//! and release balance it against the global pool, locking only as needed.
+//! Draining bypasses balancing to reunite free buddies before a retry.
+
 mod balancing;
 
 use core::{
     alloc::Layout,
-    cell::RefCell,
-    ops::DerefMut,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use ostd::{
-    cpu_local,
-    irq::DisabledLocalIrqGuard,
     mm::Paddr,
     sync::{LocalIrqDisabled, SpinLock, SpinLockGuard},
 };
 
-use crate::chunk::{BuddyOrder, greater_order_of, lesser_order_of, size_of_order, split_to_chunks};
-
-use super::set::BuddySet;
+use crate::{
+    chunk::{self, BuddyOrder},
+    set::BuddySet,
+};
 
 /// The global free buddies.
 static GLOBAL_POOL: SpinLock<BuddySet<MAX_BUDDY_ORDER>, LocalIrqDisabled> =
@@ -26,10 +27,7 @@ static GLOBAL_POOL: SpinLock<BuddySet<MAX_BUDDY_ORDER>, LocalIrqDisabled> =
 /// A snapshot of the total size of the global free buddies, not precise.
 static GLOBAL_POOL_SIZE: AtomicUsize = AtomicUsize::new(0);
 
-// CPU-local free buddies.
-cpu_local! {
-    static LOCAL_POOL: RefCell<BuddySet<MAX_LOCAL_BUDDY_ORDER>> = RefCell::new(BuddySet::new_empty());
-}
+pub(super) type LocalPool = BuddySet<MAX_LOCAL_BUDDY_ORDER>;
 
 /// Maximum supported order of the buddy system.
 ///
@@ -51,13 +49,11 @@ const MAX_BUDDY_ORDER: BuddyOrder = 32;
 /// chunks.
 const MAX_LOCAL_BUDDY_ORDER: BuddyOrder = 18;
 
-pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
-    let local_pool_cell = LOCAL_POOL.get_with(guard);
-    let mut local_pool = local_pool_cell.borrow_mut();
+pub(super) fn alloc(local_pool: &mut LocalPool, layout: Layout) -> Option<Paddr> {
     let mut global_pool = OnDemandGlobalLock::new();
 
-    let size_order = greater_order_of(layout.size());
-    let align_order = greater_order_of(layout.align());
+    let size_order = chunk::greater_order_of(layout.size());
+    let align_order = chunk::greater_order_of(layout.align());
     let order = size_order.max(align_order);
 
     let mut chunk_addr = None;
@@ -70,56 +66,63 @@ pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Pad
     if chunk_addr.is_none() {
         chunk_addr = global_pool.get().alloc_chunk(order);
     }
-    // TODO: On memory pressure the global pool may be not enough. We may need
-    // to merge all buddy chunks from the local pools to the global pool and
-    // try again.
+    let chunk_addr = chunk_addr?;
 
     // If the alignment order is larger than the size order, we need to split
     // the chunk and return the rest part back to the free lists.
-    let allocated_size = size_of_order(order);
-    if allocated_size > layout.size()
-        && let Some(chunk_addr) = chunk_addr
-    {
+    let allocated_size = chunk::size_of_order(order);
+    if allocated_size > layout.size() {
         do_dealloc(
-            &mut local_pool,
+            local_pool,
             &mut global_pool,
             [(chunk_addr + layout.size(), allocated_size - layout.size())].into_iter(),
         );
     }
 
-    balancing::balance(local_pool.deref_mut(), &mut global_pool);
+    balancing::balance(local_pool, &mut global_pool);
 
-    chunk_addr
+    Some(chunk_addr)
 }
 
-pub(super) fn dealloc(
-    guard: &DisabledLocalIrqGuard,
-    segments: impl Iterator<Item = (Paddr, usize)>,
-) {
-    let local_pool_cell = LOCAL_POOL.get_with(guard);
-    let mut local_pool = local_pool_cell.borrow_mut();
+pub(super) fn dealloc(local_pool: &mut LocalPool, segments: impl Iterator<Item = (Paddr, usize)>) {
     let mut global_pool = OnDemandGlobalLock::new();
 
-    do_dealloc(&mut local_pool, &mut global_pool, segments);
+    do_dealloc(local_pool, &mut global_pool, segments);
 
-    balancing::balance(local_pool.deref_mut(), &mut global_pool);
+    balancing::balance(local_pool, &mut global_pool);
 }
 
-pub(super) fn add_free_memory(_guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
+pub(super) fn add_free_memory(addr: Paddr, size: usize) {
     let mut global_pool = OnDemandGlobalLock::new();
 
-    split_to_chunks(addr, size).for_each(|(addr, order)| {
+    chunk::split_to_chunks(addr, size).for_each(|(addr, order)| {
         global_pool.get().insert_chunk(addr, order);
     });
 }
 
+/// Coalesce free memory across pools without refilling the local pool.
+pub(super) fn drain(local: &mut LocalPool, segments: impl Iterator<Item = (Paddr, usize)>) {
+    let mut global = OnDemandGlobalLock::new();
+    for (addr, size) in segments {
+        for (base, order) in chunk::split_to_chunks(addr, size) {
+            global.get().insert_chunk(base, order);
+        }
+    }
+    // Largest first, so removing a chunk never splits a larger one.
+    for order in (0..MAX_LOCAL_BUDDY_ORDER).rev() {
+        while let Some(addr) = local.alloc_chunk(order) {
+            global.get().insert_chunk(addr, order);
+        }
+    }
+}
+
 fn do_dealloc(
-    local_pool: &mut BuddySet<MAX_LOCAL_BUDDY_ORDER>,
+    local_pool: &mut LocalPool,
     global_pool: &mut OnDemandGlobalLock,
     segments: impl Iterator<Item = (Paddr, usize)>,
 ) {
     segments.for_each(|(addr, size)| {
-        split_to_chunks(addr, size).for_each(|(addr, order)| {
+        chunk::split_to_chunks(addr, size).for_each(|(addr, order)| {
             if order >= MAX_LOCAL_BUDDY_ORDER {
                 global_pool.get().insert_chunk(addr, order);
             } else {

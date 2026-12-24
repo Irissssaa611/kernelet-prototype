@@ -102,9 +102,10 @@ impl<const MAX_ORDER: BuddyOrder> BuddySet<MAX_ORDER> {
 
 #[cfg(ktest)]
 mod test {
+    use ostd::prelude::ktest;
+
     use super::*;
     use crate::test::MockMemoryRegion;
-    use ostd::prelude::ktest;
 
     #[ktest]
     fn buddy_set_insert_alloc() {

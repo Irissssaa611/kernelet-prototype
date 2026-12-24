@@ -2,23 +2,65 @@
 
 //! A fixed-size local cache for frame allocation.
 
-use core::{alloc::Layout, cell::RefCell};
+use core::alloc::Layout;
 
-use ostd::{
-    cpu_local,
-    irq::DisabledLocalIrqGuard,
-    mm::{PAGE_SIZE, Paddr},
-};
+use ostd::mm::{PAGE_SIZE, Paddr};
 
-cpu_local! {
-    static CACHE: RefCell<CacheOfSizes> = RefCell::new(CacheOfSizes::new());
-}
+use super::pools::{self, LocalPool};
 
-struct CacheOfSizes {
+/// The free memory held by one CPU, including its local buddies.
+pub(super) struct LocalAllocator {
+    pool: LocalPool,
     cache1: CacheArray<1, 12>,
     cache2: CacheArray<2, 6>,
     cache3: CacheArray<3, 6>,
     cache4: CacheArray<4, 6>,
+}
+
+impl LocalAllocator {
+    pub(super) const fn new() -> Self {
+        Self {
+            pool: LocalPool::new_empty(),
+            cache1: CacheArray::new(),
+            cache2: CacheArray::new(),
+            cache3: CacheArray::new(),
+            cache4: CacheArray::new(),
+        }
+    }
+
+    pub(super) fn alloc(&mut self, layout: Layout) -> Option<Paddr> {
+        if layout.align() > PAGE_SIZE {
+            return pools::alloc(&mut self.pool, layout);
+        }
+        match layout.size() / PAGE_SIZE {
+            1 => self.cache1.alloc(&mut self.pool),
+            2 => self.cache2.alloc(&mut self.pool),
+            3 => self.cache3.alloc(&mut self.pool),
+            4 => self.cache4.alloc(&mut self.pool),
+            _ => pools::alloc(&mut self.pool, layout),
+        }
+    }
+
+    pub(super) fn dealloc(&mut self, addr: Paddr, size_bytes: usize) {
+        match size_bytes / PAGE_SIZE {
+            1 => self.cache1.dealloc(&mut self.pool, addr),
+            2 => self.cache2.dealloc(&mut self.pool, addr),
+            3 => self.cache3.dealloc(&mut self.pool, addr),
+            4 => self.cache4.dealloc(&mut self.pool, addr),
+            _ => pools::dealloc(&mut self.pool, core::iter::once((addr, size_bytes))),
+        }
+    }
+
+    /// Returns every cached segment and local buddy to the global pool.
+    pub(super) fn drain(&mut self) {
+        let segments = self
+            .cache1
+            .drain()
+            .chain(self.cache2.drain())
+            .chain(self.cache3.drain())
+            .chain(self.cache4.drain());
+        pools::drain(&mut self.pool, segments);
+    }
 }
 
 /// A fixed-size local cache for frame allocation.
@@ -27,42 +69,44 @@ struct CacheOfSizes {
 /// `NR_CONT_FRAMES` contiguous frames.
 struct CacheArray<const NR_CONT_FRAMES: usize, const COUNT: usize> {
     inner: [Paddr; COUNT],
-    size: usize,
+    len: usize,
 }
 
 impl<const NR_CONT_FRAMES: usize, const COUNT: usize> CacheArray<NR_CONT_FRAMES, COUNT> {
+    const BATCH_SEGMENTS: usize = COUNT * 2 / 3;
+
     const fn new() -> Self {
         Self {
             inner: [0; COUNT],
-            size: 0,
+            len: 0,
         }
     }
 
     /// The size of the segments that this cache manages.
-    const fn segment_size() -> usize {
+    const fn segment_size_bytes() -> usize {
         NR_CONT_FRAMES * PAGE_SIZE
     }
 
     /// Allocates a segment of frames.
     ///
-    /// It may allocate directly from this cache. If the cache is empty, it
-    /// will fill the cache.
-    fn alloc(&mut self, guard: &DisabledLocalIrqGuard) -> Option<Paddr> {
+    /// On a miss, try to refill a batch, then just the requested segment.
+    fn alloc(&mut self, pool: &mut LocalPool) -> Option<Paddr> {
         if let Some(frame) = self.pop_front() {
             return Some(frame);
         }
 
-        let nr_to_alloc = COUNT * 2 / 3;
-        let allocated = super::pools::alloc(
-            guard,
-            Layout::from_size_align(nr_to_alloc * Self::segment_size(), PAGE_SIZE).unwrap(),
-        )?;
+        let layout_fn =
+            |count| Layout::from_size_align(count * Self::segment_size_bytes(), PAGE_SIZE).unwrap();
+        let Some(allocated) = pools::alloc(pool, layout_fn(Self::BATCH_SEGMENTS)) else {
+            // A whole refill can fail even when the requested segment fits.
+            return pools::alloc(pool, layout_fn(1));
+        };
 
         // `rev()` keeps future allocations contiguous from lower to higher
         // addresses. This increases the likelihood that they can be merged,
         // for example, when performing device operations.
-        for i in (1..nr_to_alloc).rev() {
-            self.push_front(allocated + i * Self::segment_size());
+        for i in (1..Self::BATCH_SEGMENTS).rev() {
+            self.push_front(allocated + i * Self::segment_size_bytes());
         }
 
         Some(allocated)
@@ -71,88 +115,39 @@ impl<const NR_CONT_FRAMES: usize, const COUNT: usize> CacheArray<NR_CONT_FRAMES,
     /// Deallocates a segment of frames.
     ///
     /// It may deallocate directly to this cache. If the cache is full, it will
-    /// deallocate to the global pool.
-    fn dealloc(&mut self, guard: &DisabledLocalIrqGuard, addr: Paddr) {
+    /// return a batch to the buddy allocator.
+    fn dealloc(&mut self, pool: &mut LocalPool, addr: Paddr) {
         if self.push_front(addr).is_none() {
-            let nr_to_dealloc = COUNT * 2 / 3 + 1;
-
-            let segments = (0..nr_to_dealloc).map(|i| {
-                if i == 0 {
-                    (addr, Self::segment_size())
-                } else {
-                    (self.pop_front().unwrap(), Self::segment_size())
-                }
-            });
-
-            super::pools::dealloc(guard, segments);
+            let segments = core::iter::once((addr, Self::segment_size_bytes()))
+                .chain(self.drain().take(Self::BATCH_SEGMENTS));
+            pools::dealloc(pool, segments);
         };
     }
 
+    fn drain(&mut self) -> impl Iterator<Item = (Paddr, usize)> {
+        core::iter::from_fn(|| {
+            self.pop_front()
+                .map(|addr| (addr, Self::segment_size_bytes()))
+        })
+    }
+
     fn push_front(&mut self, frame: Paddr) -> Option<()> {
-        if self.size == COUNT {
+        if self.len == COUNT {
             return None;
         }
 
-        self.inner[self.size] = frame;
-        self.size += 1;
+        self.inner[self.len] = frame;
+        self.len += 1;
         Some(())
     }
 
     fn pop_front(&mut self) -> Option<Paddr> {
-        if self.size == 0 {
+        if self.len == 0 {
             return None;
         }
 
-        let frame = self.inner[self.size - 1];
-        self.size -= 1;
+        let frame = self.inner[self.len - 1];
+        self.len -= 1;
         Some(frame)
-    }
-}
-
-impl CacheOfSizes {
-    const fn new() -> Self {
-        Self {
-            cache1: CacheArray::new(),
-            cache2: CacheArray::new(),
-            cache3: CacheArray::new(),
-            cache4: CacheArray::new(),
-        }
-    }
-}
-
-pub(super) fn alloc(guard: &DisabledLocalIrqGuard, layout: Layout) -> Option<Paddr> {
-    let nr_frames = layout.size() / PAGE_SIZE;
-    if layout.align() > PAGE_SIZE {
-        return super::pools::alloc(guard, layout);
-    }
-
-    let cache_cell = CACHE.get_with(guard);
-    let mut cache = cache_cell.borrow_mut();
-
-    match nr_frames {
-        1 => cache.cache1.alloc(guard),
-        2 => cache.cache2.alloc(guard),
-        3 => cache.cache3.alloc(guard),
-        4 => cache.cache4.alloc(guard),
-        _ => super::pools::alloc(guard, layout),
-    }
-}
-
-pub(super) fn dealloc(guard: &DisabledLocalIrqGuard, addr: Paddr, size: usize) {
-    let nr_frames = size / PAGE_SIZE;
-    if nr_frames > 4 {
-        super::pools::dealloc(guard, [(addr, size)].into_iter());
-        return;
-    }
-
-    let cache_cell = CACHE.get_with(guard);
-    let mut cache = cache_cell.borrow_mut();
-
-    match nr_frames {
-        1 => cache.cache1.dealloc(guard, addr),
-        2 => cache.cache2.dealloc(guard, addr),
-        3 => cache.cache3.dealloc(guard, addr),
-        4 => cache.cache4.dealloc(guard, addr),
-        _ => super::pools::dealloc(guard, [(addr, size)].into_iter()),
     }
 }
