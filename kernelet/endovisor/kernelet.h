@@ -632,6 +632,7 @@ struct klet_inst {
 	// Keep the ownership records private even when a guest dies mid-update.
 	struct page **grant_pages;
 	struct klet_meta_slot *grant_meta;
+	struct vm_struct *grant_area;
 	struct klet_boot_args boot;
 
 	unsigned int nr_vcpus;

@@ -1,0 +1,81 @@
+kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
+
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -17,2 +17,15 @@
+ struct pt_regs;
++struct vm_struct;
++struct page;
++
++// Each caller owns its ranges until the last invalidation completes.
++struct kernelet_range {
++	unsigned long start;
++	unsigned long nr_pages;
++};
++
++struct vm_struct *kernelet_reserve_grant(unsigned long size);
++int kernelet_map_grant_page(unsigned long addr, struct page *page);
++void kernelet_unmap_grant_ranges(const struct kernelet_range *ranges, unsigned int nr);
++
+ struct vm_area_struct;
+--- a/mm/vmalloc.c
++++ b/mm/vmalloc.c
+@@ -11,2 +11,3 @@
+ #include <linux/vmalloc.h>
++#include <linux/kernelet.h>
+ #include <linux/mm.h>
+@@ -758,1 +759,54 @@
++#ifdef CONFIG_KERNELET
++// Reserve and populate the page tables while the carrier may sleep.
++// Growth later runs with the guest's local interrupts disabled.
++struct vm_struct *kernelet_reserve_grant(unsigned long size)
++{
++	struct vm_struct *area = get_vm_area(size, VM_SPARSE);
++
++	if (!area)
++		return NULL;
++	if (apply_to_page_range(&init_mm, (unsigned long)area->addr, size, NULL, NULL)) {
++		free_vm_area(area);
++		return NULL;
++	}
++	return area;
++}
++EXPORT_SYMBOL_GPL(kernelet_reserve_grant);
++
++// The endovisor validates the address and excludes changes to this slot.
++// A previous owner has already completed the kernel TLB flush.
++int kernelet_map_grant_page(unsigned long addr, struct page *page)
++{
++	unsigned int level;
++	pte_t *pte = lookup_address(addr, &level);
++
++	if (!pte || level != PG_LEVEL_4K || !pte_none(ptep_get(pte)))
++		return -EINVAL;
++	set_pte_at(&init_mm, addr, pte, mk_pte(page, PAGE_KERNEL));
++	flush_cache_vmap(addr, addr + PAGE_SIZE);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(kernelet_map_grant_page);
++
++// Only the validated ranges lose mappings. The intervening addresses
++// share a TLB flush because all grants live in the kernel address space.
++void kernelet_unmap_grant_ranges(const struct kernelet_range *ranges, unsigned int nr)
++{
++	unsigned long lo = ULONG_MAX, hi = 0;
++
++	for (unsigned int i = 0; i < nr; i++) {
++		unsigned long start = ranges[i].start;
++		unsigned long end = start + ranges[i].nr_pages * PAGE_SIZE;
++
++		flush_cache_vunmap(start, end);
++		vunmap_range_noflush(start, end);
++		lo = min(lo, start);
++		hi = max(hi, end);
++	}
++	if (lo < hi)
++		flush_tlb_kernel_range(lo, hi);
++}
++EXPORT_SYMBOL_GPL(kernelet_unmap_grant_ranges);
++#endif
++
+ int is_vmalloc_or_module_addr(const void *x)

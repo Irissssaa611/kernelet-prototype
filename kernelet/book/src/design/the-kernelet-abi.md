@@ -179,7 +179,7 @@ The holder requests a **grant** of RAM with `memory_initial`. The endovisor roun
 
 </div>
 
-The endovisor uses `vmap()` for the grant. Its first kernel virtual address becomes the sandbox's first **physical** address, `grant_base`. vOSTD calls an address in this range a `Paddr`. To copy the example program with `segment.write_bytes(0, program)`, it uses the segment's `Paddr` directly. Two consecutive sandbox pages form a contiguous buffer even if their **host** physical addresses (`HostPaddr`) are far apart.
+The endovisor reserves a kernel virtual range and maps each page of the grant individually. Its first kernel virtual address becomes the sandbox's first **physical** address, `grant_base`. vOSTD calls an address in this range a `Paddr`. To copy the example program with `segment.write_bytes(0, program)`, it uses the segment's `Paddr` directly. Two consecutive sandbox pages form a contiguous buffer even if their **host** physical addresses (`HostPaddr`) are far apart.
 
 <div class="background">
 

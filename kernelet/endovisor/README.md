@@ -22,7 +22,7 @@ its entry table. A carrier enters through a syscall or resume hook.
 Native x86-64 syscalls can use a dedicated assembly entry.
 A separate hook checks interrupts returning to guest kernel code.
 
-At the first carrier's arrival the endovisor maps the whole rounded `memory_initial` grant with `vmap()`. Each 4 KiB page has a 64-byte metadata slot in the grant's prefix. vOSTD manages the remaining pages for frames and heap allocations. The endovisor keeps a private array of Linux pages to validate both the page index and host physical address passed to `vm_map`. It also uses this array to release the entire grant after exit and last close, even when the guest ran no destructors.
+When the first carrier arrives, the endovisor reserves a kernel virtual range for the rounded `memory_initial` grant and maps each 4 KiB page individually. Each page has a 64-byte metadata slot in the grant's prefix. vOSTD manages the remaining pages for frames and heap allocations. The endovisor keeps a private array of Linux pages to validate both the page index and host physical address passed to `vm_map`. It also uses this array to release the entire grant after exit and last close, even when the guest ran no destructors.
 
 It depends on the patch (`../linux/patches`) and on nothing else that is not
 exported to modules, bar the one prototype it repeats for `flush_tlb_mm_range`.

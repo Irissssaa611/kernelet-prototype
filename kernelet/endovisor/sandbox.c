@@ -690,20 +690,22 @@ bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
 // Roll back an unpublished grant or release one after tenant teardown.
 // Clear both links while the slot array is mapped, then flush the kernel
 // aliases before returning any backing page to Linux.
-static void free_grant(struct page **pages, struct klet_meta_slot *meta,
+static void free_grant(struct page **pages, struct vm_struct *area,
 		       unsigned long count)
 {
 	unsigned long i;
 
 	if (!pages)
 		return;
-	if (meta) {
+	if (area) {
+		struct klet_meta_slot *meta = area->addr;
+
 		for (i = 0; i < count; i++) {
 			pages[i]->__folio_index = 0;
 			meta[i].page = NULL;
 			cond_resched();
 		}
-		vunmap(meta);
+		free_vm_area(area);
 		vm_unmap_aliases();
 	}
 	for (i = count; i > 0; i--) {
@@ -724,7 +726,8 @@ static int alloc_grant(struct klet_inst *inst)
 	gfp_t gfp = GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_NOWARN |
 		    __GFP_NORETRY;
 	unsigned int max_order = get_order(KLET_GRANT_UNIT);
-	struct klet_meta_slot *meta = NULL;
+	struct klet_meta_slot *meta;
+	struct vm_struct *area = NULL;
 	struct page **pages;
 	unsigned long i;
 	int err = -ENOMEM;
@@ -757,9 +760,21 @@ static int alloc_grant(struct klet_inst *inst)
 			pages[done++] = page + i;
 		cond_resched();
 	}
-	meta = vmap(pages, total, VM_MAP, PAGE_KERNEL);
-	if (!meta)
+	area = kernelet_reserve_grant(inst->memory_initial);
+	if (!area)
 		goto fail;
+	meta = area->addr;
+	for (i = 0; i < total; i++) {
+		err = kernelet_map_grant_page(
+			(unsigned long)meta + i * PAGE_SIZE, pages[i]);
+		if (err) {
+			free_vm_area(area);
+			vm_unmap_aliases();
+			area = NULL;
+			goto fail;
+		}
+		cond_resched();
+	}
 	for (i = 0; i < total; i++) {
 		meta[i].page = pages[i];
 		pages[i]->__folio_index = (unsigned long)&meta[i];
@@ -774,12 +789,13 @@ static int alloc_grant(struct klet_inst *inst)
 		goto fail;
 	}
 	inst->grant_meta = meta;
+	inst->grant_area = area;
 	inst->grant_pages = pages;
 	spin_unlock(&inst->lock);
 	return 0;
 
 fail:
-	free_grant(pages, meta, done);
+	free_grant(pages, area, done);
 	return err;
 }
 
@@ -991,7 +1007,7 @@ static long klet_sandbox_destroy(struct klet_inst *inst)
 	klet_agent_put(inst->agent_sockets);
 	klet_out_free(&inst->console);
 	klet_out_free(&inst->log);
-	free_grant(inst->grant_pages, inst->grant_meta,
+	free_grant(inst->grant_pages, inst->grant_area,
 		   inst->memory_initial >> PAGE_SHIFT);
 	inst->grant_pages = NULL;
 	inst->grant_meta = NULL;
