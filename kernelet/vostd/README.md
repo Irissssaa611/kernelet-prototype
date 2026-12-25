@@ -4,13 +4,17 @@ vOSTD provides the OSTD API for kernels running as kernelets on Linux. Asterinas
 
 vOSTD implements a subset of Asterinas's OSTD API. The shared frame and heap code provides the same allocation and ownership interfaces on both platforms. The `ostd::klet` module exposes kernelet-specific services and test hooks. The grant counters `total_frames`, `frames_in_use` and `peak_frames_in_use` in `ostd::mm::frame::allocator` are also vOSTD extensions.
 
-Where real OSTD talks to hardware, vOSTD talks to the endovisor through the
-image ABI (`src/abi.rs`): a table of services the kernelet may call, a table
-of entry points the host may call, the boot arguments, and one record per
-virtual CPU. It never calls a Linux symbol. The task layer, the scheduler
-interface, the context switch and the synchronization primitives are real
-OSTD's, ported with as little change as possible; what is virtualized is the
-machine beneath them. The book explains vOSTD in [The kernelet ABI](../book/src/design/the-kernelet-abi.md),
+The image ABI (`src/abi.rs`) defines the service table, host entry points
+into the kernelet, boot arguments and shared records for virtual CPUs and
+address spaces. vOSTD calls the endovisor through the service table and
+never calls a Linux symbol directly.
+
+Linux supplies the page tables and flushes translations. vOSTD edits the
+leaf entries directly. It reuses OSTD's `VmReader` and `VmWriter` and calls
+the endovisor's `user_access` service for faultable user accesses.
+The task layer, scheduler interface, context switch and synchronization
+primitives also come from OSTD.
+The book explains vOSTD in [The kernelet ABI](../book/src/design/the-kernelet-abi.md),
 [Tasks and virtual CPUs](../book/src/design/tasks-and-virtual-cpus.md),
 [Virtual interrupts](../book/src/design/virtual-interrupts.md),
 [Sharing a processor politely](../book/src/design/sharing-a-processor-politely.md),
@@ -35,7 +39,7 @@ switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 | `src/lib.rs` | the crate root; `kernelet_entry` (vCPU 0) and `vcpu_entry` (the others) | [Kernelet ABI], [Tasks and virtual CPUs] |
 | `src/abi.rs` | the image ABI: `BootArgs`, `Services`, `EntryTable`, `VcpuRec`, `SpaceRec`, `MemStats`, `kernelet_entry_table` | [Kernelet ABI] |
 | `src/vcpu.rs` | finding the vCPU record without a call (`vrec`), the upcall stub `klet_virq_entry` and `klet_virq_body`, idle, kick, `vcpu_on_spin`; `publish_stack_limit`, which tells the endovisor the bound of the current kernelet stack | [Two stacks], [Tasks and virtual CPUs], [Virtual interrupts], [Processor sharing] |
-| `src/klet.rs` | not OSTD API: the counters the tests read, and the test hook that makes `vm_map` sleep | [vOSTD memory management], [Measurements] |
+| `src/klet.rs` | test counters and the hook that makes `vm_alloc_page_tables` sleep | [vOSTD memory management], [Measurements] |
 | `src/console.rs` | `println!`, line-buffered onto the `log_write` service | [Kernelet ABI] |
 | `src/panic.rs`, `src/panic_dispatch.rs` | OSTD's shared panic API and the dispatcher to the kernel's handler; abort stops the sandbox | [Stopping a kernelet] |
 | `src/power.rs` | `poweroff`: the `stop` service | [Stopping a kernelet] |
@@ -48,7 +52,7 @@ switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 | `src/arch/mod.rs` | the architecture module: x86-64 only, and `read_tsc` | [Virtual interrupts] |
 | `src/arch/cpu/mod.rs` | the CPU module: `context` | [User mode] |
 | `src/task/preempt/cpu_local/irq.rs` | interrupt masking: the vCPU record's `irq_off` | [Virtual interrupts] |
-| `src/arch/mm.rs` | x86-64 paging constants; what this vCPU has activated | [Tenant memory] |
+| `src/arch/mm.rs` | x86-64 paging constants, active address space and fault recovery for OSTD's user memory operations | [Tenant memory] |
 | `src/arch/task/mod.rs`, `src/arch/task/switch.S` | x86-64 task context and context-switch assembly shared with OSTD | [Two stacks], [Tasks and virtual CPUs] |
 | `src/boot/mod.rs` | the boot information: the sandbox's command line | [Kernelet ABI] |
 | `src/boot/smp.rs` | starting the other virtual CPUs with `vcpu_boot` | [Tasks and virtual CPUs] |
@@ -67,11 +71,10 @@ switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 | [`src/mm/mod.rs`](src/mm/README.md) | sandbox addresses (`Paddr`) in the reserved range and host physical addresses (`HostPaddr`) in Linux page tables | [Kernelet ABI] |
 | [`src/mm/frame/`](src/mm/frame/README.md) | grant layout, page metadata, frame ownership, allocation and accounting | [Kernelet ABI], [vOSTD memory management] |
 | [`src/mm/heap/`](src/mm/heap/README.md) | OSTD's Rust allocation dispatcher, slabs and heap slots backed by grant pages | [Kernelet ABI] |
-| `src/mm/backend.rs` | `Backend`: one Linux address space, and the `vm_*` services that change it | [Tenant memory] |
-| `src/mm/vm_space.rs` | `VmSpace`, `Cursor`, `CursorMut`; the range lock, the withheld set, the retire list | [Tenant memory], [vOSTD memory management] |
-| `src/mm/page_table.rs` | the lockless walk of a Linux page table through the direct map | [vOSTD memory management] |
-| `src/mm/io.rs` | `VmReader`, `VmWriter`: copies that walk the table chunk by chunk | [vOSTD memory management] |
-| `src/mm/rcu.rs` | the grace period before an unmapped frame is freed | [vOSTD memory management] |
+| `src/mm/backend.rs` | `Backend` and the host services for switching spaces, managing page tables and flushing translations | [Tenant memory] |
+| `src/mm/vm_space.rs` | `VmSpace`, `Cursor`, `CursorMut`, the range lock and the retire list | [Tenant memory], [vOSTD memory management] |
+| `src/mm/page_table.rs` | page-table walks and leaf entry updates through Linux's direct map | [vOSTD memory management] |
+| [`src/mm/io/`](src/mm/io/README.md) | OSTD's `VmReader`, `VmWriter` and copy routines operating on the current task's user addresses | [vOSTD memory management] |
 | `src/mm/tlb.rs` | `TlbFlusher`, dispatched as `vm_flush` | [vOSTD memory management] |
 | `src/mm/page_prop.rs` | page flags and mapping properties shared with OSTD | [Tenant memory] |
 

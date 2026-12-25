@@ -56,44 +56,20 @@ enum klet_grant_kind {
 #define KLET_BOOT_NO_PKU BIT(6)
 #define KLET_BOOT_SYSCALL_FRAME BIT(7)
 #define KLET_BOOT_FIXED_GRANT BIT(8)
-#define KLET_BOOT_VM_REPLACE BIT(10)
-#define KLET_BOOT_VM_COPY_BATCH BIT(11)
-#define KLET_BOOT_VM_COLLECT BIT(12)
-#define KLET_BOOT_VM_MAP_BATCH BIT(13)
 #define KLET_BOOT_DIRECT_FPU BIT(14)
 #define KLET_BOOT_BALLOON BIT(15)
+#define KLET_BOOT_NO_VMA BIT(16)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
 // Only `vm_flush` accepts this in place of a space id.
 #define KLET_SPACE_CURRENT U64_MAX
 
-/* Errors of the vm_* services, returned negated. */
-#define KLET_INVALID \
-	1 /* an address outside the area, a bad argument, a space not this kernelet's, an entry already present */
-#define KLET_NOT_OWNED 2 /* a frame outside the grant */
-#define KLET_LIMIT 3 /* the configured maximum of spaces */
-#define KLET_NOMEM 5 /* vm_create: Linux could not allocate the address space */
-#define KLET_STATE \
-	6 /* vm_wait with the vCPU's interrupts off: the sleeping contract */
-/* KLET_LIMIT is also a vm_map whose page-table page Linux could not allocate. */
-
-/*
- * What crosses for a protection: three bits and a cache policy. The endovisor
- * builds Linux's pgprot_t from its own constants; a kernelet never supplies
- * raw page-table bits.
- */
-#define KLET_PROT_READ (1u << 0)
-#define KLET_PROT_WRITE (1u << 1)
-#define KLET_PROT_EXEC (1u << 2)
-#define KLET_PROT_CACHE_SHIFT 4 /* 3 bits; only 0, write-back, is accepted */
-#define KLET_PROT_CACHE_MASK (7u << KLET_PROT_CACHE_SHIFT)
-#define KLET_PROT_LARGE (1u << 8) /* a 2 MiB page: refused in this version */
-/* Test hook, honoured only with klet_test_hooks=1: sleep inside vm_map. */
-#define KLET_PROT_TEST_SLEEP (1u << 31)
-#define KLET_PROT_VALID                                      \
-	(KLET_PROT_READ | KLET_PROT_WRITE | KLET_PROT_EXEC | \
-	 KLET_PROT_CACHE_MASK | KLET_PROT_LARGE | KLET_PROT_TEST_SLEEP)
+// Memory services return these errors negated.
+#define KLET_INVALID 1
+#define KLET_LIMIT 3
+#define KLET_NOMEM 5
+#define KLET_STATE 6
 
 /* How many address spaces one kernelet may have at once. */
 #define KLET_MAX_SPACES 4096
@@ -113,21 +89,17 @@ struct klet_space_rec {
 	u64 lock[KLET_SPACE_LOCK_WORDS];
 };
 
-/*
- * Counters of the memory paths, shared read-only with the kernelet so that a
- * test kernel can take deltas around a test. Instrumentation for the tests, no
- * part of the design: a kernel proper never needs them.
- */
+// vOSTD counts leaf edits, unmap batches, and kernel-copy faults;
+// the endovisor counts user faults and remaining services.
 struct klet_mem_stats {
-	atomic64_t faults; /* calls of the area's ->fault */
-	atomic64_t mkwrites; /* calls of the area's ->pfn_mkwrite */
+	atomic64_t faults;
+	atomic64_t mkwrites; // Write protection faults
 	atomic64_t reported; /* of those, recorded as a tenant exception */
-	atomic64_t kernel_faults; /* kernel-mode accesses, answered SIGBUS */
-	atomic64_t maps; /* vm_map calls */
-	atomic64_t unmaps; /* vm_unmap calls */
+	atomic64_t kernel_faults;
+	atomic64_t maps;
+	atomic64_t unmaps;
 	atomic64_t unmapped; /* entries cleared by them */
-	atomic64_t protects; /* vm_protect calls */
-	atomic64_t protected_; /* entries rewritten by them */
+	atomic64_t protects;
 	atomic64_t flushes; /* vm_flush calls over a range */
 	atomic64_t flush_alls; /* vm_flush calls for everything */
 	atomic64_t waits; /* vm_wait calls */
@@ -182,11 +154,13 @@ struct klet_boot_args {
 	u64 nr_space_recs;
 	u64 mem_stats; /* struct klet_mem_stats */
 	u64 pgtable_levels; /* 4, or 5 under LA57: what vOSTD's walk must follow */
+	u64 leaf_mask; // Read-only executable user PTE flags, including _PAGE_SPECIAL.
 	u64 initramfs_ptr, initramfs_len;
 	u64 realtime_ns, realtime_tsc;
 	u8 rng_seed[32];
 	u64 grant_max_bytes;
 	u64 balloon_shared;
+	u64 pte_pfn_mask; // Host physical address bits in a PTE (excludes memory encryption bits).
 };
 
 // The first fifteen words of x86-64 pt_regs, in the same order.
@@ -222,8 +196,8 @@ struct klet_vcpu_rec {
 	u64 virq_ip;
 	/*
 	 * The address space this vCPU has activated: a space id, 0 for none.
-	 * Written by vm_activate, read on the way to user mode to know which
-	 * Linux address space the carrier must adopt.
+	 * Published by vm_activate after the carrier switches to that mm.
+	 * Checked again on the way to user mode.
 	 */
 	u64 space;
 	// Lower bound of the interrupted stack. vOSTD publishes it on task switch.
@@ -262,22 +236,35 @@ struct klet_vcpu_rec {
 #define KLET_VIRQ_CONSOLE (1u << 3)
 #define KLET_VIRQ_BALLOON (1u << 4)
 
-#define KLET_VM_BATCH_MAX 60
-
-// The guest supplies a virtual address and a grant index.
-// The host resolves each index in its private copy before touching any PTE.
-struct klet_vm_page {
-	u64 va;
+// Mirror of vOSTD's `UserAccessOp`. Both words travel in registers.
+struct klet_user_access_op {
+	enum {
+		KLET_ACCESS_COPY = 0,
+		KLET_ACCESS_SET = 1,
+		KLET_ACCESS_ATOMIC_LOAD = 2,
+		KLET_ACCESS_ATOMIC_CMPXCHG = 3,
+	} kind;
 	union {
-		u64 page_index;
-		u64 paddr;
-		pte_t child;
+		const void *src;
+		u8 byte;
+		struct {
+			u32 old;
+			u32 new_value;
+		};
 	};
 };
 
-static_assert(sizeof(struct klet_vm_page) == 16);
+// Sentinel `error_code` distinguishing success from a zero page-fault code.
+#define KLET_ACCESS_OK (~0UL)
 
-struct kernelet_zap_report;
+// The x86-64 ABI returns these words in AX and DX.
+struct klet_access_result {
+	unsigned long value; // Bytes left or the observed word.
+	unsigned long error_code; // Page fault error code, or `KLET_ACCESS_OK`.
+};
+
+struct klet_access_result klet_user_access(void *addr, unsigned long len,
+					   struct klet_user_access_op op);
 
 struct klet_services {
 	u64 abi_version;
@@ -288,10 +275,9 @@ struct klet_services {
 	s64 (*vm_create)(void);
 	s64 (*vm_destroy)(u64 space);
 	s64 (*vm_activate)(u64 space);
-	s64 (*vm_map)(u64 space, u64 va, u64 host_paddr, u32 prot,
-		      u64 page_index);
-	s64 (*vm_unmap)(u64 space, u64 va, u64 len);
-	s64 (*vm_protect)(u64 space, u64 va, u32 prot);
+	// `test_sleep` is 0 or 1; 1 sleeps `klet_test_sleep_ms` when `klet_test_hooks=1`.
+	s64 (*vm_alloc_page_tables)(u64 space, u64 va, u64 test_sleep);
+	s64 (*vm_free_empty_page_tables)(u64 space, u64 start, u64 end);
 	s64 (*vm_flush)(u64 space, u64 va, u64 len);
 	s64 (*vm_wait)(u64 space, u32 stripe, u64 expected);
 	s64 (*vm_wake)(u64 space, u32 stripe);
@@ -309,17 +295,7 @@ struct klet_services {
 	s64 (*agent_xfer)(u64 channel, u64 send, void *buf, u64 size);
 	void (*slice_yield)(u64 grant);
 	u64 (*tls_base)(void);
-	// Write-protect parent entries and copy them to empty child slots.
-	// Returns the installed prefix. A short copy is fatal to this fork.
-	s64 (*vm_copy_batch)(u64 space, const struct klet_vm_page *entries,
-			     u64 count, u64 parent);
-	// Match the old PFN, replace the entry and flush the old translation.
-	s64 (*vm_replace)(u64 space, u64 va, u64 old, u64 new, u32 prot);
-	// Returns a borrowed report or NULL if nothing was attempted.
-	const struct kernelet_zap_report *(*vm_collect)(u64 space);
-	// Install a sorted list into empty slots and return the installed prefix.
-	s64 (*vm_map_batch)(u64 space, const struct klet_vm_page *entries,
-			    u64 count, u32 prot);
+	typeof(klet_user_access) *user_access;
 	s64 (*mem_assign)(const struct kernelet_range *ranges, u64 nr);
 	s64 (*mem_reclaim)(void);
 };
@@ -386,7 +362,7 @@ static_assert(KLET_VCPU_STACK_SIZE > KLET_BOOT_UPCALL_HEADROOM);
  * end from taking more.
  */
 
-/* The lowest address of a space's area: the tree's VMAR_LOWEST_ADDR, 64 KiB. */
+// Asterinas reserves the first 64 KiB of user space.
 #define KLET_WINDOW_START 0x10000UL
 
 /* The eviction sweep's period. */
@@ -410,32 +386,18 @@ enum klet_cstate {
 
 struct klet_inst;
 
-/*
- * One address space of the kernelet's (a vOSTD VmSpace): a Linux mm from
- * kernelet_mm_alloc(), a file with an inode of its own, and the one PFN-mapped
- * area over the whole user range. The mm's page table *is* the tenant
- * process's page table.
- */
+// The endovisor pins this VMA-free address space until all walkers stop.
 struct klet_space {
 	struct klet_inst *inst;
 	unsigned int id; /* slot + 1; 0 is "no space" */
 	bool live;
 	bool dying;
-	// Only a full zap under mmap_write_lock can set this. A mapping
-	// service clears it under mmap_read_lock before installing a PTE.
-	bool cleared;
-	struct mm_struct
-		*mm; /* the endovisor's mm_users reference, until vm_destroy */
-	struct file *file; /* the endovisor's reference */
-	unsigned long start,
-		end; /* the area; found with vma_lookup() on every use */
+	struct mm_struct *mm;
 	/* Service calls in flight: vm_destroy waits for them. */
 	atomic_t users;
 	/* The range lock's slow path: carriers waiting for a lock word. */
 	wait_queue_head_t wq;
 	struct klet_space_rec *rec;
-	// Allocated lazily under the mmap write lock. Freed at teardown.
-	struct kernelet_zap_report *report;
 };
 
 // Segment selectors and their live user bases on one pinned carrier.
@@ -812,9 +774,6 @@ void klet_balloon_drain(struct klet_inst *inst);
 s64 klet_mem_assign(struct klet_inst *inst, const struct kernelet_range *ranges,
 		    u64 nr);
 s64 klet_mem_reclaim(struct klet_inst *inst);
-bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
-		     u64 page_index);
-
 // Is `ip` inside this sandbox's executable image mapping?
 static inline bool klet_in_image_text(struct klet_inst *inst, unsigned long ip)
 {
@@ -840,19 +799,14 @@ enum klet_svc_op {
 	KLET_SVC_VM_CREATE,
 	KLET_SVC_VM_DESTROY,
 	KLET_SVC_VM_ACTIVATE,
-	KLET_SVC_VM_MAP,
-	KLET_SVC_VM_UNMAP,
-	KLET_SVC_VM_PROTECT,
+	KLET_SVC_VM_ALLOC_PAGE_TABLES,
+	KLET_SVC_VM_FREE_EMPTY_PAGE_TABLES,
 	KLET_SVC_VM_FLUSH,
 	KLET_SVC_VM_WAIT,
 	KLET_SVC_VM_WAKE,
 	KLET_SVC_CONSOLE_WRITE,
 	KLET_SVC_AGENT_XFER,
 	KLET_SVC_SLICE_YIELD,
-	KLET_SVC_VM_REPLACE,
-	KLET_SVC_VM_COPY_BATCH,
-	KLET_SVC_VM_COLLECT,
-	KLET_SVC_VM_MAP_BATCH,
 	KLET_SVC_MEM_ASSIGN,
 	KLET_SVC_MEM_RECLAIM,
 };
@@ -868,7 +822,7 @@ enum klet_svc_op {
 
 struct klet_svc_args {
 	u64 op;
-	u64 a0, a1, a2, a3, a4;
+	u64 a0, a1, a2, a3;
 	u64 ret;
 };
 
@@ -942,10 +896,7 @@ extern bool klet_test_hooks;
 extern unsigned int klet_test_sleep_ms;
 
 /* space.c: tenant memory, a VmSpace as a Linux address space */
-bool klet_on_user_fault(struct vm_area_struct *vma, unsigned long address,
-			unsigned long error_code);
-int klet_space_fs_init(void);
-void klet_space_fs_exit(void);
+bool klet_on_user_fault(unsigned long address, unsigned long error_code);
 int klet_spaces_init(struct klet_inst *inst);
 void klet_spaces_free(struct klet_inst *inst);
 void klet_spaces_destroy(struct klet_inst *inst);
@@ -974,20 +925,10 @@ void klet_leave_space(struct klet_carrier *c);
 s64 klet_do_vm_create(struct klet_carrier *c);
 s64 klet_do_vm_destroy(struct klet_carrier *c, u64 id);
 s64 klet_do_vm_activate(struct klet_carrier *c, u64 id);
-s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 host_paddr,
-		   u32 prot, u64 page_index);
-s64 klet_do_vm_unmap(struct klet_carrier *c, u64 id, u64 va, u64 len);
-const struct kernelet_zap_report *klet_do_vm_collect(struct klet_carrier *c,
-						     u64 id);
-s64 klet_do_vm_protect(struct klet_carrier *c, u64 id, u64 va, u32 prot);
-s64 klet_do_vm_replace(struct klet_carrier *c, u64 id, u64 va, u64 old, u64 new,
-		       u32 prot);
-s64 klet_do_vm_map_batch(struct klet_carrier *c, u64 id,
-			 const struct klet_vm_page *entries, u64 count,
-			 u32 prot);
-s64 klet_do_vm_copy_batch(struct klet_carrier *c, u64 id,
-			  const struct klet_vm_page *entries, u64 count,
-			  u64 parent);
+s64 klet_do_vm_alloc_page_tables(struct klet_carrier *c, u64 id, u64 va,
+				 u64 test_sleep);
+s64 klet_do_vm_free_empty_page_tables(struct klet_carrier *c, u64 id, u64 start,
+				      u64 end);
 s64 klet_do_vm_flush(struct klet_carrier *c, u64 id, u64 va, u64 len);
 s64 klet_do_vm_wait(struct klet_carrier *c, u64 id, u32 stripe, u64 expected);
 s64 klet_do_vm_wake(struct klet_carrier *c, u64 id, u32 stripe);

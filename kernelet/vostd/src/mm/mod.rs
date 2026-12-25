@@ -10,7 +10,6 @@ pub mod heap;
 pub mod io;
 pub(crate) mod page_prop;
 pub(crate) mod page_table;
-pub(crate) mod rcu;
 pub mod tlb;
 pub mod vm_space;
 

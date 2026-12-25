@@ -125,8 +125,8 @@ pub(super) mod mapping {
     }
 }
 
-/// Returns the host address and the index checked by the endovisor.
-pub(in crate::mm) fn to_host(paddr: Paddr) -> (HostPaddr, usize) {
+/// Returns the host physical address of a granted data frame.
+pub(in crate::mm) fn to_host(paddr: Paddr) -> HostPaddr {
     let grant = grant();
     let slot = get_slot(paddr).expect("mapping outside the data pages");
     let offset = slot
@@ -136,7 +136,7 @@ pub(in crate::mm) fn to_host(paddr: Paddr) -> (HostPaddr, usize) {
         .expect("invalid Linux page");
     assert!(offset.is_multiple_of(grant.page_stride));
     let pfn = offset / grant.page_stride;
-    (HostPaddr(pfn * PAGE_SIZE), (paddr - grant.base) / PAGE_SIZE)
+    HostPaddr(pfn * PAGE_SIZE)
 }
 
 // The endovisor statically checks offsetof(struct page, __folio_index).
@@ -146,10 +146,37 @@ const BACK_PTR_OFFSET: usize = 32;
 ///
 /// # Safety
 ///
-/// The caller must hold the mapping stable or protect the frame with a
-/// read-side guard. Only leaves installed by vm_map have a valid descriptor
-/// with a back pointer owned by this sandbox.
+/// The caller must hold the mapping stable or own the reference transferred
+/// by the removed leaf. The frame must belong to this grant.
 pub(in crate::mm) unsafe fn from_host(host: HostPaddr) -> Paddr {
+    // SAFETY: The leaf's reference keeps the frame alive.
+    let paddr = unsafe { checked_paddr(host) };
+    OWNER_CHECKS.fetch_add(1, Ordering::Relaxed);
+    paddr
+}
+
+/// Releases a batch of unmapped references, counting their checks together.
+///
+/// # Safety
+///
+/// Each address must own a reference from a removed data PTE. The caller
+/// must have synchronously invalidated the removed translations.
+pub(in crate::mm) unsafe fn release_mappings(hosts: &[HostPaddr]) {
+    for &host in hosts {
+        // SAFETY: Each removed leaf transfers one reference, even when
+        // several entries in this batch mapped the same data frame.
+        drop(unsafe { super::UFrame::from_raw(checked_paddr(host)) });
+    }
+    OWNER_CHECKS.fetch_add(hosts.len() as u64, Ordering::Relaxed);
+}
+
+/// Looks up a frame through its Linux page descriptor.
+///
+/// # Safety
+///
+/// `host` must identify a frame in this grant that the caller keeps alive
+/// for the duration of the lookup.
+unsafe fn checked_paddr(host: HostPaddr) -> Paddr {
     let grant = grant();
     let page = grant.vmemmap + host.0 / PAGE_SIZE * grant.page_stride;
     // SAFETY: The caller guarantees a live descriptor and the host owns
@@ -169,6 +196,5 @@ pub(in crate::mm) unsafe fn from_host(host: HostPaddr) -> Paddr {
         "inconsistent grant links"
     );
     assert!((1..REF_COUNT_MAX).contains(&slot.ref_count.load(Ordering::Acquire)));
-    OWNER_CHECKS.fetch_add(1, Ordering::Relaxed);
     paddr
 }

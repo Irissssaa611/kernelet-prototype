@@ -21,12 +21,9 @@ KLET_BOOT_DEFER_TLS = 1 << 5
 KLET_BOOT_NO_PKU = 1 << 6
 KLET_BOOT_SYSCALL_FRAME = 1 << 7
 KLET_BOOT_FIXED_GRANT = 1 << 8
-KLET_BOOT_VM_REPLACE = 1 << 10
-KLET_BOOT_VM_COPY_BATCH = 1 << 11
-KLET_BOOT_VM_COLLECT = 1 << 12
-KLET_BOOT_VM_MAP_BATCH = 1 << 13
 KLET_BOOT_DIRECT_FPU = 1 << 14
 KLET_BOOT_BALLOON = 1 << 15
+KLET_BOOT_NO_VMA = 1 << 16
 SUPPORTED_BOOT_REQUIREMENTS = (
     KLET_BOOT_STABLE_TSC
     | KLET_BOOT_FOUR_LEVEL_PT
@@ -37,12 +34,9 @@ SUPPORTED_BOOT_REQUIREMENTS = (
     | KLET_BOOT_NO_PKU
     | KLET_BOOT_SYSCALL_FRAME
     | KLET_BOOT_FIXED_GRANT
-    | KLET_BOOT_VM_REPLACE
-    | KLET_BOOT_VM_COPY_BATCH
-    | KLET_BOOT_VM_COLLECT
-    | KLET_BOOT_VM_MAP_BATCH
     | KLET_BOOT_DIRECT_FPU
     | KLET_BOOT_BALLOON
+    | KLET_BOOT_NO_VMA
 )
 
 
@@ -103,6 +97,8 @@ def check(path):
         raise ValueError('image lacks the direct FPU contract')
     if not requirements & KLET_BOOT_BALLOON:
         raise ValueError('image lacks the balloon contract')
+    if not requirements & KLET_BOOT_NO_VMA:
+        raise ValueError('image lacks the VMA-free page table contract')
     if not max_vcpus:
         raise ValueError('zero vCPU limit')
     if len(dynamic) != 1:

@@ -10,7 +10,6 @@ set_memory_rw makes private data writable and restores direct-map permissions
 before backing pages are freed, and modules_disabled is checked at registration.
 
 Limit the additional FPU and memory-encryption symbols to endovisor.
-Let it allocate LSM-labelled inodes on its private space mount.
 
 Signed-off-by: kernelet-in-Linux prototype <none@example.com>
 ---
@@ -74,20 +73,6 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  
  static void do_flush_tlb_all(void *info)
  {
---- a/fs/anon_inodes.c
-+++ b/fs/anon_inodes.c
-@@ -129,7 +129,11 @@
- 	}
- 	return inode;
- }
-+#ifdef CONFIG_KERNELET
-+EXPORT_SYMBOL_GPL_FOR_MODULES(anon_inode_make_secure_inode, "kvm,endovisor");
-+#else
- EXPORT_SYMBOL_GPL_FOR_MODULES(anon_inode_make_secure_inode, "kvm");
-+#endif
- 
- static struct file *__anon_inode_getfile(const char *name,
- 					 const struct file_operations *fops,
 --- a/include/linux/entry-common.h
 +++ b/include/linux/entry-common.h
 @@ -30,12 +30,19 @@

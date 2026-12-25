@@ -1,3 +1,3 @@
 # vOSTD mm/io
 
-The memory I/O module uses these traits and typed word operations to read and write memory.
+Relative symlinks to OSTD's `mod.rs`, `copy.rs` and `util.rs` provide `VmReader`, `VmWriter`, copy and fill operations, and atomic memory access. The [x86 implementation](../../arch/mm.rs) calls the endovisor to access user memory and passes page faults to the guest handler.

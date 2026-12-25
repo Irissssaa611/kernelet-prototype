@@ -1,0 +1,136 @@
+kernelet: manage tenant page-table pages without VMAs
+
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -102,5 +102,13 @@
+ struct task_struct;
+ struct mm_struct *kernelet_mm_alloc(struct task_struct *owner);
+-
++
++// These operations require a live tenant `mm` that has never had any VMAs.
++// The caller holds the range exclusively when freeing empty tables
++// and excludes all guest accesses during teardown.
++int kernelet_alloc_page_tables(struct mm_struct *mm, unsigned long addr);
++void kernelet_free_empty_page_tables(struct mm_struct *mm, unsigned long start,
++				     unsigned long end);
++void kernelet_clear_pgtables(struct mm_struct *mm);
++
+ #ifdef CONFIG_RSEQ
+ void kernelet_rseq_after_exec(void);
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -66,4 +66,6 @@
+ #include <linux/gfp.h>
+ #include <linux/migrate.h>
++#include <linux/kernelet.h>
++#include <linux/pagewalk.h>
+ #include <linux/string.h>
+ #include <linux/memory-tiers.h>
+@@ -7220,4 +7222,106 @@
+ #endif
+-
++
++#ifdef CONFIG_KERNELET
++// Only the host publishes links. The regular allocators serialize concurrent
++// installs, account for each table once and update both roots under PTI.
++int kernelet_alloc_page_tables(struct mm_struct *mm, unsigned long addr)
++{
++	pmd_t *pmd;
++	int ret;
++
++	if (addr >= TASK_SIZE_MAX || !PAGE_ALIGNED(addr))
++		return -EINVAL;
++	mmap_read_lock(mm);
++	pmd = walk_to_pmd(mm, addr);
++	ret = !pmd || pte_alloc(mm, pmd) ? -ENOMEM : 0;
++	mmap_read_unlock(mm);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(kernelet_alloc_page_tables);
++
++// The guest cursor excludes other cursors across this entire PMD.
++// The write lock excludes Linux walkers relying on `mmap_lock`.
++static int kernelet_detach_empty_pte_table(pmd_t *pmd, unsigned long addr,
++					   unsigned long next, struct mm_walk *walk)
++{
++	struct ptdesc *pt;
++
++	if (WARN_ON_ONCE(pmd_bad(*pmd)) ||
++	    !pte_range_none(pte_offset_kernel(pmd, addr), PTRS_PER_PTE))
++		return 0;
++
++	pt = page_ptdesc(pmd_pgtable(*pmd));
++	pmd_clear(pmd);
++	mm_dec_nr_ptes(walk->mm);
++	list_add(&pt->pt_list, walk->private);
++	return 0;
++}
++
++static void kernelet_free_pte_rcu(struct rcu_head *head)
++{
++	pagetable_dtor_free(container_of(head, struct ptdesc, pt_rcu_head));
++}
++
++void kernelet_free_empty_page_tables(struct mm_struct *mm, unsigned long start,
++				     unsigned long end)
++{
++	static const struct mm_walk_ops ops = {
++		.pmd_entry = kernelet_detach_empty_pte_table,
++	};
++	struct ptdesc *pt, *next;
++	LIST_HEAD(tables);
++
++	if (start >= end || end > TASK_SIZE_MAX + PAGE_SIZE ||
++	    !IS_ALIGNED(start | end, PMD_SIZE))
++		return;
++
++	mmap_write_lock(mm);
++	walk_page_range_novma(mm, start, end, &ops, NULL, &tables);
++	if (!list_empty(&tables))
++		flush_tlb_mm_range(mm, start, end, PAGE_SHIFT, true);
++	mmap_write_unlock(mm);
++
++	// A lockless Linux walker may still hold the old table after the flush.
++	list_for_each_entry_safe(pt, next, &tables, pt_list) {
++		list_del(&pt->pt_list);
++		paravirt_release_pte(page_to_pfn(ptdesc_page(pt)));
++		call_rcu(&pt->pt_rcu_head, kernelet_free_pte_rcu);
++	}
++}
++EXPORT_SYMBOL_GPL(kernelet_free_empty_page_tables);
++
++// Forced shutdown can leave grant mappings behind. Like their installation,
++// clearing these special PTEs bypasses Linux rmap and Page Table Check.
++static int kernelet_clear_pmd(pmd_t *pmd, unsigned long addr, unsigned long next,
++			      struct mm_walk *walk)
++{
++	pte_t *pte = pte_offset_kernel(pmd, addr);
++
++	for (; addr < next; addr += PAGE_SIZE, pte++)
++		if (!pte_none(ptep_get(pte)))
++			pte_clear(walk->mm, addr, pte);
++	cond_resched();
++	return 0;
++}
++
++void kernelet_clear_pgtables(struct mm_struct *mm)
++{
++	static const struct mm_walk_ops ops = { .pmd_entry = kernelet_clear_pmd };
++	unsigned long end = TASK_SIZE_MAX + PAGE_SIZE;
++	struct mmu_gather tlb;
++
++	mmap_write_lock(mm);
++	// A carrier may still hold this `mm`. Force a complete shootdown even
++	// when the last L1 table contained noncontiguous leaves.
++	tlb_gather_mmu(&tlb, mm);
++	tlb.need_flush_all = 1;
++	walk_page_range_novma(mm, 0, end, &ops, NULL, NULL);
++	free_pgd_range(&tlb, 0, end, 0, 0);
++	tlb_finish_mmu(&tlb);
++	mmap_write_unlock(mm);
++}
++EXPORT_SYMBOL_GPL(kernelet_clear_pgtables);
++#endif
++
+ void vma_pgtable_walk_begin(struct vm_area_struct *vma)
+ {

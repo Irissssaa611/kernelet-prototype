@@ -15,6 +15,10 @@ On a dedicated host with PKU hardware, boot Linux with `nopku`.
 This disables PKU for the entire host.
 The CPU may still report `pku` in `/proc/cpuinfo`, but `ospke` must be absent.
 
+The host must also support and enable the x86 no-execute (NX) bit.
+The endovisor checks that Linux sets `_PAGE_NX` for a read-only `VM_READ` mapping.
+If this check fails, the module refuses to load with `EOPNOTSUPP`.
+
 ## The configuration
 
 `config.fragment` is what Kernelet needs of Linux v6.16 beyond

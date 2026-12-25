@@ -373,12 +373,10 @@ static int klet_image_entry(struct klet_kind *kind)
 {
 	const u32 required = KLET_BOOT_IRQ_STACK | KLET_BOOT_SYSCALL_FRAME |
 			     KLET_BOOT_FIXED_GRANT | KLET_BOOT_DIRECT_FPU |
-			     KLET_BOOT_BALLOON;
+			     KLET_BOOT_BALLOON | KLET_BOOT_NO_VMA;
 	const u32 supported = required | KLET_BOOT_PLATFORM_REQUIREMENTS |
 			      KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT |
-			      KLET_BOOT_DEFER_TLS | KLET_BOOT_VM_REPLACE |
-			      KLET_BOOT_VM_COPY_BATCH | KLET_BOOT_VM_COLLECT |
-			      KLET_BOOT_VM_MAP_BATCH;
+			      KLET_BOOT_DEFER_TLS;
 	const struct klet_image_segment *seg;
 	const struct klet_entry_table *entry;
 	const size_t offsets[] = {
@@ -401,8 +399,7 @@ static int klet_image_entry(struct klet_kind *kind)
 	if (!klet_image_range(kind->entry_offset - seg->offset, sizeof(*entry),
 			      seg->filesz))
 		return -ENOEXEC;
-	// Reject incompatible task, user context and grant layouts
-	// before the first carrier starts.
+	// Reject incompatible layouts before the first carrier starts.
 	if (!entry->max_vcpus || (entry->boot_requirements & ~supported) ||
 	    (entry->boot_requirements & required) != required)
 		return -ENOEXEC;

@@ -319,9 +319,7 @@ int main(void)
 	kind = -1;
 	close(system_fd);
 	system_fd = -1;
-	int refs = module_references("endovisor");
-	expect(refs == 0, "expected zero module references, found %d", refs);
-	sandbox_say("no carrier left (module references: 0)");
+	expect(wait_endovisor_released() == 0, "endovisor teardown failed");
 	sandbox_say(
 		"PASS Asterinas workloads on 1 and 2 vCPUs, isolation and teardown");
 	return 0;

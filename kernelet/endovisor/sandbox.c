@@ -667,7 +667,6 @@ static_assert(PAGE_SIZE == 4096);
 static_assert(offsetof(struct page, __folio_index) == 32);
 static_assert(sizeof_field(struct page, __folio_index) == sizeof(void *));
 
-// Only data pages may appear in tenant page tables.
 // Resolve the index against the instance's private array.
 struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index)
 {
@@ -680,14 +679,6 @@ struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index)
 	page_index = array_index_nospec(page_index, total);
 	page = smp_load_acquire(&inst->grant_pages[page_index]);
 	return IS_ERR(page) ? NULL : page;
-}
-
-bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
-		     u64 page_index)
-{
-	struct page *page = klet_grant_data_page(inst, page_index);
-
-	return page && page_to_phys(page) == host_paddr;
 }
 
 // Roll back an unpublished grant or release one after tenant teardown.

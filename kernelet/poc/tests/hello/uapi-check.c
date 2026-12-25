@@ -80,6 +80,7 @@ enum {
 	KLET_BOOT_FIXED_GRANT = 1U << 8,
 	KLET_BOOT_DIRECT_FPU = 1U << 14,
 	KLET_BOOT_BALLOON = 1U << 15,
+	KLET_BOOT_NO_VMA = 1U << 16,
 };
 
 enum {
@@ -143,6 +144,7 @@ static void malformed_images(int sys_fd, const char *path)
 		OLD_GRANT_ABI,
 		OLD_FPU_ABI,
 		OLD_BALLOON_ABI,
+		OLD_VM_ABI,
 		WRITABLE_RELOCATIONS,
 		BAD_LOCAL_START,
 		BAD_LOCAL_ALIGN,
@@ -176,6 +178,7 @@ static void malformed_images(int sys_fd, const char *path)
 		"image without the fixed grant contract",
 		"image without the direct FPU contract",
 		"image without balloon services",
+		"image without the VMA-free page table contract",
 		"writable relocation table",
 		"unaligned CPU-local template",
 		"invalid CPU-local alignment",
@@ -365,7 +368,8 @@ static void malformed_images(int sys_fd, const char *path)
 		case OLD_SYSCALL_FRAME_ABI:
 		case OLD_GRANT_ABI:
 		case OLD_FPU_ABI:
-		case OLD_BALLOON_ABI: {
+		case OLD_BALLOON_ABI:
+		case OLD_VM_ABI: {
 			// Clear one mandatory bit in the entry's boot requirements.
 			static const Elf64_Word masks[] = {
 				[OLD_STACK_ABI] = KLET_BOOT_IRQ_STACK,
@@ -374,6 +378,7 @@ static void malformed_images(int sys_fd, const char *path)
 				[OLD_GRANT_ABI] = KLET_BOOT_FIXED_GRANT,
 				[OLD_FPU_ABI] = KLET_BOOT_DIRECT_FPU,
 				[OLD_BALLOON_ABI] = KLET_BOOT_BALLOON,
+				[OLD_VM_ABI] = KLET_BOOT_NO_VMA,
 			};
 			size_t entry = ph[writable].p_offset + eh->e_entry -
 				       ph[writable].p_vaddr;

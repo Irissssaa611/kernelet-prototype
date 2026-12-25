@@ -75,9 +75,19 @@ If the hook declines a call, Linux finishes entry without invoking the hook agai
   `kernel_clone` is no longer used: the carriers are the holder's children,
   made by `fork`; its export stays in the patch.
 
-The endovisor also needs the FPU mask, the memory-encryption mask when present,
-and LSM-labelled inodes for its private address-space mount. These exports
-use Linux module namespaces to restrict access.
+The endovisor also needs the FPU mask and the memory-encryption mask when present.
+These exports use Linux module namespaces to restrict access.
+
+`0008-carrier-user-fault.patch` lets the carrier hook handle user-mode page faults
+before Linux looks up a VMA. Kernel-mode accesses still use the Linux exception table.
+
+`0011-tenant-page-tables.patch` allocates page tables for tenant address spaces without VMAs.
+Linux detaches empty leaf tables, flushes the TLB synchronously and frees the tables through RCU.
+Address-space teardown explicitly clears the remaining page tables.
+
+`0012-user-access-fixup.patch` adds an x86 exception-table entry type for the endovisor's
+user memory accesses. On a page fault, Linux preserves the instruction's progress
+and returns the fault error code in `RDX`.
 
 The book explains the [carrier hooks and the image loader's exports](../../../book/src/design/carrier-hooks.md#the-patch-hunk-by-hunk),
 [`kernel_clone`](../../../book/src/design/carriers.md#a-carrier-is-born-by-fork-and-exec)

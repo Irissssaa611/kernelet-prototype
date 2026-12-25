@@ -50,12 +50,9 @@ const KLET_BOOT_DEFER_TLS: u32 = 1 << 5;
 const KLET_BOOT_NO_PKU: u32 = 1 << 6;
 const KLET_BOOT_SYSCALL_FRAME: u32 = 1 << 7;
 const KLET_BOOT_FIXED_GRANT: u32 = 1 << 8;
-const KLET_BOOT_VM_REPLACE: u32 = 1 << 10;
-const KLET_BOOT_VM_COPY_BATCH: u32 = 1 << 11;
-const KLET_BOOT_VM_COLLECT: u32 = 1 << 12;
-const KLET_BOOT_VM_MAP_BATCH: u32 = 1 << 13;
 const KLET_BOOT_DIRECT_FPU: u32 = 1 << 14;
 const KLET_BOOT_BALLOON: u32 = 1 << 15;
+const KLET_BOOT_NO_VMA: u32 = 1 << 16;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -112,9 +109,11 @@ pub struct BootArgs {
     pub nr_space_recs: u64,
     /// The endovisor's [`MemStats`]: counters of the memory paths, for tests.
     pub mem_stats: u64,
-    /// 4, or 5 if the host runs five-level paging: the depth vOSTD's lockless
-    /// walk must follow.
+    /// 4, or 5 if the host runs five-level paging: the depth vOSTD's
+    /// page-table walk must follow.
     pub pgtable_levels: u64,
+    /// Linux's executable read-only user PTE flags, including the special bit.
+    pub leaf_mask: u64,
     /// Address and byte length of the immutable per-instance cpio snapshot.
     pub initramfs_ptr: u64,
     pub initramfs_len: u64,
@@ -128,24 +127,9 @@ pub struct BootArgs {
     pub grant_max_bytes: u64,
     /// Address of the shared balloon request and free page count.
     pub balloon_shared: u64,
+    /// Linux's `PTE_PFN_MASK`, excluding any host memory encryption bit.
+    pub pte_pfn_mask: u64,
 }
-
-/// The vm_* services' errors, returned negated.
-pub const KLET_INVALID: i64 = 1;
-pub const KLET_NOT_OWNED: i64 = 2;
-pub const KLET_LIMIT: i64 = 3;
-pub const KLET_NOMEM: i64 = 5;
-pub const KLET_STATE: i64 = 6;
-
-/// What crosses for a protection: three bits and a cache policy. The endovisor
-/// builds the host's page-table bits from these; the kernelet never supplies
-/// page-table bits of its own.
-pub const KLET_PROT_READ: u32 = 1 << 0;
-pub const KLET_PROT_WRITE: u32 = 1 << 1;
-pub const KLET_PROT_EXEC: u32 = 1 << 2;
-/// The experiment hook: a `vm_map` with this bit sleeps in the host, when the
-/// endovisor was loaded with `klet_test_hooks=1`.
-pub const KLET_PROT_TEST_SLEEP: u32 = 1 << 31;
 
 /// The range lock's words per space.
 pub const SPACE_LOCK_WORDS: usize = 16;
@@ -163,9 +147,10 @@ pub struct SpaceRec {
     pub lock: [AtomicU64; SPACE_LOCK_WORDS],
 }
 
-/// Counters of the host's memory paths. Mirrors `struct klet_mem_stats`. They
-/// are instrumentation for the tests, read through [`crate::klet`], and no part
-/// of the design: a kernel proper never needs them.
+/// Counters of the memory paths, mirroring `struct klet_mem_stats`.
+/// vOSTD counts leaf edits, unmap batches, and kernel-copy faults; the
+/// endovisor counts user faults and remaining services. Read through
+/// [`crate::klet`] for tests only; a kernel proper never needs them.
 #[repr(C)]
 #[derive(Debug)]
 pub struct MemStats {
@@ -177,13 +162,35 @@ pub struct MemStats {
     pub unmaps: AtomicU64,
     pub unmapped: AtomicU64,
     pub protects: AtomicU64,
-    pub protected: AtomicU64,
     pub flushes: AtomicU64,
     pub flush_alls: AtomicU64,
     pub waits: AtomicU64,
     pub wait_sleeps: AtomicU64,
     pub wakes: AtomicU64,
     pub spaces: AtomicU64,
+}
+
+/// Operation and operands for `user_access`, matching `struct klet_user_access_op`.
+#[expect(dead_code, reason = "Only the endovisor reads the operands")]
+#[repr(C, u32)]
+#[derive(Clone, Copy)]
+pub(crate) enum UserAccessOp {
+    Copy(*const u8) = 0,
+    Set(u8) = 1,
+    AtomicLoad = 2,
+    AtomicCmpxchg { old: u32, new: u32 } = 3,
+}
+
+/// Sentinel `AccessResult::error_code` distinguishing success from a zero page fault.
+pub(crate) const KLET_ACCESS_OK: usize = usize::MAX;
+
+/// Result of one x86 user access, matching `struct klet_access_result`.
+#[repr(C)]
+pub(crate) struct AccessResult {
+    /// Bytes remaining or the word observed by an atomic access.
+    pub value: usize,
+    /// Hardware page fault error code, or [`KLET_ACCESS_OK`] on success.
+    pub error_code: usize,
 }
 
 /// The host functions the kernelet may call.
@@ -203,30 +210,19 @@ pub struct Services {
     /// `error_code` and `fault_addr` filled in), 2 for an interrupt of guest
     /// userspace, or 3 for one pending during guest kernel preparation.
     pub user_run: unsafe extern "C" fn() -> !,
-    /// Creates a Linux address space with its one area over the whole user
-    /// range. Returns the space id (> 0) or a negated error. Sleeps.
+    /// Creates a Linux address space without VMAs. May sleep.
     pub vm_create: unsafe extern "C" fn() -> i64,
-    /// Drops the endovisor's reference on the space. Sleeps.
+    /// Reclaims the tables and drops the host reference. May sleep.
     pub vm_destroy: unsafe extern "C" fn(space: u64) -> i64,
-    /// Records the vCPU's current space (0: none), which the carrier adopts on
-    /// its way to user mode. Never sleeps.
+    /// Switches the carrier to the selected address space synchronously.
     pub vm_activate: unsafe extern "C" fn(space: u64) -> i64,
-    /// Maps a data frame whose host physical address is `host_paddr`.
-    /// `page_index` counts from the grant base, including the reserved metadata pages.
-    /// Sleeps when a page-table page is needed.
-    pub vm_map: unsafe extern "C" fn(
-        space: u64,
-        va: u64,
-        host_paddr: u64,
-        prot: u32,
-        page_index: u64,
-    ) -> i64,
-    /// Clears every present entry of a range (clipped to the area) and flushes
-    /// it before returning. The count is vOSTD's own. Sleeps.
-    pub vm_unmap: unsafe extern "C" fn(space: u64, va: u64, len: u64) -> i64,
-    /// Rewrites one page's present entry in place; no flush. Sleeps (the
-    /// address-space lock).
-    pub vm_protect: unsafe extern "C" fn(space: u64, va: u64, prot: u32) -> i64,
+    /// Installs any missing tables down to L1. May sleep.
+    /// `test_sleep` is 0 for normal allocation or 1 to delay by
+    /// `klet_test_sleep_ms` when `klet_test_hooks=1`.
+    pub vm_alloc_page_tables: unsafe extern "C" fn(space: u64, va: u64, test_sleep: u64) -> i64,
+    /// Retires empty L1 tables in a range held exclusively by the caller.
+    /// May sleep.
+    pub vm_free_empty_page_tables: unsafe extern "C" fn(space: u64, start: u64, end: u64) -> i64,
     /// Flushes a range (`len == u64::MAX`: everything) on every processor in
     /// the space's CPU mask, synchronously. Never sleeps.
     pub vm_flush: unsafe extern "C" fn(space: u64, va: u64, len: u64) -> i64,
@@ -267,19 +263,9 @@ pub struct Services {
     ///
     /// Returns the FS base and stores the GS base in [`VcpuRec::tls_gs`].
     pub(crate) tls_base: unsafe extern "C" fn() -> u64,
-    /// Copies parent PTEs to the child without flushing. Both cursors and
-    /// frame references stay held until return. Returns the installed prefix
-    /// or a negative error if no child PTE was installed. May sleep.
-    pub(crate) vm_copy_batch: unsafe extern "C" fn(u64, *const VmPage, u64, u64) -> i64,
-    /// Replaces a present special PTE after checking its old frame, then
-    /// returns zero. Errors leave the entry untouched. May sleep.
-    pub(crate) vm_replace: unsafe extern "C" fn(u64, u64, u64, u64, u32) -> i64,
-    /// Synchronously clears a bounded prefix of a whole space. The report
-    /// lasts until the next collection or destruction of this space.
-    pub(crate) vm_collect: unsafe extern "C" fn(u64) -> *const ZapReport,
-    /// Maps a sorted list of frames with uniform permissions. Returns the
-    /// installed prefix or a negative error if no PTE was installed. May sleep.
-    pub(crate) vm_map_batch: unsafe extern "C" fn(u64, *const VmPage, u64, u32) -> i64,
+    /// Copies or fills `len` bytes at `addr`, or atomically accesses one aligned `u32`.
+    pub(crate) user_access:
+        unsafe extern "C" fn(addr: *mut u8, len: usize, op: UserAccessOp) -> AccessResult,
     /// Maps ranges in array order, from high to low addresses within each.
     /// Stops at the first failure and returns the number of pages mapped,
     /// or a negative error if none were mapped. Never sleeps.
@@ -288,26 +274,6 @@ pub struct Services {
     /// A negative error leaves every page mapped. Never sleeps.
     pub(crate) mem_reclaim: unsafe extern "C" fn() -> i64,
 }
-
-#[repr(C)]
-pub(crate) struct ZapReport {
-    pub(crate) count: usize,
-    pub(crate) more: usize,
-    pub(crate) pages: [usize; crate::mm::PAGE_SIZE / size_of::<usize>() - 2],
-}
-
-/// Maximum number of entries in one map or fork request.
-pub(crate) const VM_BATCH_MAX: usize = 60;
-
-/// One frame and its target address. Permissions are supplied separately for map and derived from the parent for fork.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct VmPage {
-    pub va: u64,
-    pub page_index: u64,
-}
-
-const _: () = assert!(core::mem::size_of::<VmPage>() == 16);
 
 /// The kernelet functions the host may call.
 #[repr(C)]
@@ -361,8 +327,8 @@ pub struct VcpuRec {
     /// Where the endovisor interrupted the kernelet, for `virq_entry`.
     pub virq_ip: UnsafeCell<u64>,
     /// The address space this vCPU has activated: a space id, or 0 for none.
-    /// Written by `vm_activate`, read by the endovisor when the carrier goes to
-    /// user mode, to know which Linux address space to adopt.
+    /// Published after `vm_activate` switches the carrier's address space.
+    /// Checked again by the endovisor on the way to user mode.
     pub space: AtomicU64,
     /// The low bound of the kernelet stack the current OSTD task is on, written
     /// by vOSTD at every task switch. The endovisor will not push an upcall onto
@@ -401,6 +367,10 @@ pub struct VcpuRec {
 unsafe impl Sync for VcpuRec {}
 
 const _: () = {
+    assert!(core::mem::size_of::<UserAccessOp>() == 16);
+    assert!(core::mem::size_of::<AccessResult>() == 16);
+    assert!(core::mem::offset_of!(AccessResult, value) == 0);
+    assert!(core::mem::offset_of!(AccessResult, error_code) == 8);
     assert!(core::mem::offset_of!(VcpuRec, grant) == 48);
     assert!(core::mem::offset_of!(VcpuRec, pending) == 64);
     assert!(core::mem::offset_of!(VcpuRec, irq_stack_top) == 96);
@@ -441,12 +411,9 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_NO_PKU
         | KLET_BOOT_SYSCALL_FRAME
         | KLET_BOOT_FIXED_GRANT
-        | KLET_BOOT_VM_REPLACE
-        | KLET_BOOT_VM_COPY_BATCH
-        | KLET_BOOT_VM_COLLECT
-        | KLET_BOOT_VM_MAP_BATCH
         | KLET_BOOT_DIRECT_FPU
         | KLET_BOOT_BALLOON
+        | KLET_BOOT_NO_VMA
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {
@@ -456,6 +423,8 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
 
 static SERVICES: AtomicUsize = AtomicUsize::new(0);
 static LINEAR_MAP_BASE: AtomicUsize = AtomicUsize::new(0);
+static LEAF_MASK: AtomicU64 = AtomicU64::new(0);
+static PTE_PFN_MASK: AtomicU64 = AtomicU64::new(0);
 static SPACE_RECS: AtomicUsize = AtomicUsize::new(0);
 static NR_SPACE_RECS: AtomicUsize = AtomicUsize::new(0);
 static MEM_STATS: AtomicUsize = AtomicUsize::new(0);
@@ -471,6 +440,8 @@ pub(crate) unsafe fn init_tables(boot: *const BootArgs, svc: *const Services) {
     assert_eq!(services.abi_version, KLET_VERSION);
     assert_eq!(boot.abi_version, KLET_VERSION);
     LINEAR_MAP_BASE.store(boot.linear_map_base as usize, Ordering::Relaxed);
+    LEAF_MASK.store(boot.leaf_mask, Ordering::Relaxed);
+    PTE_PFN_MASK.store(boot.pte_pfn_mask, Ordering::Relaxed);
     // The walk is four-level; refuse a five-level host rather than misread it.
     assert_eq!(
         boot.pgtable_levels, 4,
@@ -498,6 +469,18 @@ pub(crate) fn svc() -> &'static Services {
 #[inline]
 pub(crate) fn linear_map_base() -> usize {
     LINEAR_MAP_BASE.load(Ordering::Relaxed)
+}
+
+/// Returns the host's base flags for a tenant mapping.
+#[inline]
+pub(crate) fn leaf_mask() -> u64 {
+    LEAF_MASK.load(Ordering::Relaxed)
+}
+
+/// Returns the host physical address bits in a PTE.
+#[inline]
+pub(crate) fn pte_pfn_mask() -> u64 {
+    PTE_PFN_MASK.load(Ordering::Relaxed)
 }
 
 /// The shared record of space `id` (1-based), in the endovisor's memory.

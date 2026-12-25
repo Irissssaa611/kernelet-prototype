@@ -2,7 +2,7 @@ kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
 
 --- a/include/linux/kernelet.h
 +++ b/include/linux/kernelet.h
-@@ -17,2 +17,15 @@
+@@ -17,3 +17,15 @@
  struct pt_regs;
 +struct vm_struct;
 +struct page;
@@ -16,8 +16,8 @@ kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
 +struct vm_struct *kernelet_reserve_grant(unsigned long size);
 +int kernelet_map_grant_page(unsigned long addr, struct page *page);
 +void kernelet_unmap_grant_ranges(const struct kernelet_range *ranges, unsigned int nr);
-+
- struct vm_area_struct;
+ 
+ #define KERNELET_RESCHED_MASK (_TIF_NEED_RESCHED | _TIF_NEED_RESCHED_LAZY)
 --- a/mm/vmalloc.c
 +++ b/mm/vmalloc.c
 @@ -11,2 +11,3 @@

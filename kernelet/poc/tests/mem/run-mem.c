@@ -400,6 +400,24 @@ static int observe_balloon(struct sandbox *sb, const char *phase,
 	return -1;
 }
 
+static void check_empty_maps(long pid)
+{
+	char path[64], byte;
+	int fd;
+
+	snprintf(path, sizeof(path), "/proc/%ld/maps", pid);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		outf("MEM-CHECK FAIL open %s: %s\n", path, strerror(errno));
+		return;
+	}
+	if (read(fd, &byte, 1) == 0)
+		out("MEM-CHECK ok active tenant has no Linux VMAs\n");
+	else
+		outf("MEM-CHECK FAIL expected EOF in %s\n", path);
+	close(fd);
+}
+
 /* What the mode does while the sandbox runs: called once every carrier is forked. */
 static void observe_carriers(struct sandbox *sb)
 {
@@ -409,6 +427,7 @@ static void observe_carriers(struct sandbox *sb)
 		if (cpid > 0 && wait_kmsg("MEM-KILL-ME", 30) == 0) {
 			usleep(500 *
 			       1000); /* let the sibling fault for a while first */
+			check_empty_maps(cpid);
 			preempt_with_competitor(cpid, 1500);
 			signal_and_check(cpid, sb->pids[0]);
 			stop_and_continue(cpid);
@@ -466,25 +485,11 @@ int main(void)
 	struct experiment_opts opt = {};
 	struct sandbox sb;
 	unsigned int nr_vcpus;
-	int status, refs, fd, sys_fd;
+	int status, sys_fd;
 
 	sandbox_who = "RUN-MEM";
 	sandbox_read_staged("/tests/10-mem.arg", mode, sizeof(mode), &nr_vcpus,
 			    cmdline, sizeof(cmdline));
-
-	/* The area starts at 0x10000: security_mmap_addr() refuses it below
-	 * vm.mmap_min_addr. */
-	fd = open("/proc/sys/vm/mmap_min_addr", O_RDONLY);
-	if (fd >= 0) {
-		char b[32] = "";
-		if (read(fd, b, sizeof(b) - 1) > 0 &&
-		    strtoul(b, NULL, 0) > 0x10000) {
-			outf("RUN-MEM: vm.mmap_min_addr is %s, above the area's 0x10000\n",
-			     b);
-			return 1;
-		}
-		close(fd);
-	}
 
 	if (strcmp(mode, "pressure") == 0) {
 		if (syscall(SYS_swapon, "/dev/vda", 0) != 0) {
@@ -525,9 +530,8 @@ int main(void)
 		vmstat(v1);
 		vmstat_print("whole run, vmstat delta", v0, v1);
 	}
-	refs = module_references("endovisor");
-	outf("RUN-MEM: no carrier left (module references: %d)\n",
-	     refs < 0 ? 0 : refs);
+	if (wait_endovisor_released() < 0)
+		return EXIT_FAILURE;
 	out("RUN-MEM: done\n");
 	return 0;
 }

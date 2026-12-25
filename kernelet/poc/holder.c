@@ -32,9 +32,8 @@
  * Without -k, --console or --log, the console and log are the holder's own
  * standard output and error (the console then carries output only; a
  * terminal or a socket would carry both directions). After the sandbox is
- * destroyed, the holder closes its descriptor on the device and reports the
- * endovisor module's reference count, read once from /proc/modules: with
- * every carrier reaped and every descriptor closed, it must be 0. The exit
+ * destroyed, the holder closes its descriptor on the device and waits for
+ * Linux to release the final endovisor module reference. The exit
  * status is the kernel proper's exit code, 128 for a panic, 129 for a kill.
  *
  * Built by the PoC Makefile and staged by the scenarios that invoke /holder.
@@ -99,7 +98,7 @@ int main(int argc, char **argv)
 {
 	struct experiment_opts opt = {};
 	struct sandbox sb;
-	int sys_fd, status, refs;
+	int sys_fd, status;
 	int kill_after_ms = -1, klet_kill_after_ms = -1;
 
 	sandbox_opts_init(&opt.carriers);
@@ -176,8 +175,7 @@ int main(int argc, char **argv)
 		status = experiment_finish(&sb);
 	}
 	close(sys_fd);
-	refs = module_references("endovisor");
-	sandbox_say("no carrier left (module references: %d)",
-		    refs < 0 ? 0 : refs);
+	if (wait_endovisor_released() < 0)
+		return EXIT_FAILURE;
 	return status;
 }

@@ -622,7 +622,7 @@ asterinas-command-test:
 # the last carrier died, the endovisor gave back what the kernelet held
 # ("sandbox N is gone"); the sandbox was destroyed; the holder, with every
 # carrier reaped and every descriptor closed, found the module's reference
-# count at 0, read once; init's delete_module succeeded (it prints
+# count at 0 after deferred cleanup; init's delete_module succeeded (it prints
 # "delete_module endovisor failed" if not); the endovisor printed its counters
 # on the way out (kernelet: STATS); init got to the end; and nothing the
 # endovisor allocated for the sandbox is left: no grant page, no kernelet

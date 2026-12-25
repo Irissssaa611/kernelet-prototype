@@ -1971,35 +1971,13 @@ void klet_svc_body(struct klet_svc_args *args)
 	case KLET_SVC_MEM_RECLAIM:
 		args->ret = klet_mem_reclaim(c->inst);
 		break;
-	case KLET_SVC_VM_MAP:
-		args->ret = (u64)klet_do_vm_map(c, args->a0, args->a1, args->a2,
-						(u32)args->a3, args->a4);
+	case KLET_SVC_VM_ALLOC_PAGE_TABLES:
+		args->ret = (u64)klet_do_vm_alloc_page_tables(
+			c, args->a0, args->a1, args->a2);
 		break;
-	case KLET_SVC_VM_UNMAP:
-		args->ret =
-			(u64)klet_do_vm_unmap(c, args->a0, args->a1, args->a2);
-		break;
-	case KLET_SVC_VM_PROTECT:
-		args->ret = (u64)klet_do_vm_protect(c, args->a0, args->a1,
-						    (u32)args->a2);
-		break;
-	case KLET_SVC_VM_COLLECT:
-		args->ret = (u64)klet_do_vm_collect(c, args->a0);
-		break;
-	case KLET_SVC_VM_MAP_BATCH:
-		args->ret = (u64)klet_do_vm_map_batch(
-			c, args->a0, (const struct klet_vm_page *)args->a1,
-			args->a2, (u32)args->a3);
-		break;
-	case KLET_SVC_VM_COPY_BATCH:
-		args->ret = (u64)klet_do_vm_copy_batch(
-			c, args->a0, (const struct klet_vm_page *)args->a1,
-			args->a2, args->a3);
-		break;
-	case KLET_SVC_VM_REPLACE:
-		args->ret = (u64)klet_do_vm_replace(c, args->a0, args->a1,
-						    args->a2, args->a3,
-						    (u32)args->a4);
+	case KLET_SVC_VM_FREE_EMPTY_PAGE_TABLES:
+		args->ret = (u64)klet_do_vm_free_empty_page_tables(
+			c, args->a0, args->a1, args->a2);
 		break;
 	case KLET_SVC_VM_FLUSH:
 		args->ret =
@@ -2031,14 +2009,14 @@ void klet_svc_body(struct klet_svc_args *args)
 
 /*
  * The stub proper, on the kernelet stack: find the carrier, pack the arguments,
- * and run the service body on the Linux stack. klet_svc_enter5 handles
- * services with more than three arguments.
+ * and run the service body on the Linux stack. klet_svc_enter4 handles
+ * services with a fourth argument.
  */
-static u64 klet_svc_enter5(u64 op, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
+static u64 klet_svc_enter4(u64 op, u64 a0, u64 a1, u64 a2, u64 a3)
 {
 	struct klet_carrier *c = klet_current_carrier();
 	struct klet_svc_args args = {
-		.op = op, .a0 = a0, .a1 = a1, .a2 = a2, .a3 = a3, .a4 = a4
+		.op = op, .a0 = a0, .a1 = a1, .a2 = a2, .a3 = a3
 	};
 
 	klet_run_on_linux_stack(c->linux_sp, &args);
@@ -2049,16 +2027,9 @@ static u64 klet_svc_enter5(u64 op, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
 	return args.ret;
 }
 
-static u64 klet_svc_enter(u64 op, u64 a0, u64 a1, u64 a2)
+static inline u64 klet_svc_enter(u64 op, u64 a0, u64 a1, u64 a2)
 {
-	struct klet_carrier *c = klet_current_carrier();
-	struct klet_svc_args args = { .op = op, .a0 = a0, .a1 = a1, .a2 = a2 };
-
-	klet_run_on_linux_stack(c->linux_sp, &args);
-	if (unlikely(READ_ONCE(c->doomed)))
-		for (;;)
-			klet_leave(c, KLET_DEAD);
-	return args.ret;
+	return klet_svc_enter4(op, a0, a1, a2, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2126,8 +2097,8 @@ static void klet_svc_console_write(const char *ptr, u64 len)
 
 static s64 klet_svc_agent_xfer(u64 channel, u64 send, void *buf, u64 size)
 {
-	return (s64)klet_svc_enter5(KLET_SVC_AGENT_XFER, channel, send,
-				    (u64)buf, size, 0);
+	return (s64)klet_svc_enter4(KLET_SVC_AGENT_XFER, channel, send,
+				    (u64)buf, size);
 }
 
 static s64 klet_svc_console_read_byte(void)
@@ -2160,46 +2131,16 @@ static s64 klet_svc_vm_activate(u64 space)
 	return (s64)klet_svc_enter(KLET_SVC_VM_ACTIVATE, space, 0, 0);
 }
 
-static s64 klet_svc_vm_map(u64 space, u64 va, u64 host_paddr, u32 prot,
-			   u64 page_index)
+static s64 klet_svc_vm_alloc_page_tables(u64 space, u64 va, u64 test_sleep)
 {
-	return (s64)klet_svc_enter5(KLET_SVC_VM_MAP, space, va, host_paddr,
-				    prot, page_index);
+	return (s64)klet_svc_enter(KLET_SVC_VM_ALLOC_PAGE_TABLES, space, va,
+				   test_sleep);
 }
 
-static s64 klet_svc_vm_unmap(u64 space, u64 va, u64 len)
+static s64 klet_svc_vm_free_empty_page_tables(u64 space, u64 start, u64 end)
 {
-	return (s64)klet_svc_enter(KLET_SVC_VM_UNMAP, space, va, len);
-}
-
-static s64 klet_svc_vm_protect(u64 space, u64 va, u32 prot)
-{
-	return (s64)klet_svc_enter(KLET_SVC_VM_PROTECT, space, va, prot);
-}
-
-static const struct kernelet_zap_report *klet_svc_vm_collect(u64 space)
-{
-	return (const void *)klet_svc_enter(KLET_SVC_VM_COLLECT, space, 0, 0);
-}
-
-static s64 klet_svc_vm_map_batch(u64 space, const struct klet_vm_page *entries,
-				 u64 count, u32 prot)
-{
-	return (s64)klet_svc_enter5(KLET_SVC_VM_MAP_BATCH, space, (u64)entries,
-				    count, prot, 0);
-}
-
-static s64 klet_svc_vm_copy_batch(u64 space, const struct klet_vm_page *entries,
-				  u64 count, u64 parent)
-{
-	return (s64)klet_svc_enter5(KLET_SVC_VM_COPY_BATCH, space, (u64)entries,
-				    count, parent, 0);
-}
-
-static s64 klet_svc_vm_replace(u64 space, u64 va, u64 old, u64 new, u32 prot)
-{
-	return (s64)klet_svc_enter5(KLET_SVC_VM_REPLACE, space, va, old, new,
-				    prot);
+	return (s64)klet_svc_enter(KLET_SVC_VM_FREE_EMPTY_PAGE_TABLES, space,
+				   start, end);
 }
 
 static s64 klet_svc_vm_flush(u64 space, u64 va, u64 len)
@@ -2312,9 +2253,8 @@ const struct klet_services klet_services = {
 	.vm_create = klet_svc_vm_create,
 	.vm_destroy = klet_svc_vm_destroy,
 	.vm_activate = klet_svc_vm_activate,
-	.vm_map = klet_svc_vm_map,
-	.vm_unmap = klet_svc_vm_unmap,
-	.vm_protect = klet_svc_vm_protect,
+	.vm_alloc_page_tables = klet_svc_vm_alloc_page_tables,
+	.vm_free_empty_page_tables = klet_svc_vm_free_empty_page_tables,
 	.vm_flush = klet_svc_vm_flush,
 	.vm_wait = klet_svc_vm_wait,
 	.vm_wake = klet_svc_vm_wake,
@@ -2330,10 +2270,7 @@ const struct klet_services klet_services = {
 	.agent_xfer = klet_svc_agent_xfer,
 	.slice_yield = klet_svc_slice_yield,
 	.tls_base = klet_svc_tls_base,
-	.vm_replace = klet_svc_vm_replace,
-	.vm_copy_batch = klet_svc_vm_copy_batch,
-	.vm_collect = klet_svc_vm_collect,
-	.vm_map_batch = klet_svc_vm_map_batch,
+	.user_access = klet_user_access,
 	.mem_assign = klet_svc_mem_assign,
 	.mem_reclaim = klet_svc_mem_reclaim,
 };

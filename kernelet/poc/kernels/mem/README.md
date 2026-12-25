@@ -1,6 +1,6 @@
 # mem: tenant memory, tested and measured
 
-This kernel exercises vOSTD's `VmSpace`, backed by a Linux address space. The endovisor writes the page table through the `vm_*` services and vOSTD reads it through the direct map. The kernel follows Asterinas's memory operations. Fault-around maps a 64 KiB window under one cursor, fork uses `cow_copy_pt`, and protection changes use a `protect_next` loop followed by one flush. `ostd::klet` supplies counters for Linux faults, service calls, range-lock waits and grace periods, plus a test hook that makes `vm_map` sleep in the host.
+This kernel exercises vOSTD's `VmSpace`. Linux allocates an address space without VMAs and supplies the page tables. vOSTD writes the leaf entries. The kernel follows Asterinas's memory operations. Fault-around maps a 64 KiB window under one cursor, fork copies mappings with a cursor loop, and protection changes use a `protect_next` loop followed by one flush. `ostd::klet` supplies counters for faults, service calls and range-lock waits, plus a test hook that makes `vm_alloc_page_tables` sleep in the host.
 
 The `func` scenario starts with `check_grant`. It checks that the 4 MiB grant leaves 1,008 usable pages after reserving frame metadata, verifies contiguous segments and frame references, and checks that a failed heap reallocation preserves the original buffer. It then exhausts the grant, unmaps tenant pages and checks that the heap can reuse the released pages.
 
@@ -10,19 +10,19 @@ The tests go by E-numbers in the code and the logs:
 
 | mode | test | what it checks |
 |---|---|---|
-| `func` | `make -C poc mem-func` | E2: pages mapped by `vm_map` take no Linux fault; one tenant fault maps a sixteen-page fault-around window. E3: a protection change keeps the entries present; a write to a read-only page is one `pfn_mkwrite` report. E4: a map under a preemption guard succeeds without a guest task switch. E10: `PROT_NONE` and back through the withheld set, contents intact. An IRQ switches spaces under a preemption guard while the task flushes the current space. |
+| `func` | `make -C poc mem-func` | Eagerly mapped pages take no fault on first access, and one tenant fault maps a sixteen-page window. Unmapping an aligned 2 MiB range detaches its L1 table and leaves the neighboring mapping usable, both directly and after `PROT_NONE` (E2). Reads after write protection take no faults, and a write faults once (E3). A map under a preemption guard succeeds without a guest task switch (E4). Changing to `PROT_NONE` and back preserves contents and accessed and dirty bits without mapping or unmapping pages. A protected read faults. Forking a protected page preserves contents and accessed and dirty bits (E10). Other checks cover partial copies and zero fills across page boundaries, fault addresses and access flags, atomic operations on read-only pages and address-space switches during interrupts. |
 | `balloon` | `make -C poc mem-balloon` | After Linux reclaims a small block, a 2 MiB allocation grows the grant using a larger aligned block. The test then reaches `BALLOON_MAX_MIB` (8 MiB by default), triggers host reclaim again and checks that live mappings retain their data through regrowth. |
-| `r2` | `make -C poc mem-r2` | E5: Linux sleeps in `vm_map` under a guest spin lock, the mapping succeeds and the guest task keeps its CPU |
-| `conc` | `make -C poc mem-conc` | E8: lockless copies on one vCPU against map/unmap loops on the other see no torn page and no foreign frame; a second cursor waits in `vm_wait` for one whose holder sleeps in `vm_map`. E11: a process exits under a copy into its memory, no frame is freed before the grace period, and the space is retired with interrupts off and drained later |
+| `r2` | `make -C poc mem-r2` | Linux sleeps in `vm_alloc_page_tables` while the guest holds a spin lock. The mapping succeeds and the guest task keeps its CPU (E5). |
+| `conc` | `make -C poc mem-conc` | Copies racing with unmaps return the correct byte count, leave the uncopied suffix untouched and never observe data written after unmap. A contending cursor waits in `vm_wait` (E8). When a process exits during a copy into its memory, reused frames stay intact and the space is retired with interrupts off and drained later (E11). |
 | `kill` | `make -C poc mem-kill` | E11: vCPU 1's carrier of a two-thread process is preempted by a competitor on its processor, sent `SIGTERM` and `SIGUSR1`, then 2000 rounds of `SIGQUIT`, `SIGABRT`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` (all ignored, and discarded when sent: it lives and runs, and none reaches its queue), stopped and continued (`SIGSTOP`, `SIGCONT`), then killed from outside while vCPU 0's thread faults in the same address space; the kill ends the whole sandbox cleanly. Meanwhile vCPU 1's tenant runs the rewind check: it counts in a register and in memory together, with a system call between batches, and a return to user mode that put back an earlier system call's registers would part the two |
 | `killidle`, `killspin` | `make -C poc mem-kill` (its second and third boots) | vCPU 1's carrier killed with `SIGKILL` where Linux would not act on it by itself, because it is not on its way to user mode: asleep in `vcpu_idle` with nothing to run (`killidle`; the service path notices the kill), and running a kernel task that loops in kernelet code and calls no service (`killspin`; the guest return hook notices). Each kill must end the sandbox within two seconds, long before vCPU 0's tenant would have finished |
 | `pressure` | `make -C poc mem-pressure` | E7: every entry survives Linux's reclaim while the guest swaps |
 | `perf` | `make -C poc mem-perf` (measurement) | E6: first touch, map, protect, read after protect, copies. E9: fork of 64 MiB, the child's reads, the parent's re-reads, munmap |
 
 [Tenant memory on Linux's page tables](../../../book/src/design/tenant-memory-on-linux-page-tables.md)
-explains the services, the area, faults and adoption.
+explains the services, page tables, faults and address-space adoption.
 [What vOSTD adds on top](../../../book/src/design/what-vostd-adds-on-top.md)
-explains the walk, copies, frame references, the range lock, the withheld set,
+explains the walk, copies, frame references, the range lock, permission changes,
 the retire list and the sleeping contract.
 [What it costs](../../../book/src/design/what-it-costs.md#memory) gives the numbers.
 

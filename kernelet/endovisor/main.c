@@ -64,22 +64,16 @@ struct klet_inst *klet_sandboxes[KLET_MAX_SANDBOXES];
 
 static struct linux_binfmt klet_format;
 
-/*
- * The test hook, off by default and no part of the design. With
- * klet_test_hooks=1, a vm_map whose protection carries KLET_PROT_TEST_SLEEP
- * sleeps klet_test_sleep_ms in Linux, standing in for direct reclaim inside a
- * page-table allocation, so that the contended-cursor test has a holder that
- * sleeps inside vm_map and a second cursor has to take the range lock's slow
- * path.
- */
+// The contention tests delay page-table allocation while a cursor
+// holds the range lock, forcing another cursor to wait in the host.
 bool klet_test_hooks;
 module_param(klet_test_hooks, bool, 0444);
 MODULE_PARM_DESC(klet_test_hooks,
-		 "enable the carrier and vm_map test hooks (default off)");
+		 "enable the carrier and page-table test hooks (default off)");
 unsigned int klet_test_sleep_ms = 20;
 module_param(klet_test_sleep_ms, uint, 0444);
 MODULE_PARM_DESC(klet_test_sleep_ms,
-		 "how long a test-flagged vm_map sleeps (default 20 ms)");
+		 "how long a test page-table request sleeps (default 20 ms)");
 
 /* ------------------------------------------------------------------ */
 /* The carrier lifeline                                               */
@@ -546,6 +540,11 @@ static int __init klet_init(void)
 		return -EOPNOTSUPP;
 	}
 
+	if (!(pgprot_val(vm_get_page_prot(VM_READ)) & _PAGE_NX)) {
+		pr_err("kernelet: tenant mappings require NX\n");
+		return -EOPNOTSUPP;
+	}
+
 	err = klet_fpu_init();
 	if (err)
 		return err;
@@ -555,15 +554,8 @@ static int __init klet_init(void)
 	if (!klet_wq)
 		return -ENOMEM;
 
-	err = klet_space_fs_init();
-	if (err) {
-		destroy_workqueue(klet_wq);
-		return err;
-	}
-
 	err = klet_balloon_init();
 	if (err) {
-		klet_space_fs_exit();
 		destroy_workqueue(klet_wq);
 		return err;
 	}
@@ -578,7 +570,6 @@ static int __init klet_init(void)
 		klet_watch_exit();
 		klet_evict_exit();
 		klet_balloon_exit();
-		klet_space_fs_exit();
 		destroy_workqueue(klet_wq);
 		return err;
 	}
@@ -602,7 +593,6 @@ static void __exit klet_exit(void)
 	klet_watch_exit();
 	klet_evict_exit();
 	klet_sched_exit();
-	klet_space_fs_exit();
 
 	for (i = 0; i < KLET_MAX_SANDBOXES; i++)
 		if (klet_sandboxes[i])
@@ -633,15 +623,13 @@ static void __exit klet_exit(void)
 	{
 		struct klet_mem_stats *m = &t->mem;
 
-		pr_info("kernelet: MEMSTATS faults=%lld mkwrites=%lld reported=%lld kernel_faults=%lld maps=%lld unmaps=%lld unmapped=%lld protects=%lld protected=%lld flushes=%lld flush_alls=%lld waits=%lld wait_sleeps=%lld wakes=%lld spaces=%lld\n",
+		pr_info("kernelet: MEMSTATS faults=%lld mkwrites=%lld reported=%lld kernel_faults=%lld maps=%lld unmaps=%lld unmapped=%lld protects=%lld flushes=%lld flush_alls=%lld waits=%lld wait_sleeps=%lld wakes=%lld spaces=%lld\n",
 			atomic64_read(&m->faults), atomic64_read(&m->mkwrites),
 			atomic64_read(&m->reported),
 			atomic64_read(&m->kernel_faults),
 			atomic64_read(&m->maps), atomic64_read(&m->unmaps),
 			atomic64_read(&m->unmapped),
-			atomic64_read(&m->protects),
-			atomic64_read(&m->protected_),
-			atomic64_read(&m->flushes),
+			atomic64_read(&m->protects), atomic64_read(&m->flushes),
 			atomic64_read(&m->flush_alls), atomic64_read(&m->waits),
 			atomic64_read(&m->wait_sleeps),
 			atomic64_read(&m->wakes), atomic64_read(&m->spaces));

@@ -532,8 +532,8 @@ int main(void)
 			say("failed to wait for holder");
 			return EXIT_FAILURE;
 		}
-		i = module_references("endovisor");
-		say("no carrier left (module references: %d)", i < 0 ? 0 : i);
+		if (wait_endovisor_released() < 0)
+			return EXIT_FAILURE;
 
 		if (WIFEXITED(status))
 			say("the holder (pid %d) exited %d", holder,

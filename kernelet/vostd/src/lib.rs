@@ -15,8 +15,10 @@
 //! what is virtualized is the machine beneath them. See [`vcpu`].
 
 #![no_std]
+#![expect(internal_features)]
 #![feature(
     alloc_error_handler,
+    core_intrinsics,
     linkage,
     negative_impls,
     ptr_metadata,

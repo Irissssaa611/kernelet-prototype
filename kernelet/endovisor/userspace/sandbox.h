@@ -45,7 +45,9 @@ void wait_sandbox(int sandbox_fd, const pid_t *pids, unsigned int nr_vcpus,
 int sandbox_exited(const struct sandbox *sb, int timeout_ms);
 void sandbox_print_stats(const struct sandbox *sb, const char *when);
 void sandbox_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-int module_references(const char *name);
+// Poll until the last endovisor reference drops after closing descriptors,
+// and log the outcome via `sandbox_say()`.
+int wait_endovisor_released(void);
 void msleep(int ms);
 long long now_ms(void);
 

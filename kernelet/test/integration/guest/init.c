@@ -69,12 +69,32 @@ static void test_console(void)
 
 static void test_fork(void)
 {
-	volatile unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
-					    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	const size_t page_size = 4096;
+	const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+	const int rw = PROT_READ | PROT_WRITE;
 	pid_t child;
 
+	void *exec = mmap(NULL, page_size, PROT_EXEC, flags, -1, 0);
+	expect(exec == MAP_FAILED && errno == EINVAL,
+	       "execute-only mmap: expected EINVAL, got %p (errno %d)", exec,
+	       errno);
+
+	volatile unsigned char *page =
+		mmap(NULL, 2 * page_size, rw, flags, -1, 0);
 	require_sys(page != MAP_FAILED, "private mapping");
 	*page = 23;
+	void *second = (void *)(page + page_size);
+	page[page_size] = 31;
+	int ret = mprotect(second, page_size, PROT_EXEC);
+	expect(ret == -1 && errno == EINVAL,
+	       "execute-only mprotect: expected EINVAL, got %d (errno %d)", ret,
+	       errno);
+	expect(page[page_size] == 31, "failed mprotect changed the page");
+	page[page_size] = 37;
+
+	// Fork with one writable page and one populated `PROT_NONE` page.
+	require_sys(mprotect(second, page_size, PROT_NONE) == 0,
+		    "protect second page before fork");
 	child = fork();
 	require_sys(child >= 0, "fork COW child");
 	if (!child) {
@@ -83,11 +103,21 @@ static void test_fork(void)
 		*page = 49;
 		expect(*page == 49, "child wrote 49 to private page, read %u",
 		       *page);
+		require_sys(mprotect(second, page_size, rw) == 0,
+			    "restore child page after fork");
+		expect(page[page_size] == 37, "child lost protected page data");
+		page[page_size] = 53;
+		expect(page[page_size] == 53, "child lost private write");
 		_exit(0);
 	}
 	wait_status(child, 0);
 	expect(*page == 23, "parent COW byte: expected 23, got %u", *page);
-	require_sys(munmap((void *)page, 4096) == 0, "unmap private page");
+	require_sys(mprotect(second, page_size, PROT_READ) == 0,
+		    "restore parent page after fork");
+	expect(page[page_size] == 37,
+	       "parent protected page: expected 37, got %u", page[page_size]);
+	require_sys(munmap((void *)page, 2 * page_size) == 0,
+		    "unmap private pages");
 	execl("/missing", "missing", (char *)NULL);
 	int exec_errno = errno;
 	expect(exec_errno == ENOENT, "missing exec: expected ENOENT, got %s",

@@ -572,14 +572,9 @@ impl VmMapping {
                         // Perform COW if it is a write access to a private mapping.
                         let new_frame = duplicate_frame(&frame)?;
                         prop.flags |= new_flags;
-                        #[cfg(feature = "kernelet")]
-                        cursor.replace_page(new_frame.into(), prop);
-                        #[cfg(not(feature = "kernelet"))]
-                        {
-                            cursor.unmap(PAGE_SIZE);
-                            cursor.jump(va.start).unwrap();
-                            cursor.map(new_frame.into(), prop);
-                        }
+                        cursor.unmap(PAGE_SIZE);
+                        cursor.jump(va.start).unwrap();
+                        cursor.map(new_frame.into(), prop);
                         // FIXME: Linux re-classifies the page from `File` to `Anon` in RSS,
                         // when a COW on a file-backed mapping happens.
                         // We currently do not support this re-classification,
@@ -748,37 +743,15 @@ impl VmMapping {
         // the accessed bit of the page table on following accesses.
         let page_flags = PageFlags::from(vm_perms) | PageFlags::ACCESSED;
         let page_prop = PageProperty::new_user(page_flags, CachePolicy::Writeback);
-        #[cfg(feature = "kernelet")]
-        let mut frames: [Option<UFrame>; SURROUNDING_PAGE_NUM] =
-            [const { None }; SURROUNDING_PAGE_NUM];
-        #[cfg(feature = "kernelet")]
-        let occupied = {
-            // The exclusive cursor keeps this snapshot stable until map_batch.
-            let mut occupied = [false; SURROUNDING_PAGE_NUM];
-            cursor.query_mapped(&mut occupied[..(end_addr - start_addr) / PAGE_SIZE]);
-            occupied
-        };
         let operate_fn =
             |commit_fn: &mut dyn FnMut() -> Result<(usize, CachePage), VmoCommitError>| {
-                #[cfg(feature = "kernelet")]
-                let empty = !occupied[(cursor.virt_addr() - start_addr) / PAGE_SIZE];
-                #[cfg(not(feature = "kernelet"))]
-                let empty = cursor.query().unwrap().1.is_none();
-                if empty
+                if cursor.query().unwrap().1.is_none()
                     && let Ok((_, page)) = commit_fn()
                     && (cursor.virt_addr() == page_aligned_addr || !page.has_readahead_marker())
                 {
-                    #[cfg(feature = "kernelet")]
-                    {
-                        let index = (cursor.virt_addr() - start_addr) / PAGE_SIZE;
-                        frames[index] = Some(page.into());
-                    }
-                    #[cfg(not(feature = "kernelet"))]
-                    {
-                        cursor.map(page.into(), page_prop);
-                        rss_delta.add(self.rss_type(), 1);
-                        return Ok(());
-                    }
+                    cursor.map(page.into(), page_prop);
+                    rss_delta.add(self.rss_type(), 1);
+                    return Ok(());
                 }
                 let next_addr = cursor.virt_addr() + PAGE_SIZE;
                 if next_addr < end_addr {
@@ -794,16 +767,6 @@ impl VmMapping {
         // Ignore speculative commit failures here and retry the faulting page
         // through the demand path below.
         let _ = vmo.try_operate_on_range(&(start_offset..end_offset), operate_fn, mode);
-
-        #[cfg(feature = "kernelet")]
-        {
-            // Retain the exclusive cursor from cache lookup through publication.
-            // If only a prefix was installed, retry the missing faulting page below.
-            cursor.jump(start_addr)?;
-            let count = (end_addr - start_addr) / PAGE_SIZE;
-            let mapped = cursor.map_batch(&mut frames[..count], page_prop);
-            rss_delta.add(self.rss_type(), mapped as isize);
-        }
 
         cursor.jump(page_aligned_addr)?;
         if cursor.query().unwrap().1.is_some() {
