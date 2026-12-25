@@ -218,7 +218,9 @@ When the kernelet's scheduler puts a task on another virtual CPU's run queue, th
 
 A carrier runs many tenant threads in turn, so two things a thread owns must change with it: its address space and its floating-point and vector registers.
 
-A virtual CPU runs the threads of many tenant processes in turn, and each process has its own address space. The kernel proper, as on a machine, activates the right `VmSpace` before it runs a thread; in vOSTD, `activate` records the space in the virtual CPU's record (the `space` field above), and the carrier switches to that process's Linux address space on its next trip to user mode. The switch itself is [`klet_space_adopt`](tenant-memory-on-linux-page-tables.md#the-address-space-switch), which [both hooks](into-user-mode-and-back.md#putting-the-registers-where-linux-will-find-them) call just before they apply the registers.
+A virtual CPU runs the threads of many tenant processes in turn, and each process has its own address space. Before running a thread, the kernel proper activates its `VmSpace`.
+[`vm_activate`](tenant-memory-on-linux-page-tables.md#the-address-space-switch) switches the carrier to the process's Linux address space before recording the space ID in the virtual CPU's `space` field.
+The guest can then access user memory even before it returns to user mode.
 
 Linux preserves the carrier's floating-point and vector registers across scheduling and temporary use by the host kernel. A carrier may switch tenants before returning to user mode. Linux therefore completes any pending restore when the carrier attaches, when it resumes on a CPU and when the host kernel finishes borrowing its registers.
 

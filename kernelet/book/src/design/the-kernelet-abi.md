@@ -44,6 +44,7 @@ pub struct BootArgs {
     pub fxsave_leak: u32,        // AMD x87 pointer workaround
     pub tsc_khz: u64,            // the cycle counter's frequency
     // ... command line and other host information
+    pub leaf_mask: u64,          // initial flags for a user leaf
     pub initramfs_ptr: u64,      // immutable snapshot in this instance
     pub initramfs_len: u64,
     pub realtime_ns: u64,        // Unix time at the paired TSC sample
@@ -51,6 +52,7 @@ pub struct BootArgs {
     pub rng_seed: [u8; 32],
     pub grant_max_bytes: u64,    // bytes reserved at grant_base
     pub balloon_shared: u64,     // address of this instance's shared record
+    pub pte_pfn_mask: u64,       // PFN bits in a page-table entry
 }
 
 /// The host functions the kernelet may call. Its only way out.
@@ -61,10 +63,9 @@ pub struct Services {
     pub user_run: unsafe extern "C" fn() -> !,
     pub vm_create: unsafe extern "C" fn() -> i64,
     // ... vm_destroy, vm_activate
-    pub vm_map: unsafe extern "C" fn(
-        space: u64, va: u64, host_paddr: u64, prot: u32, page_index: u64,
-    ) -> i64,
-    // ... vm_unmap, vm_protect, vm_flush, vm_wait, vm_wake
+    pub vm_alloc_page_tables: unsafe extern "C" fn(space: u64, va: u64, test_sleep: u64) -> i64,
+    pub vm_free_empty_page_tables: unsafe extern "C" fn(space: u64, start: u64, end: u64) -> i64,
+    // ... vm_flush, vm_wait, vm_wake
     pub kstack_alloc: unsafe extern "C" fn() -> u64,
     pub kstack_free: unsafe extern "C" fn(base: u64),
     pub vcpu_boot: unsafe extern "C" fn(id: u64),
@@ -75,7 +76,8 @@ pub struct Services {
     // ... console_write, console_read_byte, agent_xfer
     pub slice_yield: unsafe extern "C" fn(u64),
     pub(crate) tls_base: unsafe extern "C" fn() -> u64,
-    // ... batch mapping and page-table services
+    pub(crate) user_access:
+        unsafe extern "C" fn(addr: *mut u8, len: usize, op: UserAccessOp) -> AccessResult,
     pub(crate) mem_assign: unsafe extern "C" fn(*const MemoryRange, usize) -> i64,
     pub(crate) mem_reclaim: unsafe extern "C" fn() -> i64,
 }
@@ -96,7 +98,7 @@ pub struct EntryTable {
 
 vOSTD is the only crate in the image that can reach the service table, which it keeps private, so only vOSTD can call a service.
 
-Service arguments include space numbers, addresses, lengths and pointers to buffers. To map a page, vOSTD passes both the host physical address and the page's index in the sandbox's grant. The endovisor [checks the pair](tenant-memory-on-linux-page-tables.md#the-four-edits) before installing a mapping.
+Service arguments include space numbers, addresses, lengths and pointers to buffers. For example, `vm_alloc_page_tables` takes a space ID, a virtual address and a test flag that is zero in normal use. Linux supplies missing tables and vOSTD [installs the leaf](tenant-memory-on-linux-page-tables.md#the-four-edits).
 
 `user_run` is a jump target. The guest supplies the context in RDI, a continuation address in RSI and a 16-byte aligned stack pointer. The endovisor jumps to the continuation with the original stack pointer, the callee-saved registers restored and a [return reason](into-user-mode-and-back.md) in RAX. The other caller-saved registers may change. A normal C call to this entry is invalid.
 
@@ -119,7 +121,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER
         | KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS
         | KLET_BOOT_NO_PKU | KLET_BOOT_SYSCALL_FRAME | KLET_BOOT_FIXED_GRANT
-        | KLET_BOOT_DIRECT_FPU | KLET_BOOT_BALLOON
+        | KLET_BOOT_DIRECT_FPU | KLET_BOOT_BALLOON | KLET_BOOT_NO_VMA
         | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
@@ -158,12 +160,13 @@ A user thread can change access permissions with `WRPKRU` without making a sysca
 The guest context has no field for these permissions, so the endovisor refuses to load when Linux enables them.
 Older endovisors reject the unknown bit at image registration.
 
-Registration also requires the following four bits. If any is missing, registration returns `ENOEXEC`.
+Registration also requires the following five bits. If any is missing, registration returns `ENOEXEC`.
 
 - Bit 7, `KLET_BOOT_SYSCALL_FRAME`, selects the syscall frame layout.
-- Bit 8, `KLET_BOOT_FIXED_GRANT`, identifies the [slot layout](#the-grant-and-the-direct-map) and the five-argument `vm_map` service.
+- Bit 8, `KLET_BOOT_FIXED_GRANT`, identifies the [slot layout](#the-grant-and-the-direct-map).
 - Bit 14, `KLET_BOOT_DIRECT_FPU`, indicates that vOSTD saves and restores tenant FPU state directly.
 - Bit 15, `KLET_BOOT_BALLOON`, requires the additional boot fields and [memory services](#resizing-the-grant).
+- Bit 16, `KLET_BOOT_NO_VMA`, selects [tenant address spaces without VMAs](tenant-memory-on-linux-page-tables.md), the page-table services and `user_access`.
 
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.
@@ -228,7 +231,7 @@ The endovisor sets each backed slot's last word to the Linux page descriptor. It
 
 The endovisor keeps a private array of pointers to the Linux page descriptors outside the grant. It allocates pages in batches, falling back to smaller batches when necessary, and splits each run into individually owned pages. If allocation or mapping fails, it returns all pages acquired so far. It publishes the grant only once the mapping and both links for every initial page are ready.
 
-For a [tenant mapping](tenant-memory-on-linux-page-tables.md#the-four-edits), vOSTD subtracts `vmemmap_base` from the descriptor address and divides by `sizeof_struct_page` to obtain the host PFN. Reading a tenant page table or copying through a tenant mapping uses Linux's direct map and a `HostPaddr`. The two conversions in vOSTD make the distinction explicit.
+For a [tenant mapping](tenant-memory-on-linux-page-tables.md#the-four-edits), vOSTD subtracts `vmemmap_base` from the descriptor address and divides by `sizeof_struct_page` to obtain the host PFN. vOSTD accesses the page tables through Linux's direct map using a `HostPaddr`. [User copies](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant) use the active user virtual address. The two conversions in vOSTD make the distinction explicit.
 
 *Unchanged from `vostd/src/mm/mod.rs`: `paddr_to_vaddr`.*
 

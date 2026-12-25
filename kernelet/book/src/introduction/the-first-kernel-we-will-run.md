@@ -216,12 +216,12 @@ Here is everything the hundred-line kernel needs, with what OSTD does on a machi
 | `Arc`, `vec!` (the heap) | a heap in the machine's RAM | allocate heap objects from pages of the sandbox's grant (*The kernelet ABI*) |
 | `unwrap`, `unimplemented!` (a panic) | prints and halts | print to the host and stop the sandbox (*The kernelet ABI*) |
 | `FrameAllocOptions`, `Segment`, `write_bytes` | allocates from the machine's RAM and writes through its own map of it | allocate frames from the same grant and write through its contiguous kernel mapping (*The kernelet ABI*) |
-| `VmSpace::new`, `cursor_mut`, `map` | writes a hardware page table the processor walks | ask Linux to put the page in a Linux page table (*Tenant memory on Linux's page tables*) |
+| `VmSpace::new`, `cursor_mut`, `map` | writes a hardware page table the processor walks | write the leaf in a page table allocated by Linux (*Tenant memory on Linux's page tables*) |
 | `VmSpace::activate` | loads the page-table register | remember which address space this virtual CPU is in, and switch the carrier to its Linux address space (*Tenant memory on Linux's page tables*) |
 | `TaskOptions`, `Task::run`, `Task::current` | its own tasks, stacks and scheduler | OSTD's code, ported with small changes, on stacks the endovisor allocates for the kernelet's tasks (*Two stacks*; *Tasks and virtual CPUs*) |
 | `disable_preempt` | a per-processor count the scheduler checks | keep the count in the virtual CPU's record so only guest task switches are blocked (*Sharing a processor politely*) |
 | `UserMode::loop_with_until` | the processor's instruction for entering user mode, and its trap handlers | a carrier, a Linux task that enters user mode on the kernelet's behalf, with a patch to Linux that routes the system call back (*Carrier hooks* through *Into user mode and back*) |
-| `VmSpace::reader`, `read_fallible` | reads the user address; a fault goes to the trap handler, which needs a page-fault handler the kernel registers (this one registers none, so it panics) | walk the page table itself and copy through Linux's direct map (*What vOSTD adds on top*) |
+| `VmSpace::reader`, `read_fallible` | reads the user address; a fault goes to the trap handler, which needs a page-fault handler the kernel registers (this one registers none, so it panics) | copy through the active user address with `user_access` (*What vOSTD adds on top*) |
 | `println!`, `poweroff` | the serial port; QEMU's exit port, or a halt | two calls into the host (*The kernelet ABI*) |
 
 <div class="recap">

@@ -42,7 +42,9 @@ Linux tolerates one task with two stacks better than one might fear:
 - An interrupt that arrives while the carrier is on a kernelet stack pushes its frame there and then moves to Linux's per-processor interrupt stack, as it would from any kernel stack.
 - `pt_regs` are found from the top of the Linux stack, which does not move.
 
-What Linux does *not* tolerate is kernelet code calling into Linux while on a kernelet stack, for any length of time. Linux's code assumes its own stack: its unwinder and backtraces, its checks that a buffer lies on the task's stack, and its idea of how much room is left. So the rule is: **kernelet code runs on a kernelet stack, and nothing the kernelet or the endovisor calls of Linux runs there**; only Linux's own interrupt and exception entry, and preemption on their way out, use it, and the endovisor's own code runs there only in the few lines that switch.
+Linux's unwinder, stack bounds checks and estimates of remaining stack space assume the task is on its Linux stack.
+The endovisor switches back to that stack before calling ordinary Linux services.
+Interrupt and exception entry can still start on a kernelet stack, as can the short [user memory access](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant) sequence.
 
 ## The switch
 
@@ -160,7 +162,9 @@ Every kernelet stack comes from this pool: the carrier's first one and each task
 
 ## Services run on the Linux stack
 
-A **crossing**, in this book, is one service call: from kernelet code into the endovisor and back, switching stacks twice. A service call is kernelet code calling the endovisor, and by the rule above it must switch stacks. It cannot use `klet_enter` and `klet_leave`, which hand control over; it needs to call a function and come back. The endovisor has a second, smaller switch for that:
+A **crossing** takes the carrier from kernelet code to a service on the Linux stack and back.
+Unlike `klet_enter` and `klet_leave`, which hand over control, the caller needs the result of an ordinary function call.
+The endovisor uses a smaller stack switch for this round trip.
 
 *Simplified from `endovisor/switch.S`: `klet_run_on_linux_stack`.*
 
@@ -181,7 +185,7 @@ klet_run_on_linux_stack:
 A service runs on the Linux stack below `linux_sp`, the lowest byte in use.
 This boundary protects either the saved C registers or the assembly entry's return address.
 
-Every service in the table except one, `user_run`, goes through a stub: a stub packs the arguments into a small structure, calls `klet_run_on_linux_stack`, and unpacks the result.
+A service that needs the Linux stack goes through a stub. The stub packs the arguments into a small structure, calls `klet_run_on_linux_stack`, and unpacks the result.
 
 *Simplified from `endovisor/carrier.c`: `klet_svc_enter`, `klet_svc_log_write`, `klet_svc_body`.*
 
@@ -209,9 +213,9 @@ void klet_svc_body(struct klet_svc_args *args)                /* runs on the Lin
 	case KLET_SVC_LOG_WRITE:
 		klet_do_out_write(c->inst, &c->inst->log, (const char *)args->a0, args->a1);   /* to the holder's log file, through a ring */
 		break;
-	case KLET_SVC_VM_MAP:
-		args->ret = (u64)klet_do_vm_map(c, args->a0, args->a1, args->a2,
-						(u32)args->a3, args->a4);
+	case KLET_SVC_VM_ALLOC_PAGE_TABLES:
+		args->ret = (u64)klet_do_vm_alloc_page_tables(
+			c, args->a0, args->a1, args->a2);
 		break;
 	/* ... every other service ... */
 	}
@@ -219,7 +223,7 @@ void klet_svc_body(struct klet_svc_args *args)                /* runs on the Lin
 }
 ```
 
-For services with more than three arguments, `klet_svc_enter5` fills in the extra fields of the same structure. For example, the fifth argument to [`vm_map`](tenant-memory-on-linux-page-tables.md#the-four-edits) is the sandbox page index.
+For [`vm_alloc_page_tables`](tenant-memory-on-linux-page-tables.md#the-four-edits), the three arguments are the space ID, the virtual address and a flag used by the contention test. The [`user_access` service](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant) goes directly to `klet_user_access` on the kernelet stack.
 
 The endovisor finds the calling carrier from Linux's `current` task and the hooks pointer in it: `klet_current_carrier()` is `container_of(current->carrier_hooks, struct klet_carrier, hooks)` (given a pointer to a field, `container_of` subtracts the field's offset to get the enclosing structure). No service takes a "which kernelet" argument, so a kernelet cannot claim to be another.
 

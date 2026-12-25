@@ -57,7 +57,7 @@ The extra task repeatedly holds a guest preemption guard for 10 ms. Linux can st
 
 ## Memory
 
-The memory test kernel (`make -C poc mem-perf`) runs a tenant program that times each access with the cycle counter. These Linux 6.12 measurements predate the current [grant check](tenant-memory-on-linux-page-tables.md#the-four-edits) and [batched unmap](what-vostd-adds-on-top.md#who-holds-the-frame).
+The memory test kernel (`make -C poc mem-perf`) runs a tenant program that times each access with the cycle counter. The Linux 6.12 measurements below describe the earlier implementation, which called the host for each map and permission change. Today vOSTD [edits leaves directly](tenant-memory-on-linux-page-tables.md#the-four-edits) and [copies through user addresses](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant).
 
 | | median | worst 99th percentile (cycles) |
 |---|---|---|
@@ -73,7 +73,7 @@ The memory test kernel (`make -C poc mem-perf`) runs a tenant program that times
 | the parent's re-read of the 64 MiB of mappings after the fork | 1,549,770 cycles (0.52 ms), 0 faults | 2,826,420 |
 | the kernel proper's unmap of the 64 MiB, under one cursor | 1,829,130 cycles (0.61 ms) | 3,251,280 |
 
-What the rows say, one at a time.
+In the implementation measured here, the costs broke down as follows.
 
 **First touch incurs no page fault.** The entry is in Linux's page table from the moment `vm_map` returns. The tenant's first access took 30 cycles at the median, with no fault across the 4,096 pages tested.
 
@@ -81,12 +81,12 @@ What the rows say, one at a time.
 
 **A protect costs a crossing per page and saves a refault per page.** Making 2 MiB read-only takes 512 `vm_protect` calls and one flush, about 59 µs. The reads afterwards take 30 cycles at the median and cause no faults because the entries were rewritten in place.
 
-**Copies cost a walk.** The 60 cycles for 64 bytes include the [software walk](what-vostd-adds-on-top.md#reading-the-table) and the copy. Copying 4 KiB takes 210 cycles at the median.
+**Copies cost a walk.** The 60 cycles for 64 bytes include the software page-table walk and the copy. Copying 4 KiB takes 210 cycles at the median.
 
 **`fork` is the trade-off.** The test kernel protects the parent's pages and maps them into the child. For 64 MiB of mappings that took 5.68 ms. The child's first read pass and the parent's re-read each took about half a millisecond with no faults. The test maps the same 256 frames repeatedly, so the 64 MiB of mappings cover only 1 MiB of distinct data. A write to a shared page after the fork still faults, as copy-on-write requires.
 
 <div class="recap">
 
-**Recap.** A kernelet task switch stays inside the guest. Switching between tenant processes also crosses the host boundary and changes address spaces. Linux schedules the carriers independently of guest guard duration. The memory tests show where the guest pays for eager mapping. Each page costs a service call to map, and the first read needs no page fault.
+**Recap.** A kernelet task switch stays inside the guest. Switching between tenant processes also crosses the host boundary and changes address spaces. Linux schedules the carriers independently of guest guard duration. The memory tests show where the guest pays for eager mapping. In the measured version each page cost a service call to map, and the first read needed no page fault.
 
 </div>

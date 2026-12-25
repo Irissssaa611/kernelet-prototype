@@ -47,7 +47,7 @@ flowchart TB
 **On the way out.** A system call is the only reason a tenant *asks* for its kernel, but it is not the only reason the kernel must run before the tenant does. Three more appear in later chapters:
 
 - *A carrier has just been created.* It is a fresh Linux task heading for user mode, and nothing of the kernelet has run on it yet. The kernelet must boot, build the tenant's address space and choose the registers the task will enter user mode with, all before that first entry, and there has been no system call to hook.
-- *The tenant has faulted.* It executed an instruction it may not, or touched a page that is not mapped. Linux handles the exception and, as for every process, turns it into a signal to deliver on the way back to user mode. The kernelet must take that exception for itself before Linux delivers the signal.
+- *The tenant has faulted.* The [user fault hook](tenant-memory-on-linux-page-tables.md#faults) records ordinary tenant page faults before Linux looks for a VMA. For exceptions such as an illegal instruction, the kernelet takes the exception from the pending signal before Linux delivers it.
 - *Someone else wants the kernelet.* A timer fired, or another virtual CPU has a task for this one, while the carrier is in user mode. It must be brought into the kernel and then into kernelet code before it continues.
 
 In every case the task is inside the kernel, on its way back to user mode, and someone has set a flag saying there is work to do before it gets there. Linux already has exactly that moment: the exit loop, which runs whenever a task with pending work is about to return to user mode. The way-out hook is placed at its top. The job it gives the kernelet is the same every time: *the tenant is about to run; find out why you were called, and run kernelet code first if there is any to run.*
@@ -95,6 +95,8 @@ struct carrier_event_hooks {
 	 * what the task returns to user mode with, and must leave them alone
 	 * when it has nothing to do. */
 	void (*on_resume)(struct pt_regs *regs);
+	// Defer a tenant page fault to the resume hook.
+	bool (*on_user_fault)(unsigned long address, unsigned long error_code);
 	// Check the interrupted frame with hardware interrupts disabled.
 	enum kernelet_irq_action (*on_kernel_return)(struct pt_regs *regs, unsigned long deny_mask);
 	// Redirect a fault in guest kernel text to the exit stub.
