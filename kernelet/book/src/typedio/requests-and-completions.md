@@ -1,88 +1,100 @@
 # Request submission and completion
 
-A queue accepts requests without waiting for their I/O to finish and returns completions in publication order. Each **completion** identifies a request and carries either its protocol reply or a framework error. Acceptance reserves result storage, so publication does not depend on the frontend consuming another result first.
+A queue accepts requests without waiting for their I/O to finish and returns completions in publication order. Each **completion** identifies a request and carries its protocol reply or a framework error. Acceptance reserves result storage, so publication does not depend on consuming another result first.
 
-*Proposed queue APIs. `RequestTag` is a frontend correlation value. `RequestId` is an opaque queue identity and non-reused request sequence; it is not memory authority. `SubmitError` owns the rejected request.*
+`RequestTag` is the frontend’s `u64` correlation value. `RequestId` privately combines the queue identity and a non-reused request sequence; it grants no memory authority. `SubmitError` owns the rejected request and its `TransferError`.
+
+*Simplified from `typedio/core/src/image/queue.rs` (`Queue`, `RequestTag`, `Completion`). Private fields and method bodies are omitted.*
 
 ```rust
 pub struct Queue<P: Protocol> { /* private image state */ }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RequestTag(pub u64);
-
 pub struct Completion<R> {
     pub id: RequestId,
     pub tag: RequestTag,
     pub result: Result<R, RequestError>,
 }
-
 impl<P: Protocol> Queue<P> {
-    /// Borrows the request for encoding; returns it intact on rejection.
-    /// May sleep in the host handler, but does not wait for I/O completion.
     pub fn try_submit(&self, request: P::Request, tag: RequestTag)
         -> Result<RequestId, SubmitError<P::Request>>;
-
-    /// Removes at most one completion and processes a bounded return batch.
     pub fn try_pop_completion(&self) -> Option<Completion<P::Reply>>;
-
-    /// Records a best-effort cancellation and processes a bounded return batch.
     pub fn cancel(&self, id: RequestId) -> Result<(), CancelError>;
 }
 ```
 
-The frontend installs its tag-to-request entry before calling `try_submit`, because the backend can finish inline. On synchronous rejection it removes the provisional entry and recovers the original request. Accepted tags must remain unambiguous through unread completion dispatch; duplicate outstanding tags are rejected. A frontend must not release its pending BIO merely because its waiting task abandons a result.
+The frontend installs its tag-to-request entry before submission because the backend can finish inline. Synchronous rejection removes that entry and recovers the original request. Accepted tags remain reserved through unread completion dispatch, including results saved locally by cancellation. Duplicate outstanding tags are invalid. Abandoning a waiter does not release an accepted BIO or other protocol owner.
 
-Encoding borrows the original value and reserves provisional buffer slots. One host service captures and validates the wire form, acquires page leases and commits acceptance before calling the handler inline. Rejection rolls back all provisional ownership. An accepted request is never returned as a rejection because its backend later fails. The returned request sequence fits the nonnegative service result; exhaustion must fail permanently rather than reuse a live or stale identity. Exact queue-handle and generation packing remains part of the shared ABI definition.
+Encoding first preflights total buffer count and page limits, then reserves a tag credit and provisional image slots. One service captures metadata, acquires host leases, and commits acceptance before calling the handler. Rejection unwinds provisional resources on both sides. A later backend failure is a completion, never synchronous rejection. Queue IDs are monotonically allocated within the instance; sequences start at one within each queue and fit a positive `i64`. Exhaustion fails instead of wrapping.
 
-`WouldBlock` means that reserved request credits or buffer slots are temporarily occupied. A request exceeding the queue’s total slots, page limit or wire bound is permanently invalid. A completion credit becomes reusable when its completion is consumed or safely discarded on close. A buffer slot becomes reusable only when its return is processed, even if the request credit was released earlier.
+A per-queue atomic admission gate stays held through handler return. It is not a spin lock: another submitter receives `EAGAIN` instead of waiting. The host records that contention and publishes `CAPACITY_AVAILABLE` when the gate clears, including the race where it cleared just before the contender registered demand. Accepted handlers therefore enter in sequence order with no framework lock held. A caller must preserve any stronger ordering across rejected attempts itself.
 
-`try_pop_completion` also handles buffer returns when no completion exists. One host `POP` returns zero or one completion, up to 16 slot numbers and a flag indicating more returns. The image drops the corresponding pending frame references before returning. A remaining-return flag must keep queue service pending; `None` is not proof that cleanup is finished. Each drain has a bounded page-release cost determined by 16 slots and `max_buffer_pages`.
+`WouldBlock` also covers occupied request credits or buffer slots. A request exceeding total slot capacity or the per-buffer page limit is permanently `Invalid`. A request credit is reusable after successful completion consumption; a buffer slot is reusable after its return is acknowledged and the image removes its pending frame owner. These are independent limits.
 
-`cancel` records cancellation if the request is still outstanding; success means that the request was marked, not that I/O stopped. Repeated cancellation of an outstanding request is idempotent. A completed, consumed or unknown request yields `ENOENT`. The backend observes the mark through `is_cancelled`; it can stop unstarted work, but submitted I/O retains its buffers until the adapter proves access has ended. Cancellation racing retirement cannot publish a second result. The image wrapper also drains a bounded return batch, using `POP` if necessary without losing a completion encountered during that drain.
+`try_pop_completion` consumes zero or one completion and processes up to 16 buffer returns in the same `POP`. It can release frames while returning `None`. The host checks pending returns during rearm, so `None` is not proof that all cleanup finished. Frame owners are extracted under the image queue lock and dropped after unlocking. Concurrent consumers receive each completion and return at most once.
 
-`RequestError::BackendDropped` is the result of dropping an unfinished request or completer. `RequestError::ReplyTransfer` reports failure to encode a reply. `RequestError::Cancelled` reports retirement after cancellation or queue closure as applicable. Generic completion is independent of buffer return. The Block backend must uphold its stronger access-before-completion rule on error paths too; the [backend chapter](backend-framework.md#the-backend-request-handle) identifies the remaining drop-path limitation.
+`cancel` marks a host request record that has not completed; repeating it is idempotent. Completed, consumed, and unknown sequences return `ENOENT`, and an ID from another queue is rejected by the image. A cancellation mark observed before result publication changes that result to `RequestError::Cancelled`. A result that is already published stays unchanged. Cancellation does not stop Linux I/O.
 
-A return latches `BUFFER_RETURNED` and triggers the same notification route as a completion. Publication order does not force image release order: a completion may reach the frontend before an earlier return has freed its image slot. For a protocol requiring return before completion, the result proves host access ended, not that all local slot capacity has already been restored. The [drain and rearm loop](interrupts.md#draining-and-re-enabling-notifications) handles returns independently of replies.
+The image wrapper performs a separate `POP` after `CANCEL`, even if cancellation failed. It saves any completion encountered in a local backlog, whose entries were reserved when the queue opened, and retains its tag until normal dispatch. This drains returns without losing an unrelated result. `CancelError` aliases `TransportError`, carrying the positive errno.
 
-`Queue<P>` must be `Send + Sync` for supported protocols, with concurrent completion consumers each receiving a result at most once. Queue methods must support concurrent callers without duplicating completions or slot release. Image slot bookkeeping shared with IRQ dispatch requires local virtual-interrupt exclusion and synchronization across vCPUs. Extract returned segment owners under that lock and drop them after unlocking. Host state reachable from completion callbacks uses hardware-interrupt-safe locks. Neither side holds its metadata lock across a backend call, a payload copy or a sleeping service. Per-queue submission serialization must preserve handler invocation order even when several vCPUs submit; its implementation cannot depend on holding a spin lock through the handler.
+Dropping an unfinished request or completer publishes `RequestError::BackendDropped`; reply encoding or decoding failure is `RequestError::Transfer`. Closing or cancellation overrides a result published after the mark. Closing also replaces unread endpoint-bearing replies with `Cancelled` and removes their provisional endpoints. Finishing an unsplit request first drops its message. A split completer can finish while another owner retains buffers; [Block’s stronger contract](backend-framework.md#the-backend-request-handle) must be upheld by its adapter.
 
-Closing the last frontend handle stops acceptance and marks outstanding work cancelled. Backends still own their accepted requests and leases until they finish or drop them. Unread results are disposed of with their resources. If image slots remain occupied, the image half retains the slot table on its global closed-queue list and drains returns from vOSTD’s IRQ path. Live queues are drained only by their normal queue APIs. Host records remain alive while requests, leases, service calls or delivery operations reference them; closing does not wait for I/O.
+Cancellation marks the request, and the framework then calls `Backend::cancelled`, as it does after `CLOSE_QUEUE`. A backend that holds requests while it waits for an event, as Vsock holds posted receives, completes the marked ones in that callback. The callback runs without framework locks, must not sleep or allocate, and can race with `handle`; a backend that retains requests checks the mark under the same lock that serializes insertion with the callback. The default implementation does nothing, which suits a backend whose requests always end on their own, as Block’s do.
+
+The callback publishes the cancelled completions. A request’s host record and credit are released when the frontend pops its completion, as for any other request.
+
+Image metadata uses local virtual-interrupt exclusion and a lock shared across vCPUs. Host completion state uses IRQ-saving locks. Neither side holds a metadata lock through a backend handler or a sleeping service. Image `POP` does hold its state lock across the bounded non-sleeping service; the host similarly serializes its private pop buffer and output copy under its queue lock. An ABI failure in a queue’s pop or notification operations panics rather than silently reporting an empty queue. A `PipeObserver` instead reports a failed readiness query as a locally closed pipe, a failed event query as no events, and a failed rearm as success, because an endpoint can legitimately disappear under an observer.
+
+Dropping `Queue<P>` stops host acceptance and marks occupied records cancelled. Host owners retain accepted work; closing does not wait for I/O. Unread endpoint replies are retired safely. The image rebinds the host queue to its preallocated cleanup line and marks the existing registry entry closed. Device interrupts and timer ticks each attempt one bounded batch per closed queue. `RETIRE_QUEUE` succeeds only after every request record and slot is free; it then releases the host registry reference, permitting a replacement queue. Live queues remain the frontend’s draining responsibility.
 
 ## The image–host service interface
 
-TypedIO adds one function at the end of `struct klet_services` in `endovisor/kernelet.h` and its Rust counterpart in `vostd/src/abi.rs`. The shared `KLET_VERSION` stays `0` during prototyping. Rebuild both sides and host tools together after changes.
+Every operation uses one entry appended to C’s `klet_services` and vOSTD’s `Services`. The shared `KLET_VERSION` stays 0 during prototyping; rebuild the module, image, and host tools together.
 
-*Proposed service-table entry. Operations and record definitions belong to one shared ABI definition used by both halves.*
+*Simplified from `endovisor/kernelet.h` (`klet_services`): the TypedIO entry.*
 
 ```c
 s64 (*typed_io)(u64 op, u64 a0, u64 a1, u64 a2, u64 a3);
 ```
 
-The service stub switches to the carrier’s Linux stack and enters `klet_svc_body`, which calls the Rust host dispatcher with the authenticated instance and vCPU. No Rust trait object or closure crosses this boundary. All pointer arguments denote image-call storage retained for the synchronous call; the host validates identifiers and lengths and performs bounded copies. It must reject addresses outside permitted instance mappings or use appropriate fault-safe copy helpers without granting authority through arbitrary pointers. A copy failure cannot leave a partially accepted request.
+The service runs on the carrier’s Linux stack and passes authenticated instance/vCPU identity to `tio_service`. No trait object or closure crosses the image ABI. `typedio/core/src/abi.rs` is the authority for operation numbers, records, limits, and flags. All integers are little-endian. Unused arguments and reserved fields must be zero; results are nonnegative values or negative Linux errno.
 
-The table specifies the operation contract. “May sleep” describes host execution, not waiting for I/O completion. Calls that may sleep require virtual interrupts enabled. Non-sleeping operations cannot allocate; publication and notification use preallocated records.
+The C copy helpers check that each bounded control transfer lies within grant data, an image segment with appropriate write permission, or a retained guest stack. They then perform a fault-safe copy. This checks instance membership as well as fault safety. Buffer descriptors undergo the stronger backed-data-page pinning check; an arbitrary control pointer does not grant a page lease. Pipe-reservation addresses are host-issued authority, not guest-supplied control storage.
 
-| Operation | Arguments | Result | May sleep |
-|---|---|---|---|
-| `DISCOVER` | Protocol ID, index, output `DeviceInfo` | `0`; `-ENOENT` past the last match | No |
-| `GET_CONFIG` | Attachment, output buffer, length | Stored configuration wire or error | No |
-| `OPEN_QUEUE` | Attachment, input `QueueOptions` | Nonnegative queue ID or negative errno | Yes |
-| `CLOSE_QUEUE` | Queue ID | Stop acceptance; cancel on backend retirement | No |
-| `SUBMIT` | Queue ID, wire pointer, wire length, tag | Nonnegative sequence; `-EAGAIN` for capacity; other negative errno for rejection | Yes |
-| `POP` | Queue ID, output `PopOut` | `0` or `1` completions, plus up to 16 returns and a more-returns flag | No |
-| `CANCEL` | Queue ID, request ID | `0` if marked; `-ENOENT` otherwise | No |
-| `BIND_IRQ` | Source ID, line identity | Establish notification binding or error | No |
-| `TAKE_EVENTS` | Source ID | Take latched event flags | No |
-| `REARM` | Source ID | Armed, or retry because work remains | No |
-| `PIPE_RESERVE` | Endpoint ID, requested extent and output record | Host range and length, or unavailable/error | No |
-| `PIPE_COMMIT` | Endpoint ID, reservation identity, byte count | Publish progress or terminal error | No |
-| `PIPE_SET_INTEREST` | Endpoint ID, interest mask | Update notification interest or error | No |
-| `PIPE_CLOSE` | Endpoint ID | End the endpoint role | No |
+| Operation | Number | Arguments after `op` |
+|---|---:|---|
+| `DISCOVER` | 0 | protocol ID, matching index, `DeviceInfo*`, 0 |
+| `GET_CONFIG` | 1 | attachment, output bytes, exact length, 0 |
+| `OPEN_QUEUE` | 2 | attachment, ABI `QueueOptions*`, 0, 0 |
+| `CLOSE_QUEUE` | 3 | queue, 0, 0, 0 |
+| `SUBMIT` | 4 | queue, wire pointer, exact length, tag |
+| `POP` | 5 | queue, `PopOut*`, mode, 0 |
+| `CANCEL` | 6 | queue, sequence, 0, 0 |
+| `BIND_IRQ` | 7 | source, line or `UNBOUND`, 0, 0 |
+| `TAKE_EVENTS` | 8 | source, mode, 0, 0 |
+| `REARM` | 9 | source, mode, 0, 0 |
+| `PIPE_RESERVE` | 10 | endpoint, byte limit, `PipeReservation*`, 0 |
+| `PIPE_COMMIT` | 11 | endpoint, token, byte count, 0 |
+| `PIPE_SET_INTEREST` | 12 | endpoint, mask, byte threshold, 0 |
+| `PIPE_CLOSE` | 13 | endpoint, 0, 0, 0 |
+| `RETIRE_QUEUE` | 14 | closed queue, 0, 0, 0 |
+| `PIPE_READINESS` | 15 | endpoint, `PipeReadiness*`, 0, 0 |
+| `PIPE_CANCEL` | 16 | endpoint, token, 0, 0 |
+| `PIPE_COPY` | 17 | endpoint, `PipeCopy*`, 0, 0 |
 
-`DeviceInfo` contains `attachment: u32`, `abi_version: u32`, three `u64` digests and `config_len: u32`. `QueueOptions` contains the three `u32` capacities and the three digests described in [discovery](discovery-and-configuration.md). `PopOut` must contain a completion-present indication, request identity, `u64` tag, a validated result discriminator, bounded reply wire bytes, a return count, 16 `u32` slot numbers and a more-returns flag. The whole output is framework-owned until copied into call-local image storage. Fields containing reply resources require the same ownership transaction as other transfers.
+Discovery returns zero, or `ENOENT` beyond matching attachments. Configuration fetch returns zero after copying the exact stored length. Open returns a positive queue ID; submit returns a positive sequence. Pop returns zero or one completions independently of its return batch. Close, cancel, bind, and successful retire return zero; retire returns `EBUSY` while owned records remain. Rearm returns one if armed and zero if another drain is needed. `EAGAIN` denotes temporary admission pressure, `EINVAL` malformed input or incompatible definitions, `ENOMEM` setup allocation failure, `ENOSPC` exhausted queue/attachment quotas, and `EOVERFLOW` exhausted identity space.
 
-Operation numbers, `ProtocolId` width, handle/generation encoding, result discriminants, record padding/alignment and the pipe suboperation records are not yet fixed. They must be defined once in the shared ABI before independently compiling the two halves. The pipe service definition must also expose the side-effect-free readiness snapshot used by socket polling; no operation encoding for that query is assigned above. The implementation must also settle failure during output copy: it must preserve a completion for retry or dispose of it and its resources under an explicit terminal-error rule. The simple `Option<Completion<_>>` wrapper cannot silently turn a transport error into an empty queue. These are interface gaps, not permission to consume ownership on a failed copy.
+`OPEN_QUEUE` and `SUBMIT` can sleep and require virtual interrupts enabled and no spin locks. The remaining queue and notification operations are bounded and non-sleeping. Pipe metadata operations also do not sleep; `PIPE_COPY` uses the tenant fault-fixup copy and reports faults for image-side resolution after the service returns. Completion publication and buffer return use preallocated records.
 
-`SUBMIT` runs the backend handler before returning and may take sleeping locks or start Linux I/O. Its framework bookkeeping uses reserved storage, but this does not make the complete call non-sleeping. `CLOSE_QUEUE`, completion publication and buffer return must defer any sleepable final destruction using resources whose availability does not depend on a full request queue. The exact final-destruction arrangement remains to be supplied by the host implementation.
+Queue IDs stay below bit 62. Endpoint source IDs set bit 62 and occupy a separate monotonic namespace below `i64::MAX`. The low bits select one of 1024 endpoint slots, but lookup compares the full ID and requires successful delivery; stale or provisional IDs cannot access a reused slot. At most 16 endpoints transfer in one reply. `UNBOUND` is `u64::MAX`; valid IRQ line numbers are 0–255.
 
-IRQ sources are queues and pipe endpoints. The proposed line dispatcher has 256 instance-local lines and a shared pending bitmap of four atomic `u64` words passed in the boot arguments. Publication records the line bit before raising `KLET_VIRQ_LINES` on the vCPU that last bound or rearmed that source, falling back to an online vCPU. vOSTD exchanges the pending words with zero and invokes line callbacks through its IRQ entry path. Source event flags remain latched independently; `REARM` checks them under the same host synchronization as publication. [Interrupt delivery](interrupts.md) supplies the drain/rearm contract, and [byte pipes](byte-pipes.md) supplies reservation and interest semantics.
+The fixed control records include `Digests` (24 bytes), `DeviceInfo` (40 bytes), ABI `QueueOptions` (40 bytes), `BufferDescriptor` (24 bytes), and `PopOut` (4192 bytes). ABI queue options add a zero reserved field and the three digests to the public image options. `PopOut` contains sequence, tag, error discriminator, reply length, return count, a more-returns flag, 16 `u32` slot numbers, and up to 4096 reply bytes. Error zero denotes a reply; 1, 2, and 3 denote `Cancelled`, `BackendDropped`, and `Transfer` with no reply bytes. The image pops into a `PopOut` on the heap, because the record is larger than a page and completions are popped from interrupt callbacks and from deep call chains on 32 KiB task stacks. Each queue keeps one such allocation for reuse. It allocates another only when the spare one is in use, which happens while a cancellation holds a saved completion or while two callers drain at once.
+
+`POP` mode 0 copies the whole zero-filled record. Mode 1 copies only the 96-byte header/return area and the live reply bytes, avoiding a 4 KiB copy for small replies. Output storage must still accommodate the full record. Either mode consumes nothing if the copy faults; callers ignore the entire output on error. Successful copying acknowledges returns, frees the result credit, and activates transferred endpoints. The image uses prefix mode and treats a transport failure as fatal.
+
+Queue `TAKE_EVENTS` accepts mode 0: it takes causes and suppresses delivery. Queue `REARM` mode 0 checks for causes, completions, and returns before arming. Mode 1 clears causes and checks records atomically; `Queue::take_events_and_rearm` uses this combined acknowledgement after draining. Callers must retry blocked submissions because that mode consumes capacity causes even when it reports more work. Endpoint `TAKE_EVENTS` additionally accepts mode 1, which takes causes and rearms atomically without changing outstanding demand; endpoint `REARM` accepts only mode 0.
+
+Pipe reservations return a contiguous host address, length, and non-reused token. `PIPE_CANCEL` releases a matching claim without progress. `PIPE_READINESS` samples byte count, terminal flags, and capacity without reserving storage. `PIPE_SET_INTEREST` requests one notification at a threshold, immediately if already satisfied; concurrent requests coalesce at the minimum threshold. Terminal state remains observable after event consumption. These contracts are detailed in [Byte pipes and reservations](byte-pipes.md).
+
+`PIPE_COPY` combines reservation, direct tenant-memory copy, and commit for at most 1 MiB and one contiguous ring prefix. `PipeCopy` supplies tenant address, length, direction/peek flags, and output byte count, fault code, and commit status. Copy faults commit the successful prefix; no reservation survives the call. An ordinary contiguous socket transfer therefore needs one service and one payload copy per prefix, with no intermediate buffer. Vectored and kernel-buffer transfers retain the separate reservation path. Unlike `POP`, a failed final `PipeCopy` output copy cannot undo already committed payload progress; the trusted image supplies stable call-local output storage.
+
+The boot arguments supply a shared pending-lines record containing four atomic `u64` words in a 64-byte-aligned object. The host publishes a line bit before raising `KLET_VIRQ_LINES`, targeting the last binding/rearming vCPU or another online carrier. vOSTD claims bits while retaining line owners and invokes callbacks through its IRQ entry path. Callback context uses a default `TrapFrame`, not captured hardware registers. `LINES` does not request preemption; scheduler wakeups request it when necessary. [Interrupt delivery](interrupts.md) describes route ownership and draining.

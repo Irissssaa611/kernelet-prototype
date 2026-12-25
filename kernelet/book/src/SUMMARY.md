@@ -74,5 +74,6 @@
 - [Future devices](typedio/future-devices.md)
 - [Alternatives and related work](typedio/alternatives-and-related-work.md)
 - [Performance hypotheses and validation](typedio/performance-and-validation.md)
-- [Implementation plan](typedio/implementation-plan.md)
+- [Performance results](typedio/performance-results.md)
+- [Implementation status](typedio/implementation-plan.md)
 - [Open questions](typedio/open-questions.md)

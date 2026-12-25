@@ -1,54 +1,73 @@
 # Device discovery and configuration
 
-A frontend discovers the attachments authorized for its kernelet, reads their immutable configuration and opens bounded request queues. A **device attachment** is the host record binding one protocol, one backend and its effective configuration to an instance. A `Device<P>` is the image’s validated handle to that record.
+A frontend discovers the devices authorized for its kernelet, reads their immutable configuration, and opens bounded request queues. A **device attachment** binds one protocol, one backend, and its effective configuration to a sandbox. A `Device<P>` is the image’s validated handle to that record.
 
 <div class="background">
 
-**Protection: capabilities.** A capability is a handle granting specified operations on a resource. Private constructors prevent safe image code from forging TypedIO handles. The host still resolves every received identifier against its own instance records: an integer sent through the ABI is not itself proof of authority.
+**Protection: capabilities.** A capability grants specified operations on a resource. Private constructors prevent safe image code from forging TypedIO handles. The host nevertheless resolves every received identifier against the submitting instance’s records; an ABI integer alone is not authority.
 
 </div>
 
-The **holder**, the host process controlling the sandbox descriptor, configures devices through `KLET_ATTACH_DEVICE` before the first carrier starts. The existing declaration is in `endovisor/uapi/endovisor.h`; `endovisor/sandbox.c` currently returns `EOPNOTSUPP`. TypedIO extends that ioctl and the userspace helper rather than obtaining device configuration from the image.
+The **holder**, the host process controlling the sandbox descriptor, attaches devices with `KLET_ATTACH_DEVICE` before the first carrier starts. The caller must belong to the sandbox’s control group. The sandbox mutex serializes attachment against startup and teardown; an already started or dying sandbox returns `EBUSY`. Attachments cannot be added, removed, or replaced afterwards.
 
-A backend factory registered at module initialization constructs the backend and `P::Config` from the holder’s parameters and the retained host resource. It validates the parameters, derives actual capabilities, applies restrictions and stores the resulting configuration wire form in the attachment. Discovery returns that stored value; it does not recompute geometry or transfer a unique resource each time.
+*Unchanged from `endovisor/uapi/endovisor.h` (`klet_device`, `KLET_ATTACH_DEVICE`).*
 
-| Attachment | Holder input and constructor responsibility |
+```c
+struct klet_device {
+	__u32 type; // `enum klet_device_type`
+	__s32 fd;
+	__u32 flags; // `KLET_DEVICE_*`
+	__u32 value;
+};
+#define KLET_ATTACH_DEVICE _IOW(KLET_IOC, 0x11, struct klet_device)
+```
+
+The record is 16 bytes. `KLET_DEVICE_READONLY`, flag bit 0, restricts Block or RAM-disk writes. A successful attach returns the nonnegative attachment index; errors return negative Linux errno internally and follow ordinary ioctl error reporting to userspace.
+
+| Type | Holder input |
 |---|---|
-| Block | An open regular-file or block-device descriptor and optional `KLET_DEVICE_READONLY`; take an independent file reference, derive capacity and transfer properties, and enforce the effective access policy. |
-| RAM disk | A size in bytes; allocate zeroed backing charged to the sandbox and construct block configuration for that size. |
-| Vsock | A context identifier (CID), the address of this kernelet in Vsock routing; require CID at least 3 and uniqueness among live sandboxes. CID 2 denotes the host. |
+| `KLET_DEVICE_BLOCK` (1) | Regular-file or block-device `fd`; `value = 0`; optional read-only flag |
+| `KLET_DEVICE_RAMDISK` (3) | `fd = -1`; byte size in `value`; optional read-only flag |
+| `KLET_DEVICE_VSOCK` (4) | `fd = -1`; context ID in `value`; zero flags |
 
-The constructor must reject invalid or unrepresentable inputs and roll back resource references, allocations and CID reservations on failure. A Vsock CID must fit the socket address representation; it cannot be silently truncated. The precise ioctl extension for RAM-disk size and CID remains to be defined while preserving the current layout where possible. The existing ioctl has only type, file descriptor, flags and padding, so the book does not imply that those new inputs already have a binary encoding. Subrange policy, additional peer restrictions and configurable attachment limits likewise need explicit UAPI fields before holders can request them.
+A factory registered at module initialization validates the input, retains resources, constructs the backend, and encodes its configuration once. Failed construction exposes no attachment. A RAM disk is zeroed, nonempty, sector-aligned, and at most 1 GiB. A Vsock **context ID** (CID) addresses the kernelet in host routing: valid assigned CIDs are 3 through `u32::MAX - 1`, unique among live attachments; CID 2 identifies the host. `KLET_DEVICE_NET` is declared but unsupported.
 
-Attachment setup and first startup must share a cutoff: after the sandbox starts, no attachment can be added, replaced or removed. The attachment identity and advertised configuration remain stable until shutdown. Host files and devices can nevertheless fail or change externally; stable identity does not guarantee successful I/O. Backends must return device errors for unavailable resources and reject unusable queue opens. The initial design supplies no live configuration-change notification or recovery policy.
+For Block, the adapter takes its own file reference, so the holder can close its descriptor after attachment. The file must be readable and implement `read_iter`; writable attachments additionally require write permission and `write_iter`, and reject append mode. Block-device read-only state is enforced. Geometry derives from device size and alignment or, for regular files, file size and conservative filesystem-block alignment. Capacity is rounded down to that alignment. Alignments outside 512 bytes through one page are rejected.
 
-`discover<P>` enumerates the immutable attachment list in attachment-index order for protocol `P`. An index identifies an attachment only within the calling instance. Discovery claims no device and invalidates no earlier handle. Repeated successful calls yield new handles to the same attachments. The vector-returning API exposes handles only after validating the whole result; an allocation, compatibility or configuration-decoding error returns no handles from that call.
+**Current limitation.** Attachment configuration is immutable, but the backing file or device is not frozen. External truncation, shared writes, removal, and file-flag changes can affect later I/O. There is no exclusive-use policy, configuration-change notification, arbitrary sub-file extent, or holder-configurable peer restriction. The ioctl exposes neither queue quotas nor pipe-capacity tuning.
 
-The fixed discovery header contains the attachment index, ABI version, configuration length and the three type digests. The image validates that header and checks the length and digests before decoding `P::Config::Wire`. The validated binding belongs to `Device<P>` before `config()` is exposed and passes into each `Queue<P>`. Queue opening checks the binding again. The initial design has no optional-feature negotiation: matching definitions and explicit configuration limits determine supported behavior.
+`discover<P>` enumerates matching attachments in attachment-index order. It claims no device, and repeated calls return handles to the same records. For each attachment it checks `DeviceInfo`, then fetches and decodes the exact configuration wire. A failure returns no handles from that discovery call.
 
-`KLET_VERSION` stays at `0` during prototyping. Its equality cannot establish compatibility between arbitrary builds; the endovisor, host tools and images must come from the same revision. Type digests detect definition mismatches, but not every change to generator code, resource hooks or semantics. Protocol identifiers and the discovery record’s exact field layout must be fixed in the shared ABI; the design does not define an independent version-evolution policy.
+`DeviceInfo` contains the attachment index, TypedIO ABI version, configuration length, three type digests, and a zero reserved field. The image checks the ABI version, the configuration length, the three digests, and the reserved field before exposing `config()`, and uses the attachment index that the host reported to fetch the configuration. Queue opening supplies the same digests for a second host check. TypedIO’s `abi::VERSION` is currently 1; the shared image/UAPI `KLET_VERSION` remains 0 during prototyping. Neither number permits arbitrary mixed revisions: rebuild the endovisor, host tools, and images together. There is no optional-feature negotiation or independent protocol-evolution policy.
 
-A handle authorizes only its designated resource and operations. It does not waive queue limits, resource state checks or backend validation. Buffer acceptance resolves currently backed data pages through the submitting instance’s private grant records and acquires page references. Tenant page mappings do not supply that check: vOSTD writes their leaves itself, as [Tenant memory on Linux’s page tables](../design/tenant-memory-on-linux-page-tables.md) explains.
-
-*Proposed discovery and opening APIs. `DiscoverError` distinguishes allocation failure, incompatible definitions and malformed configuration. `OpenError` distinguishes invalid options, incompatible binding, unavailable attachment, queue-limit exhaustion and allocation failure; their exact enum spellings are not fixed here.*
+*Simplified from `typedio/core/src/image/queue.rs` (`Device`, `discover`, `QueueOptions`). Method bodies and private fields are omitted.*
 
 ```rust
-pub struct Device<P: Protocol> { /* private binding and validated config */ }
-
+pub struct Device<P: Protocol> { /* private binding and config */ }
 pub fn discover<P: Protocol>() -> Result<Vec<Device<P>>, DiscoverError>;
-
 impl<P: Protocol> Device<P> {
     pub fn config(&self) -> &P::Config;
     pub fn open_queue(&self, options: QueueOptions) -> Result<Queue<P>, OpenError>;
 }
+pub struct QueueOptions {
+    pub depth: u32,
+    pub buffer_slots: u32,
+    pub max_buffer_pages: u32,
+}
 ```
 
-`QueueOptions` contains `depth: u32`, the maximum outstanding requests including unread completions; `buffer_slots: u32`, the number of independently retained buffers; `max_buffer_pages: u32`, the page-pointer capacity of each slot; and configuration/request/reply digests supplied by the framework. Depth must be nonzero. A buffer-carrying protocol needs nonzero slot and page limits. Host policy bounds all values and checked allocation sizes. Opening either accepts the requested capacities or reports an error; it must not silently shrink them. No universal defaults or numerical attachment maxima are specified yet.
+`DiscoverError` and `OpenError` alias `TransportError`, which carries a positive Linux errno. Invalid options or digest mismatch produce `EINVAL`, exhausted queue limits produce `ENOSPC`, allocation failure produces `ENOMEM`, and a detached instance produces `ESHUTDOWN`. Discovery ends normally at `ENOENT`.
 
-Opening reserves image state and slot halves, and host request records, wire capture storage, completion slots, slot halves with page-pointer arrays and a return-record ring. A **completion credit** reserves one result slot before acceptance, so publishing a result never waits for another result to be consumed. Queue opening uses sleepable host allocation charged with `GFP_KERNEL_ACCOUNT`. It requires virtual interrupts enabled, following vOSTD’s sleeping-service contract; a guest preemption guard alone does not prohibit a host sleep.
+`depth` bounds accepted requests including unread completions; `buffer_slots` bounds independently retained buffers; `max_buffer_pages` reserves each slot’s page-pointer capacity. Limits are depth 1–256, slots 0–1024, and pages per buffer 1–256, even when slots are zero. The public defaults are 64, 256, and 256. The host permits at most 16 attachments and 64 queues per instance, further restricted by each attachment. Capacities are accepted exactly or rejected, never silently reduced.
 
-Two-sided setup must unwind completely on failure. If image allocation or IRQ setup fails after host opening, the image closes the unused host queue and releases its local state. Framework admission bookkeeping, completion publication and buffer return use reserved storage; backend work can still allocate, sleep during submission or report I/O failure. `try_submit` is therefore not an atomic-context API merely because its framework records are preallocated.
+Opening reserves image tags, buffer slots, the entries of the saved-result backlog, one reusable pop record, a cleanup IRQ line, and an entry in the image’s fixed queue registry before opening the host queue. Host opening reserves request/result records, a private capture buffer, completion and return rings, a pop-output buffer, and per-slot page arrays. A **completion credit** is the reserved result slot for one request, so completion publication does not allocate or wait for another result to be consumed. Setup failure unwinds acquired resources.
 
-A block attachment permits one queue. Closing its last frontend handle stops new acceptance, cancels outstanding requests when their backend owners finish and discards unread results safely. Occupied image slots survive on the closed-queue cleanup list. The attachment cannot open a replacement queue until the old queue and outstanding block work are quiescent, so a new flush cannot bypass old writes. Closing and cleanup are detailed in [Request submission and completion](requests-and-completions.md).
+Queue opening requires task context, enabled virtual interrupts, and no spin locks. Submission has the same sleeping-service constraints even though framework admission uses reserved storage: backend preparation can allocate and Linux submission can take sleeping locks. Nonblocking queue admission does not mean atomic-context execution.
 
-`BlockConfig` exposes capacity in 512-byte sectors, logical-block size in bytes, maximum segments, maximum request bytes and read-only policy. These are distinct limits: sector numbering does not remove logical-block alignment requirements. The block protocol has a compile-time maximum of 32 segments; effective limits may be smaller. Vsock configuration exposes its constructor-assigned identity and effective connection/pipe limits. The [Block declarations](block.md) and [Vsock declarations](vsock.md#protocol-types-and-addressing) give the proposed fields and frontend rules. Flush capabilities, complete target-alignment restrictions, default limits and cross-peer pipe-capacity policy still need explicit definitions before these become complete implementation interfaces.
+Block and RAM-disk attachments permit one queue. The closed queue remains counted until `RETIRE_QUEUE` confirms that requests, leases, completions, and returns have drained. A replacement queue therefore cannot introduce a flush ahead of the old queue’s writes. Vsock permits two control queues; the frontend separates sends from posted receives so held receive requests cannot exhaust send credits. The common queue ABI does not assign queue roles.
+
+`BlockConfig` advertises capacity in 512-byte sectors, logical-block size, maximum segments, maximum request bytes, read-only policy, and flush support. Both backends advertise up to 32 segments and 1 MiB per request. RAM-disk flush orders volatile copies and does not provide power-loss durability. `VsockConfig` advertises CID, attempt epoch, 128 flows, 1 MiB pipes per direction, two control queues, and maximum control depth 256. The attempt epoch distinguishes connection attempts from successive attachments that reuse a CID. The current Asterinas Vsock frontend selects the first discovered attachment and opens queues of depth 32; Block registers all discovered disks.
+
+The Asterinas launcher attaches devices before starting carriers. `ASTER_BLOCK` names the outer Linux backing path; the launcher tries `O_DIRECT` and falls back to buffered open when direct open is unsupported. `ASTER_BLOCK_RO=1` restricts disk writes, including RAM-disk writes. `ASTER_RAMDISK_MIB` selects RAM-disk size, with zero disabling it; `ASTER_VSOCK_CID` selects the CID. No device is attached by default. `ASTER_VSOCK_SPIN=0` adds `typedio_vsock_spin=0` to disable guest adaptive polling; `ASTER_HOST_VSOCK_SPIN_US` sets the host module’s polling limit from 0 through 50 microseconds, default 20. The [Vsock chapter](vsock.md#data-path-and-waiting-policy) explains that CPU/latency tradeoff.
+
+The integration targets are `make -C kernelet typedio-block-test`, `make -C kernelet typedio-vsock-test`, and `make -C kernelet typedio-vsock-bench`. The block test writes its selected disk; its default disposable RAM disk avoids modifying a holder’s persistent storage. Tests cover one and two vCPUs and require clean sandbox teardown and module unload. [Performance results](performance-results.md) reports measurements separately from these functional checks.

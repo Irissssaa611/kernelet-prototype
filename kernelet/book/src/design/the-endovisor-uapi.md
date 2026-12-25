@@ -552,7 +552,7 @@ The endovisor charges the allocation to the sandbox memory cgroup.
 //   The endovisor takes its own reference to the file;
 //   the caller may close `fd` afterwards.
 //   The file must be readable, and writable unless `flags` has `KLET_DEVICE_READONLY`.
-//   It must not be open for appending.
+//   A writable disk's file must not be open for appending.
 //   I/O bypasses the host page cache if the caller opened the file with `O_DIRECT`.
 // - `KLET_DEVICE_RAMDISK` is a disk backed by host memory, charged to the sandbox's control group.
 //   `fd` must be -1, and `value` is the size in bytes:

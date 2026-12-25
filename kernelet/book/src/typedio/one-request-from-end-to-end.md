@@ -1,83 +1,71 @@
 # One request from end to end
 
-A TypedIO frontend submits a Rust value describing an operation. The image half of the framework and vOSTD retain its local storage; the host half validates transfer, retains Linux pages and dispatches the backend. The backend implements device policy through Linux adapters. This overview follows a 4 KiB block read.
+A TypedIO frontend submits a Rust value describing an operation. The image half retains its local storage; the host half validates the transfer, retains Linux pages, and dispatches the backend. The backend implements device policy through Linux adapters. This overview follows a 4 KiB block read from an Asterinas block-I/O request (BIO).
 
 ## The frontend submits a request
 
-*Proposed frontend example. `buffer` is a bidirectional `DmaStream` containing at least 4 KiB, and `sector` is a valid block-protocol sector. Device selection, the pending table and `wait_reply` belong to the frontend.*
-
-```rust
-let devices = discover::<BlockProtocol>()?;
-let device = select_device(&devices)?;
-let queue = device.open_queue(options)?;
-let frontend = BlockFrontend::new(queue)?;
-
-let destination = KletBuf::<Writable>::new(&buffer, 0..4096)?;
-let pending = frontend.submit(BlockRequest::Read {
-    sector,
-    buffers: [destination].try_into()?,
-})?;
-let reply = wait_reply(pending)?;
-```
-
-`BlockProtocol` names configuration, request and reply types shared by both builds. Discovery checks their definition digests and obtains the immutable configuration constructed by the backend when the holder attached the disk. Opening the queue reserves request credits, buffer slots and result storage. Frontend initialization also installs the completion worker and IRQ binding needed by `wait_reply`.
+At boot, `asterinas/typedio/block.rs` discovers `BlockProtocol` attachments, opens one queue per disk, and registers devices beginning with `/dev/vda`. Discovery checks the configuration, request, and reply type digests before exposing the immutable configuration. Opening reserves request credits, buffer slots, and result storage. A request credit remains occupied until its completion is consumed.
 
 <div class="background">
 
-**OSTD: DMA and BIOs.** A DMA object owns storage prepared for device access. Streaming DMA APIs include synchronization calls around transfers. An Asterinas block-I/O request (BIO) owns buffer segments, and `SubmittedBio` retains that request until the frontend completes it. The current segments expose `dma_slice()`, a `Slice<DmaBuffer<FromAndToDevice>>`, whose backing may be direct, pooled or arena storage.
+**Asterinas: BIO storage.** A BIO groups an operation, sector range, and buffer segments. `SubmittedBio` retains the submitted request until the driver calls `complete`. Each segment exposes a slice of `DmaBuffer<FromAndToDevice>`, which may own a direct DMA stream or a suballocation from a pool or arena. Retaining the BIO keeps those suballocations unavailable for reuse.
 
 </div>
 
-vOSTD’s DMA module is currently a stub. TypedIO requires a grant-backed implementation over `USegment`, a set of references to untyped frames. In this profile the host accesses the same pages; preparation is not a physical-device DMA mapping. [`KletBuf`](kernelet-buffers.md) holds a clone of the frame references and the exact byte range. For a read, `Writable` authorizes host writes. It does not revoke the frontend’s other aliases.
+The frontend validates the request’s size, alignment, capacity, and access policy. It submits inline from `enqueue` when the caller is outside atomic context, no earlier BIO is staged or being submitted, and a pending slot is free. Otherwise it stages the BIO for a submission worker. The stage is unbounded because BIO callers treat refusal as an I/O error rather than backpressure; a bounded stage caused `fsync` to fail with `EBUSY`. A BIO never overtakes an earlier accepted BIO. In particular, a flush stays behind every write accepted before it.
 
-The actual block frontend exports each BIO slice with its slice and pool offsets included. It retains the submitted BIO until completion to prevent the pool range from being reused. Independently, image-side pending frame references prevent freeing or retyping the frames while the host owns the buffer. The pool-export path is a required integration addition; the plain stream example does not imply that every current pool variant already exposes it.
+For each BIO slice, `DmaBuffer::retained_range` composes the slice and pool offsets and returns covering untyped frames plus a relative byte range. `KletBuf::from_owned_segment` consumes that retained range without another frame clone. A read carries `KletBuf<Writable>`: `Writable` permits host writes, not exclusive ownership of the bytes. vOSTD’s DMA storage is implemented over `USegment`, a segment of reference-counted untyped frames; this preparation does not map a physical device.
 
-Before calling `try_submit`, the frontend assigns a `u64` request tag and installs its pending entry. The framework encodes a borrowed request, reserves slots holding segment clones and performs one host call. Success transfers ownership to the host and drops the original request; rejection rolls back reservations and returns it intact. The tag entry is removed on rejection. The call may sleep in the backend’s submission work, but does not wait for the read to finish. `wait_reply` performs that wait in the frontend.
-
-## The backend performs the request
-
-The host backend is safe Rust linked into the C endovisor module. A factory constructs it from the holder’s attached file and parameters before startup. The backend receives a reconstructed `BlockRequest`; it never reads an image-local Rust object.
-
-Inside `SUBMIT`, the framework first copies the wire metadata into a private snapshot and validates its fields. For each buffer, it checks the slot, length arithmetic, data-page bounds and page count. An address inside the grant’s maximum reservation is insufficient: metadata, holes and transitional pages are rejected. The pin helper resolves each page through the instance’s private records and acquires Linux page references while synchronized against reclaim and teardown.
-
-Only then does the host commit acceptance and call `Backend::handle` inline on the submitting carrier’s Linux stack, with no framework lock held. The framework validates transfer structure and instance authority. The backend separately checks sector ranges, alignment, operation permissions and read-only policy.
-
-*Proposed read dispatch, after the block sequencer has made this request eligible. `target` is a trusted file-I/O adapter. It owns the buffers until Linux access ends, drops them, and then invokes the closure.*
+*Simplified from `asterinas/typedio/block.rs` (`request`). Buffer construction and error handling are omitted.*
 
 ```rust
-let (message, completer) = request.into_parts();
-if let BlockRequest::Read { sector, buffers } = message {
-    target.read(sector, buffers, move |status| {
-        completer.finish(BlockReply { status });
-    });
+let sector = Sector(
+    bio.sid_range()
+        .start
+        .to_raw()
+        .checked_add(bio.sid_offset())
+        .ok_or(TransferError::Invalid)?,
+);
+BlockRequest::Read {
+    sector,
+    buffers: buffers(bio)?,
 }
 ```
 
-The **completer** is the single right to finish an accepted request. The adapter retains it for the result callback and retains the buffers for Linux access. It constructs page vectors from the leased Linux pages and invokes the file operation, deferring a blocking operation to a worker. The full [block backend](backend-framework.md#example-a-block-backend) also orders flushes relative to writes.
+The frontend installs the BIO in its pending table before calling `Queue::try_submit`, because completion can arrive before submission returns. Encoding borrows the request, reserves image slots holding independent frame references, and forms a bounded wire record. One `SUBMIT` service captures that record. Rejection rolls back both halves and returns the original request; temporary pressure restores the BIO at the head of staging. Acceptance lets the image drop the original message while pending slots retain its frames. The service may sleep during submission but does not wait for I/O completion.
 
-Host copies and Linux adapters use the retained pages, never the original grant addresses after acceptance. Ballooning or sandbox teardown can remove those addresses without invalidating the lease. Returning a buffer drops its Linux references and publishes a slot-number return record. Host code never invokes an image allocator or destructor. The image later drops its own pending segment when processing the return.
+## The backend performs the request
 
-For Block, the adapter ends all access and drops its buffers before finishing the request, including on I/O failure. The frontend can then complete the BIO without allowing later pool reuse to race that I/O. Generic TypedIO permits a backend to keep a buffer after its reply; that behavior would violate the block protocol even though the page lease still prevents physical-page freeing.
+The host backend is safe Rust linked into the C endovisor module. A factory constructs it from the holder’s attachment before startup. The backend receives a reconstructed `BlockRequest`, never an image-local Rust object.
+
+Inside `SUBMIT`, the framework copies metadata into a private, preallocated snapshot. It checks the queue, tag, completion credit, and each buffer’s length, access, slot, and page span. The C pin helper rejects metadata pages, holes, and transitional grant entries. Under `grant_lock`, it resolves the covered pages and acquires Linux references before reclaim can remove the grant’s last reference. Partial failure releases provisional references without publishing buffer returns.
+
+Acceptance commits the leases before `Backend::handle` runs inline on the submitting carrier, the Linux task running the vCPU. An admission gate permits one handler per queue; concurrent contenders receive `EAGAIN` and a later capacity notification. No framework lock spans the handler. Backend validation separately checks the disk extent, alignment, read-only restriction, and operation support.
+
+For a file-backed disk, `BlockTarget::read` prepares an owned I/O record, page vectors, worker continuation, and completion policy. The safe sequencer starts the record when preceding barriers permit it. The C adapter presents the leased pages through a Linux file iterator. Eligible direct I/O starts with `IOCB_NOWAIT`; buffered I/O, requests needing block-layer splitting, flushes, and retries that cannot proceed immediately run on reserved workers. The [block backend](backend-framework.md#example-a-block-backend) explains the submission/callback handoff.
+
+Host access uses the retained Linux pages, never a fresh lookup through the original grant address. Ballooning or sandbox teardown can remove that address without invalidating the lease. After Linux access ends, the adapter drops every buffer before invoking the completion policy. Each drop releases Linux references and publishes a slot-number return. The policy then publishes the tagged `BlockReply`.
+
+Block requires access to end before every completion, including errors. This permits the frontend to complete the BIO and release its pool suballocations. Generic TypedIO allows a backend to retain a buffer beyond its reply; that behavior does not satisfy the Block contract. The framework has no general completion gate that enforces this stronger ordering.
 
 ## The reply wakes the frontend
 
 The host knows the request tag, not the frontend’s sleeping task. Notification and wakeup proceed as follows:
 
-1. The host publishes the tagged completion, latches the source’s event flags and sets the bound line in the instance’s pending-line bitmap before raising `KLET_VIRQ_LINES`. The target is the vCPU that last bound or rearmed the source, with an online-vCPU fallback.
-2. The proposed vOSTD line dispatcher exchanges the four bitmap words with zero and invokes registered `IrqLine` callbacks through its IRQ entry path. The line callback schedules the frontend’s worker. Current vOSTD treats `VIRQ_LINES` as a rescheduling signal; the line dispatcher and OSTD-compatible `IrqLine` API are required additions.
-3. The worker takes event flags, drains bounded batches of buffer returns even if no reply exists, dispatches completions by tag and wakes their waiters. It retries draining until rearming succeeds. If its service budget expires first, it schedules continued service without losing pending work.
+1. The host publishes a completion or buffer return and latches the queue’s event bits. If armed, it sets the bound line’s bit in the sandbox’s shared 256-line record and raises `KLET_VIRQ_LINES` on the last binding/rearming vCPU, with an online-carrier fallback.
+2. vOSTD claims pending bits while retaining the corresponding line owners, then invokes their `IrqLine` callbacks in interrupt context. Device lines do not request preemption. Only `KICK` makes that unconditional request; a callback that wakes a task goes through the scheduler’s own preemption decision.
+3. The block callback serializes drains, consumes up to 64 completions, releases returned frame references, and finds BIOs by tag. For reads it validates `sync_from_device`, then calls `SubmittedBio::complete`; interrupt-context completion queues the BIO’s preallocated block-softirq node. The submission worker handles staged BIOs, not completion draining.
+4. The callback acknowledges causes and rearms atomically with the host’s record check. Remaining work or a callback that contended for the drain lock raises a local continuation. It also wakes the submission worker when staged work can retry. A capacity-change flag catches progress while a submitter temporarily owns the staged head outside the lock.
 
-`LINES` is a coalesced summary interrupt, not a separate bit for every queue. Pending line identities and per-source event flags preserve work across coalescing. [Interrupt delivery](interrupts.md) specifies the drain/rearm handshake that prevents later completions from being stranded.
+`LINES` is a coalesced summary interrupt. Pending line identities and per-source causes preserve work across coalescing; neither is a result count. The [interrupt chapter](interrupts.md) explains notification ownership. Removing unconditional preemption avoided switching the sole runnable task to idle until the next timer tick; the measured effect is recorded in [Performance results](performance-results.md).
 
-After a successful read, the frontend performs `sync_from_device` before consuming the bytes. For the initial coherent grant profile this requires no cache maintenance; observing completion still establishes that the block adapter ended its access. A returned buffer’s pending frame references can be released later than its reply is consumed.
+For coherent grant RAM, DMA synchronization performs range validation without cache maintenance. Completion still establishes that host access ended. A return record can be processed after the associated reply: the reply proves host quiescence, while the return restores local buffer-slot capacity.
 
-Abandoning a waiter does not release accepted work. Closing a queue transfers occupied slots to image-half cleanup driven by vOSTD’s IRQ path. Death abandons image ownership and detaches notifications; host page leases survive independently, and sandbox teardown does not wait for them.
+Dropping a queue does not revoke accepted work. The image registry retains it and drains closed queues from device interrupts and timer ticks until `RETIRE_QUEUE` succeeds. Sandbox death disables host delivery and abandons image ownership; host leases survive independently, without delaying grant teardown.
 
 ## Architecture
 
-The frontend and backend decide device policy. The trusted core halves, vOSTD and C adapters establish transfer, storage lifetime and notification contracts.
-
-*Proposed layers. Both builds compile the protocol definitions; Rust owners remain local to their build.*
+The frontend and backend decide device policy. The trusted core halves, vOSTD, and C adapters establish transfer, storage lifetime, and notification contracts.
 
 ```mermaid
 flowchart TB
@@ -90,4 +78,4 @@ flowchart TB
     H -->|"Pending lines and virtual interrupt"| I
 ```
 
-The trusted computing base includes both core halves, vOSTD, the derive macro, the endovisor’s loader and C adapters, and Linux. A safe backend chooses how long to own a buffer, but does not manually retain pages or prove when Linux I/O has stopped accessing them; the adapter and framework establish those conditions. Safe Rust alone does not prove device policy, data ordering or progress.
+The trusted computing base includes both core halves, vOSTD, the derive macro, the endovisor’s loader and C adapters, and Linux. Safe backend code moves owned resources through those APIs; it does not manipulate Linux page references. Safe Rust alone does not establish device ordering, progress, or the still-incomplete [cross-kernel byte-access contract](kernelet-buffers.md#synchronization-and-host-access).

@@ -50,7 +50,12 @@ coverage; this fixture uses one sandbox.
 `make -C kernelet typedio-vsock-bench SMP=1` runs pre-filled, unverified streams
 in both directions at 4 KiB, 16 KiB, 64 KiB, 256 KiB and 1 MiB, 8 GiB per case,
 plus 200000 64-byte request/response round trips. Repeat with `SMP=2`. It prints
-a table and writes `.build/typedio-vsock/bench-cpuN/results.csv`. The controllers
+a table and writes `.build/typedio-vsock/bench-cpuN/results.csv`. The outer Linux
+VM gets one more processor than the kernelet, so the host peer has its own.
+Add `BENCHMARK=vsock/stream` to measure with the benchmark Linux configuration
+and the `release-lto` image that the comparators use; the
+[performance results](../../book/src/typedio/performance-results.md) were
+measured that way. The controllers
 are `typedio-vsock-bench-run.c`; the timed program is `vsock_bench.c` for guests
 and `klet-vsock-bench.c` for host device peers. `--fast` initializes and faults
 in buffers before timing, omitting byte pattern generation and verification.

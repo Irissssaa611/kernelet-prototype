@@ -1,30 +1,28 @@
 # Protocols and messages
 
-A **protocol** defines a device’s configuration, requests and replies. Both drivers compile that definition, but each build creates and destroys its own Rust values. `Protocol` groups the three message types; `Message` defines their transfer representation and conversion contract.
+A **protocol** defines a device’s configuration, requests, and replies. Both drivers compile that definition, but each build creates and destroys its own Rust values. `Protocol` groups the three message types; `Message` defines their transfer representation and conversion contract.
 
-The proposed `typed_io` core crate has an image half and a host half, selected by mutually exclusive Cargo features. Its image half depends on vOSTD. The common part supplies scalars, containers and the names of resource types; protocol crates compose them into device-specific structs and enums. The host build has no vOSTD DMA types. It receives a [`KletBuf`](kernelet-buffers.md) with a host page lease, not a DMA object from the image. With neither feature enabled, common-part tests use empty transfer contexts and omit resources.
+The `typed_io` core crate has mutually exclusive `image` and `host` Cargo features. The image half depends on vOSTD; the host half has no vOSTD DMA types. The common part supplies fixed-width scalars, bounded containers, and resource type names. Protocol crates compose them into device-specific messages. With neither feature enabled, common tests use empty transfer contexts and omit resource implementations.
 
-A type is **exchangeable** when its validated wire form lets the receiver construct an owned value without borrowing sender-local Rust state. Audited implementations cover the supported leaves and containers. A trusted `#[derive(Message)]` generates implementations for protocol structs and enums. Safe protocol code cannot handwrite the unsafe trait implementation.
+A type is **exchangeable** when its validated wire form lets the receiver construct an owned value without borrowing sender-local Rust state. Audited implementations cover leaves and containers. The trusted `#[derive(Message)]` generates implementations for protocol structs and enums and works in the protocol crate under `#![forbid(unsafe_code)]`. Handwriting the unsafe trait implementation is outside safe protocol code.
 
 <div class="background">
 
-**Rust: type layout.** An application binary interface (ABI) fixes representation across separately compiled code. Rust may reorder ordinary struct fields and choose an enum’s representation. `#[repr(C)]` fixes struct layout according to the target C ABI, but does not change the representations of nested fields. A generated wire struct must therefore use each field’s wire type recursively. A Rust enum is not copied directly merely because it has an explicit discriminant type.
+**Rust: type layout.** An application binary interface (ABI) fixes representation across separately compiled code. Rust may reorder struct fields and choose enum representations. `#[repr(C)]` fixes a struct’s layout according to the target C ABI but does not change nested field representations. TypedIO therefore converts every field recursively instead of copying ordinary Rust objects across builds.
 
 </div>
 
-The initial build uses the x86-64 target ABI and matching data layouts on both sides. The actual target ABI, byte order and alignment rules must agree; the processor name alone is insufficient. Generated structs use `#[repr(C)]` and declaration-order fields. Generated enums use a `u32` tag and a C-layout payload representation, such as a union of C-layout variant structs. The generator must assign and validate tags consistently in both builds. A union-free representation is acceptable when needed for compilation under `forbid(unsafe_code)`; that representation must be identical in both builds. Padding is never a field or a source of authority.
+Message wires have C layout, alignment one, no padding, and no invalid bit patterns. Fixed-width integers become little-endian byte arrays. This differs from the naturally aligned C-layout service records in `typedio/core/src/abi.rs`. The implemented service ABI targets x86-64; matching endovisor and image builds are required.
 
-*Proposed type contracts. `TypeDigest` is a 64-bit definition digest. `ProtocolId` identifies a protocol in the shared ABI. `EncodeCx` and `DecodeCx` are concrete transfer contexts selected by the enabled half; `TransferError` reports invalid data, unsupported resource transfer or exhausted transfer capacity.*
+*Unchanged from `typedio/core/src/message.rs` (`Message`, `Protocol`).*
 
 ```rust
 pub unsafe trait Message: Sized + 'static {
     type Wire: Copy + 'static;
     const DIGEST: TypeDigest;
-
     fn encode(&self, cx: &mut EncodeCx<'_>) -> Result<Self::Wire, TransferError>;
     fn decode(wire: &Self::Wire, cx: &mut DecodeCx<'_>) -> Result<Self, TransferError>;
 }
-
 pub trait Protocol: 'static {
     type Config: Message;
     type Request: Message;
@@ -33,58 +31,61 @@ pub trait Protocol: 'static {
 }
 ```
 
-The unsafe contract requires `Wire` to have a fixed C layout, contain no owning pointers, and admit zero as a valid wire representation. Zero need not decode into a valid message. Every decoder validates tags, Boolean bytes, lengths, option flags and resource descriptors before constructing Rust values. Each protocol has compile-time assertions that all three wire forms fit `MAX_WIRE_SIZE`, which is 4096 bytes. Wire capture storage and resource metadata must be bounded before acceptance; a large fixed Rust type alone is not an adequate resource bound.
+`TypeDigest` and `ProtocolId` are `u64` aliases. `EncodeCx` and `DecodeCx` select the active half’s transfer context. `TransferError` distinguishes `Invalid`, `WouldBlock`, `NoMemory`, `Unsupported`, and `Fault`. Encoders initialize every byte; decoders validate semantic constraints before constructing a message. Zero is a valid wire bit pattern but need not decode into a valid message. Attachment construction and image queue opening assert that each applicable wire form fits the 4096-byte `MAX_WIRE_SIZE`.
 
-`DIGEST` is computed in const context with FNV-1a 64 over a canonical description: the type’s name and kind, field and variant names in order, field-type digests, and the wire type’s size and alignment. This is a mismatch check, not authentication or proof of semantic compatibility. The canonical encoding and tag assignment must be shared by both builds; the initial interface does not promise compatibility between independently revised generators or resource hooks.
+The derive emits a public `TypeWire` record with a four-byte little-endian `tag` followed by field wires named `v<variant-index>_f<field-index>`. Structs use tag zero. Enums use declaration-order tags starting at zero and store the fields of *all* variants in declaration order, without a union. Encoding zeros inactive fields; decoding visits only the selected variant. This representation spends space to avoid union access and uninitialized padding.
+
+`DIGEST` uses const FNV-1a 64 over the type name, kind, field/variant names and shapes, declaration order, child digests, and wire size/alignment. Names are length-prefixed. Digests detect definition mismatches; they do not authenticate a peer or prove semantic compatibility. Changes to generator behavior or resource hooks still require rebuilding both sides together.
 
 ## Exchangeable message types
 
-The initial supported set is deliberately small.
-
-| Type | Wire and validation contract |
+| Type | Representation and checks |
 |---|---|
-| `u8` through `u64`, `i8` through `i64`, `bool`, `()` | Fixed-width data; decode a Boolean only after checking its byte is zero or one. |
-| `[T; N]` | `N` inline wire elements; each element implements `Message`. |
-| `Option<T>` | An explicit presence flag and inline wire payload; decode the payload only when present. |
-| `BoundedVec<T, N>` | A `u32` length and `[T::Wire; N]`; validate `len <= N`, decode the live prefix, and zero unused slots when encoding. |
-| Named, tuple and unit structs; enums with unit, tuple or struct variants | Generated wire types recursively contain only supported wire fields. |
-| `KletBuf<Readable>` and `KletBuf<Writable>` | A bounded buffer descriptor, accepted only from image requests; decoding acquires page references. |
-| `Producer` and `Consumer` | A pipe endpoint identifier; transfer moves the role through audited endpoint registration. |
+| `u8` through `u64`, `i8` through `i64` | Little-endian fixed-width bytes |
+| `bool`, `()` | A checked zero/one byte; an empty wire for unit |
+| `[T; N]` | `N` consecutive element wires |
+| `Option<T>` | One-byte presence flag followed by the inline payload |
+| `BoundedVec<T, N>` | Four-byte length and `N` inline element wires; length must fit |
+| Structs and enums | Derived records with a validated tag |
+| `KletBuf<Readable>` / `KletBuf<Writable>` | Image-request buffer descriptors resolved into host page leases |
+| `Producer` / `Consumer` | Host-reply pipe-role identifiers |
 
-`BoundedVec` dereferences to a slice and accepts fallible conversion from arrays and `Vec`. Conversion rejects a length above its const bound. That bound is separate from an attachment’s possibly smaller limit. All wire slots are initialized; inactive slots are not uninitialized Rust values. Partial decoding failure drops decoded values and rolls back their provisional resource acquisitions.
+`BoundedVec` stores elements inline and needs no allocation for the container during decoding. It dereferences to a slice and supports fallible conversion from arrays and `Vec`. Unused wire entries are zeroed; only the live prefix is decoded. A decode failure drops already constructed values, including provisional resource acquisitions.
 
-The derive rejects `usize`, pointers, references, `Vec`, `String` and arbitrary generic parameters. Floats, `char`, function pointers, interior-mutable types and other unlisted leaves are unsupported. Protocol authors use fixed-width integer identifiers for correlation, not pointer fields. A `Copy` annotation or an outer `repr(C)` does not make an unsupported field transferable.
+The derive rejects unbounded containers, references, pointers, explicit enum discriminants, generic message declarations, and unsupported primitive types such as `usize`, floats, and `char`. Arrays, `Option`, `BoundedVec`, and `KletBuf` compose supported types. An outer `repr(C)` or `Copy` annotation does not make arbitrary fields transferable.
 
-Configuration must be resource-free and replayable: discovery can fetch it repeatedly without transferring an endpoint or reserving a buffer. The initial buffer hooks support only image-to-host requests. Pipe endpoints may move in replies, including Vsock establishment events. An endpoint with a live or forgotten reservation cannot transfer. Resource hooks must reject unsupported directions and unwind partial preparation before acceptance. `Message` alone does not express these restrictions in its type bounds; the implementation still needs a protocol-admission check that rejects unsupported compositions before exposing an attachment. The initial protocol definitions must obey these restrictions even before that check exists.
+Configuration is encoded once with an empty host context and stored for replay. A buffer cannot encode on the host; an endpoint cannot encode without a destination instance. Those hooks reject resource-bearing configurations during attachment construction. Buffers transfer only from image requests to the host; endpoints transfer only from host replies to the image. An endpoint with an active reservation cannot transfer.
 
-Host messages and their resources must support transfer between host execution contexts. The supported resource implementations provide `Send`; `AcceptedRequest` cannot acquire that property merely by hiding a non-`Send` field. Macro output, including any generated unsafe implementation or union access, is trusted and must compile in protocol crates with `#![forbid(unsafe_code)]`.
+**Current limitation.** `Message` does not express transfer direction in its type bounds. The framework does not inspect every possible request/reply variant when admitting a protocol. Unsupported resource compositions fail when that value is encoded or decoded. The two shipped protocols obey the supported directions.
 
 ## Transfer representation
 
-Transfer is a transaction with a synchronous acceptance boundary:
+Request transfer has a synchronous acceptance boundary:
 
-1. The image half calls `encode` while borrowing the original request. Each buffer field reserves a free queue slot and stores a clone of its frame references there. The wire form carries only its sandbox address, length, access and slot number. The original request remains intact.
-2. One `SUBMIT` service copies the bounded wire bytes into host-private storage. The host decodes only that snapshot, validates every field and acquires every resource. It checks the attachment, queue state, limits and completion credit before committing acceptance.
-3. A failure rolls back both sides’ provisional reservations. Host page references acquired during decoding are dropped without publishing ordinary buffer returns. The image invokes `EncodeCx::rollback()` and returns the original request to its caller. There is no completion for rejected work.
-4. Acceptance commits the request record and leases before dispatch. The host calls `Backend::handle` inline on the submitting carrier with no framework lock held. The image drops its original request after the service reports acceptance. Completion or buffer return may already have happened by then.
+1. The image preflights resource counts and page limits, reserves a tag credit, and encodes while borrowing the request. Buffer fields reserve free slots containing independent frame references, labeled with a non-reused image transaction number.
+2. `SUBMIT` copies the exact wire size into a preallocated host snapshot. The host reserves a request record, validates the snapshot, and acquires provisional resources. The original image pointer is not retained.
+3. Failure releases provisional host leases without publishing returns. Image rollback removes only slots belonging to that transaction and returns the original request. Rejected work has no completion.
+4. Acceptance commits the leases and request sequence before inline dispatch. On success the image commits its encoding context and drops the original request. Host completion or buffer return may already have occurred.
 
-The image must keep provisional slot ownership stable across the service response. A return arriving during submission cannot make that slot available to another encoder before the first transaction has committed. No host code retains the pointer to the input wire storage after capture.
+Transaction numbers distinguish rollback ownership from later slot reuse. Returned frames are removed under the image queue lock and dropped after unlocking. No image-local allocator, owner, or destructor crosses the service boundary.
 
-*Proposed buffer wire descriptor, shared by read and write requests. `paddr` is the sandbox physical address of the first byte; it is neither a host physical address nor a hardware DMA address.*
+*Unchanged from `typedio/core/src/abi.rs` (`BufferDescriptor`). These fields describe the buffer wire’s 24 little-endian bytes; the message implementation uses `[u8; 24]`.*
 
 ```rust
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct BufferWire {
-    paddr: u64,
-    len: u64,
-    slot: u32,
-    access: u32,
+#[derive(Clone, Copy, Default)]
+pub struct BufferDescriptor {
+    pub paddr: u64,
+    pub len: u64,
+    pub slot: u32,
+    pub access: u32,
 }
 ```
 
-A block request’s generated form combines a `u32` operation tag with a payload containing the sector and a bounded list of these descriptors; `Flush` has no buffers. The exact generated variant layout and numeric tags belong in the shared implementation. The design does not yet assign their binary values. Decoding resolves each covered grant data page and takes a Linux page reference under synchronization with reclaim; adjacent sandbox addresses need not name adjacent Linux pages. [Buffer slots](kernelet-buffers.md#buffer-slots) specifies that retention.
+`paddr` names the first byte in the sandbox grant address space, not a Linux physical or hardware DMA address. `access` is 1 for host-readable bytes or 2 for host-writable bytes. The host validates the descriptor against the selected buffer type and resolves every covered data page. Adjacent sandbox pages need not be adjacent Linux pages. [Buffer slots](kernelet-buffers.md#buffer-slots) describes retention and return.
 
-Replies use the reverse conversion. Host `encode` provisionally registers transferred pipe endpoints for the destination instance; image `decode` constructs image endpoints from validated identifiers. Successful transfer must leave exactly one owner of each role: dropping the sender’s original value must not close the transferred endpoint. Rollback must preserve the original endpoint and its notification ownership. The resource hook must enforce these rules even though `encode` borrows its input. If reply encoding fails, `Completer::finish` consumes the reply, rolls back endpoint registrations, drops its resources and publishes `RequestError::ReplyTransfer` in the already reserved completion slot. It does not return a failure to the backend or strand the request. Configuration has no resource hooks and is stored as an immutable wire value at attachment construction.
+Replies reverse the scalar conversion. Endpoint encoding registers provisional identifiers in the destination instance and transfers role ownership without closing the role when the original reply is dropped. The identifiers become usable only after a successful `POP` output copy. Failed encoding removes provisional registrations, resets affected pipes, drops the reply, and publishes `RequestError::Transfer` in the reserved completion slot. Closing a queue also disposes of unread endpoint-bearing replies. This is terminal delivery failure, not restoration of an endpoint for retry by the backend.
 
-Transfer uses a fixed-layout representation rather than a variable-length byte codec. Field conversion, validation, metadata copies and resource retention still cost work. Copy routines must not interpret padding or expose uninitialized padding as a Rust byte slice. The [host service interface](requests-and-completions.md#the-imagehost-service-interface) defines the capture boundary; mutable payload stays outside the wire form and follows the buffer or pipe access contract.
+`POP` copies before consuming any records. A failed output copy leaves the completion, return records, and provisional endpoint ownership available for retry; the caller ignores all partially copied output. The image’s ordinary reply decoder constructs local endpoint handles; closed-queue cleanup uses discard decoding that closes endpoint IDs without allocating handles.
+
+Typed transfers still perform field conversion, metadata copies, validation, and resource retention. Payload bytes stay outside the wire representation and follow the buffer or pipe access contract. The [service interface](requests-and-completions.md#the-imagehost-service-interface) fixes the capture and acknowledgement boundaries.

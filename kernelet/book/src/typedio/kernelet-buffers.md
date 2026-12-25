@@ -1,50 +1,53 @@
 # Kernelet buffers
 
-TypedIO requires a new vOSTD implementation of DMA storage. The current `vostd/src/mm/dma.rs` is a stub: `DmaStream` cannot be constructed, and its allocation and mapping methods return `AccessDenied`. Native OSTD provides streaming and coherent DMA objects, but those implementations are not the kernelet’s device backend. The interfaces below describe the proposed grant-backed implementation.
+A **kernelet buffer**, `KletBuf<A>`, grants bounded host access to bytes in untyped kernelet frames. The image creates it from retained storage and sends it in a request. The host reconstructs its own representation backed by Linux page references. Neither a DMA object nor its destructor crosses the boundary.
 
-A **kernelet buffer**, `KletBuf<A>`, grants bounded host access to bytes in untyped kernelet frames. The image creates it from a DMA object and sends it in a request. The host receives its own representation, backed by Linux page references. Neither the DMA object nor its destructor crosses the boundary.
-
-The backend can move a buffer into a Linux adapter or retain it after finishing its request. Dropping the host `KletBuf` **returns** the buffer: host access ends and the framework publishes a return record. The image later processes that record and **releases** its pending frame references. Request completion and buffer return are separate events.
+The backend can move a buffer into a Linux adapter or retain it beyond request completion. Dropping the host `KletBuf` **returns** the buffer: host access ends and the framework publishes a slot-number record. The image later processes that record and **releases** its pending frame references. Completion and return are separate events.
 
 <div class="background">
 
-**Memory: two reference counts.** A vOSTD frame reference keeps a sandbox frame in its current use, such as untyped I/O storage. A Linux page reference keeps the physical page allocated. Neither provides exclusive access to bytes. A Linux page reference also does not preserve the sandbox virtual address that once mapped the page. TypedIO needs both counts while a kernelet is alive and only the Linux count after its address space and heap have been discarded.
+**Memory: two reference counts.** A vOSTD frame reference keeps a sandbox frame in its current use, such as untyped I/O storage. A Linux page reference keeps the physical page allocated. Neither provides exclusive byte access. A Linux reference also does not preserve the sandbox address that once mapped the page. TypedIO needs both counts while the kernelet lives and only the Linux count after its address space is discarded.
 
 </div>
 
-The proposed DMA module mirrors OSTD’s public `DmaStream<D>` and `DmaCoherent` APIs over `USegment`, a reference-counted segment of untyped frames. Contiguity here means consecutive sandbox page addresses; the corresponding Linux pages may be physically scattered. `alloc_uninit` obtains frames, `alloc` also zeroes them, and the streaming `map` constructor takes an existing segment. The module provides `reader`, `writer`, `sync_to_device`, `sync_from_device`, `paddr`, `daddr` and `size` with the same direction and range rules as OSTD. No IOMMU mapping or image-side bounce allocation is needed: the TypedIO device accesses the same grant pages through host CPU or Linux I/O interfaces.
+`vostd/src/mm/dma.rs` implements `DmaStream<D>` and `DmaCoherent` over `USegment`, a reference-counted segment of untyped frames. Consecutive sandbox addresses can correspond to scattered Linux pages. Allocation obtains grant frames; zeroing constructors initialize them, and streaming `map` retains an existing segment. The implementations provide direction-checked readers/writers, address and size traits, splitting, and synchronization range checks. No image-side hardware mapping or bounce buffer is involved.
 
 <div class="background">
 
-**OSTD: DMA directions.** Direct memory access (DMA) lets a device access memory without a CPU payload copy. OSTD’s `ToDevice`, `FromDevice` and `FromAndToDevice` types describe the direction from the device’s perspective. `ToDevice` permits CPU writes and device reads; `FromDevice` permits device writes and CPU reads. Streaming buffers expose synchronization methods; coherent buffers need no explicit cache synchronization. The TypedIO profile preserves these APIs even though its service boundary is not a physical DMA mapping.
+**OSTD: DMA directions.** Direct memory access (DMA) lets a device access memory without a CPU payload copy. `ToDevice` permits CPU writes and device reads; `FromDevice` permits device writes and CPU reads; `FromAndToDevice` permits both. Streaming APIs expose synchronization operations, while coherent storage needs no explicit cache synchronization. vOSTD preserves these interfaces for host access to ordinary grant RAM rather than a physical device mapping.
 
 </div>
 
 ## The `KletBuf` type
 
-The access parameter is `Readable` when the host may read the bytes and `Writable` when the host may write them. A disk read therefore carries `KletBuf<Writable>`. A buffer is neither `Copy` nor `Clone`; transferring it moves one capability, without revoking other aliases to the bytes.
+`Readable` permits the host to read the bytes; `Writable` permits host writes. A disk read therefore carries `KletBuf<Writable>`. Buffers are neither `Copy` nor `Clone`. Moving one capability does not revoke other aliases to its bytes.
 
-*Proposed API. `Access` is sealed to `Readable` and `Writable`; `Permits<A>` is a sealed relation between DMA direction and host access. `BufferError` reports an empty or invalid construction range, arithmetic overflow, unsupported backing, or an out-of-bounds copy.*
+*Simplified from `typedio/core/src/image/buffer.rs` (`KletBuf`). Method bodies are omitted.*
 
 ```rust
-pub struct KletBuf<A: Access> { /* side-specific private state */ }
-pub trait Access: Sealed {}
-pub enum Readable {}
-pub enum Writable {}
-
 impl<A: Access> KletBuf<A> {
-    pub fn len(&self) -> usize;
-}
-
-// Image half only.
-impl<A: Access> KletBuf<A> {
-    pub fn new<D: Permits<A>>(dma: &DmaStream<D>, range: Range<usize>)
-        -> Result<Self, BufferError>;
+    pub fn new<D: Permits<A>>(
+        dma: &DmaStream<D>,
+        range: Range<usize>,
+    ) -> Result<Self, BufferError>;
     pub fn from_coherent(dma: &DmaCoherent, range: Range<usize>)
         -> Result<Self, BufferError>;
+    pub fn from_segment(segment: &USegment, range: Range<usize>)
+        -> Result<Self, BufferError>;
+    pub fn from_owned_segment(segment: USegment, range: Range<usize>)
+        -> Result<Self, BufferError>;
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
 }
+```
 
-// Host half only.
+`Access` is sealed to the two host access modes. `Permits<A>` is the sealed relation between DMA direction and host access: `ToDevice` permits `Readable`, `FromDevice` permits `Writable`, and bidirectional or coherent storage permits either. `BufferError` aliases `TransferError`; invalid construction ranges report `Invalid`.
+
+The image value owns the covering `USegment`, an offset into its first page, and a nonzero byte length. Borrowing constructors validate the range and clone only covering frame references, without copying payload. `from_owned_segment` instead consumes already retained covering frames; the range must begin in the first page and end in the last. `is_empty()` is always false. Segment clone/drop costs scale with covered pages.
+
+*Simplified from `typedio/core/src/host/buffer.rs` (`KletBuf`). Method bodies are omitted.*
+
+```rust
 impl KletBuf<Readable> {
     pub fn read_bytes(&self, offset: usize, destination: &mut [u8])
         -> Result<(), BufferError>;
@@ -55,69 +58,57 @@ impl KletBuf<Writable> {
 }
 ```
 
-The image representation holds a cloned `USegment` covering the range, a byte offset and a byte length. Construction checks the nonempty range before cloning frame references and performs no payload copy. `ToDevice` permits `Readable`, `FromDevice` permits `Writable`, and `FromAndToDevice` and coherent storage permit either. The pending reference established at submission is another segment clone, not shared ownership of the DMA object. Cloning or dropping a segment visits its frames, so the cost is bounded by the number of covered pages rather than constant.
-
-The host representation is one pointer to the queue slot’s host half. `read_bytes` and `write_bytes` check `offset + length` for overflow and bounds before copying. A zero-length copy at any offset through `len()` succeeds; an invalid range changes no destination bytes. The retained page list makes an in-range copy independent of sandbox liveness. These copies do not sleep or allocate, expose no slice into shared storage, and must copy the entire checked range. They do not promise an atomic snapshot against concurrent writers.
-
-`Send` relies on independently retained pages. `Sync` additionally requires the byte-copy implementation and slot bookkeeping to support concurrent calls under the [access contract](#synchronization-and-host-access). A trusted Linux adapter obtains the page list through a sealed or crate-private accessor; safe backends cannot turn the original sandbox address into a host pointer.
+The host value is a pointer to a preallocated queue slot. Copy methods validate the complete range before changing bytes; a zero-length copy through offset `len()` succeeds. They walk retained pages without allocation or sleeping and expose no Rust slice into shared payload. Each page is locally mapped and copied with the C shim’s opaque `rep movsb`. Concurrent writers can change what a read observes; this is not an atomic snapshot. A crate-private accessor supplies page vectors only to trusted adapters.
 
 <div class="background">
 
-**Asterinas: BIO storage.** A block-I/O request (BIO) groups an operation and buffer segments. The current `BioSegment` contains `Slice<DmaBuffer<FromAndToDevice>>`, exposed by `dma_slice()`. `DmaBuffer` has `Direct`, `Pooled` and `Arena` variants. `SubmittedBio` owns the submitted request until the frontend calls `complete`. These image objects are distinct from Linux I/O records.
+**Asterinas: BIO storage.** `BioSegment::dma_slice()` exposes `Slice<DmaBuffer<FromAndToDevice>>`. A `DmaBuffer` is `Direct`, `Pooled`, or `Arena`. `SubmittedBio` retains the request and its segments until completion. These image objects are distinct from Linux I/O records.
 
 </div>
 
-The frontend must export the exact range of each DMA slice. For direct storage, it adds the slice offset to the stream’s range. For pooled storage, it also includes the suballocation offset within its backing page. For arena storage, it includes the arena’s page offset within the backing stream. Every addition and range check occurs before obtaining the covering frame references; the byte offset within the first retained page remains part of the capability.
+Under the `kernelet` feature, `DmaBuffer::retained_range` exports all three variants. Direct storage starts at the stream’s segment. Pooled storage includes `DmaSegment::storage()`’s suballocation offset; arena storage includes `DmaArena::backing()`’s page-range offset. The function adds the BIO slice range with checked arithmetic, rounds to covering pages, and returns those frames with a relative byte range. The block frontend passes that pair to `KletBuf::from_owned_segment` and retains the BIO separately.
 
-The present pool APIs do not provide one export operation covering all three variants. The implementation must supply a trusted retained-range path for them without teaching vOSTD about BIOs or fabricating ownership from an unchecked `daddr()`. The public DMA API remains compatible with existing callers; the exact pool-export API is still an integration detail. Until it exists, the plain `DmaStream` constructor above is not sufficient to implement every BIO conversion.
-
-Frame retention prevents freeing and retyping the backing frames. It does **not** keep a pool range allocated: dropping a `DmaSegment` or `DmaArena` returns that subrange to its pool even when another frame reference exists. The block frontend therefore keeps the `SubmittedBio` in its pending table until completion, and the block backend ends all buffer access before completing it. Those two rules prevent the kernelet’s later I/O from reusing the range prematurely. Retaining frames alone establishes no such I/O ordering guarantee.
+Frame references prevent freeing or retyping the frames, but do not reserve a pool suballocation. Dropping the BIO could let the pool reuse its byte range while host I/O still runs. The frontend therefore retains the BIO until completion, and the Block adapter drops its buffers before completing it. Both rules are necessary.
 
 ## Buffer slots
 
-A **buffer slot** is a pair of records, one in the image and one in the host, reserved when a queue opens. The image half holds pending frame references. The host half holds a **lease**: Linux page pointers, page count, first-page offset, byte length, access mode and a queue back-reference. Its page-pointer array has `max_buffer_pages` entries, reserved at queue opening. The queue also reserves one return-record position per slot.
+A **buffer slot** has an image half containing pending frame references and a host half containing a **lease**: retained Linux page pointers, first-page offset, length, and queue ownership. Opening reserves each page-pointer array to `max_buffer_pages` and reserves return-ring capacity for every slot.
 
-The image encoder reserves a free slot and stores a segment clone before entering the host. Too few currently free slots produces `WouldBlock`; a request needing more slots than the queue has, or a buffer exceeding its page limit, is permanently too large. Overlapping ranges may occupy distinct slots. Reusing an occupied slot, including naming it twice in one request, is invalid.
+The image preflights total buffer count and page spans before reserving anything. Requests exceeding total capacity are invalid; currently occupied slots produce `WouldBlock`. Encoding labels each slot with its transaction number so rollback cannot remove another transaction’s references. Different slots may cover overlapping pages. A descriptor cannot use the same slot twice in one request.
 
-The [grant](../design/the-kernelet-abi.md#the-grant-and-the-direct-map) is a reserved maximum address range with a permanently backed metadata prefix and individually backed data pages. Ballooning changes which data pages are backed. A descriptor inside the maximum range can still name metadata, a hole, a page being assigned, or a page being reclaimed.
+The [grant](../design/the-kernelet-abi.md#the-grant-and-the-direct-map) contains a metadata prefix and individually backed data pages. An address inside its maximum extent can still name metadata, a hole, or an entry being assigned or reclaimed. `tio_c_grant_pin` validates nonzero length, checked bounds, and page count, then resolves pages through `klet_grant_data_page` under `grant_lock`. Reclaim uses the same lock when clearing page pointers and releasing grant references. A concurrent seal either causes rejection or leaves an already acquired lease reference protecting the page. Partial pin failure releases the references already acquired.
 
-Host acceptance checks nonzero length, checked end-address arithmetic, the data-range bounds, the page limit and the slot state. It resolves every covered page through the instance’s private page array. The existing `klet_grant_data_page` in `endovisor/sandbox.c` rejects invalid entries but returns only a borrowed pointer. TypedIO’s C pin helper must acquire a Linux reference to each resolved page while synchronized against reclaim sealing, page release and teardown. Failure on any page releases all references acquired for that provisional lease and rejects the transaction.
+Host slot states are `Free`, `Provisional`, `Leased`, and `Returned`. Decode pins into `Provisional`; acceptance changes provisional slots to `Leased` together before dispatch. Rejection drops provisional leases directly to `Free`, without return records. Accepted buffer drop releases page references and changes the slot to `Returned`, appending its number to the preallocated ring and latching `BUFFER_RETURNED`. Only successful `POP` acknowledgement changes it back to `Free`. This last state prevents repeated reuse from overflowing the return ring.
 
-That synchronization is an implementation prerequisite. The current reclaim path in `endovisor/balloon.c` uses atomic sealing and a worker; it does not already supply a lock that makes an arbitrary lookup followed by `get_page` safe. The pin helper and the paths that seal or release pages must share an exclusion rule. No queue lock may be held across a sleeping operation or backend call.
-
-After acceptance, all host byte access walks the retained page pointers, using Linux’s direct mapping or `kmap_local_page` for each page. The host never re-resolves a lease through the grant address or follows a page’s backlink into grant metadata. Ballooning and teardown may remove grant mappings and release their page references; the lease retains its own references and continues to access the same pages.
+All post-acceptance access walks stored page pointers. It neither re-resolves the sandbox address nor follows a page backlink into grant metadata. Teardown can remove grant mappings and release the grant’s own references independently.
 
 <div class="background">
 
-**Linux: local page mappings.** `kmap_local_page` gives the calling context a temporary address for a page it already owns or retains. The caller uses the address locally and unmaps it before returning; it does not store that temporary address in the lease. Linux I/O adapters can use the retained page pointers directly to describe scatter/gather ranges.
+**Linux: local page mappings.** `kmap_local_page` temporarily maps a page retained by the caller. The caller uses the address locally and unmaps it before returning. The lease stores the page pointer, not this temporary mapping. Linux file adapters can describe the same pages directly with scatter/gather vectors.
 
 </div>
 
-Returning a buffer drops the lease’s page references, marks its host half free, publishes its slot number and latches `BUFFER_RETURNED`. The path may run in a Linux I/O completion interrupt, so it neither sleeps nor allocates and uses locks that save and disable local hardware interrupts. The image cannot reuse the slot until it processes the return and drops the pending segment. Host admission must also account for pending returns: an untrusted submission must not turn a free lease record into permission to overflow the reserved return ring. Queue storage remains alive for requests, leases, unread results, return records and in-flight notification or cleanup operations, not just occupied slots.
+Host return can run in a Linux completion interrupt. It allocates nothing and uses an IRQ-saving lock. The image processes at most 16 returns per `POP`, removes frame owners under its queue lock, and drops them after unlocking. Frame-reference release needs no sleeping DMA destructor. The host slot may already be acknowledged, but safe image code cannot reuse it before removing its pending owner.
 
 ## The life of a buffer
 
-1. **Create.** The image constructor validates the DMA range and clones its covering frame references. Dropping this unsent value releases only those references.
-2. **Prepare.** Encoding borrows the request, reserves slots and places independent segment clones in the image slot table. The original message still owns its buffers.
-3. **Accept or roll back.** The host captures and validates the wire form, reserves request capacity and pins every page. Only a fully successful transaction becomes visible to the backend. Rejection drops provisional page references without return records; image rollback releases provisional slots and returns the original request intact.
-4. **Use.** Acceptance commits slot ownership before inline dispatch. The image drops the original message after success. The backend or adapter may now retain each host buffer independently of the request.
-5. **Return.** Host drop ends access, releases page references and publishes the slot number. Completion can happen separately. An unsplit `AcceptedRequest::finish` drops the message’s buffers before publishing its reply.
-6. **Release.** For a live queue, `try_pop_completion` and `cancel` process bounded batches of returns and drop the image’s pending segments. Frame-reference drops are legal in interrupt context; there is no DMA-object destructor to defer.
+1. **Create.** Validate a nonempty range and retain its covering frames. Dropping an unsent value releases only those references.
+2. **Prepare.** Borrow the request, reserve image slots, and clone independent pending frame references. The original message remains owned by its caller.
+3. **Accept or roll back.** Capture metadata, reserve a request credit, and pin every host page. Failure rolls back both halves without a completion. Acceptance commits leases before backend dispatch.
+4. **Use.** The image drops the original accepted message. The host backend or adapter owns each lease independently of the request’s completion right.
+5. **Return.** Host buffer drop ends access and publishes the slot number. Finishing an unsplit `AcceptedRequest` drops its message before publishing a reply; split owners can have different lifetimes.
+6. **Release.** A live queue drains returns through `try_pop_completion` or `cancel`. Each drain can release slots even without a completion.
 
-An immediate host return can race the submission response. The image must serialize commit and return processing so that rollback never acts on an accepted slot and another request never takes the slot before the submitting transaction is resolved.
+Every opened image queue already has a registry entry and cleanup line. Queue drop closes host admission, moves notification to that cleanup line, and marks the image record closed without allocating. vOSTD invokes bounded closed-queue cleanup on device interrupts and timer ticks, independently of frontend callbacks. Once all host records drain, `RETIRE_QUEUE` releases the host registry entry and the image drops its retained queue state.
 
-Dropping a queue with occupied slots transfers its image slot table to a global closed-queue list owned by the image half. vOSTD’s IRQ dispatch invokes that half’s return processing for closed queues only. Live queues remain the frontend’s responsibility. The cleanup route must survive removal of the frontend’s IRQ callback and remain armed while returns are outstanding.
+After sandbox death, image destructors need not run. The host disables delivery and drops grant references through ordinary teardown without waiting for accepted leases. Host buffers retain their pages and required bookkeeping until dropped. [Lifetime and resource bounds](lifetime-and-resource-bounds.md) distinguishes these releases and their costs.
 
-If the kernelet dies, image destructors do not run. The host detaches delivery and eventually drops the grant’s references through ordinary teardown, without waiting for leases. Host buffers retain only their pages and host bookkeeping until they are dropped. [Lifetime and resource bounds](lifetime-and-resource-bounds.md) distinguishes those releases.
-
-A completion generally says only that the request finished. A protocol can require all associated host access to end first, as Block does. Cancellation, timeout and sandbox death cannot forcibly revoke a buffer still owned by a backend or adapter. A forgotten buffer remains allocated and charged; it does not become safe to reuse merely because its request has ended.
+**Current limitation.** There is no per-buffer return event exposed to drivers or compulsory recall. A generic reply, cancellation, timeout, or sandbox death cannot authorize reuse while an adapter still accesses bytes. Block provides quiescence through its adapter contract; a forgotten buffer remains retained and can prevent progress.
 
 ## Synchronization and host access
 
-The initial profile supports owned untyped grant data pages with coherent CPU access. Both values of the existing `is_cache_coherent` argument are supported: BIO and arena constructors currently pass `false`, but the argument does not select a noncoherent host or authorize arbitrary storage. vOSTD establishes that the backing is ordinary grant RAM. In this profile `paddr()` and `daddr()` name sandbox addresses; neither can be passed to a physical device as a DMA address.
+The implemented profile uses coherent, untyped grant RAM. Both values of the DMA coherence hint are accepted and do not change this backing. `paddr()` and `daddr()` name sandbox addresses, not physical-device DMA addresses. Streaming synchronization checks ranges and direction; it performs no cache maintenance. The block frontend calls `sync_to_device` before host reads and `sync_from_device` after host writes end.
 
-Streaming synchronization methods validate their ranges and perform no cache maintenance in this profile. Frontends still call `sync_to_device` before a host read and `sync_from_device` after a host write completes. Publication ordering and completion observation remain necessary. DMA allocation and mapping keep OSTD’s requirement that virtual interrupts be enabled; creating a bounded capability from existing storage does not allocate.
+**Current limitation.** Storage retention is implemented, but the complete cross-kernel byte-access audit is not. vOSTD reuses OSTD VM I/O, including volatile copies whose interaction with other kernel access methods is not fully specified. The host lease API uses opaque C byte copies and does not construct shared-payload Rust references. These choices do not by themselves prove compatibility with every guest scalar/atomic access, Linux filesystem path, physical DMA path, or instrumentation hook.
 
-A lease proves storage lifetime, not the soundness of every access method. vOSTD reuses OSTD’s VM I/O code, whose infallible copies use `volatile_copy_memory`; its contract leaves interaction with other kernel access methods unspecified. The initial implementation must audit a common host/image access contract covering copies, scalar accesses and atomic accesses before claiming that arbitrary overlapping aliases are sound. An assembly copy on the host alone does not settle that question. This is an unresolved soundness requirement for shared payload access, including direct file I/O.
-
-Safe host APIs expose bounded copies and validate private snapshots of control data. They must never construct ordinary Rust references into concurrently mutable payload. Linux adapters must preserve that access contract and retain buffers until all Linux access has ended. The file adapter’s page-vector path and any physical DMA mapping need their own audit; preparing a vOSTD stream is not proof that every Linux file or device implementation can access those bytes safely.
+The file adapter passes leased pages directly to Linux and currently admits regular files and block devices without an audited-target allowlist. `O_DIRECT` and worker execution do not establish a common access contract. The [open question](open-questions.md#cross-kernel-byte-access) covers that contract and any required target restrictions or copying alternative; successful tests do not resolve it.
