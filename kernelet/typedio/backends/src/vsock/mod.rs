@@ -137,11 +137,13 @@ impl Connected {
         mask
     }
     fn shutdown(&self, how: ShutdownDirection) {
-        if matches!(how, ShutdownDirection::Send | ShutdownDirection::Both) {
-            self.controls[0].close_producer();
-        }
+        // Close the receiving role first. A peer that then reads end-of-file
+        // from the sending role already gets EPIPE for its own writes.
         if matches!(how, ShutdownDirection::Receive | ShutdownDirection::Both) {
             self.controls[1].close_consumer();
+        }
+        if matches!(how, ShutdownDirection::Send | ShutdownDirection::Both) {
+            self.controls[0].close_producer();
         }
     }
     pub fn reset(&self) {

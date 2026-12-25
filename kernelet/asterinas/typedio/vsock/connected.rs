@@ -157,11 +157,13 @@ impl Connected {
     }
     pub(super) fn shutdown(&self, cmd: SockShutdownCmd) -> Result<()> {
         // Never hold both direction locks, or the socket state lock, while copying.
-        if cmd.shut_write() {
-            self.tx.lock().close().map_err(pipe_error)?;
-        }
+        // Close the receiving role first. A peer that then reads end-of-file
+        // from the sending role already gets EPIPE for its own writes.
         if cmd.shut_read() {
             self.rx.lock().close().map_err(pipe_error)?;
+        }
+        if cmd.shut_write() {
+            self.tx.lock().close().map_err(pipe_error)?;
         }
         self.pollee
             .notify(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP);
@@ -172,8 +174,9 @@ impl Drop for Connected {
     fn drop(&mut self) {
         // Closing roles first preserves already-published transmit data. The
         // control message lets the router reap a flow whose last peer just closed.
-        let _ = self.tx.lock().close();
+        // The receiving role goes first, as in `shutdown`.
         let _ = self.rx.lock().close();
+        let _ = self.tx.lock().close();
         self.driver.command(self.control);
     }
 }

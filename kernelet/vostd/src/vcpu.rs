@@ -333,8 +333,13 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
         if pending & abi::VIRQ_LINES != 0 {
             crate::irq::enter(crate::irq::dispatch_lines, interrupted);
         }
-        if pending & (abi::VIRQ_KICK | abi::VIRQ_LINES) != 0 {
+        if pending & abi::VIRQ_KICK != 0 {
             // What a reschedule IPI means: look again at who should run.
+            // A device line is not such a request. A line callback that wakes
+            // a task goes through the scheduler, which asks for preemption
+            // itself when the woken task should run. Asking here as well
+            // would make a vCPU whose only runnable task was interrupted
+            // yield to its idle task and sleep until the next tick.
             crate::task::preempt::cpu_local::set_need_preempt();
         }
         end_dispatch(rec);
