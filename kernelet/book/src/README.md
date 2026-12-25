@@ -2,7 +2,7 @@
 
 **Building Kernelets on Linux** explains the design and implementation of the **kernelet**: a complete OS kernel that runs *inside* another kernel, and does so *safely*.
 
-The book is organized around an introduction, system design, and the interfaces exposed by the three main components:
+The book is organized around an introduction, system design, the interfaces exposed by the three main components, and the design of the device interface:
 
 | Part | What it covers |
 |---|---|
@@ -11,6 +11,7 @@ The book is organized around an introduction, system design, and the interfaces 
 | [Endovisor](endovisor/README.md) | Carrier scheduling, the UAPI exposed to host programs and the host services exposed to vOSTD |
 | [runkl](runkl/README.md) | The command-line interface exposed to users |
 | [vOSTD](vostd/README.md) | The Rust API exposed to kernelet kernel code |
+| [TypedIO](typedio/README.md) | The standard interface for virtual devices: its design, its interfaces, and its two first devices |
 
 [Design proposals](design/proposals/README.md) live within Design. They develop and review optimizations, alternatives, and new material. A proposal is not a promise about the accepted design or the implementation's behavior. Accepted proposals are incorporated into the relevant chapters and, where applicable, the implementation. Declined or withdrawn proposals remain available with the reasons for the decision.
 
@@ -23,6 +24,8 @@ To build and boot the example kernel, follow [Building and running](https://gith
 **Design explains how and why the system works:** principles, tradeoffs, implementation mechanisms, and cooperation between components. Its UAPI and ABI chapters explain interface design through selected details and simplified examples; they are not complete specifications.
 
 **Endovisor, runkl, and vOSTD define the interfaces each component exposes.** Their API references and specifications state the contract: operations, types, behavior, errors, caller requirements, and compatibility limits, including binary layouts and calling conventions for ABIs. These specifications stand on their own; design chapters provide supporting rationale.
+
+**TypedIO presents one design from start to finish.** Its chapters give the rationale and the interfaces of the device framework together, and are meant to be read in order.
 
 ## Who this is for
 
