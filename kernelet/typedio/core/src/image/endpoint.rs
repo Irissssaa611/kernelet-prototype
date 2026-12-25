@@ -61,12 +61,24 @@ impl PipeObserver {
     pub fn take_events(&self) -> u32 {
         self.0.call(abi::TAKE_EVENTS, [0; 3]).unwrap_or(0) as u32
     }
+    pub fn take_events_rearm(&self) -> u32 {
+        self.0.call(abi::TAKE_EVENTS, [1, 0, 0]).unwrap_or(0) as u32
+    }
+    /// Requests one event and arms delivery; concurrent requests use the minimum.
+    pub fn request(&self, mask: u32, threshold: usize) -> Result<(), TransportError> {
+        self.0
+            .call(abi::PIPE_SET_INTEREST, [mask as u64, threshold as u64, 0])
+            .map(|_| ())
+    }
     pub fn rearm_irq(&self) -> bool {
         self.0.call(abi::REARM, [0; 3]).unwrap_or(1) != 0
     }
     pub fn set_interest(&self, mask: u32) -> Result<(), TransportError> {
         self.0
-            .call(abi::PIPE_SET_INTEREST, [mask as u64, 0, 0])
+            .call(
+                abi::PIPE_SET_INTEREST,
+                [mask as u64, u64::from(mask != 0), 0],
+            )
             .map(|_| ())
     }
 }

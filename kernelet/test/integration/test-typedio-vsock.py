@@ -3,8 +3,19 @@
 """Run AF_VSOCK guest/host tests on one and two vCPUs, including module unload."""
 import argparse
 import os
+import re
 from pathlib import Path
 import subprocess
+
+
+def present(marker, text):
+    """Finds a marker even if a kernel message was printed in the middle of it.
+
+    The launcher and the endovisor share the serial console, so one line of
+    kernel output can split a line that a process wrote.
+    """
+    kernel_line = r"(?:kernelet: [^\n]*\n)?"
+    return re.search(kernel_line.join(re.escape(c) for c in marker), text) is not None
 
 
 def main():
@@ -30,7 +41,7 @@ def main():
         for required in ("PASS guest ALL", "PASS host ALL", "PASS guest 16 concurrent connections",
                          "PASS guest partial user fault", "PASS guest host peer disappearance",
                          "PASS host open connection teardown", "PASS launcher KLET_KILL with open connection", "PASS guest connection refused"):
-            if f"TYPEDIO-VSOCK: {required}" not in combined:
+            if not present(f"TYPEDIO-VSOCK: {required}", combined):
                 raise SystemExit(f"FAIL missing {required!r}: {run}")
         for bad in ("TYPEDIO-VSOCK: FAIL", "panicked at", "Kernel panic", "BUG:", "Oops:", "WARNING:"):
             if bad in combined:

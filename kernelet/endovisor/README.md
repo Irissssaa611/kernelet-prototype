@@ -43,11 +43,23 @@ Guest preemption guards and virtual IRQ masks cannot prevent this check.
 
 | parameter | default | what it does |
 |---|---|---|
+| `vsock_spin_us` | 20 | maximum host Vsock retry window in microseconds; 0 disables spinning, values above 50 are capped at 50 |
 | `slice_extension` | 0 | allow Linux to grant [time slice extensions](../book/src/endovisor/carrier-scheduling.md) for guest guards and virtual interrupt dispatch |
 | `klet_test_hooks` | 0 | enable the carrier tests and the sleep hook in `vm_alloc_page_tables` |
 | `klet_test_pause_carrier` | 0 | pause allocation after admission for the cgroup migration test when test hooks are enabled |
 | `klet_test_fail_carrier` | 0 | fail carrier allocation while test hooks are enabled |
 | `klet_test_sleep_ms` | 20 | how long the test hook in `vm_alloc_page_tables` sleeps, in milliseconds |
+
+Vsock starts with a 4 µs window per connection direction. Unsuccessful spinning
+halves it down to zero; successful retries and wakes within the configured limit
+increase it by 2 µs. Retries run with preemption enabled and stop for rescheduling
+or pending signals. Nonblocking calls never spin. The limit is writable through
+`/sys/module/endovisor/parameters/vsock_spin_us`.
+
+The Asterinas runner accepts `ASTER_HOST_VSOCK_SPIN_US` (0–50, default 20) and
+`ASTER_VSOCK_SPIN=0` to disable guest spinning. For an off comparison, run
+`ASTER_VSOCK_SPIN=0 ASTER_HOST_VSOCK_SPIN_US=0 make -C kernelet typedio-vsock-bench SMP=1`
+from the enclosing repository. The runner records both settings in `run.json`.
 
 ## Files
 

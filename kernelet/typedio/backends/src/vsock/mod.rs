@@ -78,8 +78,6 @@ impl Connected {
     ) -> Result<Arc<Self>, i32> {
         tx.set_notifier(Some(notifier.clone()));
         rx.set_notifier(Some(notifier));
-        tx.set_interest(PIPE_SPACE_AVAILABLE)?;
-        rx.set_interest(PIPE_DATA_AVAILABLE)?;
         Arc::try_new(Self {
             local,
             peer,
@@ -115,15 +113,28 @@ impl Connected {
         r.commit(n)?;
         if n == 0 { Err(EFAULT) } else { Ok(n) }
     }
+    /// Requests one notification before a file task sleeps or returns EAGAIN.
+    pub fn request(&self, len: usize, write: bool) -> Result<(), i32> {
+        if write {
+            let capacity = self.controls[0].producer_readiness().capacity as usize;
+            self.controls[0].request_producer(len.min(capacity / 2).max(1))
+        } else {
+            self.controls[1].request_consumer(1)
+        }
+    }
     pub fn poll(&self) -> u32 {
         let tx = self.controls[0].producer_readiness();
         let rx = self.controls[1].consumer_readiness();
         let mut mask = 0;
         if rx.bytes != 0 || rx.flags != 0 {
             mask |= 0x1 | 0x40;
+        } else {
+            let _ = self.controls[1].request_consumer(1);
         }
         if tx.bytes != 0 && tx.flags == 0 {
             mask |= 0x4 | 0x100;
+        } else if tx.flags == 0 {
+            let _ = self.controls[0].request_producer(1);
         }
         if rx.flags & 5 != 0 {
             mask |= 0x2000;
@@ -170,6 +181,14 @@ struct HostSocket {
     port: u32,
     notifier: Arc<dyn Notifier>,
     state: SocketState,
+    waiting: bool,
+}
+impl HostSocket {
+    fn notify(&mut self) {
+        if core::mem::take(&mut self.waiting) {
+            self.notifier.notify();
+        }
+    }
 }
 struct State {
     next: u64,
@@ -263,6 +282,7 @@ impl Router {
             port: 0,
             notifier,
             state: SocketState::Idle,
+            waiting: false,
         });
         Ok(id)
     }
@@ -328,11 +348,16 @@ impl Router {
         }
     }
     pub fn status(&self, id: u64) -> Result<(), i32> {
-        let s = self.state.lock();
-        match &s.sockets[s.socket(id)?].state {
+        let mut s = self.state.lock();
+        let i = s.socket(id)?;
+        let h = &mut s.sockets[i];
+        match &h.state {
             SocketState::Connected(_) => Ok(()),
             SocketState::Failed(e) => Err(*e),
-            SocketState::Connecting { .. } => Err(EINPROGRESS),
+            SocketState::Connecting { .. } => {
+                h.waiting = true;
+                Err(EINPROGRESS)
+            }
             _ => Err(ENOTCONN),
         }
     }
@@ -354,7 +379,10 @@ impl Router {
         let SocketState::Listening { pending, .. } = &mut s.sockets[i].state else {
             return Err(EINVAL);
         };
-        let c = pending.pop_front().ok_or(EAGAIN)?;
+        let Some(c) = pending.pop_front() else {
+            s.sockets[i].waiting = true;
+            return Err(EAGAIN);
+        };
         c.tx.lock().set_notifier(Some(notifier.clone()));
         c.rx.lock().set_notifier(Some(notifier.clone()));
         let peer = c.peer;
@@ -364,6 +392,7 @@ impl Router {
             port,
             notifier,
             state: SocketState::Connected(c),
+            waiting: false,
         });
         Ok((new_id, peer))
     }
@@ -387,7 +416,7 @@ impl Router {
         Ok(())
     }
     pub fn poll(&self, id: u64) -> u32 {
-        let s = self.state.lock();
+        let mut s = self.state.lock();
         let Ok(i) = s.socket(id) else {
             return 0x18;
         };
@@ -395,7 +424,10 @@ impl Router {
             SocketState::Connected(c) => c.poll(),
             SocketState::Failed(_) => 0x1c,
             SocketState::Listening { pending, .. } if !pending.is_empty() => 0x41,
-            _ => 0,
+            _ => {
+                s.sockets[i].waiting = true;
+                0
+            }
         }
     }
     pub fn close(&self, id: u64) {
@@ -558,7 +590,7 @@ impl State {
                     }
                     state => *state = SocketState::Connected(c),
                 }
-                self.sockets[i].notifier.notify();
+                self.sockets[i].notify();
                 Ok(())
             }
             VsockEvent::Failed {
@@ -570,7 +602,7 @@ impl State {
                     if matches!(h.state,SocketState::Connecting {flow:f,attempt:a} if f==flow.reverse() && a==attempt)
                     {
                         h.state = SocketState::Failed(errno(error));
-                        h.notifier.notify();
+                        h.notify();
                     }
                 }
                 Ok(())

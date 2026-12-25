@@ -166,6 +166,10 @@ pub extern "C" fn tio_vsock_io(id: u64, user: u64, len: usize, write: bool) -> i
         .map_or_else(|e| -(e as i64), |n| n as i64)
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn tio_vsock_request(id: u64, len: usize, write: bool) -> i64 {
+    status(router().connected(id).and_then(|c| c.request(len, write)))
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn tio_vsock_poll(id: u64) -> u32 {
     router().poll(id)
 }

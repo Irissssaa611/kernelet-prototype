@@ -6,6 +6,7 @@
 #include <linux/fs.h>
 #include <linux/memcontrol.h>
 #include <linux/miscdevice.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/poll.h>
 #include <linux/refcount.h>
@@ -16,6 +17,12 @@
 #include "typedio.h"
 #include "uapi/klet_vsock.h"
 
+// Maximum adaptive retry window, in microseconds; zero disables spinning.
+static unsigned int vsock_spin_us = 20;
+module_param(vsock_spin_us, uint, 0644);
+MODULE_PARM_DESC(vsock_spin_us,
+		 "Vsock spin limit in us (0 disables, capped at 50)");
+
 struct tio_vsock_wait {
 	wait_queue_head_t queue;
 	atomic64_t sequence;
@@ -24,6 +31,7 @@ struct tio_vsock_wait {
 struct vsock_file {
 	u64 socket;
 	struct tio_vsock_wait *wait;
+	atomic_t spin_us[2];
 };
 void tio_c_vsock_wait_get(struct tio_vsock_wait *wait)
 {
@@ -59,6 +67,8 @@ static struct vsock_file *vsock_alloc(void)
 		kfree(v);
 		return NULL;
 	}
+	atomic_set(&v->spin_us[0], 4);
+	atomic_set(&v->spin_us[1], 4);
 	init_waitqueue_head(&v->wait->queue);
 	atomic64_set(&v->wait->sequence, 0);
 	refcount_set(&v->wait->refs, 1);
@@ -106,20 +116,55 @@ static ssize_t vsock_transfer(struct file *file, char __user *buf, size_t len,
 {
 	struct vsock_file *v = file->private_data;
 	s64 result;
-	u64 sequence;
+	u64 sequence, start, deadline;
+	u32 limit, window;
+	bool blocking = !(file->f_flags & O_NONBLOCK);
 
 	if (!len)
 		return 0;
 	for (;;) {
-		sequence = atomic64_read(&v->wait->sequence);
 		result = tio_vsock_io(v->socket, (unsigned long)buf,
 				      min_t(size_t, len, MAX_RW_COUNT), write);
 		if (result != -EAGAIN && result != -EBUSY)
 			break;
+		limit = min(READ_ONCE(vsock_spin_us), 50U);
+		window = min_t(u32, atomic_read(&v->spin_us[write]), limit);
+		if (blocking && window && preemptible() && !need_resched() &&
+		    !signal_pending(current)) {
+			deadline = ktime_get_ns() + window * NSEC_PER_USEC;
+			while (ktime_get_ns() < deadline && !need_resched() &&
+			       !signal_pending(current)) {
+				cpu_relax();
+				result = tio_vsock_io(
+					v->socket, (unsigned long)buf,
+					min_t(size_t, len, MAX_RW_COUNT),
+					write);
+				if (result != -EAGAIN && result != -EBUSY) {
+					atomic_set(&v->spin_us[write],
+						   min(window + 2, limit));
+					goto done;
+				}
+			}
+			atomic_set(&v->spin_us[write], window / 2);
+		}
+		// Request samples readiness under the publication lock. A peer that
+		// made progress since the failed copy increments this sequence now.
+		// Nonblocking failures also request the next edge for epoll users.
+		sequence = atomic64_read(&v->wait->sequence);
+		result = tio_vsock_request(v->socket, len, write);
+		if (result)
+			break;
+		start = ktime_get_ns();
 		result = vsock_wait(file, sequence);
 		if (result)
 			break;
+		if (ktime_get_ns() - start < limit * NSEC_PER_USEC)
+			atomic_set(&v->spin_us[write],
+				   min_t(u32,
+					 atomic_read(&v->spin_us[write]) + 2,
+					 limit));
 	}
+done:
 	if (result == -EPIPE && write)
 		send_sig(SIGPIPE, current, 0);
 	return result;

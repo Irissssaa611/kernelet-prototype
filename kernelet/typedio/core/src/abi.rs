@@ -173,11 +173,24 @@ pub struct PipeReservation {
 /// token returns EINVAL without affecting the live claim. PIPE_CANCEL(endpoint,
 /// token, 0, 0) releases without progress, including after reset/close.
 /// PIPE_CLOSE(endpoint, 0, 0, 0) closes and retires the role; EBUSY if reserved.
-/// PIPE_SET_INTEREST(endpoint, mask, 0, 0) accepts only the role's ordinary bit,
-/// suppresses delivery, replaces interest, and samples newly enabled readiness.
+/// PIPE_SET_INTEREST(endpoint, mask, threshold, 0) requests one ordinary event
+/// and arms IRQ delivery atomically, returning 0 on success. mask is the role's
+/// ordinary bit and threshold is 1..=capacity; (0, 0) cancels demand without clearing latched events. Invalid
+/// masks/thresholds return EINVAL without changing state. Concurrent requests
+/// coalesce at the minimum threshold, so no caller postpones another waiter.
+/// The request is consumed when unreserved data/space meets the threshold,
+/// immediately if already met. Commits without demand publish no ordinary event.
+/// Close/reset/local-close retire ordinary demand and publish unconditionally;
+/// their state survives event consumption.
+/// A request after a terminal transition publishes that terminal cause again.
 /// BIND_IRQ/TAKE_EVENTS/REARM accept endpoint IDs as well as queue IDs.
-/// TAKE_EVENTS suppresses delivery. REARM checks latched causes, never readiness
-/// levels; 1 means armed, 0 means drain again. Terminal causes ignore interest.
+/// TAKE_EVENTS(endpoint, 0, 0, 0) clears causes and suppresses delivery.
+/// TAKE_EVENTS(endpoint, 1, 0, 0) clears causes and arms delivery atomically, leaving
+/// outstanding demand unchanged. Both return consumed cause bits. The latter
+/// mode is endpoint-only; other modes return EINVAL. Request and take/rearm
+/// select the calling vCPU as the preferred target. REARM checks latched causes,
+/// never readiness levels; 1 means armed, 0 means drain again. Binding initially suppresses delivery.
+/// All notification state changes serialize with publication under the pipe lock.
 /// PIPE_READINESS(endpoint, PipeReadiness*, 0, 0) has no side effects.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -186,7 +199,8 @@ pub struct PipeReadiness {
     pub bytes: u64,
     /// Bit 0: peer closed; bit 1: reset; bit 2: local role closed.
     pub flags: u32,
-    pub reserved: u32,
+    /// Fixed ring capacity in bytes (4 KiB through 16 MiB).
+    pub capacity: u32,
 }
 /// Shared digest recipe for the host/image endpoint implementations.
 pub const fn endpoint_digest(producer: bool) -> u64 {

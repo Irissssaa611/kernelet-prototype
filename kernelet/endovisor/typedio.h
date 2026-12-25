@@ -77,5 +77,6 @@ s64 tio_vsock_shutdown(u64 id, u32 how);
 s64 tio_vsock_accept(u64 id, unsigned long wait, u32 *cid, u32 *port);
 s64 tio_vsock_name(u64 id, bool peer, u32 *cid, u32 *port);
 s64 tio_vsock_io(u64 id, u64 user, size_t len, bool write);
+s64 tio_vsock_request(u64 id, size_t len, bool write);
 u32 tio_vsock_poll(u64 id);
 #endif

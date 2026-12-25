@@ -21,10 +21,13 @@ Vectored I/O and kernel buffers use PIPE_RESERVE, VM copy, and PIPE_COMMIT;
 the VM copy currently makes one user_access call per 64 KiB per vector.
 Up to two claims cover a wrapped ring; calls return partial progress
 before waiting again. Peeks use one claim and commit zero. Readiness queries use
-PIPE_READINESS and do not reserve storage. Ordinary interest remains enabled
-because Pollee exposes no subscriber count; notifications visit only registered
-observers. A failed producer commit does not count as sent bytes; bytes already
-copied to a receiver count as progress even if reset rejects the final commit.
+PIPE_READINESS and do not reserve storage. A failed operation requests one
+notification before returning EAGAIN or sleeping. A sender requests the smaller
+of its remaining length and half the ring capacity; a receiver requests one byte.
+Poll requests one byte for each direction it finds unready. Concurrent requests
+coalesce at the smaller threshold. Successful I/O invalidates Pollee's readiness
+cache and installs no new demand. A failed producer commit does not count as
+sent bytes; bytes already copied to a receiver count as progress even if reset rejects the final commit.
 
 The host endpoint registry uses fixed separately locked slots with monotonically
 increasing IDs, so established traffic does not acquire its shared registry
@@ -34,9 +37,28 @@ No runtime throughput measurements were possible in the implementation sandbox.
 For a resident 1 MiB contiguous transfer, service count falls from 18 (reserve,
 16 user_access chunks, commit) to one, before readiness/notification overhead.
 
-Each readiness poll samples two pipe snapshots. A delivered pipe IRQ takes and
-rearms both roles (four metadata calls); it only wakes matching registered
-pollers. Ordinary interest remains enabled even without pollers, so an idle
-socket can still incur an IRQ. Buffer-size options store hints but cannot resize
+Each uncached readiness poll samples two pipe snapshots, then requests any
+unready directions. A delivered pipe IRQ takes events and rearms each role in
+one call (two calls total), without renewing ordinary demand. Only outstanding
+requests and terminal transitions publish events. The callback notifies matching
+Pollee observers and never acquires a direction or socket lock.
+
+Blocking I/O registers a Poller before requesting demand. Registration and
+publication serialize under the host pipe lock, so a peer that progressed before
+the request causes immediate delivery; later progress satisfies the outstanding
+request. Event take/rearm preserves concurrent requests. IRQ notification and
+local I/O both invalidate the events cache, preventing a cached absence from
+hiding newly ready state. Terminal readiness remains observable after event take.
+
+`SPIN_LIMIT_US` in `connected.rs` bounds guest retries at 20 µs (0 disables),
+starting at 4 µs per direction. Failed spinning halves the window to zero;
+successful retries and quick wakes grow it by 2 µs. No direction lock spans the
+retry loop, and it honors guest preemption. Spinning is skipped for nonblocking
+calls, zero timeouts, queued guest tasks, and same-CID peers on a single vCPU.
+`typedio_vsock_spin=0` in the kernel command line, or `ASTER_VSOCK_SPIN=0` with
+the Asterinas runner, disables it. Host limits are documented in the endovisor
+README.
+
+Buffer-size options store hints but cannot resize
 the host's fixed rings. MSG_WAITALL, OOB data, and SIGPIPE generation are not
 implemented; the current native Vsock implementation also lacks SIGPIPE.

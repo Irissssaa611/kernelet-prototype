@@ -20,7 +20,7 @@ trap cleanup EXIT
 port=9000
 for mode in sink source; do
     for size in 4096 16384 65536 262144 1048576; do
-        kernelet/.build/vsock-tools/vsock-host-bench "$mode" listen "$port" --size "$size" --bytes 268435456 --fast >"$logs/$port.log" 2>&1 &
+        kernelet/.build/vsock-tools/vsock-host-bench "$mode" listen "$port" --size "$size" --bytes 8589934592 --fast >"$logs/$port.log" 2>&1 &
         pids+=("$!")
         port=$((port + 1))
     done

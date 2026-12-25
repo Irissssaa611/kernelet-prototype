@@ -17,9 +17,9 @@ pub trait Notifier: Send + Sync {
 struct Side {
     closed: bool,
     active: Option<(u64, usize)>,
-    contended: bool,
     transferred: bool,
-    interest: u32,
+    // Zero means no ordinary request; multiple waiters share the minimum.
+    threshold: usize,
     events: u32,
     armed: bool,
     line: Option<u32>,
@@ -32,9 +32,8 @@ impl Side {
         Self {
             closed: false,
             active: None,
-            contended: false,
             transferred: false,
-            interest: 0,
+            threshold: 0,
             events: 0,
             armed: false,
             line: None,
@@ -44,14 +43,13 @@ impl Side {
         }
     }
     fn publish(&mut self, event: u32) {
-        let eligible = event & (self.interest | PIPE_PEER_CLOSED | PIPE_RESET | PIPE_LOCAL_CLOSED);
-        if eligible == 0 {
-            return;
-        }
-        self.events |= eligible;
+        self.events |= event;
         if let Some(n) = &self.notifier {
             n.notify();
         }
+        self.deliver();
+    }
+    fn deliver(&mut self) {
         if self.armed {
             self.armed = false;
             if let (Some(line), Some(instance)) =
@@ -70,6 +68,23 @@ struct State {
     sides: [Side; 2],
 }
 impl State {
+    // Call only under the same lock as registration and position updates.
+    fn check_request(&mut self, side: usize, capacity: usize) {
+        let bytes = if side == 0 {
+            capacity - self.used
+        } else {
+            self.used
+        };
+        let e = &mut self.sides[side];
+        if e.threshold != 0 && e.active.is_none() && bytes >= e.threshold && !self.reset {
+            e.threshold = 0;
+            e.publish(if side == 0 {
+                PIPE_SPACE_AVAILABLE
+            } else {
+                PIPE_DATA_AVAILABLE
+            });
+        }
+    }
     fn retire(&mut self, side: usize) {
         let e = &mut self.sides[side];
         // The peer and PipeControl can retain the ring after this role is gone.
@@ -78,9 +93,10 @@ impl State {
         e.armed = false;
         e.instance = None;
         e.notifier = None;
-        e.interest = 0;
+        e.threshold = 0;
         e.events = 0;
         if !core::mem::replace(&mut e.closed, true) {
+            self.sides[1 - side].threshold = 0;
             self.sides[1 - side].publish(PIPE_PEER_CLOSED);
         }
     }
@@ -96,10 +112,41 @@ unsafe impl Send for Pipe {}
 // SAFETY: All payload access holds an exclusive role reservation, metadata a lock.
 unsafe impl Sync for Pipe {}
 impl Pipe {
+    fn request(&self, side: usize, threshold: usize, vcpu: u32) -> Result<(), i32> {
+        if threshold > self.capacity {
+            return Err(EINVAL);
+        }
+        let mut s = self.state.lock();
+        let terminal = (u32::from(s.sides[1 - side].closed) * PIPE_PEER_CLOSED)
+            | (u32::from(s.reset) * PIPE_RESET)
+            | (u32::from(s.sides[side].closed) * PIPE_LOCAL_CLOSED);
+        let e = &mut s.sides[side];
+        // Concurrent callers share one request. Never postpone an older waiter.
+        e.threshold = if threshold == 0 || e.threshold == 0 {
+            threshold
+        } else {
+            threshold.min(e.threshold)
+        };
+        e.vcpu = vcpu;
+        e.armed = true;
+        if threshold != 0 && terminal != 0 {
+            e.threshold = 0;
+            e.publish(terminal);
+        } else {
+            s.check_request(side, self.capacity);
+        }
+        let e = &mut s.sides[side];
+        if e.events != 0 {
+            e.deliver();
+        }
+        Ok(())
+    }
     fn close(&self, side: usize) {
         let mut s = self.state.lock();
         if !s.sides[side].closed {
             s.sides[side].closed = true;
+            s.sides[side].threshold = 0;
+            s.sides[1 - side].threshold = 0;
             s.sides[side].publish(PIPE_LOCAL_CLOSED);
             s.sides[1 - side].publish(PIPE_PEER_CLOSED);
         }
@@ -110,6 +157,7 @@ impl Pipe {
             s.reset = true;
             s.used = 0;
             for e in &mut s.sides {
+                e.threshold = 0;
                 e.publish(PIPE_RESET);
             }
         }
@@ -127,7 +175,7 @@ impl Pipe {
             flags: u32::from(s.sides[1 - side].closed)
                 | (u32::from(s.reset) << 1)
                 | (u32::from(s.sides[side].closed) << 2),
-            reserved: 0,
+            capacity: self.capacity as u32,
         }
     }
 }
@@ -153,7 +201,6 @@ impl Endpoint {
             return Err(EPIPE);
         }
         if s.sides[self.side].active.is_some() {
-            s.sides[self.side].contended = true;
             return Err(EBUSY);
         }
         let available = if self.side == 0 {
@@ -211,20 +258,10 @@ impl Endpoint {
                 s.used -= bytes;
                 s.head = (s.head + bytes) & (self.pipe.capacity - 1);
             }
-            s.sides[1 - self.side].publish(if self.side == 0 {
-                PIPE_DATA_AVAILABLE
-            } else {
-                PIPE_SPACE_AVAILABLE
-            });
+            s.check_request(1 - self.side, self.pipe.capacity);
         }
-        if s.sides[self.side].contended {
-            s.sides[self.side].contended = false;
-            s.sides[self.side].publish(if self.side == 0 {
-                PIPE_SPACE_AVAILABLE
-            } else {
-                PIPE_DATA_AVAILABLE
-            });
-        }
+        // A request made while a reservation is busy must wait for its release.
+        s.check_request(self.side, self.pipe.capacity);
         result
     }
     pub(super) fn copy_tenant(&self, out: &mut PipeCopy) -> Result<(), i32> {
@@ -291,6 +328,8 @@ impl Endpoint {
             return Err(TransferError::Invalid);
         }
         e.transferred = true;
+        e.threshold = 0;
+        e.events &= PIPE_PEER_CLOSED | PIPE_RESET | PIPE_LOCAL_CLOSED;
         e.instance = Some(Arc::downgrade(instance));
         e.line = None;
         e.armed = false;
@@ -334,30 +373,25 @@ impl Endpoint {
         e.armed = e.events == 0;
         e.armed
     }
-    pub fn set_interest(&self, mask: u32) -> Result<(), i32> {
+    pub fn take_events_rearm(&self, vcpu: u32) -> u32 {
+        let mut s = self.pipe.state.lock();
+        let e = &mut s.sides[self.side];
+        let events = core::mem::take(&mut e.events);
+        e.vcpu = vcpu;
+        e.armed = true;
+        // Do not change demand: a task may have requested it since the IRQ.
+        events
+    }
+    pub fn set_interest(&self, mask: u32, threshold: usize, vcpu: u32) -> Result<(), i32> {
         let ordinary = if self.side == 0 {
             PIPE_SPACE_AVAILABLE
         } else {
             PIPE_DATA_AVAILABLE
         };
-        if mask & !ordinary != 0 {
+        if mask & !ordinary != 0 || (mask == 0) != (threshold == 0) {
             return Err(EINVAL);
         }
-        let mut s = self.pipe.state.lock();
-        let ready = if self.side == 0 {
-            s.used < self.pipe.capacity
-        } else {
-            s.used != 0
-        };
-        let e = &mut s.sides[self.side];
-        let added = mask & !e.interest;
-        e.interest = mask;
-        e.armed = false;
-        e.events &= mask | PIPE_PEER_CLOSED | PIPE_RESET | PIPE_LOCAL_CLOSED;
-        if ready && added != 0 {
-            e.publish(ordinary);
-        }
-        Ok(())
+        self.pipe.request(self.side, threshold, vcpu)
     }
     fn notifier(&self, n: Option<Arc<dyn Notifier>>) {
         self.pipe.state.lock().sides[self.side].notifier = n;
@@ -391,6 +425,12 @@ impl PipeControl {
     }
     pub fn consumer_readiness(&self) -> PipeReadiness {
         self.pipe.snapshot(1)
+    }
+    pub fn request_producer(&self, threshold: usize) -> Result<(), i32> {
+        self.pipe.request(0, threshold, 0)
+    }
+    pub fn request_consumer(&self, threshold: usize) -> Result<(), i32> {
+        self.pipe.request(1, threshold, 0)
     }
     pub fn is_closed(&self) -> bool {
         let s = self.pipe.state.lock();
@@ -444,7 +484,14 @@ macro_rules! endpoint {
                 self.endpoint.readiness()
             }
             pub fn set_interest(&self, mask: u32) -> Result<(), i32> {
-                self.endpoint.set_interest(mask)
+                self.endpoint.set_interest(mask, usize::from(mask != 0), 0)
+            }
+            /// Requests one notification at the byte threshold, coalescing by minimum.
+            pub fn request(&self, threshold: usize) -> Result<(), i32> {
+                self.endpoint.pipe.request(self.endpoint.side, threshold, 0)
+            }
+            pub fn take_events_rearm(&self) -> u32 {
+                self.endpoint.take_events_rearm(0)
             }
             pub fn take_events(&self) -> u32 {
                 self.endpoint.take_events()

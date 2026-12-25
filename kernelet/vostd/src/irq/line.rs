@@ -174,27 +174,45 @@ pub(crate) fn dispatch() {
     }
     // SAFETY: Boot publishes an aligned shared record valid throughout execution.
     let words = unsafe { &*(address as *const [AtomicU64; 4]) };
-    // Snapshot strong handles while excluding number reuse and clearing bits.
-    // A dispatch snapshot therefore cannot invoke a later allocation's callbacks,
-    // even if callback removal races dispatch on another vCPU.
-    let mut active: [Option<Arc<Handle>>; 256] = [const { None }; 256];
-    {
-        let allocated = ALLOCATED.lock();
-        for (index, word) in words.iter().enumerate() {
-            let mut pending = word.swap(0, Ordering::AcqRel);
-            while pending != 0 {
+    // Avoid both the allocator lock and a large stack snapshot for empty drains.
+    if words.iter().all(|word| word.load(Ordering::Acquire) == 0) {
+        cleanup();
+        return;
+    }
+    let frame = TrapFrame::default();
+    let mut cursor = 0;
+    while cursor < 256 {
+        // Most dispatches contain one or two lines. Bounded stack batches also
+        // handle a full bitset without allocation or a 256-entry initialization.
+        let mut active: [Option<Arc<Handle>>; 8] = [const { None }; 8];
+        {
+            let allocated = ALLOCATED.lock();
+            let mut count = 0;
+            while cursor < 256 && count < active.len() {
+                let index = cursor / 64;
+                let pending = words[index].load(Ordering::Acquire) & (u64::MAX << (cursor % 64));
+                if pending == 0 {
+                    cursor = (index + 1) * 64;
+                    continue;
+                }
                 let bit = pending.trailing_zeros() as usize;
-                pending &= pending - 1;
                 let num = index * 64 + bit;
-                active[num] = allocated.owners[num].as_ref().and_then(Weak::upgrade);
+                // Clear and capture the current owner under the reuse lock.
+                // Another vCPU may already have claimed this bit. A publication
+                // after fetch_and survives for the next dispatch. Strong handles
+                // prevent reuse until this batch has finished its callbacks.
+                if words[index].fetch_and(!(1 << bit), Ordering::AcqRel) & (1 << bit) != 0 {
+                    active[count] = allocated.owners[num].as_ref().and_then(Weak::upgrade);
+                    count += 1;
+                }
+                cursor = num + 1;
             }
         }
-    }
-    // Virtual device IRQs have no hardware register frame.
-    let frame = TrapFrame::default();
-    for handle in active.into_iter().flatten() {
-        for (_, callback) in ENTRIES[handle.0 as usize].callbacks.read().iter() {
-            callback(&frame);
+        // Virtual device IRQs have no hardware register frame.
+        for handle in active.into_iter().flatten() {
+            for (_, callback) in ENTRIES[handle.0 as usize].callbacks.read().iter() {
+                callback(&frame);
+            }
         }
     }
     cleanup();

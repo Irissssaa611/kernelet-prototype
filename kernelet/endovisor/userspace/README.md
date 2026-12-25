@@ -48,8 +48,8 @@ socket destructors. Multi-sandbox routing still has native host-model
 coverage; this fixture uses one sandbox.
 
 `make -C kernelet typedio-vsock-bench SMP=1` runs pre-filled, unverified streams
-in both directions at 4 KiB, 16 KiB, 64 KiB, 256 KiB and 1 MiB, 256 MiB per case,
-plus 5000 64-byte request/response round trips. Repeat with `SMP=2`. It prints
+in both directions at 4 KiB, 16 KiB, 64 KiB, 256 KiB and 1 MiB, 8 GiB per case,
+plus 200000 64-byte request/response round trips. Repeat with `SMP=2`. It prints
 a table and writes `.build/typedio-vsock/bench-cpuN/results.csv`. The controllers
 are `typedio-vsock-bench-run.c`; the timed program is `vsock_bench.c` for guests
 and `klet-vsock-bench.c` for host device peers. `--fast` initializes and faults
@@ -85,7 +85,7 @@ stream cases and `roundtrips/s` for the latency case. Repeat with `SMP=2`.
 The scripts provide `--help` without starting builds or peers.
 
 For individual comparisons, pair `vsock-host-bench sink listen PORT --fast`
-with guest `vsock_bench source connect 2 PORT --bytes 268435456 --size SIZE
+with guest `vsock_bench source connect 2 PORT --bytes 8589934592 --size SIZE
 --fast`. Reverse source/sink for host-to-guest; use echo/roundtrip and
-`--size 64 --bytes 320000 --fast` for latency. Keep sizes, volume, CPU model and
+`--size 64 --bytes 12800000 --fast` for latency. Keep sizes, volume, CPU model and
 CPU count equal between TypedIO and VirtIO runs.

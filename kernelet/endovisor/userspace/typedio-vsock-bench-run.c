@@ -29,7 +29,7 @@ int main(int argc, char **argv)
 	static const char *sizes[] = { "4096", "16384", "65536", "262144",
 				       "1048576" };
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
-		puts("Usage: typedio-vsock-bench-run (paired guest/host matrix; 256 MiB per direction/size plus 5000 round trips)");
+		puts("Usage: typedio-vsock-bench-run (paired guest/host matrix; 8 GiB per direction/size plus 200000 round trips)");
 		return 0;
 	}
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -41,7 +41,7 @@ int main(int argc, char **argv)
 		char port[16];
 		snprintf(port, sizeof(port), "%d", 9000 + i);
 		const char *size = i == 10 ? "64" : sizes[i % 5];
-		const char *bytes = i == 10 ? "320000" : "268435456";
+		const char *bytes = i == 10 ? "12800000" : "8589934592";
 		pid_t child = fork();
 		check(child >= 0, "fork peer");
 		if (!child) {

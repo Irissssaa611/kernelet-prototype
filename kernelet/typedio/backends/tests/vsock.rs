@@ -261,6 +261,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
         instance.service(0, PIPE_CANCEL, [tx, reservation.token, 0, 0]),
         0
     );
+    check_image_notifications(&instance, &host, rx, &mock);
     eprintln!("PASS combined pipe copy, peek, fault cancellation and progress");
     // A second attachment accepts an explicitly routed offer.
     let mock_b = Box::new(support::MockHost::new());
@@ -403,7 +404,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
         instance.service(
             0,
             PIPE_SET_INTEREST,
-            [tx, PIPE_SPACE_AVAILABLE as u64, 0, 0]
+            [tx, PIPE_SPACE_AVAILABLE as u64, 1, 0]
         ),
         0
     );
@@ -422,4 +423,187 @@ fn image_handshake_transfer_service_and_detach_reset() {
     router.close(listener);
     *ROUTER.lock().unwrap() = None;
     eprintln!("PASS vsock image handshake/endpoint-transfer/pipe-services/detach-reset");
+}
+
+#[test]
+fn host_notifications_are_demand_driven_in_both_directions() {
+    let r = Router::new().unwrap();
+    let listener_wake = Arc::new(Wake(AtomicUsize::new(0)));
+    let a_wake = Arc::new(Wake(AtomicUsize::new(0)));
+    let b_wake = Arc::new(Wake(AtomicUsize::new(0)));
+    let listener = r.open(listener_wake.clone()).unwrap();
+    r.bind(listener, 9000).unwrap();
+    r.listen(listener, 4).unwrap();
+    let a_id = r.open(a_wake.clone()).unwrap();
+    r.connect(a_id, address(2, 9000)).unwrap();
+    assert_eq!(listener_wake.0.load(Ordering::Relaxed), 0);
+    assert_eq!(a_wake.0.load(Ordering::Relaxed), 0);
+    let (b_id, _) = r.accept(listener, b_wake.clone()).unwrap();
+    let a = r.connected(a_id).unwrap();
+    let b = r.connected(b_id).unwrap();
+    let mut out = [0u8; 4];
+    for _ in 0..8 {
+        assert_eq!(a.write(b"ping".as_ptr() as u64, 4), Ok(4));
+        assert_eq!(b.read(out.as_mut_ptr() as u64, 4), Ok(4));
+        assert_eq!(b.write(b"pong".as_ptr() as u64, 4), Ok(4));
+        assert_eq!(a.read(out.as_mut_ptr() as u64, 4), Ok(4));
+    }
+    assert_eq!(a_wake.0.load(Ordering::Relaxed), 0);
+    assert_eq!(b_wake.0.load(Ordering::Relaxed), 0);
+    // A poller and blocked reader share demand, without duplicating publication.
+    assert_eq!(b.poll() & 1, 0);
+    b.request(1, false).unwrap();
+    assert_eq!(a.write(b"data".as_ptr() as u64, 4), Ok(4));
+    assert_eq!(b_wake.0.load(Ordering::Relaxed), 1);
+    assert_eq!(b.read(out.as_mut_ptr() as u64, 4), Ok(4));
+    assert_eq!(b.read(out.as_mut_ptr() as u64, 4), Err(EAGAIN));
+    // Peer publication before demand registration must notify immediately.
+    assert_eq!(a.write(b"race".as_ptr() as u64, 4), Ok(4));
+    assert_eq!(b_wake.0.load(Ordering::Relaxed), 1);
+    b.request(1, false).unwrap();
+    assert_eq!(b_wake.0.load(Ordering::Relaxed), 2);
+    assert_eq!(b.read(out.as_mut_ptr() as u64, 4), Ok(4));
+    assert_eq!(b.poll() & 1, 0); // Level poll installs the next request.
+    a.request(1, false).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(a.write(b"abcd".as_ptr() as u64, 4), Ok(4)));
+        scope.spawn(|| assert_eq!(b.write(b"efgh".as_ptr() as u64, 4), Ok(4)));
+    });
+    assert_eq!(a_wake.0.load(Ordering::Relaxed), 1);
+    assert_eq!(b_wake.0.load(Ordering::Relaxed), 3);
+    r.close(a_id);
+    r.close(b_id);
+    r.close(listener);
+}
+
+#[test]
+fn host_writer_threshold_and_listener_poll_are_one_shot() {
+    let r = Router::new().unwrap();
+    let listener_wake = Arc::new(Wake(AtomicUsize::new(0)));
+    let writer_wake = Arc::new(Wake(AtomicUsize::new(0)));
+    let listener = r.open(listener_wake.clone()).unwrap();
+    r.bind(listener, 9001).unwrap();
+    r.listen(listener, 4).unwrap();
+    assert_eq!(r.poll(listener), 0);
+    let a_id = r.open(writer_wake.clone()).unwrap();
+    r.connect(a_id, address(2, 9001)).unwrap();
+    assert_eq!(listener_wake.0.load(Ordering::Relaxed), 1);
+    let (b_id, _) = r.accept(listener, wake()).unwrap();
+    let a = r.connected(a_id).unwrap();
+    let b = r.connected(b_id).unwrap();
+    let bytes = vec![42; DEFAULT_PIPE_CAPACITY];
+    let mut out = vec![0; DEFAULT_PIPE_CAPACITY / 4];
+    assert_eq!(a.write(bytes.as_ptr() as u64, bytes.len()), Ok(bytes.len()));
+    assert_eq!(a.write(bytes.as_ptr() as u64, 1), Err(EAGAIN));
+    a.request(bytes.len(), true).unwrap(); // Capped at half the ring.
+    a.request(1, false).unwrap(); // A second task waits on the opposite role.
+    assert_eq!(b.write(b"reply".as_ptr() as u64, 5), Ok(5));
+    assert_eq!(writer_wake.0.load(Ordering::Relaxed), 1);
+    assert_eq!(b.read(out.as_mut_ptr() as u64, out.len()), Ok(out.len()));
+    assert_eq!(writer_wake.0.load(Ordering::Relaxed), 1);
+    assert_eq!(b.read(out.as_mut_ptr() as u64, out.len()), Ok(out.len()));
+    assert_eq!(writer_wake.0.load(Ordering::Relaxed), 2);
+    assert_eq!(b.read(out.as_mut_ptr() as u64, out.len()), Ok(out.len()));
+    assert_eq!(writer_wake.0.load(Ordering::Relaxed), 2);
+    // No new control notification until accept or poll reports not ready.
+    let c_id = r.open(wake()).unwrap();
+    r.connect(c_id, address(2, 9001)).unwrap();
+    assert_eq!(listener_wake.0.load(Ordering::Relaxed), 1);
+    let (d_id, _) = r.accept(listener, wake()).unwrap();
+    assert!(matches!(r.accept(listener, wake()), Err(EAGAIN)));
+    let e_id = r.open(wake()).unwrap();
+    r.connect(e_id, address(2, 9001)).unwrap();
+    assert_eq!(listener_wake.0.load(Ordering::Relaxed), 2);
+    let (f_id, _) = r.accept(listener, wake()).unwrap();
+    for id in [a_id, b_id, c_id, d_id, e_id, f_id, listener] {
+        r.close(id);
+    }
+}
+
+fn check_image_notifications(
+    instance: &Arc<Instance>,
+    host: &typed_io_backends::vsock::Connected,
+    rx: u64,
+    mock: &support::MockHost,
+) {
+    assert_eq!(instance.service(0, BIND_IRQ, [rx, 41, 0, 0]), 0);
+    assert_eq!(instance.service(0, TAKE_EVENTS, [rx, 1, 0, 0]), 0);
+    for (mask, threshold) in [
+        (PIPE_DATA_AVAILABLE, 0),
+        (PIPE_SPACE_AVAILABLE, 1),
+        (PIPE_DATA_AVAILABLE, u64::MAX),
+    ] {
+        assert_eq!(
+            instance.service(0, PIPE_SET_INTEREST, [rx, mask as u64, threshold, 0]),
+            -(EINVAL as i64)
+        );
+    }
+    let baseline = mock.notification_count();
+    assert_eq!(host.write(b"a".as_ptr() as u64, 1), Ok(1));
+    assert_eq!(mock.notification_count(), baseline);
+    assert_eq!(
+        instance.service(0, PIPE_SET_INTEREST, [rx, PIPE_DATA_AVAILABLE as u64, 2, 0]),
+        0
+    );
+    assert_eq!(mock.notification_count(), baseline);
+    assert_eq!(host.write(b"b".as_ptr() as u64, 1), Ok(1));
+    assert_eq!(mock.notification_count(), baseline + 1);
+    assert_eq!(
+        instance.service(0, TAKE_EVENTS, [rx, 1, 0, 0]),
+        PIPE_DATA_AVAILABLE as i64
+    );
+    assert_eq!(host.write(b"c".as_ptr() as u64, 1), Ok(1));
+    assert_eq!(mock.notification_count(), baseline + 1);
+    let mut out = [0; 3];
+    let mut copy = PipeCopy {
+        address: out.as_mut_ptr() as u64,
+        len: 3,
+        ..Default::default()
+    };
+    assert_eq!(
+        instance.service(0, PIPE_COPY, [rx, &mut copy as *mut _ as u64, 0, 0]),
+        0
+    );
+    assert_eq!(&out, b"abc");
+    for _ in 0..32 {
+        let barrier = std::sync::Barrier::new(3);
+        let drained = AtomicUsize::new(0);
+        let baseline = mock.notification_count();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                assert_eq!(
+                    instance.service(0, PIPE_SET_INTEREST, [rx, PIPE_DATA_AVAILABLE as u64, 1, 0]),
+                    0
+                );
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                assert_eq!(host.write(b"x".as_ptr() as u64, 1), Ok(1));
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                drained.store(
+                    instance.service(1, TAKE_EVENTS, [rx, 1, 0, 0]) as usize,
+                    Ordering::Relaxed,
+                );
+            });
+        });
+        assert_eq!(mock.notification_count(), baseline + 1);
+        assert_eq!(
+            drained.load(Ordering::Relaxed) as i64
+                | instance.service(0, TAKE_EVENTS, [rx, 1, 0, 0]),
+            PIPE_DATA_AVAILABLE as i64
+        );
+        let mut copy = PipeCopy {
+            address: out.as_mut_ptr() as u64,
+            len: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            instance.service(0, PIPE_COPY, [rx, &mut copy as *mut _ as u64, 0, 0]),
+            0
+        );
+        assert_eq!(copy.bytes, 1);
+    }
 }

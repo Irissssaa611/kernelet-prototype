@@ -355,7 +355,7 @@ impl Instance {
                 .1
                 .clone()
         };
-        if op != PIPE_RESERVE && op != PIPE_COMMIT && a[2] != 0 {
+        if !matches!(op, PIPE_RESERVE | PIPE_COMMIT | PIPE_SET_INTEREST) && a[2] != 0 {
             return Err(EINVAL);
         }
         match op {
@@ -389,7 +389,11 @@ impl Instance {
                 Ok(0)
             }
             PIPE_SET_INTEREST => {
-                e.set_interest(u32::try_from(a[1]).map_err(|_| EINVAL)?)?;
+                e.set_interest(
+                    u32::try_from(a[1]).map_err(|_| EINVAL)?,
+                    usize::try_from(a[2]).map_err(|_| EINVAL)?,
+                    vcpu,
+                )?;
                 Ok(0)
             }
             PIPE_READINESS => {
@@ -403,6 +407,7 @@ impl Instance {
             }
             BIND_IRQ => e.bind(a[1], vcpu),
             TAKE_EVENTS if a[1] == 0 => Ok(e.take_events() as i64),
+            TAKE_EVENTS if a[1] == 1 => Ok(e.take_events_rearm(vcpu) as i64),
             REARM if a[1] == 0 => Ok(i64::from(e.rearm(vcpu))),
             _ => Err(EINVAL),
         }

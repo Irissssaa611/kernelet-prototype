@@ -324,14 +324,15 @@ impl Socket for VsockStreamSocket {
             return Err(errno!(EOPNOTSUPP, "vsock ancillary data is unsupported"));
         }
         let c = self.core.connected()?;
-        if flags.contains(SendFlags::MSG_DONTWAIT) {
-            c.send(reader)
-        } else {
-            self.block_on(IoEvents::OUT, self.timeouts.send_timeout(), || {
-                c.send(reader)
-            })
-        }
+        c.wait_io(
+            true,
+            self.is_nonblocking() || flags.contains(SendFlags::MSG_DONTWAIT),
+            self.timeouts.send_timeout(),
+            reader.sum_lens(),
+            || c.send(reader),
+        )
     }
+
     fn recvmsg(
         &self,
         writer: &mut dyn MultiWrite,
@@ -339,13 +340,13 @@ impl Socket for VsockStreamSocket {
     ) -> Result<(RecvOutput, MessageHeader)> {
         let c = self.core.connected()?;
         let peek = flags.contains(RecvFlags::MSG_PEEK);
-        let n = if flags.contains(RecvFlags::MSG_DONTWAIT) {
-            c.recv(writer, peek)
-        } else {
-            self.block_on(IoEvents::IN, self.timeouts.recv_timeout(), || {
-                c.recv(writer, peek)
-            })
-        }?;
+        let n = c.wait_io(
+            false,
+            self.is_nonblocking() || flags.contains(RecvFlags::MSG_DONTWAIT),
+            self.timeouts.recv_timeout(),
+            1,
+            || c.recv(writer, peek),
+        )?;
         Ok((
             RecvOutput::new_for_stream(n),
             MessageHeader::new(None, Vec::new()),

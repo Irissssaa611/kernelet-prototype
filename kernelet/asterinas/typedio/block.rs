@@ -24,7 +24,6 @@ use typed_io_protocols::block::{
 use crate::thread::kernel_thread::ThreadOptions;
 
 const DEPTH: usize = 64;
-const STAGED: usize = 256;
 const WORK_BUDGET: usize = 64;
 
 struct Signal {
@@ -64,10 +63,10 @@ impl BlockDevice for Disk {
     fn enqueue(&self, bio: SubmittedBio) -> Result<(), BioEnqueueError> {
         self.validate(&bio)?;
         let mut staged = self.staged.lock();
-        if staged.len() == STAGED {
-            return Err(BioEnqueueError::IsFull);
-        }
         // This insertion is the ordering point for all successful enqueues.
+        // Like the request queue of other Asterinas block devices, the stage
+        // is unbounded: submitters treat a refused BIO as an error, not as
+        // back-pressure, and every staged BIO already owns its memory.
         staged.push_back(bio);
         drop(staged);
         self.signal.notify();
@@ -183,10 +182,7 @@ pub(super) fn init() {
         queue
             .bind_irq(&line)
             .expect("TypedIO block IRQ bind failed");
-        let mut staged = VecDeque::new();
-        staged
-            .try_reserve_exact(STAGED)
-            .expect("TypedIO block staging allocation failed");
+        let staged = VecDeque::new();
         let disk = Arc::new(Disk {
             config: BlockConfig {
                 capacity_sectors: config.capacity_sectors,
