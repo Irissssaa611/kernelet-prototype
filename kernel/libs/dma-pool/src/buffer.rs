@@ -25,6 +25,49 @@ pub enum DmaBuffer<D: DmaDirection> {
 }
 
 impl<D: DmaDirection> DmaBuffer<D> {
+    /// Retains the frames covering an exact byte range for host I/O.
+    ///
+    /// The returned range is relative to the returned segment. The caller must
+    /// also retain this buffer until I/O ends to prevent pool suballocation reuse.
+    #[cfg(feature = "kernelet")]
+    pub fn retained_range(
+        &self,
+        range: Range<usize>,
+    ) -> Result<(ostd::mm::USegment, Range<usize>)> {
+        use ostd::mm::PAGE_SIZE;
+        if range.start >= range.end || range.end > self.size() {
+            return Err(ostd::Error::InvalidArgs);
+        }
+        let pooled;
+        let (segment, offset) = match self {
+            Self::Direct(stream) => (stream.segment(), 0),
+            Self::Pooled(segment) => {
+                pooled = segment.storage();
+                (pooled.mem_obj(), pooled.offset().start)
+            }
+            Self::Arena(arena) => arena.backing(),
+        };
+        let start = offset
+            .checked_add(range.start)
+            .ok_or(ostd::Error::InvalidArgs)?;
+        let end = offset
+            .checked_add(range.end)
+            .ok_or(ostd::Error::InvalidArgs)?;
+        let page_start = start / PAGE_SIZE * PAGE_SIZE;
+        let page_end = end
+            .checked_add(PAGE_SIZE - 1)
+            .ok_or(ostd::Error::InvalidArgs)?
+            / PAGE_SIZE
+            * PAGE_SIZE;
+        if page_end > segment.size() {
+            return Err(ostd::Error::InvalidArgs);
+        }
+        Ok((
+            segment.slice(&(page_start..page_end)),
+            start - page_start..end - page_start,
+        ))
+    }
+
     /// Synchronizes the streaming DMA mapping data from the device.
     pub fn sync_from_device(&self, byte_range: Range<usize>) -> Result<()> {
         match self {

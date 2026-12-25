@@ -18,6 +18,7 @@
 #![expect(internal_features)]
 #![feature(
     alloc_error_handler,
+    allocator_ext,
     core_intrinsics,
     linkage,
     negative_impls,
@@ -170,3 +171,6 @@ pub(crate) unsafe extern "C" fn vcpu_entry(id: u64) {
     boot::smp::run_ap_entry();
     task::scheduler::vcpu_idle_loop()
 }
+
+/// Raw transport boundary used by the trusted TypedIO image library.
+pub mod typed_io;

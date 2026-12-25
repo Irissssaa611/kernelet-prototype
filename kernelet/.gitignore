@@ -29,3 +29,5 @@ poc/kernels/mem/mem
 
 /endovisor/offsets.h
 /endovisor/offsets.s
+
+/endovisor/typedio_rust.o_prebuilt

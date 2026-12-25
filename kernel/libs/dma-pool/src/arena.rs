@@ -114,6 +114,12 @@ pub struct DmaArena<D: DmaDirection> {
 }
 
 impl<D: DmaDirection> DmaArena<D> {
+    /// Returns the retained storage and its arena offset for the kernelet transport.
+    #[cfg(feature = "kernelet")]
+    pub(crate) fn backing(&self) -> (&ostd::mm::USegment, usize) {
+        (self.pool.storage.segment(), self.byte_range().start)
+    }
+
     fn byte_range(&self) -> Range<usize> {
         self.page_range.start * PAGE_SIZE..self.page_range.end * PAGE_SIZE
     }

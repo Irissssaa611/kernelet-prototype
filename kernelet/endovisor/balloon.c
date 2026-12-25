@@ -198,13 +198,17 @@ static void finish_sandbox_reclaim(struct klet_inst *inst)
 		unsigned long i;
 
 		for (i = first; i < first + range.nr_pages; i++) {
-			struct page *page =
-				klet_page_unmark(inst->grant_pages[i]);
+			struct page *page;
+			unsigned long flags;
+
+			spin_lock_irqsave(&inst->grant_lock, flags);
+			page = klet_page_unmark(inst->grant_pages[i]);
 
 			page->__folio_index = 0;
 			WRITE_ONCE(inst->grant_meta[i].page, NULL);
 			smp_store_release(&inst->grant_pages[i], NULL);
 			__free_page(page);
+			spin_unlock_irqrestore(&inst->grant_lock, flags);
 			released++;
 		}
 	}

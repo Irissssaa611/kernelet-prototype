@@ -21,6 +21,12 @@ struct sandbox {
 	struct klet_exit ex;
 };
 
+// Attach a TypedIO device; returns its index or -1 with errno set.
+int sandbox_attach_device(const struct sandbox *sb,
+			  const struct klet_device *device);
+int sandbox_attach_ramdisk(const struct sandbox *sb, unsigned int bytes,
+			   int readonly);
+
 void sandbox_opts_init(struct sandbox_opts *opt);
 
 int open_system(void);

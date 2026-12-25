@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MPL-2.0
+#[path = "../../core/tests/support/mod.rs"]
+mod support;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use typed_io::{
+    EncodeCx, Message,
+    abi::*,
+    host::{Instance, Registry, pipe::Notifier},
+    wire_bytes, wire_from_bytes,
+};
+use typed_io_backends::vsock::Router;
+use typed_io_protocols::vsock::*;
+struct Wake(AtomicUsize);
+impl Notifier for Wake {
+    fn notify(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+fn wake() -> Arc<dyn Notifier> {
+    Arc::new(Wake(AtomicUsize::new(0)))
+}
+fn address(cid: u32, port: u32) -> Address {
+    Address {
+        cid: ContextId(cid),
+        port: Port(port),
+    }
+}
+#[test]
+fn host_stream_backlog_nonblock_half_close_and_poll() {
+    let r = Router::new().unwrap();
+    let server = r.open(wake()).unwrap();
+    r.bind(server, 8000).unwrap();
+    r.listen(server, 1).unwrap();
+    assert!(matches!(r.accept(server, wake()), Err(EAGAIN)));
+    let client = r.open(wake()).unwrap();
+    r.connect(client, address(2, 8000)).unwrap();
+    let refused = r.open(wake()).unwrap();
+    assert_eq!(r.connect(refused, address(2, 8000)), Err(111));
+    r.close(refused);
+    let (peer, name) = r.accept(server, wake()).unwrap();
+    assert_eq!(name.cid.0, 2);
+    let tx = r.connected(client).unwrap();
+    let rx = r.connected(peer).unwrap();
+    let bytes = vec![0x52u8; 65536];
+    let mut out = vec![0u8; 65536];
+    assert_eq!(rx.read(out.as_mut_ptr() as u64, out.len()), Err(EAGAIN));
+    let mut filled = 0;
+    loop {
+        match tx.write(bytes.as_ptr() as u64, bytes.len()) {
+            Ok(n) => filled += n,
+            Err(EAGAIN) => break,
+            other => panic!("unexpected write: {other:?}"),
+        }
+    }
+    assert_eq!(filled, DEFAULT_PIPE_CAPACITY);
+    assert_eq!(tx.poll() & 4, 0);
+    for _ in 0..filled / bytes.len() {
+        assert_eq!(rx.read(out.as_mut_ptr() as u64, out.len()), Ok(out.len()));
+        assert!(out == bytes, "stream bytes differ");
+    }
+    assert_ne!(tx.poll() & 4, 0);
+    assert_eq!(tx.write(bytes.as_ptr() as u64, 3), Ok(3));
+    r.shutdown(client, ShutdownDirection::Send).unwrap();
+    assert_eq!(tx.write(bytes.as_ptr() as u64, 1), Err(EPIPE));
+    assert_eq!(rx.read(out.as_mut_ptr() as u64, 10), Ok(3));
+    assert_eq!(rx.read(out.as_mut_ptr() as u64, 10), Ok(0));
+    assert_ne!(rx.poll() & 0x2000, 0);
+    r.close(client);
+    assert_eq!(rx.write(bytes.as_ptr() as u64, 1), Err(EPIPE));
+    r.close(peer);
+    r.close(server);
+    eprintln!("PASS vsock host backlog/nonblock/throughput/half-close/poll");
+}
+static ROUTER: std::sync::Mutex<Option<Arc<Router>>> = std::sync::Mutex::new(None);
+fn factory(id: u32, _: u32, cid: u64) -> Result<typed_io::host::Attachment, i32> {
+    ROUTER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .attachment(id, VsockConfig::new(cid as u32))
+}
+fn open_queue(i: &Arc<Instance>) -> u64 {
+    let o = QueueOptions {
+        depth: 16,
+        buffer_slots: 0,
+        max_buffer_pages: 1,
+        reserved: 0,
+        digests: Digests {
+            config: VsockConfig::DIGEST,
+            request: VsockRequest::DIGEST,
+            reply: VsockReply::DIGEST,
+        },
+    };
+    let q = i.service(0, OPEN_QUEUE, [0, &o as *const _ as u64, 0, 0]);
+    assert!(q > 0, "open: {q}");
+    q as u64
+}
+fn submit(i: &Arc<Instance>, q: u64, r: VsockRequest, tag: u64) {
+    let w = r.encode(&mut EncodeCx::default()).unwrap();
+    let bytes = wire_bytes::<VsockRequest>(&w);
+    let result = i.service(
+        0,
+        SUBMIT,
+        [q, bytes.as_ptr() as u64, bytes.len() as u64, tag],
+    );
+    assert!(result > 0, "submit: {result}");
+}
+fn pop(i: &Arc<Instance>, q: u64) -> PopOut {
+    let mut out = PopOut::default();
+    assert_eq!(i.service(0, POP, [q, &mut out as *mut _ as u64, 0, 0]), 1);
+    assert_eq!(out.error, 0);
+    out
+}
+#[test]
+fn image_handshake_transfer_service_and_detach_reset() {
+    let router = Router::new().unwrap();
+    *ROUTER.lock().unwrap() = Some(router.clone());
+    let mock = Box::new(support::MockHost::new());
+    // SAFETY: MockHost lives through detach and every test service.
+    let instance = unsafe { Instance::new(&*mock as *const _ as usize) }.unwrap();
+    let mut registry = Registry::new().unwrap();
+    registry.register(4, factory).unwrap();
+    registry.attach(&instance, 4, 0, 3).unwrap();
+    assert!(matches!(router.attachment(9, VsockConfig::new(3)), Err(98)));
+    let mut config_bytes = [0u8; core::mem::size_of::<<VsockConfig as Message>::Wire>()];
+    assert_eq!(
+        instance.service(
+            0,
+            GET_CONFIG,
+            [
+                0,
+                config_bytes.as_mut_ptr() as u64,
+                config_bytes.len() as u64,
+                0
+            ]
+        ),
+        0
+    );
+    let config = wire_from_bytes::<VsockConfig>(&config_bytes).unwrap();
+    let epoch = (u32::from_le_bytes(config.v0_f5) as u64) << 32;
+    let listener = router.open(wake()).unwrap();
+    router.bind(listener, 8000).unwrap();
+    router.listen(listener, 2).unwrap();
+    let send = open_queue(&instance);
+    let receive = open_queue(&instance);
+    submit(&instance, receive, VsockRequest::ReceiveEvent, 1);
+    let flow = Flow {
+        source: address(3, 5000),
+        destination: address(2, 8000),
+    };
+    submit(
+        &instance,
+        send,
+        VsockRequest::SendControl(VsockControlMessage {
+            flow,
+            attempt: AttemptId(epoch | 1),
+            kind: VsockControlKind::ConnectOffer,
+        }),
+        2,
+    );
+    let sent = pop(&instance, send);
+    assert_eq!(u32::from_le_bytes(sent.reply[..4].try_into().unwrap()), 0);
+    let event = pop(&instance, receive);
+    let w = wire_from_bytes::<VsockReply>(&event.reply[..event.reply_len as usize]).unwrap();
+    // Derived enum wire fields are stable, public plain data. Established tx/rx
+    // are the last two eight-byte fields in the nested event variant.
+    let tx = u64::from_le_bytes(w.v1_f0.v1_f2);
+    let rx = u64::from_le_bytes(w.v1_f0.v1_f3);
+    assert_ne!(tx & PIPE_SOURCE, 0);
+    assert_ne!(rx & PIPE_SOURCE, 0);
+    let (peer, _) = router.accept(listener, wake()).unwrap();
+    let host = router.connected(peer).unwrap();
+    let mut reservation = PipeReservation::default();
+    assert_eq!(
+        instance.service(
+            0,
+            PIPE_RESERVE,
+            [tx, 4, &mut reservation as *mut _ as u64, 0]
+        ),
+        1
+    );
+    // SAFETY: The reservation grants four exclusively writable host bytes.
+    unsafe { std::ptr::copy_nonoverlapping(b"test".as_ptr(), reservation.address as *mut u8, 4) };
+    assert_eq!(
+        instance.service(0, PIPE_COMMIT, [tx, reservation.token, 4, 0]),
+        0
+    );
+    let mut out = [0; 4];
+    assert_eq!(host.read(out.as_mut_ptr() as u64, 4), Ok(4));
+    assert_eq!(&out, b"test");
+    assert_eq!(
+        instance.service(0, PIPE_COMMIT, [tx, reservation.token, 4, 0]),
+        -(EINVAL as i64)
+    );
+    // A second attachment accepts an explicitly routed offer.
+    let mock_b = Box::new(support::MockHost::new());
+    // SAFETY: This mock outlives the second instance and its service calls.
+    let instance_b = unsafe { Instance::new(&*mock_b as *const _ as usize) }.unwrap();
+    registry.attach(&instance_b, 4, 0, 4).unwrap();
+    let send_b = open_queue(&instance_b);
+    let receive_b = open_queue(&instance_b);
+    let cross = Flow {
+        source: address(3, 5001),
+        destination: address(4, 8001),
+    };
+    submit(&instance_b, receive_b, VsockRequest::ReceiveEvent, 1);
+    submit(
+        &instance,
+        send,
+        VsockRequest::SendControl(VsockControlMessage {
+            flow: cross,
+            attempt: AttemptId(epoch | 2),
+            kind: VsockControlKind::ConnectOffer,
+        }),
+        3,
+    );
+    pop(&instance, send);
+    let offer = pop(&instance_b, receive_b);
+    let offer = wire_from_bytes::<VsockReply>(&offer.reply[..offer.reply_len as usize]).unwrap();
+    assert_eq!(u32::from_le_bytes(offer.v1_f0.tag), 0);
+    submit(
+        &instance_b,
+        send_b,
+        VsockRequest::SendControl(VsockControlMessage {
+            flow: cross.reverse(),
+            attempt: AttemptId(epoch | 2),
+            kind: VsockControlKind::ConnectAccept,
+        }),
+        2,
+    );
+    pop(&instance_b, send_b);
+    submit(&instance, receive, VsockRequest::ReceiveEvent, 4);
+    submit(&instance_b, receive_b, VsockRequest::ReceiveEvent, 3);
+    let a = pop(&instance, receive);
+    let b = pop(&instance_b, receive_b);
+    let a = wire_from_bytes::<VsockReply>(&a.reply[..a.reply_len as usize]).unwrap();
+    let b = wire_from_bytes::<VsockReply>(&b.reply[..b.reply_len as usize]).unwrap();
+    let a_tx = u64::from_le_bytes(a.v1_f0.v1_f2);
+    let b_rx = u64::from_le_bytes(b.v1_f0.v1_f3);
+    let mut claim = PipeReservation::default();
+    assert_eq!(
+        instance.service(0, PIPE_RESERVE, [a_tx, 3, &mut claim as *mut _ as u64, 0]),
+        1
+    );
+    // SAFETY: The producer reservation exclusively grants these three bytes.
+    unsafe { std::ptr::copy_nonoverlapping(b"abc".as_ptr(), claim.address as *mut u8, 3) };
+    assert_eq!(
+        instance.service(0, PIPE_COMMIT, [a_tx, claim.token, 3, 0]),
+        0
+    );
+    assert_eq!(
+        instance_b.service(0, PIPE_RESERVE, [b_rx, 3, &mut claim as *mut _ as u64, 0]),
+        1
+    );
+    let mut cross_bytes = [0u8; 3];
+    // SAFETY: The consumer reservation retains this published range until commit.
+    unsafe {
+        std::ptr::copy_nonoverlapping(claim.address as *const u8, cross_bytes.as_mut_ptr(), 3)
+    };
+    assert_eq!(&cross_bytes, b"abc");
+    assert_eq!(
+        instance_b.service(0, PIPE_COMMIT, [b_rx, claim.token, 3, 0]),
+        0
+    );
+    instance_b.detach();
+    let mut readiness = PipeReadiness::default();
+    assert_eq!(
+        instance.service(
+            0,
+            PIPE_READINESS,
+            [a_tx, &mut readiness as *mut _ as u64, 0, 0]
+        ),
+        0
+    );
+    assert_ne!(readiness.flags & 2, 0);
+    eprintln!("PASS vsock kernelet-to-kernelet handshake/data/detach");
+    submit(&instance, receive, VsockRequest::ReceiveEvent, 5);
+    pop(&instance, receive); // Failed event from detaching CID 4.
+    let abandoned = Flow {
+        source: address(3, 5002),
+        destination: address(2, 8000),
+    };
+    submit(
+        &instance,
+        send,
+        VsockRequest::SendControl(VsockControlMessage {
+            flow: abandoned,
+            attempt: AttemptId(epoch | 3),
+            kind: VsockControlKind::ConnectOffer,
+        }),
+        6,
+    );
+    pop(&instance, send);
+    submit(&instance, receive, VsockRequest::ReceiveEvent, 7);
+    assert_eq!(
+        instance.service(
+            0,
+            PIPE_READINESS,
+            [PIPE_SOURCE + 4, &mut readiness as *mut _ as u64, 0, 0]
+        ),
+        -(ENOENT as i64)
+    );
+    let (abandoned_peer, _) = router.accept(listener, wake()).unwrap();
+    let abandoned_host = router.connected(abandoned_peer).unwrap();
+    assert_eq!(instance.service(0, CLOSE_QUEUE, [receive, 0, 0, 0]), 0);
+    assert_eq!(
+        abandoned_host.read(out.as_mut_ptr() as u64, 4),
+        Err(ECONNRESET)
+    );
+    assert_eq!(
+        instance.service(
+            0,
+            PIPE_READINESS,
+            [PIPE_SOURCE + 4, &mut readiness as *mut _ as u64, 0, 0]
+        ),
+        -(ENOENT as i64)
+    );
+    router.close(abandoned_peer);
+    eprintln!("PASS vsock provisional-endpoints/closed-queue-transfer-abort");
+    instance.detach();
+    assert_eq!(host.read(out.as_mut_ptr() as u64, 4), Err(ECONNRESET));
+    assert_ne!(host.poll() & 8, 0);
+    router.close(peer);
+    router.close(listener);
+    *ROUTER.lock().unwrap() = None;
+    eprintln!("PASS vsock image handshake/endpoint-transfer/pipe-services/detach-reset");
+}

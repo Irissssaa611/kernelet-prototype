@@ -308,6 +308,7 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
                     || {
                         crate::timer::call_timer_callback_functions(samples);
                         crate::irq::finish_tick();
+                        crate::irq::cleanup_transport();
                     },
                     privilege,
                 );
@@ -328,6 +329,9 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
         }
         if pending & abi::VIRQ_CONSOLE != 0 {
             crate::irq::enter(crate::console::notify_input, interrupted);
+        }
+        if pending & abi::VIRQ_LINES != 0 {
+            crate::irq::enter(crate::irq::dispatch_lines, interrupted);
         }
         if pending & (abi::VIRQ_KICK | abi::VIRQ_LINES) != 0 {
             // What a reschedule IPI means: look again at who should run.

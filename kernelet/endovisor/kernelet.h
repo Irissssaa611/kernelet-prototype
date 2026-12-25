@@ -25,6 +25,7 @@
 #include <linux/mutex.h>
 #include <linux/preempt.h>
 #include <linux/refcount.h>
+#include <linux/rbtree.h>
 #include <linux/rwsem.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -161,6 +162,7 @@ struct klet_boot_args {
 	u64 grant_max_bytes;
 	u64 balloon_shared;
 	u64 pte_pfn_mask; // Host physical address bits in a PTE (excludes memory encryption bits).
+	u64 typedio_irq_lines; // Four atomic u64 pending-line words, aligned to 64 bytes.
 };
 
 // The first fifteen words of x86-64 pt_regs, in the same order.
@@ -298,7 +300,11 @@ struct klet_services {
 	typeof(klet_user_access) *user_access;
 	s64 (*mem_assign)(const struct kernelet_range *ranges, u64 nr);
 	s64 (*mem_reclaim)(void);
+	s64 (*typed_io)(u64 op, u64 a0, u64 a1, u64 a2, u64 a3);
 };
+
+static_assert(offsetof(struct klet_boot_args, typedio_irq_lines) == 256);
+static_assert(offsetof(struct klet_services, typed_io) == 208);
 
 struct klet_entry_table {
 	u64 abi_version;
@@ -628,6 +634,12 @@ static_assert(offsetof(struct klet_balloon, ranges) == 128);
 static_assert(sizeof(struct klet_balloon) ==
 	      128 + KLET_RECLAIM_RANGES * sizeof(struct kernelet_range));
 
+// Shared with the image; only the four atomic words carry state.
+struct klet_irq_lines {
+	atomic64_t pending[4];
+} __aligned(64);
+static_assert(sizeof(struct klet_irq_lines) == 64);
+
 struct klet_inst {
 	refcount_t refs; /* the sandbox file's, and each carrier record's */
 	struct klet_kind *kind;
@@ -660,6 +672,13 @@ struct klet_inst {
 	unsigned int nr_reclaim;
 	struct kernelet_range reclaim[KLET_RECLAIM_RANGES];
 	struct klet_boot_args boot;
+	spinlock_t
+		grant_lock; // Excludes page reference removal during TypedIO pinning.
+	unsigned long typedio;
+	spinlock_t typedio_irq_lock;
+	struct klet_carrier *typedio_vcpus[KLET_MAX_VCPUS];
+	bool typedio_detached;
+	struct klet_irq_lines typedio_lines;
 
 	unsigned int nr_vcpus;
 	struct klet_carrier *vcpus[KLET_MAX_VCPUS];
@@ -696,6 +715,7 @@ struct klet_inst {
 
 	/* the kernelet-stack pool: every stack ever made, busy or free */
 	struct list_head kstack_all;
+	struct rb_root kstack_by_address;
 	unsigned int kstack_max; /* the pool's bound: max_tasks + nr_vcpus */
 	unsigned int kstack_made; /* the pool's size, against its bound */
 	unsigned int kstack_total; /* stacks made over the sandbox's life */
@@ -835,6 +855,7 @@ enum klet_svc_op {
 	KLET_SVC_SLICE_YIELD,
 	KLET_SVC_MEM_ASSIGN,
 	KLET_SVC_MEM_RECLAIM,
+	KLET_SVC_TYPED_IO,
 };
 
 /*
@@ -848,7 +869,7 @@ enum klet_svc_op {
 
 struct klet_svc_args {
 	u64 op;
-	u64 a0, a1, a2, a3;
+	u64 a0, a1, a2, a3, a4;
 	u64 ret;
 };
 
@@ -975,6 +996,7 @@ enum kernelet_irq_action klet_on_kernel_return(struct pt_regs *regs,
 					       unsigned long deny_mask);
 
 /* the kernelet-stack pool, in carrier.c */
+bool klet_kstack_contains(struct klet_inst *inst, u64 ptr, size_t len);
 void klet_kstack_put(struct klet_inst *inst, u64 base);
 unsigned int klet_kstack_pool_destroy(struct klet_inst *inst,
 				      unsigned int *busy);

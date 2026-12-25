@@ -53,6 +53,7 @@
 #include <asm/tsc.h>
 
 #include "kernelet.h"
+#include "typedio.h"
 
 struct klet_totals klet_totals;
 struct workqueue_struct *klet_wq;
@@ -289,8 +290,11 @@ static int klet_load_binary(struct linux_binprm *bprm)
 	mmget(current->mm);
 	c->blank_mm = current->mm;
 
+	// Serialize the transition with device construction in KLET_ATTACH_DEVICE.
+	mutex_lock(&inst->mutex);
 	spin_lock(&inst->lock);
 	inst->vcpus[vcpu] = c;
+	klet_typedio_carrier_online(c);
 	// A holder can queue console input before the boot carrier arrives.
 	if (vcpu == 0 && !kfifo_is_empty(&inst->console_input))
 		atomic_or(KLET_VIRQ_CONSOLE, &c->vrec.pending);
@@ -298,6 +302,7 @@ static int klet_load_binary(struct linux_binprm *bprm)
 	first = !inst->started;
 	inst->started = true;
 	spin_unlock(&inst->lock);
+	mutex_unlock(&inst->mutex);
 
 	klet_sched_attach(c);
 	pr_info("kernelet: sandbox %d: vcpu %u carrier (pid %d) arrived as %s: address space emptied, every signal ignored, dumpable %d -> 0\n",
@@ -559,6 +564,12 @@ static int __init klet_init(void)
 		destroy_workqueue(klet_wq);
 		return err;
 	}
+	err = klet_typedio_init();
+	if (err) {
+		klet_balloon_exit();
+		destroy_workqueue(klet_wq);
+		return err;
+	}
 	klet_evict_init();
 	klet_watch_init();
 	klet_sched_init();
@@ -570,6 +581,7 @@ static int __init klet_init(void)
 		klet_watch_exit();
 		klet_evict_exit();
 		klet_balloon_exit();
+		klet_typedio_exit();
 		destroy_workqueue(klet_wq);
 		return err;
 	}
@@ -585,6 +597,7 @@ static void __exit klet_exit(void)
 	struct klet_totals *t = &klet_totals;
 	int i;
 
+	klet_typedio_exit();
 	misc_deregister(&klet_misc);
 	unregister_binfmt(&klet_format);
 	/* Waits for a destroy that a release left to the exit path, and the drains. */

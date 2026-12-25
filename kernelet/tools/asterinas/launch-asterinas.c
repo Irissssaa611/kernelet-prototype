@@ -175,6 +175,8 @@ int main(void)
 	struct termios raw;
 	int output = STDOUT_FILENO, flags;
 	unsigned int memory_mib, initial_mib, interactive;
+	unsigned int ramdisk_mib = 0, vsock_cid = 0, block_ro = 0;
+	char block[4096] = "-";
 	FILE *config = fopen("/asterinas.conf", "re");
 
 	check(config != NULL, "open workload config");
@@ -186,6 +188,14 @@ int main(void)
 	check(fgets(command, sizeof(command), config) && strchr(command, '\n'),
 	      "read kernel command line");
 	command[strcspn(command, "\n")] = 0;
+	// Older workload configurations contain only the first two lines.
+	int devices = fscanf(config, "%u %u %4095s %u", &ramdisk_mib,
+			     &vsock_cid, block, &block_ro);
+	check(devices == EOF || devices == 3 || devices == 4,
+	      "read device configuration");
+	check(ramdisk_mib <= 1024 && block_ro <= 1 &&
+		      (!vsock_cid || vsock_cid >= 3),
+	      "validate devices");
 	fclose(config);
 	create.memory_initial = (__u64)initial_mib << 20;
 	create.memory_max = (__u64)memory_mib << 20;
@@ -199,6 +209,34 @@ int main(void)
 	create.kind = kind;
 	check(sandbox_create(&sb, system_fd, &create) >= 0,
 	      "create Asterinas sandbox");
+	if (strcmp(block, "-")) {
+		struct klet_device device = {
+			.type = KLET_DEVICE_BLOCK,
+			.flags = block_ro ? KLET_DEVICE_READONLY : 0,
+		};
+		int mode = (block_ro ? O_RDONLY : O_RDWR) | O_CLOEXEC;
+
+		device.fd = open(block, mode | O_DIRECT);
+		if (device.fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP))
+			device.fd = open(block, mode);
+		check(device.fd >= 0, "open TypedIO block file");
+		check(sandbox_attach_device(&sb, &device) >= 0,
+		      "attach TypedIO block file");
+		close(device.fd);
+	}
+	if (ramdisk_mib)
+		check(sandbox_attach_ramdisk(&sb, ramdisk_mib << 20,
+					     block_ro ? KLET_DEVICE_READONLY :
+							0) >= 0,
+		      "attach TypedIO RAM disk");
+	if (vsock_cid) {
+		struct klet_device device = { .type = KLET_DEVICE_VSOCK,
+					      .fd = -1,
+					      .value = vsock_cid };
+
+		check(sandbox_attach_device(&sb, &device) >= 0,
+		      "attach TypedIO vsock");
+	}
 	check(sandbox_set_initramfs(&sb, "/native.cpio") == 0,
 	      "attach Asterinas initramfs");
 	if (!interactive) {

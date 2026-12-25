@@ -43,6 +43,21 @@ make -C kernelet asterinas BENCHMARK=lmbench/process_exec_lat
 
 `ASTER_MEMORY_INITIAL_MIB` defaults to `ASTER_MEMORY_MIB`, the maximum. Choose an initial size between 1 MiB and the maximum. The endovisor rounds both sizes up to multiples of 2 MiB, so an initial size of 3 MiB and a maximum of 4 MiB both give 4 MiB. After rounding, the initial grant must hold the slot array (1/64 of the maximum) and at least one data page.
 
+Attach a TypedIO disk before boot with `ASTER_RAMDISK_MIB=64` for a volatile RAM disk,
+or `ASTER_BLOCK=/dev/vda` for a Linux block device (a regular file is also accepted).
+The path is resolved inside the outer Linux guest. `ASTER_BLOCK_RO=1` makes either
+attachment read-only. When both are specified, the file/device is attached first.
+Asterinas exposes the disks as `/dev/vda`, `/dev/vdb`, and so on; ext2 and exfat are
+available. `ASTER_VSOCK_CID=3` requests a Vsock attachment when its backend is present.
+To give the outer Linux guest a disk, use for example
+`QEMU_EXTRA='-drive file=/absolute/path/disk.img,if=virtio,format=raw'`.
+The Linux configuration includes virtio-blk and the init harness mounts devtmpfs.
+
+`make -C kernelet typedio-block-test` runs destructive disk checks and an ext2
+unmount/remount check with one and two image vCPUs. It uses fresh RAM disks by default;
+`ASTER_BLOCK=/dev/vda` selects a disposable QEMU disk instead. The test overwrites
+that disk. See [the integration test instructions](test/integration/README.md).
+
 Linux can reclaim free pages even below the initial size. Run `make -C kernelet/poc mem-balloon` in the development container to check growth, host reclaim and regrowth.
 
 Use `ASTER_NATIVE_RUN` to keep each run’s archive hash, configuration and serial log in a separate directory. An automated command returns failure when its guest result or sandbox teardown fails. The conformance runner accepts the upstream suite and case selectors. For filesystem coverage on the in-memory guest, select `PJDFSTEST_FS_TYPE=ramfs` or `XFSTESTS_FS_TYPE=tmpfs` with the corresponding suite.

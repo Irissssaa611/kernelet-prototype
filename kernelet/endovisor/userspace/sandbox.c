@@ -491,3 +491,21 @@ int wait_endovisor_released(void)
 	sandbox_say("no carrier left (module references: 0)");
 	return 0;
 }
+
+int sandbox_attach_device(const struct sandbox *sb,
+			  const struct klet_device *device)
+{
+	return ioctl(sb->fd, KLET_ATTACH_DEVICE, device);
+}
+
+int sandbox_attach_ramdisk(const struct sandbox *sb, unsigned int bytes,
+			   int readonly)
+{
+	struct klet_device device = { .type = KLET_DEVICE_RAMDISK,
+				      .fd = -1,
+				      .flags = readonly ? KLET_DEVICE_READONLY :
+							  0,
+				      .value = bytes };
+
+	return sandbox_attach_device(sb, &device);
+}

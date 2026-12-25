@@ -83,3 +83,7 @@ Build products (`*.o`, `*.ko`, Kbuild's own files) are not in the repository.
 [Stopping a kernelet]: ../book/src/design/stopping-a-kernelet.md
 [Tenant memory]: ../book/src/design/tenant-memory-on-linux-page-tables.md
 [vOSTD memory management]: ../book/src/design/what-vostd-adds-on-top.md
+
+## TypedIO
+
+`typedio.c` and `typedio.h` bridge the Rust host framework to Linux allocation, locks, page pinning, fault-safe copies, IRQ routing and workqueues. `typedio_block.c` and `typedio_vsock.c` are explicit unsupported adapter boundaries. The build links the offline Cargo static library in `../typedio/hostlib/` into this module; see [TypedIO](../typedio/README.md) for the shared ABI, lifecycle rules and test commands.

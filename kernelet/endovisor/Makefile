@@ -17,3 +17,11 @@ targets += offsets.s offsets.h
 $(obj)/switch.o: $(obj)/offsets.h
 $(obj)/offsets.h: $(obj)/offsets.s FORCE
 	$(call filechk,offsets,__KLET_OFFSETS_H__)
+
+endovisor-y += typedio.o typedio_block.o typedio_vsock.o typedio_rust.o
+quiet_cmd_typedio_copy = COPY    $@
+      cmd_typedio_copy = cp $< $@
+$(obj)/typedio_rust.o: $(src)/typedio_rust.o_prebuilt FORCE
+	$(call if_changed,typedio_copy)
+targets += typedio_rust.o
+OBJECT_FILES_NON_STANDARD_typedio_rust.o := y

@@ -45,6 +45,7 @@
 #include <asm/tsc.h>
 
 #include "kernelet.h"
+#include "typedio.h"
 
 extern atomic_t klet_sweeping;
 
@@ -363,6 +364,8 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	mutex_init(&inst->mutex);
 	mutex_init(&inst->archive_mutex);
 	spin_lock_init(&inst->lock);
+	spin_lock_init(&inst->grant_lock);
+	spin_lock_init(&inst->typedio_irq_lock);
 	init_waitqueue_head(&inst->arrive_wq);
 	init_waitqueue_head(&inst->exit_wq);
 	init_waitqueue_head(&inst->input_wq);
@@ -860,6 +863,7 @@ int klet_sandbox_start(struct klet_inst *inst)
 	inst->boot.vmemmap_base = (unsigned long)vmemmap;
 	inst->boot.sizeof_struct_page = sizeof(struct page);
 	inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
+	inst->boot.typedio_irq_lines = (unsigned long)&inst->typedio_lines;
 	inst->boot.nr_vcpus = inst->nr_vcpus;
 	klet_fpu_configure(&inst->boot);
 	inst->boot.tsc_khz = tsc_khz;
@@ -1264,7 +1268,7 @@ static long klet_sandbox_ioctl(struct file *file, unsigned int cmd,
 	case KLET_GET_VCPU_EXEC_FD:
 		return klet_get_vcpu_exec_fd(inst, uarg);
 	case KLET_ATTACH_DEVICE:
-		return -EOPNOTSUPP;
+		return klet_typedio_attach(inst, uarg);
 	case KLET_SET_INITRAMFS:
 		return klet_set_initramfs(inst, uarg);
 	case KLET_SET_CONSOLE:

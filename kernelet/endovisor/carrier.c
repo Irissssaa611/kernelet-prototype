@@ -74,6 +74,7 @@
 
 #include <linux/net.h>
 #include "kernelet.h"
+#include "typedio.h"
 
 /* ------------------------------------------------------------------ */
 /* Carrier records                                                    */
@@ -407,6 +408,7 @@ void klet_sandbox_gone(struct klet_inst *inst)
 {
 	unsigned int stacks, busy;
 
+	klet_typedio_detach(inst);
 	klet_spaces_destroy(inst);
 	stacks = klet_kstack_pool_destroy(inst, &busy);
 	pr_info("kernelet: sandbox %d is gone: %u kernelet stack(s) returned to vmalloc (%u still in use)\n",
@@ -446,6 +448,7 @@ void klet_carrier_lifeline_closed(struct klet_carrier *c)
 
 	spin_lock(&inst->lock);
 	list_del_init(&c->link);
+	klet_typedio_carrier_offline(c);
 	if (inst->vcpus[c->vcpu] == c)
 		inst->vcpus[c->vcpu] = NULL;
 	if (vs->pid == c->task->pid) {
@@ -562,10 +565,57 @@ void klet_carrier_die(struct klet_carrier *c)
  */
 struct klet_kstack {
 	struct list_head link;
+	struct rb_node address;
 	void *base;
 	size_t size;
 	bool busy;
 };
+
+// Validate a metadata copy against this instance's retained stack pool.
+bool klet_kstack_contains(struct klet_inst *inst, u64 ptr, size_t len)
+{
+	struct rb_node *node;
+	unsigned long flags;
+	bool found = false;
+
+	spin_lock_irqsave(&inst->lock, flags);
+	node = inst->kstack_by_address.rb_node;
+	while (node) {
+		struct klet_kstack *stack =
+			rb_entry(node, struct klet_kstack, address);
+		u64 base = (unsigned long)stack->base;
+
+		if (ptr < base)
+			node = node->rb_left;
+		else if (ptr - base >= stack->size)
+			node = node->rb_right;
+		else {
+			found = len <= stack->size - (ptr - base);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&inst->lock, flags);
+	return found;
+}
+
+// Maintain a bounded lookup for metadata copies from arbitrary guest task stacks.
+static void klet_kstack_index(struct klet_inst *inst, struct klet_kstack *stack)
+{
+	struct rb_node **link = &inst->kstack_by_address.rb_node,
+		       *parent = NULL;
+
+	lockdep_assert_held(&inst->lock);
+	while (*link) {
+		struct klet_kstack *other =
+			rb_entry(*link, struct klet_kstack, address);
+
+		parent = *link;
+		link = stack->base < other->base ? &parent->rb_left :
+						   &parent->rb_right;
+	}
+	rb_link_node(&stack->address, parent, link);
+	rb_insert_color(&stack->address, &inst->kstack_by_address);
+}
 
 static u64 klet_kstack_alloc(struct klet_inst *inst, size_t size)
 {
@@ -614,6 +664,7 @@ static u64 klet_kstack_alloc(struct klet_inst *inst, size_t size)
 	k->busy = true;
 	spin_lock(&inst->lock);
 	list_add_tail(&k->link, &inst->kstack_all);
+	klet_kstack_index(inst, k);
 	spin_unlock(&inst->lock);
 	return (u64)(unsigned long)base;
 }
@@ -652,6 +703,7 @@ unsigned int klet_kstack_pool_destroy(struct klet_inst *inst,
 
 	spin_lock(&inst->lock);
 	list_splice_init(&inst->kstack_all, &dead);
+	inst->kstack_by_address = RB_ROOT;
 	inst->kstack_made = 0;
 	spin_unlock(&inst->lock);
 
@@ -1915,6 +1967,11 @@ void klet_svc_body(struct klet_svc_args *args)
 		klet_do_out_write(c->inst, &c->inst->console,
 				  (const char *)args->a0, args->a1);
 		break;
+	case KLET_SVC_TYPED_IO:
+		args->ret = klet_typedio_service(c->inst, c->vcpu, args->a0,
+						 args->a1, args->a2, args->a3,
+						 args->a4);
+		break;
 	case KLET_SVC_AGENT_XFER:
 		args->ret = klet_agent_xfer(c->inst, args->a0, args->a1,
 					    (void *)args->a2, args->a3);
@@ -2012,11 +2069,11 @@ void klet_svc_body(struct klet_svc_args *args)
  * and run the service body on the Linux stack. klet_svc_enter4 handles
  * services with a fourth argument.
  */
-static u64 klet_svc_enter4(u64 op, u64 a0, u64 a1, u64 a2, u64 a3)
+static u64 klet_svc_enter5(u64 op, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
 {
 	struct klet_carrier *c = klet_current_carrier();
 	struct klet_svc_args args = {
-		.op = op, .a0 = a0, .a1 = a1, .a2 = a2, .a3 = a3
+		.op = op, .a0 = a0, .a1 = a1, .a2 = a2, .a3 = a3, .a4 = a4
 	};
 
 	klet_run_on_linux_stack(c->linux_sp, &args);
@@ -2025,6 +2082,16 @@ static u64 klet_svc_enter4(u64 op, u64 a0, u64 a1, u64 a2, u64 a3)
 		for (;;)
 			klet_leave(c, KLET_DEAD);
 	return args.ret;
+}
+
+static u64 klet_svc_enter4(u64 op, u64 a0, u64 a1, u64 a2, u64 a3)
+{
+	return klet_svc_enter5(op, a0, a1, a2, a3, 0);
+}
+
+static s64 klet_svc_typed_io(u64 op, u64 a0, u64 a1, u64 a2, u64 a3)
+{
+	return klet_svc_enter5(KLET_SVC_TYPED_IO, op, a0, a1, a2, a3);
 }
 
 static inline u64 klet_svc_enter(u64 op, u64 a0, u64 a1, u64 a2)
@@ -2273,4 +2340,5 @@ const struct klet_services klet_services = {
 	.user_access = klet_user_access,
 	.mem_assign = klet_svc_mem_assign,
 	.mem_reclaim = klet_svc_mem_reclaim,
+	.typed_io = klet_svc_typed_io,
 };

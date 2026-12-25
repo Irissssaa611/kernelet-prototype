@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["core", "derive", "protocols", "backends", "hostlib"]
+default-members = ["core", "derive"]
+
+[workspace.package]
+edition = "2024"
+license = "MPL-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+typed_io = { path = "core", default-features = false }
+typed_io_derive = { path = "derive" }
+typed_io_protocols = { path = "protocols", default-features = false }
+typed_io_backends = { path = "backends" }
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

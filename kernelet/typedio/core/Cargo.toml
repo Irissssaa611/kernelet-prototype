@@ -1,0 +1,19 @@
+[package]
+workspace = ".."
+name = "typed_io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+host = []
+image = ["dep:ostd", "dep:bitflags"]
+
+[dependencies]
+ostd = { package = "vostd", path = "../../vostd", optional = true }
+bitflags = { version = "2", optional = true }
+typed_io_derive.workspace = true

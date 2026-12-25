@@ -129,6 +129,8 @@ pub struct BootArgs {
     pub balloon_shared: u64,
     /// Linux's `PTE_PFN_MASK`, excluding any host memory encryption bit.
     pub pte_pfn_mask: u64,
+    /// Address of four atomic pending IRQ-line words, valid until image teardown.
+    pub typedio_irq_lines: u64,
 }
 
 /// The range lock's words per space.
@@ -273,6 +275,7 @@ pub struct Services {
     /// Submits the shared reclaim batch. Zero transfers ownership until Done.
     /// A negative error leaves every page mapped. Never sleeps.
     pub(crate) mem_reclaim: unsafe extern "C" fn() -> i64,
+    pub(crate) typed_io: unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64,
 }
 
 /// The kernelet functions the host may call.
@@ -451,6 +454,7 @@ pub(crate) unsafe fn init_tables(boot: *const BootArgs, svc: *const Services) {
     SPACE_RECS.store(boot.space_recs as usize, Ordering::Relaxed);
     NR_SPACE_RECS.store(boot.nr_space_recs as usize, Ordering::Relaxed);
     MEM_STATS.store(boot.mem_stats as usize, Ordering::Relaxed);
+    crate::irq::init_lines(boot.typedio_irq_lines as usize);
     SERVICES.store(svc as usize, Ordering::Release);
     // Last: this is what makes the vCPU record reachable.
     crate::vcpu::init_host_offsets(boot);
@@ -508,3 +512,8 @@ pub(crate) fn mem_stats() -> Option<&'static MemStats> {
         Some(unsafe { &*(p as *const MemStats) })
     }
 }
+
+const _: () = {
+    assert!(core::mem::offset_of!(Services, typed_io) == 208);
+    assert!(core::mem::offset_of!(BootArgs, typedio_irq_lines) == 256);
+};

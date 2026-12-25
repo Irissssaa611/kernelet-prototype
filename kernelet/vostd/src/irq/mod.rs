@@ -117,3 +117,7 @@ pub(crate) fn finish_tick() {
         drop(handler_fn(disable_local(), TIMER_VECTOR));
     }
 }
+
+mod line;
+pub use line::{IrqCallbackFunction, IrqLine, register_transport_cleanup};
+pub(crate) use line::{cleanup as cleanup_transport, dispatch as dispatch_lines, init_lines};

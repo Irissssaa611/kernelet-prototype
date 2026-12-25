@@ -121,6 +121,9 @@ default-members = [
 exclude = [
     "kernelet/allocators", # Built and tested in the nested kernelet workspace.
     "kernelet/vostd",
+    "kernelet/typedio/core",
+    "kernelet/typedio/derive",
+    "kernelet/typedio/protocols",
     "kernel/libs/comp-sys/cargo-component",
     "kernel/libs/comp-sys/component",
     "kernel/libs/comp-sys/component-macro",

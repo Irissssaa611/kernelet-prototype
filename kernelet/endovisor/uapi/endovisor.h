@@ -30,7 +30,7 @@
 
 // The endovisor UAPI and the kernelet image ABI share this version.
 // Keep it at `0` throughout prototyping, even for incompatible changes.
-// Matching development versions do not guarantee compatibility.
+// Rebuild the endovisor, host tools and images from the same revision.
 #define KLET_VERSION 0
 
 // The ioctl type byte is used by the endovisor.
@@ -239,34 +239,40 @@ struct klet_create {
 // and with `ESRCH` if the sandbox has been killed.
 #define KLET_GET_VCPU_EXEC_FD _IOW(KLET_IOC, 0x10, __u32)
 
-// The ioctl for attaching a virtio device backed by an open file.
+// The ioctl for attaching a TypedIO device before the sandbox starts.
 //
-// `type` selects the device type, and `fd` is a file the caller opened.
-// The endovisor takes its own reference to the file;
-// the caller may close `fd` afterwards.
-// Attaching is legal until the sandbox starts (`EBUSY` after).
-//
-// The ioctl returns the device's index,
-// which the kernelet sees as the order of devices on its command line.
+// Returns the instance-local attachment index. RAMDISK uses `fd = -1`,
+// `value` = size in bytes (nonzero, a multiple of 512, at most 1 GiB), and
+// optionally `KLET_DEVICE_READONLY`. Memory is charged to the sandbox's cgroup.
+// BLOCK uses `fd` for a regular file or block device, `value = 0`, and optional
+// READONLY; its implementation will take its own file reference.
+// VSOCK uses `fd = -1`, `flags = 0`, and `value` = CID (at least 3).
+// VSOCK requires a unique live CID below UINT32_MAX (`EADDRINUSE` on conflict)
+// and routes to other attachments and CID 2.
+// Host applications use `/dev/klet-vsock` (see `klet_vsock.h`).
+// NET currently returns `EOPNOTSUPP` without retaining anything.
+// Other errors include `EINVAL` for parameters, `ENOMEM` for allocation,
+// `ENOSPC` for attachment quota (16), `EFAULT` for an unreadable argument,
+// and `EBUSY` after startup or shutdown begins.
 //
 // # Security
 //
-// The calling task must be in the sandbox's control group (`EPERM` otherwise).
-// The device is backed by a file the caller opened under its own permissions.
-//
-// # Implementation limits
-//
-// The endovisor has no devices, so this ioctl fails with `EOPNOTSUPP`.
+// The caller must be in the sandbox's control group (`EPERM` otherwise).
 enum klet_device_type {
 	KLET_DEVICE_BLOCK = 1, // `fd`: a regular file or a block device
-	KLET_DEVICE_NET = 2, // `fd`: a TAP interface
+	KLET_DEVICE_NET = 2, // Reserved for a TAP interface.
+	KLET_DEVICE_RAMDISK = 3,
+	KLET_DEVICE_VSOCK = 4,
 };
 #define KLET_DEVICE_READONLY 0x1
 struct klet_device {
 	__u32 type; // `enum klet_device_type`
 	__s32 fd;
 	__u32 flags; // `KLET_DEVICE_*`
-	__u32 pad; // must be 0
+	union {
+		__u32 value; // Size in bytes for RAMDISK, CID for VSOCK.
+		__u32 pad; // Legacy name; zero for BLOCK.
+	};
 };
 #define KLET_ATTACH_DEVICE _IOW(KLET_IOC, 0x11, struct klet_device)
 

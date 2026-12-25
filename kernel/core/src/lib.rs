@@ -68,6 +68,9 @@ pub mod security;
 mod syscall;
 mod thread;
 mod time;
+#[cfg(feature = "kernelet")]
+#[path = "../../../kernelet/asterinas/typedio/mod.rs"]
+mod typedio;
 pub mod util;
 // TODO: Add vDSO support for LoongArch.
 #[cfg(not(target_arch = "loongarch64"))]

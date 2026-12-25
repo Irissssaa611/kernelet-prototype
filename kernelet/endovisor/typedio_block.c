@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-2.0
+// File references and page-vector I/O for the trusted Rust block adapter.
+#include <linux/blkdev.h>
+#include <linux/cgroup.h>
+#include <linux/cred.h>
+#include <linux/file.h>
+#include <linux/memcontrol.h>
+#include <linux/refcount.h>
+#include <linux/sizes.h>
+#include <linux/uio.h>
+#include "kernelet.h"
+#include "typedio.h"
+
+struct tio_block_target {
+	struct file *file;
+	const struct cred *cred;
+};
+struct tio_block_info {
+	u64 capacity;
+	u32 logical_block_size;
+	u32 flush_supported;
+};
+struct tio_block_request {
+	struct work_struct work;
+	struct kiocb iocb;
+	struct iov_iter iter;
+	struct mem_cgroup *memcg;
+	const struct cred *cred;
+	refcount_t refs;
+	void (*done)(void *, s64);
+	bool (*cancelled)(void *);
+	void *data;
+	u64 offset;
+	size_t bytes;
+	size_t vectors;
+	u32 operation;
+	bool write_started;
+	struct bio_vec bvec[];
+};
+
+void *tio_c_block_open(int fd, bool read_only, struct tio_block_info *info,
+		       int *error)
+{
+	struct tio_block_target *target;
+	struct file *file = fget(fd);
+	struct inode *inode;
+	u32 alignment;
+	u64 capacity;
+
+	*error = EBADF;
+	if (!file)
+		return NULL;
+	inode = file_inode(file);
+	*error = EINVAL;
+	if (!S_ISREG(inode->i_mode) && !S_ISBLK(inode->i_mode))
+		goto fail;
+	*error = EACCES;
+	if (!(file->f_mode & FMODE_READ) || !file->f_op->read_iter ||
+	    (!read_only &&
+	     (!(file->f_mode & FMODE_WRITE) || !file->f_op->write_iter)))
+		goto fail;
+	// Positional writes must never acquire append semantics from the holder.
+	*error = EINVAL;
+	if (!read_only && (file->f_flags & O_APPEND))
+		goto fail;
+	if (S_ISBLK(inode->i_mode)) {
+		struct block_device *bdev = file_bdev(file);
+
+		capacity = bdev_nr_bytes(bdev);
+		alignment = bdev_logical_block_size(bdev);
+		// The single advertised alignment also covers DMA buffer offsets.
+		if (bdev_dma_alignment(bdev) >= PAGE_SIZE)
+			goto fail;
+		alignment = max(alignment, bdev_dma_alignment(bdev) + 1);
+		*error = EROFS;
+		if (!read_only && bdev_read_only(bdev))
+			goto fail;
+	} else {
+		capacity = i_size_read(inode);
+		// Conservatively expose filesystem-block alignment for regular files.
+		// This covers direct-I/O offsets, lengths and page-vector offsets.
+		alignment = max_t(u32, 512, i_blocksize(inode));
+	}
+	*error = EINVAL;
+	if (!is_power_of_2(alignment) || alignment < 512 ||
+	    alignment > PAGE_SIZE || capacity > LLONG_MAX)
+		goto fail;
+	target = tio_c_alloc(sizeof(*target), __alignof__(*target));
+	*error = ENOMEM;
+	if (!target)
+		goto fail;
+	target->file = file;
+	target->cred = get_current_cred();
+	info->capacity = round_down(capacity, alignment);
+	info->logical_block_size = alignment;
+	info->flush_supported = file->f_op->fsync != NULL;
+	return target;
+fail:
+	fput(file);
+	return NULL;
+}
+void tio_c_block_close(void *opaque)
+{
+	struct tio_block_target *target = opaque;
+
+	// fput defers the final release when called from an interrupt or kworker.
+	fput(target->file);
+	put_cred(target->cred);
+	tio_c_free(target);
+}
+
+static void tio_block_put(struct tio_block_request *request)
+{
+	if (!refcount_dec_and_test(&request->refs))
+		return;
+	fput(request->iocb.ki_filp);
+	put_cred(request->cred);
+	if (request->memcg)
+		css_put(&request->memcg->css);
+	tio_c_free(request);
+}
+static void tio_block_complete(struct kiocb *iocb, long result)
+{
+	struct tio_block_request *request =
+		container_of(iocb, struct tio_block_request, iocb);
+
+	if (request->write_started)
+		kiocb_end_write(iocb);
+	// Rust releases all leases before publishing the protocol completion.
+	request->done(request->data, result);
+	tio_block_put(request);
+}
+static void tio_block_issue(struct tio_block_request *request, bool nowait)
+{
+	struct file *file = request->iocb.ki_filp;
+	bool write = request->operation == 1;
+	long result;
+
+	if (request->cancelled(request->data)) {
+		request->done(request->data, -ECANCELED);
+		tio_block_put(request);
+		return;
+	}
+	if (request->operation == 2) {
+		result = vfs_fsync(file, 0);
+		request->done(request->data, result);
+		tio_block_put(request);
+		return;
+	}
+	init_sync_kiocb(&request->iocb, file);
+	request->iocb.ki_complete = tio_block_complete;
+	request->iocb.ki_pos = request->offset;
+	// f_flags can change after attach. Use positional semantics, no polling,
+	// and only the direct-I/O mode selected for this submission attempt.
+	request->iocb.ki_flags &= ~(IOCB_APPEND | IOCB_HIPRI | IOCB_NOWAIT);
+	if (write)
+		request->iocb.ki_flags |= IOCB_WRITE;
+	if (nowait)
+		request->iocb.ki_flags |= IOCB_NOWAIT | IOCB_DIRECT;
+	iov_iter_bvec(&request->iter, write ? ITER_SOURCE : ITER_DEST,
+		      request->bvec, request->vectors, request->bytes);
+	request->write_started = false;
+	result = rw_verify_area(write ? WRITE : READ, file,
+				&request->iocb.ki_pos, request->bytes);
+	if (result) {
+		request->done(request->data, result);
+		tio_block_put(request);
+		return;
+	}
+	if (write && S_ISREG(file_inode(file)->i_mode)) {
+		if (nowait) {
+			if (!sb_start_write_trylock(file_inode(file)->i_sb))
+				goto defer;
+			__sb_writers_release(file_inode(file)->i_sb,
+					     SB_FREEZE_WRITE);
+		} else {
+			kiocb_start_write(&request->iocb);
+		}
+		request->write_started = true;
+	}
+	// A callback may run before read_iter/write_iter returns. The submitter's
+	// reference keeps the kiocb, iterator and vectors alive across that race.
+	refcount_inc(&request->refs);
+	result =
+		write ? file->f_op->write_iter(&request->iocb, &request->iter) :
+			file->f_op->read_iter(&request->iocb, &request->iter);
+	if (result == -EIOCBQUEUED) {
+		tio_block_put(request);
+		return;
+	}
+	if (nowait && (result == -EAGAIN || result == -EOPNOTSUPP) &&
+	    iov_iter_count(&request->iter) == request->bytes &&
+	    request->iocb.ki_pos == request->offset) {
+		if (request->write_started)
+			kiocb_end_write(&request->iocb);
+		request->write_started = false;
+		tio_block_put(request); // Unused callback reference.
+		goto defer;
+	}
+	tio_block_complete(&request->iocb, result);
+	tio_block_put(request);
+	return;
+defer:
+	tio_c_queue_work(&request->work);
+}
+// Worker I/O uses the holder's attach-time credentials, including filesystem
+// privilege-bit handling and LSM permission checks. Keep a separate reference
+// until the execution scope ends: completion may already have freed request.
+static void tio_block_run(struct tio_block_request *request, bool nowait)
+{
+	const struct cred *cred = get_cred(request->cred);
+	const struct cred *previous = override_creds(cred);
+
+	tio_block_issue(request, nowait);
+	revert_creds(previous);
+	put_cred(cred);
+}
+static void tio_block_work(struct work_struct *work)
+{
+	struct tio_block_request *request =
+		container_of(work, struct tio_block_request, work);
+	struct mem_cgroup *memcg = request->memcg;
+	struct mem_cgroup *previous;
+
+	// Completion may release the request before the worker restores its scope.
+	if (memcg)
+		css_get(&memcg->css);
+	previous = set_active_memcg(memcg);
+	tio_block_run(request, false);
+	set_active_memcg(previous);
+	if (memcg)
+		css_put(&memcg->css);
+}
+void *tio_c_block_prepare(void *opaque, u32 operation, u64 offset, size_t bytes,
+			  size_t vectors, void (*done)(void *, s64),
+			  bool (*cancelled)(void *), void *data)
+{
+	struct tio_block_target *target = opaque;
+	struct tio_block_request *request;
+
+	// Rust bounds these values independently before reaching the adapter.
+	if (operation > 2 || vectors > 8192 || bytes > SZ_1M ||
+	    offset > LLONG_MAX - bytes)
+		return NULL;
+	request = tio_c_alloc(struct_size(request, bvec, vectors),
+			      __alignof__(*request));
+	if (!request)
+		return NULL;
+	INIT_WORK(&request->work, tio_block_work);
+	request->iocb.ki_filp = get_file(target->file);
+	request->cred = get_cred(target->cred);
+	request->memcg = NULL;
+#ifdef CONFIG_MEMCG
+	request->memcg = current->active_memcg;
+	if (request->memcg)
+		css_get(&request->memcg->css);
+#endif
+	refcount_set(&request->refs, 1);
+	request->done = done;
+	request->cancelled = cancelled;
+	request->data = data;
+	request->offset = offset;
+	request->bytes = bytes;
+	request->vectors = vectors;
+	request->operation = operation;
+	request->write_started = false;
+	return request;
+}
+void tio_c_block_vector(void *opaque, size_t index, struct page *page,
+			u32 offset, u32 len)
+{
+	struct tio_block_request *request = opaque;
+
+	bvec_set_page(&request->bvec[index], page, len, offset);
+}
+void tio_c_block_start(void *opaque, bool deferred)
+{
+	struct tio_block_request *request = opaque;
+	struct file *file = request->iocb.ki_filp;
+
+	// NOWAIT prevents a carrier from waiting for cache writeback or DIO.
+	// Unsupported or temporarily blocking direct I/O retries on reserved work.
+	if (deferred || request->operation == 2 ||
+	    !(file->f_flags & O_DIRECT) || !(file->f_mode & FMODE_NOWAIT) ||
+	    !(file->f_mode & FMODE_CAN_ODIRECT)) {
+		tio_c_queue_work(&request->work);
+		return;
+	}
+	tio_block_run(request, true);
+}
+void tio_c_block_cancel(void *opaque)
+{
+	struct tio_block_request *request = opaque;
+
+	request->done(request->data, -ECANCELED);
+	tio_block_put(request);
+}
+
+long klet_typedio_block_attach(struct klet_inst *inst,
+			       const struct klet_device *dev)
+{
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *previous;
+	long result;
+
+	if (dev->fd < 0 || dev->value || dev->flags & ~KLET_DEVICE_READONLY)
+		return -EINVAL;
+	css = cgroup_get_e_css(inst->cgrp, &memory_cgrp_subsys);
+	previous = set_active_memcg(mem_cgroup_from_css(css));
+	if (!inst->typedio)
+		inst->typedio = tio_instance_new((unsigned long)inst);
+	// The factory's BlockTarget takes its own fget reference in this task.
+	result = inst->typedio ? tio_attach(inst->typedio, dev->type,
+					    dev->flags, dev->fd) :
+				 -ENOMEM;
+	set_active_memcg(previous);
+	css_put(css);
+	return result;
+}

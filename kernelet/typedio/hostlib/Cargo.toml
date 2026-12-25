@@ -1,0 +1,19 @@
+[package]
+name = "typed_io_hostlib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+typed_io = { workspace = true, features = ["host"] }
+typed_io_backends.workspace = true
+
+typed_io_protocols = { workspace = true, features = ["host"] }

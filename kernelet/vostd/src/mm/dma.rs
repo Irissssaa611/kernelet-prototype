@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! DMA types used by generic block and memory interfaces. No device can
-//! obtain a DMA mapping until the endovisor supplies a device backend.
+//! DMA mappings over retained untyped grant frames.
+//! Host devices access coherent ordinary memory, so synchronization only validates ranges.
 
-use core::{convert::Infallible as Never, fmt::Debug, marker::PhantomData, ops::Range};
+use core::{fmt::Debug, marker::PhantomData, ops::Range};
 
 use super::{
-    HasDaddr, HasPaddr, HasSize, Infallible, USegment, VmReader, VmWriter,
-    io::util::{HasVmReaderWriter, VmReaderWriterResult},
+    FrameAllocOptions, HasDaddr, HasPaddr, HasSize, Infallible, Split, USegment, VmReader,
+    VmWriter,
+    io::util::{HasVmReaderWriter, VmReaderWriterIdentity, VmReaderWriterResult},
 };
 use crate::{Error, Result};
 
@@ -58,59 +59,164 @@ impl DmaDirection for FromAndToDevice {
     const CAN_WRITE_TO_DEVICE: bool = true;
 }
 
-/// A streaming mapping. The first kernelet profile cannot create one.
+/// A streaming mapping backed by untyped, reference-counted grant frames.
 #[derive(Debug)]
 pub struct DmaStream<D: DmaDirection = FromAndToDevice> {
-    absent: Never,
+    segment: USegment,
     direction: PhantomData<D>,
 }
 
 impl<D: DmaDirection> DmaStream<D> {
-    /// Returns an error because this sandbox has no DMA backend.
-    pub fn alloc_uninit(_frames: usize, _coherent: bool) -> Result<Self> {
-        Err(Error::AccessDenied)
+    /// Allocates zeroed storage. The coherence hint is immaterial for host CPU access.
+    pub fn alloc(frames: usize, coherent: bool) -> Result<Self> {
+        const { assert!(D::CAN_WRITE_TO_DEVICE) };
+        let dma = Self::alloc_uninit(frames, coherent)?;
+        dma.writer()?.fill_zeros(dma.size());
+        Ok(dma)
     }
 
-    /// Returns an error without exposing guest pages to a device.
-    pub fn map(_segment: USegment, _coherent: bool) -> Result<Self> {
-        Err(Error::AccessDenied)
+    /// Allocates uninitialized storage.
+    pub fn alloc_uninit(frames: usize, coherent: bool) -> Result<Self> {
+        Self::map(
+            FrameAllocOptions::new()
+                .zeroed(false)
+                .alloc_segment(frames)?
+                .into(),
+            coherent,
+        )
     }
 
-    /// Synchronizes bytes received from a device.
-    pub fn sync_from_device(&self, _range: Range<usize>) -> Result<()> {
-        match self.absent {}
+    /// Retains a grant segment without copying its contents.
+    pub fn map(segment: USegment, _coherent: bool) -> Result<Self> {
+        Ok(Self {
+            segment,
+            direction: PhantomData,
+        })
     }
 
-    /// Synchronizes bytes sent to a device.
-    pub fn sync_to_device(&self, _range: Range<usize>) -> Result<()> {
-        match self.absent {}
+    /// Returns the backing frames for a bounded cross-kernel lease.
+    pub fn segment(&self) -> &USegment {
+        &self.segment
+    }
+
+    /// Validates a range received from the host device.
+    pub fn sync_from_device(&self, range: Range<usize>) -> Result<()> {
+        const { assert!(D::CAN_READ_FROM_DEVICE) };
+        self.check_range(range)
+    }
+
+    /// Validates a range sent to the host device.
+    pub fn sync_to_device(&self, range: Range<usize>) -> Result<()> {
+        const { assert!(D::CAN_WRITE_TO_DEVICE) };
+        self.check_range(range)
+    }
+
+    fn check_range(&self, range: Range<usize>) -> Result<()> {
+        if range.start > range.end || range.end > self.size() {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(())
     }
 }
-
+impl<D: DmaDirection> Split for DmaStream<D> {
+    fn split(self, offset: usize) -> (Self, Self) {
+        let (left, right) = self.segment.split(offset);
+        (
+            Self {
+                segment: left,
+                direction: PhantomData,
+            },
+            Self {
+                segment: right,
+                direction: PhantomData,
+            },
+        )
+    }
+}
 impl<D: DmaDirection> HasSize for DmaStream<D> {
     fn size(&self) -> usize {
-        match self.absent {}
+        self.segment.size()
     }
 }
-
 impl<D: DmaDirection> HasPaddr for DmaStream<D> {
     fn paddr(&self) -> usize {
-        match self.absent {}
+        self.segment.paddr()
     }
 }
-
 impl<D: DmaDirection> HasDaddr for DmaStream<D> {
     fn daddr(&self) -> usize {
-        match self.absent {}
+        self.paddr()
     }
 }
-
 impl<D: DmaDirection> HasVmReaderWriter for DmaStream<D> {
     type Types = VmReaderWriterResult;
     fn reader(&self) -> Result<VmReader<'_, Infallible>> {
-        match self.absent {}
+        if !D::CAN_READ_FROM_DEVICE {
+            return Err(Error::AccessDenied);
+        }
+        Ok(self.segment.reader())
     }
     fn writer(&self) -> Result<VmWriter<'_, Infallible>> {
-        match self.absent {}
+        if !D::CAN_WRITE_TO_DEVICE {
+            return Err(Error::AccessDenied);
+        }
+        Ok(self.segment.writer())
+    }
+}
+
+/// Coherent DMA storage backed by untyped grant frames.
+#[derive(Debug)]
+pub struct DmaCoherent {
+    segment: USegment,
+}
+impl DmaCoherent {
+    /// Allocates zeroed storage.
+    pub fn alloc(frames: usize, coherent: bool) -> Result<Self> {
+        let dma = Self::alloc_uninit(frames, coherent)?;
+        dma.writer().fill_zeros(dma.size());
+        Ok(dma)
+    }
+    /// Allocates uninitialized storage.
+    pub fn alloc_uninit(frames: usize, _coherent: bool) -> Result<Self> {
+        Ok(Self {
+            segment: FrameAllocOptions::new()
+                .zeroed(false)
+                .alloc_segment(frames)?
+                .into(),
+        })
+    }
+    /// Returns the backing frames for a bounded cross-kernel lease.
+    pub fn segment(&self) -> &USegment {
+        &self.segment
+    }
+}
+impl Split for DmaCoherent {
+    fn split(self, offset: usize) -> (Self, Self) {
+        let (left, right) = self.segment.split(offset);
+        (Self { segment: left }, Self { segment: right })
+    }
+}
+impl HasSize for DmaCoherent {
+    fn size(&self) -> usize {
+        self.segment.size()
+    }
+}
+impl HasPaddr for DmaCoherent {
+    fn paddr(&self) -> usize {
+        self.segment.paddr()
+    }
+}
+impl HasDaddr for DmaCoherent {
+    fn daddr(&self) -> usize {
+        self.paddr()
+    }
+}
+impl HasVmReaderWriter for DmaCoherent {
+    type Types = VmReaderWriterIdentity;
+    fn reader(&self) -> VmReader<'_, Infallible> {
+        self.segment.reader()
+    }
+    fn writer(&self) -> VmWriter<'_, Infallible> {
+        self.segment.writer()
     }
 }

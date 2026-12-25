@@ -96,7 +96,20 @@ def configure(path, archive):
     max_tasks = int(env.get("ASTER_MAX_TASKS") or 1024)
     if not 1 <= max_tasks <= 0xffffffff:
         sys.exit("invalid ASTER_MAX_TASKS")
-    path.write_text(f"{cpus} {mib} {int(not command)} {max_tasks} {initial}\n{line}\n")
+    ramdisk = int(env.get("ASTER_RAMDISK_MIB") or 0)
+    cid = int(env.get("ASTER_VSOCK_CID") or 0)
+    block = env.get("ASTER_BLOCK") or "-"
+    block_ro = int(env.get("ASTER_BLOCK_RO") or 0)
+    if block_ro not in (0, 1):
+        sys.exit("ASTER_BLOCK_RO must be 0 or 1")
+    if not 0 <= ramdisk <= 1024:
+        sys.exit("ASTER_RAMDISK_MIB must be between 0 and 1024")
+    if cid and not 3 <= cid <= 0xffffffff:
+        sys.exit("ASTER_VSOCK_CID must be at least 3 and fit in u32")
+    if any(c.isspace() for c in block) or len(block.encode()) >= 4096:
+        sys.exit("ASTER_BLOCK must be a path without whitespace, shorter than 4096 bytes")
+    path.write_text(f"{cpus} {mib} {int(not command)} {max_tasks} {initial}\n{line}\n"
+                    f"{ramdisk} {cid} {block} {block_ro}\n")
     # The development container can run as a different UID from the checkout owner.
     checkout = Path(__file__).resolve().parents[3]
     revision = subprocess.check_output(
@@ -112,6 +125,7 @@ def configure(path, archive):
         "guest_memory_mib": mib,
         "guest_memory_initial_mib": initial,
         "max_tasks": max_tasks,
+        "typedio": {"ramdisk_mib": ramdisk, "vsock_cid": cid, "block": block, "read_only": bool(block_ro)},
     }
     if not env.get("ASTER_INITRAMFS"):
         manifest["build_options"] = {

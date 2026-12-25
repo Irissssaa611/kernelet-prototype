@@ -61,6 +61,8 @@ sparse-id-alloc.workspace = true
 spin.workspace = true
 takeable.workspace = true
 time.workspace = true
+typed_io = { path = "../../kernelet/typedio/core", default-features = false, features = ["image"], optional = true }
+typed_io_protocols = { path = "../../kernelet/typedio/protocols", default-features = false, features = ["image"], optional = true }
 typeflags-util.workspace = true
 typeflags.workspace = true
 xarray.workspace = true
@@ -96,6 +98,8 @@ kernelet = [
     "component/kernelet",
     "dep:crc32fast",
     "dep:kernelet-allocators",
+    "dep:typed_io",
+    "dep:typed_io_protocols",
     "dep:vostd",
     "device-id/kernelet",
     "ring-buffer/kernelet",

@@ -370,6 +370,7 @@ check-format: check-rust-format check-c-format
 
 check-rust-format:
 	$(CARGO) fmt --all -- --check
+	$(CARGO) fmt --manifest-path typedio/Cargo.toml --all -- --check
 
 check-c-format: SHELL := /bin/bash
 check-c-format: .SHELLFLAGS := -eo pipefail -c
@@ -379,6 +380,8 @@ check-c-format:
 ifndef POC_BUILD
 clippy:
 	$(MAKE) -C poc clippy
+	$(CARGO) clippy --manifest-path typedio/Cargo.toml --offline -p typed_io -p typed_io_derive --no-default-features -- -D warnings
+	$(CARGO) clippy --manifest-path typedio/Cargo.toml --offline -p typed_io_backends -- -D warnings
 endif
 
 # vOSTD and the kernel proper form one self-contained PIE (`ET_DYN`) image.
@@ -568,6 +571,10 @@ ifeq ($(strip $(ASTER_INITRAMFS)),)
 stage-asterinas-workload: asterinas-initramfs
 endif
 # Pass workload values through the environment to preserve shell metacharacters in filters.
+stage-asterinas-workload: export ASTER_BLOCK := $(ASTER_BLOCK)
+stage-asterinas-workload: export ASTER_BLOCK_RO := $(ASTER_BLOCK_RO)
+stage-asterinas-workload: export ASTER_RAMDISK_MIB := $(ASTER_RAMDISK_MIB)
+stage-asterinas-workload: export ASTER_VSOCK_CID := $(ASTER_VSOCK_CID)
 stage-asterinas-workload: export ASTER_MEMORY_MIB := $(ASTER_MEMORY_MIB)
 stage-asterinas-workload: export ASTER_MEMORY_INITIAL_MIB := $(ASTER_MEMORY_INITIAL_MIB)
 stage-asterinas-workload:
@@ -728,3 +735,40 @@ $(RUNKL_COMMANDS): private export MANAGER := $(value MANAGER)
 $(RUNKL_COMMANDS): private export MANAGER_DAEMON := $(value MANAGER_DAEMON)
 $(RUNKL_COMMANDS):
 	@python3 runkl/tools/main.py $@
+
+# Cargo tracks Rust dependencies; the prebuilt object changes only on rebuild.
+TYPEDIO_TARGET := $(BUILD)/typedio-cargo
+TYPEDIO_ARCHIVE := $(TYPEDIO_TARGET)/x86_64-unknown-none/release/libtyped_io_hostlib.a
+TYPEDIO_FLAGS := -C relocation-model=static -C code-model=kernel -C no-redzone=y -C panic=abort -Zplt=yes
+.PHONY: typedio-cargo
+$(TYPEDIO_ARCHIVE): typedio-cargo
+	CARGO_TARGET_DIR=$(TYPEDIO_TARGET) RUSTFLAGS="$(TYPEDIO_FLAGS)" $(CARGO) build \
+	  --manifest-path typedio/Cargo.toml --offline --release -p typed_io_hostlib \
+	  --target x86_64-unknown-none -Zbuild-std=core,alloc,compiler_builtins
+endovisor/typedio_rust.o_prebuilt: $(TYPEDIO_ARCHIVE) $(MAKEFILE_LIST)
+	ld -r --whole-archive $< --no-whole-archive -o $@.tmp
+	nm --defined-only -g $@.tmp | awk '$$3 !~ /^tio_/ {print $$3}' > $@.localize
+	objcopy --localize-symbols=$@.localize $@.tmp $@
+	rm -f $@.tmp $@.localize
+endovisor-module: endovisor/typedio_rust.o_prebuilt
+ifeq ($(abspath $(DIR)),$(abspath endovisor))
+module: endovisor/typedio_rust.o_prebuilt
+endif
+
+# Destructive TypedIO disk regression, with a preformatted guest filesystem.
+TYPEDIO_BLOCK_FIXTURES := $(BUILD)/typedio-block
+.PHONY: typedio-block-archive typedio-block-test
+$(TYPEDIO_BLOCK_FIXTURES)/ext2.img:
+	mkdir -p $(TYPEDIO_BLOCK_FIXTURES)
+	truncate -s 16M $@
+	mke2fs -q -F -t ext2 -b 4096 -I 128 -O filetype,sparse_super,large_file -E lazy_itable_init=0 $@
+
+typedio-block-archive: $(ASTER_FIXTURES)/typedio-block $(TYPEDIO_BLOCK_FIXTURES)/ext2.img $(GEN_INIT_CPIO)
+	printf '%s\n' 'dir /dev 0755 0 0' 'dir /mnt 0755 0 0' 'dir /proc 0555 0 0' \
+	  'file /init $(ASTER_FIXTURES)/typedio-block 0755 0 0' \
+	  'file /ext2.img $(TYPEDIO_BLOCK_FIXTURES)/ext2.img 0444 0 0' > $(TYPEDIO_BLOCK_FIXTURES)/guest.list
+	$(GEN_INIT_CPIO) $(TYPEDIO_BLOCK_FIXTURES)/guest.list > $(TYPEDIO_BLOCK_FIXTURES)/guest.cpio
+
+typedio-block-test: export ASTER_BLOCK := $(ASTER_BLOCK)
+typedio-block-test: typedio-block-archive
+	+python3 test/integration/test-typedio-block.py --make '$(MAKE)' --build '$(BUILD)'
