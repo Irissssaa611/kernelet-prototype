@@ -116,8 +116,6 @@ static void klet_sched_out(struct preempt_notifier *pn,
 		container_of(pn, struct klet_carrier, pnotifier);
 
 	(void)next;
-	if (unlikely(READ_ONCE(c->tls_deferred) && !READ_ONCE(c->tls_captured)))
-		klet_capture_tls(c);
 	klet_slice_end(c, KLET_SLICE_SWITCH);
 	// Only a real switch makes another grant possible.
 	c->slice_used = false;

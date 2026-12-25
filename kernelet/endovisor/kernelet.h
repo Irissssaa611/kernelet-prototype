@@ -409,14 +409,10 @@ struct klet_carrier {
 	struct klet_tls host_tls;
 	bool guest_tls_installed;
 	bool can_defer_tls;
-	// Private to the carrier. Never restore a snapshot from guest storage.
-	bool tls_deferred;
-	bool tls_captured;
 	// Only the assembly entry parks a return address without a C register frame.
 	bool flat;
 	// Zero forces full validation on the next flat return.
 	u64 adopted_epoch;
-	struct klet_tls deferred_tls;
 
 	/*
 	 * How deep the carrier is inside host services. Zero means the kernelet
@@ -943,8 +939,6 @@ void klet_carrier_put(struct klet_carrier *c);
 int klet_carrier_attach(struct klet_carrier *c);
 void klet_carrier_lifeline_closed(struct klet_carrier *c);
 void klet_carrier_die(struct klet_carrier *c);
-// The caller must disable preemption before capturing the current carrier.
-void klet_capture_tls(struct klet_carrier *c);
 void klet_kill_carriers(struct klet_inst *inst);
 void klet_sandbox_gone(struct klet_inst *inst);
 void klet_stop_instance(struct klet_inst *inst, u64 code);

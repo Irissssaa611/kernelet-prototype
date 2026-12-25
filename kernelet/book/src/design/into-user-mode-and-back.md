@@ -125,31 +125,28 @@ The endovisor installs the selected task's registers in the current carrier's `p
 A blocked task can therefore resume on another carrier.
 
 A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
-The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.
-When loading a user context, the endovisor validates its selectors and bases before installing the selected thread's TLS.
-If the same thread returns with its bases still live, the carrier can reuse them directly.
-On a fault, interrupt or full syscall entry, it reads the live hardware values back into the thread’s context.
-This captures changes made directly by userspace with `WRFSBASE` or `WRGSBASE`.
+Userspace can change either base with `WRFSBASE` or `WRGSBASE` without entering the kernel.
+The latest values may therefore exist only in the CPU registers.
+In kernel mode, GS points to Linux's per-CPU data.
+The endovisor uses Linux's inactive GS helpers to access the user GS base.
 
-With FSGSBASE and null selectors on both sides, Linux preserves the user bases across scheduling.
-The carrier can leave those bases installed and compare them with the next thread's values on return.
-It saves its own TLS before the first installation and restores it on detach or when leaving this fast path.
-Without FSGSBASE or with nonzero selectors, it restores its own TLS on every event.
+Linux already preserves both bases when scheduling a carrier.
+With FSGSBASE enabled, `save_fsgs` reads FS and inactive GS into the outgoing task's `thread_struct`.
+When the carrier runs again, `x86_fsgsbase_load` restores them on the CPU that will run it.
+The carrier can therefore keep the pair live across a Linux context switch without taking its own snapshot.
 
-On an ordinary 64-bit syscall with null selectors, the carrier can keep the FS and GS bases live.
-This requires FSGSBASE, an active scheduling notifier, no host tracing and a guest that advertises `KLET_BOOT_DEFER_TLS`.
-A guest access to either base imports both through the `tls_base` service with virtual interrupts masked.
-A guest task switch also imports the pair before replacing it.
-If Linux schedules the carrier out first, the notifier captures the pair in carrier-private storage.
-On return the carrier restores a captured pair or installs the selected guest context if the guest imported the bases.
-When neither happened, it can return without reading either base.
+On a native 64-bit syscall or a user page fault, the endovisor can set `tls_live` to tell vOSTD that the carrier holds the latest bases.
+This requires FSGSBASE, null host and user selectors, and a guest that advertises `KLET_BOOT_DEFER_TLS`.
+The carrier must also have an active scheduling notifier and be free of host tracing.
+If the same guest thread returns without accessing TLS, the endovisor leaves both bases alone.
+When vOSTD needs either base or switches guest tasks, it imports both through the `tls_base` service with virtual interrupts masked and clears `tls_live`.
+The endovisor then validates and installs the selected thread's bases and selectors on return.
 
-The full syscall hook keeps the entry snapshot on its Linux stack.
-If the user bases remained installed and Linux did not switch the carrier out, the endovisor can compare that snapshot with the selected thread's TLS without another hardware read.
-It still validates the selected context even when the guest changes threads.
-The resume hook has no such snapshot and reads the hardware again.
-
-Linux's inactive user GS helper keeps the host kernel's per-CPU GS available throughout the exchange.
+Other entries take a full TLS snapshot.
+Without FSGSBASE or with nonzero selectors, the endovisor also restores the carrier's own TLS on entry.
+Otherwise it can leave the user bases installed until the next context is installed or the carrier detaches.
+The full syscall hook keeps its entry snapshot on the Linux stack.
+If the bases stayed installed and Linux did not switch the carrier out, the hook can compare that snapshot with the selected thread's TLS without another hardware read.
 
 ## Coming back by an exception
 
@@ -227,13 +224,16 @@ static void klet_on_resume(struct pt_regs *regs)
 			continue;
 		}
 		if (c->state == KLET_USER && !c->exc_pending && klet_drain_signals(c) && c->user_live) {
-			klet_regs_snapshot(c, regs);                         /* the faulting registers, into ctx */
+			klet_regs_snapshot(c, regs, false);
 			c->user_live = false;                                /* ctx is the authority again */
 		}
 		if (c->exc_pending) {                                    /* from a signal, or from the endovisor's own fault handler, later */
 			c->exc_pending = false;
 			if (c->state == KLET_USER && c->user_live) {
-				klet_regs_snapshot(c, regs);                     /* same: ctx must hold the registers of the faulting instruction */
+				bool defer_tls = c->exc_trap == X86_TRAP_PF &&
+						 klet_can_defer_tls(c, regs, false);
+
+				klet_regs_snapshot(c, regs, defer_tls);
 				c->user_live = false;
 			}
 			klet_ctx_set_exception(c);                           /* trap, error code, address -> ctx */
@@ -243,7 +243,7 @@ static void klet_on_resume(struct pt_regs *regs)
 		if (atomic_read(&c->vrec.pending)) {                     /* a virtual interrupt: the next chapter but one */
 			bool from_user = c->state == KLET_USER && c->user_live;
 			if (from_user) {
-				klet_regs_snapshot(c, regs);                     /* the interrupted registers, into ctx */
+				klet_regs_snapshot(c, regs, false);
 				c->user_live = false;
 			}
 			klet_enter(c, from_user ? KLET_RUN_USER_EVENT : KLET_RUN_KERNEL_EVENT);
@@ -253,7 +253,10 @@ static void klet_on_resume(struct pt_regs *regs)
 			return;                                              /* are live in pt_regs: work of Linux's own brought us here */
 		/* KLET_USER with a context the kernelet has just handed over: it wants user mode */
 		klet_space_adopt(c, c->vrec.space);
-		klet_install_user_context(c, regs, NULL);
+		if (klet_tls_live(c))
+			klet_publish_user_regs(c, regs);
+		else
+			klet_install_user_context(c, regs, NULL);
 		return;
 	}
 }
