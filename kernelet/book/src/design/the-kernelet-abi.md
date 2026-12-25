@@ -38,7 +38,10 @@ pub struct BootArgs {
     pub linear_map_base: u64,    // base of Linux's direct map
     pub nr_vcpus: u64,           // how many virtual CPUs the sandbox has
     pub gs_vrec: u64,           // GS displacement of the local record pointer
-    // ... floating-point area size and alignment
+    pub fpu_area_size: u64,
+    pub fpu_mask: u64,           // zero selects the legacy format
+    pub mxcsr_mask: u32,
+    pub fxsave_leak: u32,        // AMD x87 pointer workaround
     pub tsc_khz: u64,            // the cycle counter's frequency
     // ... command line and other host information
     pub initramfs_ptr: u64,      // immutable snapshot in this instance
@@ -65,7 +68,7 @@ pub struct Services {
     pub vcpu_boot: unsafe extern "C" fn(id: u64),
     pub vcpu_kick: unsafe extern "C" fn(id: u64),
     pub vcpu_idle: unsafe extern "C" fn(deadline_ns: u64),
-    // ... vcpu_on_spin, fpu_save, fpu_load
+    // ... vcpu_on_spin
     pub stop: unsafe extern "C" fn(code: u64) -> !,
     // ... console_write, console_read_byte, agent_xfer
     pub slice_yield: unsafe extern "C" fn(u64),
@@ -92,7 +95,7 @@ Service arguments include space numbers, addresses, lengths and pointers to buff
 
 `user_run` is a jump target. The guest supplies the context in RDI, a continuation address in RSI and a 16-byte aligned stack pointer. The endovisor jumps to the continuation with the original stack pointer, the callee-saved registers restored and a [return reason](into-user-mode-and-back.md) in RAX. The other caller-saved registers may change. A normal C call to this entry is invalid.
 
-Three services write to buffers supplied by vOSTD. `user_run` updates the user context, `fpu_save` fills the save area, and `agent_xfer` receives data into a caller-provided buffer. vOSTD must keep each buffer valid and writable for the duration of the call.
+Two services write to buffers supplied by vOSTD. `user_run` updates the user context and `agent_xfer` receives data into a caller-provided buffer. vOSTD must keep each buffer valid and writable for the duration of the call.
 
 vOSTD defines the entry table under the symbol `kernelet_entry_table`; the final linker records its address in ELF's `e_entry` field:
 
@@ -271,7 +274,7 @@ pub(crate) unsafe extern "C" fn kernelet_entry(boot: *const BootArgs, svc: *cons
     task::preempt::cpu_local::unmask_without_delivery();
     time::init(args.tsc_khz);
     unsafe { mm::frame::meta::init(args) };
-    arch::cpu::context::init_fpu(args.fpu_area_size as usize);
+    arch::cpu::context::init_fpu(args);
     // Decode the command line and archive slice from the boot arguments.
     boot::init(cmdline, initramfs, args);
     // Initialize logging and synchronization.

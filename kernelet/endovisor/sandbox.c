@@ -44,8 +44,6 @@
 
 #include <asm/tsc.h>
 
-#include <asm/fpu/xstate.h>
-
 #include "kernelet.h"
 
 extern atomic_t klet_sweeping;
@@ -833,8 +831,7 @@ int klet_sandbox_start(struct klet_inst *inst)
 	inst->boot.sizeof_struct_page = sizeof(struct page);
 	inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
 	inst->boot.nr_vcpus = inst->nr_vcpus;
-	inst->boot.fpu_area_size = klet_fpu_area_size();
-	inst->boot.fpu_area_align = XSAVE_ALIGNMENT;
+	klet_fpu_configure(&inst->boot);
 	inst->boot.tsc_khz = tsc_khz;
 	get_random_bytes(inst->boot.rng_seed, sizeof(inst->boot.rng_seed));
 	inst->boot.image_text_lo = inst->text_lo;

@@ -361,7 +361,7 @@ check-sched-policy:
 
 check-sched-fpu:
 	@rc=0; \
-	grep -E 'SCHED-RESULT fpu|SCHED-FPU|fpu_swap' $(SERIAL) | sed 's/\r$$//'; \
+	grep -E 'SCHED-RESULT fpu|SCHED-FPU' $(SERIAL) | sed 's/\r$$//'; \
 	if grep -q 'SCHED-RESULT fpu OK' $(SERIAL); then \
 	  echo "  ok      register checks passed across tenant switches"; \
 	else echo "  BAD     the register test failed or did not finish"; rc=1; fi; \
@@ -869,7 +869,7 @@ check-probe-seccomp:
 	exit $$rc
 
 # uapi-check's checks, every one of which must pass (poc/tests/hello/uapi-check.c).
-UAPI_CHECKS := 142
+UAPI_CHECKS := 143
 # The probe ended by KLET_KILL: the sandbox is marked dying first, so the
 # return hook and the eviction sweep can both catch the spinning carrier.
 check-probe-klet-kill:

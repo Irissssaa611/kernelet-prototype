@@ -102,7 +102,7 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     // SAFETY: Only the boot CPU enters here. The endovisor retains the exclusive
     // mapping and all descriptor links until the last carrier exits.
     unsafe { mm::frame::meta::init(args) };
-    arch::cpu::context::init_fpu(args.fpu_area_size as usize);
+    arch::cpu::context::init_fpu(args);
 
     // The sandbox's command line, once the heap can hold it.
     let cmdline = if args.cmdline_ptr != 0 && args.cmdline_len != 0 {

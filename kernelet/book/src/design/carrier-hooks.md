@@ -4,9 +4,9 @@ Left alone, Linux answers a tenant's system calls itself. A kernelet's user prog
 
 So the design needs a way to **hand a system call to a kernelet before Linux handles it**. It also needs, for reasons this chapter builds up to, a way to **run kernelet code just before one of its tasks enters user mode**, whatever brought the task into the kernel. A third case arises when an interrupt hits the guest kernel itself. Linux must be able to schedule another task even if the guest never returns to user mode.
 
-To Linux, a carrier is a task with one new field: a pointer to its **carrier event hooks**, a table of three functions. A **carrier** is a Linux task that carries one of a sandbox's virtual CPUs: it runs the kernelet's code and enters user mode for it (see [the introductory word table](../introduction/why-a-kernel-of-your-own.md#the-words) and [how the runtime creates a carrier](the-endovisor-uapi.md#the-holder-runtime)).
+To Linux, a carrier is a task with one new field: a pointer to its **carrier event hooks**, a table of callbacks. A **carrier** is a Linux task that carries one of a sandbox's virtual CPUs: it runs the kernelet's code and enters user mode for it (see [the introductory word table](../introduction/why-a-kernel-of-your-own.md#the-words) and [how the runtime creates a carrier](the-endovisor-uapi.md#the-holder-runtime)).
 
-The endovisor implements all three hooks.
+The endovisor implements the hooks.
 It embeds the table in the carrier record and finds the record from the table's address when Linux calls a hook.
 The syscall and resume hooks concern user mode. The [guest return check](../endovisor/carrier-scheduling.md#our-approach-add-a-scheduling-point-on-interrupt-return)
 covers a different case, when a physical interrupt returns directly to guest kernel code.
@@ -65,7 +65,7 @@ flowchart TB
 
 ## The patch, hunk by hunk
 
-**A table of hooks and a pointer per task.** A new header defines the table, three function pointers, and `struct task_struct` gains a pointer to one. A task with a null pointer skips all three carrier callbacks. Linux handles its native rseq requests independently of these hooks.
+**A table of hooks and a pointer per task.** A new header defines the table and `struct task_struct` gains a pointer to one. A task with a null pointer skips the carrier callbacks. Linux handles its native rseq requests independently of these hooks.
 
 *Simplified from the Linux patches in `linux/patches/` — `carrier_event_hooks`.*
 
@@ -97,11 +97,15 @@ struct carrier_event_hooks {
 	void (*on_resume)(struct pt_regs *regs);
 	// Check the interrupted frame with hardware interrupts disabled.
 	enum kernelet_irq_action (*on_kernel_return)(struct pt_regs *regs, unsigned long deny_mask);
+	// Redirect a fault in guest kernel text to the exit stub.
+	bool (*on_kernel_fault)(struct pt_regs *regs, int trapnr);
 };
 
 /* include/linux/sched.h, inside struct task_struct */
 	struct carrier_event_hooks	*carrier_hooks;	/* NULL for every ordinary task */
 ```
+
+**A fault in guest kernel code.** When Linux finds no exception-table fixup for a synchronous fault, `on_kernel_fault` checks the interrupted instruction address and carrier state. For a fault in guest kernel text it redirects execution to the exit stub. Linux resets the carrier's user registers before the stub runs because a failed floating-point restore may have changed some registers. The endovisor then stops the sandbox.
 
 **One bit of syscall work.** A carrier sets `SYSCALL_WORK_KERNELET`. When it is the only bit set, `syscall_enter_from_user_mode_work()` calls `on_syscall()` directly. A handled call returns `-1` to the Linux dispatcher. If the hook declines the call, Linux passes a zero work mask to `syscall_trace_enter()` so it can reread the syscall number and run audit without invoking the hook again. See `linux/patches/kernelet/0005-carrier-only-entry.patch`.
 
@@ -170,6 +174,6 @@ The carrier hooks leave task selection to Linux. An ordinary task has a null `ca
 
 <div class="recap">
 
-**Recap.** Linux calls `on_syscall` after seccomp and `on_resume` before returning to user mode with pending work. The third hook, `on_kernel_return`, checks for termination, scheduling and virtual interrupts before resuming guest kernel code. A child inherits the table pointer when Linux copies the task structure.
+**Recap.** Linux calls `on_syscall` after seccomp and `on_resume` before returning to user mode with pending work. The `on_kernel_return` hook checks for termination, scheduling and virtual interrupts before resuming guest kernel code. A child inherits the table pointer when Linux copies the task structure.
 
 </div>

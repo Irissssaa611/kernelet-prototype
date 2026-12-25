@@ -61,10 +61,8 @@
 #include <linux/freezer.h>
 #include <linux/hrtimer.h>
 
-#include <asm/asm.h>
 #include <asm/cpufeature.h>
 #include <asm/cpuid/types.h>
-#include <asm/fpu/api.h>
 #include <asm/fpu/xstate.h>
 #include <asm/fsgsbase.h>
 #include <asm/gsseg.h>
@@ -264,12 +262,9 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 	 */
 	c->stack = (void *)(unsigned long)klet_kstack_alloc(
 		inst, KLET_VCPU_STACK_SIZE);
-	if (c->stack)
-		c->fpu_stage = (void *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
-	if (!c->stack || !c->fpu_stage) {
-		pr_info("kernelet: sandbox %d: vcpu %d carrier (pid %d): no %s for it\n",
-			inst->slot, vcpu, current->pid,
-			c->stack ? "FPU staging page" : "kernelet stack");
+	if (!c->stack) {
+		pr_info("kernelet: sandbox %d: vcpu %d carrier (pid %d): no kernelet stack\n",
+			inst->slot, vcpu, current->pid);
 		klet_carrier_lifeline_closed(c);
 		return NULL;
 	}
@@ -393,7 +388,6 @@ static void klet_detach(struct klet_carrier *c)
 
 	{
 		void *stack = xchg(&c->stack, NULL);
-		void *stage = xchg(&c->fpu_stage, NULL);
 		struct mm_struct *mm = xchg(&c->blank_mm, NULL);
 
 		if (stack) {
@@ -401,8 +395,6 @@ static void klet_detach(struct klet_carrier *c)
 			c->state = KLET_DEAD;
 			klet_kstack_put(c->inst, (u64)(unsigned long)stack);
 		}
-		if (stage)
-			free_page((unsigned long)stage);
 		if (mm)
 			mmput(mm);
 	}
@@ -435,19 +427,16 @@ void klet_carrier_lifeline_closed(struct klet_carrier *c)
 	 * however the carrier died (the lifeline's last fput() in exit_files()
 	 * defers its release to task work, so it runs from exit_task_work(), in
 	 * the dying task's context): the blank mm's reference, and with it the module
-	 * reference its binfmt holds, the kernelet stack and the FPU staging page.
+	 * reference its binfmt holds, and the kernelet stack.
 	 * Before the carrier is uncounted: once the count is 0, the sandbox may
 	 * exit, and its exit gives the whole stack pool back.
 	 */
 	{
 		struct mm_struct *mm = xchg(&c->blank_mm, NULL);
 		void *stack = xchg(&c->stack, NULL);
-		void *stage = xchg(&c->fpu_stage, NULL);
 
 		if (stack)
 			klet_kstack_put(inst, (u64)(unsigned long)stack);
-		if (stage)
-			free_page((unsigned long)stage);
 		if (mm) {
 			pr_info("kernelet: sandbox %d: vcpu %d carrier died without detaching; its records released\n",
 				inst->slot, c->vcpu);
@@ -539,6 +528,11 @@ void klet_carrier_lifeline_closed(struct klet_carrier *c)
  */
 void klet_carrier_die(struct klet_carrier *c)
 {
+	// A guest fault can evict the first carrier before teardown starts.
+	// Stop its peers even if another task still holds the lifeline.
+	if (c->evicted && !READ_ONCE(c->inst->dying))
+		klet_end(c->inst, KLET_END_KILLED, 0, KLET_KILLED_CARRIER_LOST);
+
 	pr_info("kernelet: sandbox %d: vcpu %d carrier (pid %d) dying%s%s\n",
 		c->inst->slot, c->vcpu, current->pid,
 		c->killed_in ? ", killed in " :
@@ -1620,7 +1614,30 @@ static void klet_on_resume(struct pt_regs *regs)
 	}
 }
 
+// The Linux exception handler resets the carrier's FPU before returning
+// to the exit stub. Finish teardown on the parked Linux stack.
+static bool klet_on_kernel_fault(struct pt_regs *regs, int trapnr)
+{
+	struct klet_carrier *c = klet_current_carrier();
+
+	if (c->task != current || !klet_in_kernelet(c) ||
+	    !klet_in_image_text(c->inst, regs->ip))
+		return false;
+
+	pr_err("kernelet: sandbox %d: vcpu %d: guest kernel trap %d at image offset %#lx\n",
+	       c->inst->slot, c->vcpu, trapnr, regs->ip - c->inst->text_lo);
+	scoped_guard(irqsave)
+	{
+		klet_slice_end(c, KLET_SLICE_EXIT);
+	}
+	c->killed_in = "a guest kernel fault";
+	c->evicted = true;
+	regs->ip = (unsigned long)klet_exit_stub;
+	return true;
+}
+
 const struct carrier_event_hooks klet_carrier_hooks = {
+	.on_kernel_fault = klet_on_kernel_fault,
 	.on_syscall = klet_on_syscall_slow,
 	.on_resume = klet_on_resume,
 	.on_user_fault = klet_on_user_fault,
@@ -1779,13 +1796,6 @@ static void klet_do_vcpu_idle(struct klet_carrier *c, u64 deadline_ns)
 /* Floating-point state                                               */
 /* ------------------------------------------------------------------ */
 
-// Linux may defer loading a task's FPU registers until it returns
-// to user mode. Make them live before each save or restore.
-//
-// The caller owns the output exclusively during a save.
-// For restores, copy into a private page before validating the header so
-// another vCPU cannot change it between validation and XRSTOR.
-
 /*
  * The features a tenant may restore: the legacy x87 and SSE state, AVX, and
  * AVX-512's opmask and upper halves — and only those of them the processor's XCR0
@@ -1830,7 +1840,7 @@ int __init klet_fpu_init(void)
 			    &unused);
 		if (!size || offset < sizeof(struct xregs_state) ||
 		    offset > PAGE_SIZE || size > PAGE_SIZE - offset) {
-			pr_err("kernelet: xfeature %d does not fit the FPU staging page\n",
+			pr_err("kernelet: xfeature %d does not fit the guest FPU buffer\n",
 			       bit);
 			return -EOPNOTSUPP;
 		}
@@ -1844,103 +1854,12 @@ u64 klet_fpu_area_size(void)
 	return klet_fpu_size;
 }
 
-static bool klet_fpu_valid(const struct xregs_state *regs)
+void klet_fpu_configure(struct klet_boot_args *boot)
 {
-	if (regs->i387.mxcsr & ~mxcsr_feature_mask)
-		return false;
-	if (!boot_cpu_has(X86_FEATURE_XSAVE))
-		return true;
-	return !(regs->header.xfeatures & ~klet_fpu_mask) &&
-	       !regs->header.xcomp_bv &&
-	       !memchr_inv(regs->header.reserved, 0,
-			   sizeof(regs->header.reserved));
-}
-
-static void klet_do_fpu_save(struct klet_carrier *c, void *area, u64 len)
-{
-	void *stage = c->fpu_stage;
-	u64 mask = klet_fpu_mask;
-
-	if (!area || len < klet_fpu_size || len > PAGE_SIZE)
-		return;
-	atomic_inc(&c->inst->n.fpu_swaps);
-
-	// XSAVE requires 64-byte alignment.
-	// Keep the staging page for less aligned buffers.
-	// Clear bytes that the hardware may leave unwritten in either case.
-	if (IS_ALIGNED((unsigned long)area, 64))
-		stage = area;
-	memset(stage, 0, len);
-	fpregs_lock();
-	/*
-	 * Make the registers live first, exactly as Linux's own
-	 * fpregs_lock_and_load() does (which is not exported to modules).
-	 */
-	if (test_thread_flag(TIF_NEED_FPU_LOAD))
-		switch_fpu_return();
-	if (boot_cpu_has(X86_FEATURE_XSAVE))
-		asm volatile("xsave64 %[s]"
-			     : [s] "+m"(*(char *)stage)
-			     : "a"((u32)mask), "d"((u32)(mask >> 32))
-			     : "memory");
-	else
-		asm volatile("fxsave64 %[s]"
-			     : [s] "+m"(*(char *)stage)
-			     :
-			     : "memory");
-	fpregs_unlock();
-
-	if (stage != area)
-		memcpy(area, stage, len);
-}
-
-static void klet_do_fpu_load(struct klet_carrier *c, const void *area, u64 len)
-{
-	struct xregs_state *stage = c->fpu_stage;
-	u64 mask = klet_fpu_mask;
-
-	atomic_inc(&c->inst->n.fpu_swaps);
-	// `klet_fpu_size` covers every component in the restore mask.
-	// The copy initializes all bytes that validation and XRSTOR read.
-	if (area && len >= klet_fpu_size && len <= PAGE_SIZE) {
-		memcpy(stage, area, len);
-		if (klet_fpu_valid(stage))
-			goto load;
-	}
-	// A rejected context must also displace the previous tenant's registers.
-	atomic_inc(&c->inst->n.fpu_rejects);
-	memset(stage, 0, PAGE_SIZE);
-	stage->i387.cwd = 0x037f;
-	stage->i387.mxcsr = MXCSR_DEFAULT;
-
-load:
-	// XRSTOR initializes absent components only when its request mask includes them.
-
-	fpregs_lock();
-	if (test_thread_flag(TIF_NEED_FPU_LOAD))
-		switch_fpu_return();
-	// Linux uses the same sequence before restores on affected AMD CPUs:
-	// an x87 operation replaces FIP, FDP and FOP even without an exception.
-	if (unlikely(static_cpu_has_bug(X86_BUG_FXSAVE_LEAK)))
-		asm volatile("fnclex; emms; fildl %0"
-			     :
-			     : "m"(*(const u32 *)stage));
-	if (boot_cpu_has(X86_FEATURE_XSAVE))
-		asm volatile("1: xrstor64 %[s]\n"
-			     "2:\n" _ASM_EXTABLE_TYPE(1b, 2b,
-						      EX_TYPE_FPU_RESTORE)
-			     :
-			     : [s] "m"(*stage), "a"((u32)mask),
-			       "d"((u32)(mask >> 32))
-			     : "memory");
-	else
-		asm volatile(
-			"1: fxrstor64 %[s]\n"
-			"2:\n" _ASM_EXTABLE_TYPE(1b, 2b, EX_TYPE_FPU_RESTORE)
-			:
-			: [s] "m"(*stage)
-			: "memory");
-	fpregs_unlock();
+	boot->fpu_area_size = klet_fpu_size;
+	boot->fpu_mask = klet_fpu_mask;
+	boot->mxcsr_mask = mxcsr_feature_mask;
+	boot->fxsave_leak = static_cpu_has_bug(X86_BUG_FXSAVE_LEAK);
 }
 
 // Keep the return hook and eviction sweep out of host services.
@@ -2032,12 +1951,6 @@ void klet_svc_body(struct klet_svc_args *args)
 		break;
 	case KLET_SVC_VCPU_ON_SPIN:
 		klet_do_on_spin(c);
-		break;
-	case KLET_SVC_FPU_SAVE:
-		klet_do_fpu_save(c, (void *)args->a0, args->a1);
-		break;
-	case KLET_SVC_FPU_LOAD:
-		klet_do_fpu_load(c, (const void *)args->a0, args->a1);
 		break;
 	case KLET_SVC_STOP:
 		klet_stop_instance(c->inst, args->a0);
@@ -2343,16 +2256,6 @@ static void klet_svc_vcpu_on_spin(void)
 	klet_svc_enter(KLET_SVC_VCPU_ON_SPIN, 0, 0, 0);
 }
 
-static void klet_svc_fpu_save(void *area, u64 len)
-{
-	klet_svc_enter(KLET_SVC_FPU_SAVE, (u64)area, len, 0);
-}
-
-static void klet_svc_fpu_load(const void *area, u64 len)
-{
-	klet_svc_enter(KLET_SVC_FPU_LOAD, (u64)area, len, 0);
-}
-
 // Handle a slice grant on the guest stack, while the parked Linux stack
 // is still available to the yield service.
 struct klet_carrier *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
@@ -2404,8 +2307,6 @@ const struct klet_services klet_services = {
 	.vcpu_kick = klet_svc_vcpu_kick,
 	.vcpu_idle = klet_svc_vcpu_idle,
 	.vcpu_on_spin = klet_svc_vcpu_on_spin,
-	.fpu_save = klet_svc_fpu_save,
-	.fpu_load = klet_svc_fpu_load,
 	.stop = klet_svc_stop,
 	.console_write = klet_svc_console_write,
 	.console_read_byte = klet_svc_console_read_byte,

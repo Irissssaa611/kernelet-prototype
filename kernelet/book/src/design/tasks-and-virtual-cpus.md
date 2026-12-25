@@ -220,11 +220,19 @@ A carrier runs many tenant threads in turn, so two things a thread owns must cha
 
 A virtual CPU runs the threads of many tenant processes in turn, and each process has its own address space. The kernel proper, as on a machine, activates the right `VmSpace` before it runs a thread; in vOSTD, `activate` records the space in the virtual CPU's record (the `space` field above), and the carrier switches to that process's Linux address space on its next trip to user mode. The switch itself is [`klet_space_adopt`](tenant-memory-on-linux-page-tables.md#the-address-space-switch), which [both hooks](into-user-mode-and-back.md#putting-the-registers-where-linux-will-find-them) call just before they apply the registers.
 
-The floating-point and vector registers belong to a tenant thread too. To Linux they are the *carrier's* user state: Linux saves them when it switches the carrier out and restores them, lazily, before the carrier next returns to user mode, and it does not know that the kernelet has put a different thread on the carrier in between.
+Linux preserves the carrier's floating-point and vector registers across scheduling and temporary use by the host kernel. A carrier may switch tenants before returning to user mode. Linux therefore completes any pending restore when the carrier attaches, when it resumes on a CPU and when the host kernel finishes borrowing its registers.
 
-OSTD already has the type for a thread's own copy, `FpuContext`, which the kernel proper saves when a thread leaves user mode and loads before it returns. vOSTD implements its `save` and `load` with two services, `fpu_save` and `fpu_load`. Each first makes the registers live, if Linux had deferred restoring them, and then executes the same `xsave` or `xrstor` instruction a machine would.
+<div class="background">
 
-The instruction never touches the kernelet's buffer directly. `xrstor` reads a header from the buffer and acts on it, and the kernelet's buffer may lie in a frame that the kernelet has also mapped into a tenant, which could rewrite it between a check and the instruction. So the endovisor copies the buffer to a page of its own, validates the copy, and runs the instruction on that.
+**x86: extended state.** `XSAVE` saves selected register groups into an aligned memory area. Its header records which groups contain noninitial state. `XRSTOR` uses that header to restore registers or initialize them. The legacy `FXSAVE` and `FXRSTOR` instructions use a fixed 512-byte image.
+
+</div>
+
+The kernel proper tracks each thread's registers with `CpuSync`. If the same thread resumes after an ordinary syscall, the registers stay live. When another thread takes over, vOSTD saves the outgoing thread's live state and loads the incoming thread's state directly from its private `FpuContext`.
+
+Signal return and ptrace update a private image through the existing OSTD interface. vOSTD marks the image as edited when it lends out a mutable view. Before restoring an edited image it checks the component mask, header and MXCSR control bits. A hardware save clears the marker. Ordinary tenant switches therefore need no staging copy or content checks.
+
+If the image is invalid, vOSTD loads initial registers and reports a general-protection fault through the user exception path before the tenant runs. The kernel proper delivers `SIGSEGV`. The pre-user hook and user entry run with virtual interrupts masked, so the same vCPU consumes the pending fault.
 
 <div class="recap">
 

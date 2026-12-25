@@ -21,6 +21,7 @@
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 
+#include <asm/fpu/api.h>
 #include <asm/msr.h>
 #include <asm/ptrace.h>
 
@@ -45,8 +46,16 @@ int klet_publish_vrec_offset(struct klet_inst *inst)
 	return 0;
 }
 
+// The carrier can execute XSAVE as soon as it resumes, even within a
+// syscall. Exclude IRQ users of the FPU until Linux publishes ownership.
 static void klet_publish_vrec(struct klet_carrier *c)
 {
+	scoped_guard(irqsave)
+	{
+		if (test_thread_flag(TIF_NEED_FPU_LOAD))
+			switch_fpu_return();
+	}
+
 	WARN_ON_ONCE(this_cpu_read(klet_current_vrec));
 	this_cpu_write(klet_current_vrec, &c->vrec);
 }

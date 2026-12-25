@@ -26,6 +26,9 @@ pub const USER_MODIFIABLE_RFLAGS: usize = (1 << 0)
     | (1 << 18); // AC
 
 crate::cpu_local_cell! {
+    // The pre-user hook loads the FPU and immediately calls run with
+    // virtual IRQs masked, so this fault cannot migrate to another tenant.
+    pub(super) static FPU_FAULT: bool = false;
     static USER_FS: FsBase = FsBase::new(0);
     static USER_GS: GsBase = GsBase::new(0);
 }
@@ -433,6 +436,20 @@ impl UserContext {
 impl UserContextApiInternal for UserContext {
     #[inline(always)]
     fn run(&mut self, guard: &DisabledLocalIrqGuard) {
+        if FPU_FAULT.load_with(guard) {
+            FPU_FAULT.store_with(guard, false);
+            // Report a user #GP through the normal exception path. No faulting
+            // restore instruction or user instruction has executed.
+            self.materialize();
+            // SAFETY: The frame is detached and exclusively borrowed.
+            unsafe {
+                (*self.user_context.frame.get()).trap_num = 13;
+                (*self.user_context.frame.get()).error_code = 0;
+                (*self.user_context.extra.get()).fault_addr = 0;
+            }
+            self.return_reason = KLET_RUN_EXCEPTION;
+            return;
+        }
         let ctx = &*self.user_context;
         // A live frame is already registered here. A task switch always
         // detaches it, and UserContext cannot be sent to a different task.
@@ -621,154 +638,13 @@ cpu_context_impl_getter_setter!(
     [rflags, write_rflags]
 );
 
-// ---------------------------------------------------------------------------
-// Floating-point state
-// ---------------------------------------------------------------------------
+pub use super::fpu::{FpuContext, X87_INITIAL_CONTROL_WORD, XStateFeatures};
 
-/// The largest save area vOSTD will make room for.
-const MAX_FPU_AREA_SIZE: usize = 4096;
-
-static FPU_AREA_SIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(512);
-
-/// Records the size of a floating-point save area. Called once, at entry.
-pub(crate) fn init_fpu(size: usize) {
-    let size = size.clamp(512, MAX_FPU_AREA_SIZE);
-    FPU_AREA_SIZE.store(size, core::sync::atomic::Ordering::Relaxed);
-}
-
-/// A save area with the alignment `XSAVE` requires.
-#[repr(C)]
-#[repr(align(64))]
-#[derive(Clone, Copy)]
-struct XSaveArea([u8; MAX_FPU_AREA_SIZE]);
-
-/// XSAVE state-component flags (`XSTATE_BV`).
-///
-/// Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/arch/x86/include/asm/fpu/types.h#L133-L134>.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug)]
-pub struct XStateFeatures(u64);
-
-bitflags::bitflags! {
-    impl XStateFeatures: u64 {
-        /// x87 floating-point state.
-        const X87 = 1 << 0;
-        /// SSE state.
-        const SSE = 1 << 1;
-
-        // Preserve extended state-component bits when updating the legacy state.
-        const _   = !0;
-    }
-}
-
-/// The initial x87 FPU control word.
-///
-/// Refer to Intel SDM, Table 10-1:
-/// "IA-32 and Intel® 64 Processor States Following Power-up, Reset, or INIT (Contd.)".
-pub const X87_INITIAL_CONTROL_WORD: u16 = 0x037f;
-
-/// The FPU context of a user task.
-///
-/// Real OSTD executes `XSAVE`/`XRSTOR` here. On a Linux host the registers may
-/// not be live at all — the host defers loading a task's floating-point state
-/// until it returns to user mode — so the two operations are the two services
-/// `fpu_save` and `fpu_load`, which make the registers live first and then do
-/// exactly the same instruction. The public API is real OSTD's, and the kernel
-/// proper calls it in the same places: when it switches user threads, when it
-/// builds a signal frame, and when it forks.
-pub struct FpuContext {
-    xsave_area: alloc::boxed::Box<XSaveArea>,
-    area_size: usize,
-}
-
-impl core::fmt::Debug for FpuContext {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("FpuContext")
-            .field("area_size", &self.area_size)
-            .finish()
-    }
-}
-
-impl FpuContext {
-    /// Creates a new FPU context.
-    pub fn new() -> Self {
-        let area_size = FPU_AREA_SIZE.load(core::sync::atomic::Ordering::Relaxed);
-        let mut xsave_area = alloc::boxed::Box::new(XSaveArea([0; MAX_FPU_AREA_SIZE]));
-        // FXSAVE-format contexts have no XSAVE header to request initial state.
-        xsave_area.0[..2].copy_from_slice(&X87_INITIAL_CONTROL_WORD.to_le_bytes());
-        xsave_area.0[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
-        Self {
-            xsave_area,
-            area_size,
-        }
-    }
-
-    /// Saves the CPU's current FPU context to this instance.
-    pub fn save(&mut self) {
-        let len = self.area_size as u64;
-        let ptr = self.xsave_area.0.as_mut_ptr();
-        // SAFETY: the area is `area_size` bytes long and 64-byte aligned, which
-        // is what the host promised to write into.
-        unsafe { (crate::abi::svc().fpu_save)(ptr, len) };
-    }
-
-    /// Loads the CPU's FPU context from this instance.
-    pub fn load(&self) {
-        let len = self.area_size as u64;
-        let ptr = self.xsave_area.0.as_ptr();
-        // SAFETY: as above, read-only.
-        unsafe { (crate::abi::svc().fpu_load)(ptr, len) };
-    }
-
-    pub fn fxsave_area(&self) -> &[u8; 512] {
-        self.xsave_area.0[..512].try_into().unwrap()
-    }
-
-    pub fn fxsave_area_mut(&mut self) -> &mut [u8; 512] {
-        (&mut self.xsave_area.0[..512]).try_into().unwrap()
-    }
-
-    pub fn features(&self) -> Option<XStateFeatures> {
-        (self.area_size >= 576).then(|| {
-            XStateFeatures::from_bits_retain(u64::from_ne_bytes(
-                self.xsave_area.0[512..520].try_into().unwrap(),
-            ))
-        })
-    }
-
-    pub fn features_mut(&mut self) -> Option<&mut XStateFeatures> {
-        if self.area_size < 576 {
-            return None;
-        }
-        // SAFETY: XSAVE offset 512 is naturally aligned. All bit patterns are
-        // valid for the transparent flags, and this borrow is exclusive.
-        Some(unsafe { &mut *self.xsave_area.0.as_mut_ptr().add(512).cast() })
-    }
-
-    /// Returns the FPU context as a byte slice.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.xsave_area.0[..self.area_size]
-    }
-
-    /// Returns the FPU context as a mutable byte slice.
-    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.xsave_area.0[..self.area_size]
-    }
-}
-
-impl Default for FpuContext {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Clone for FpuContext {
-    fn clone(&self) -> Self {
-        let mut area = alloc::boxed::Box::new(XSaveArea([0; MAX_FPU_AREA_SIZE]));
-        area.0.copy_from_slice(&self.xsave_area.0);
-        Self {
-            xsave_area: area,
-            area_size: self.area_size,
-        }
-    }
+pub(crate) fn init_fpu(args: &crate::abi::BootArgs) {
+    super::fpu::init(
+        args.fpu_area_size as usize,
+        args.fpu_mask,
+        args.mxcsr_mask,
+        args.fxsave_leak != 0,
+    );
 }

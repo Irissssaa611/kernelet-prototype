@@ -60,6 +60,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_VM_COPY_BATCH BIT(11)
 #define KLET_BOOT_VM_COLLECT BIT(12)
 #define KLET_BOOT_VM_MAP_BATCH BIT(13)
+#define KLET_BOOT_DIRECT_FPU BIT(14)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
@@ -155,7 +156,9 @@ struct klet_boot_args {
 	// Linux GS displacement of the pointer to the running vCPU record.
 	u64 gs_vrec;
 	u64 fpu_area_size;
-	u64 fpu_area_align;
+	u64 fpu_mask;
+	u32 mxcsr_mask;
+	u32 fxsave_leak;
 	u64 tsc_khz;
 	/* The sandbox's command line, from KLET_CREATE. */
 	u64 cmdline_ptr;
@@ -284,8 +287,6 @@ struct klet_services {
 	void (*vcpu_kick)(u64 id);
 	void (*vcpu_idle)(u64 deadline_ns);
 	void (*vcpu_on_spin)(void);
-	void (*fpu_save)(void *area, u64 len);
-	void (*fpu_load)(const void *area, u64 len);
 	void (*stop)(u64 code);
 	/* The console, what the kernel proper prints; log_write is vOSTD's log. */
 	void (*console_write)(const char *ptr, u64 len);
@@ -477,8 +478,6 @@ struct klet_carrier {
 	u64 off_cpu_ns;
 	/* Rate limit for vcpu_on_spin: at most once per tick. */
 	unsigned long last_on_spin;
-	// Stage every FPU restore and saves to unaligned buffers.
-	void *fpu_stage;
 
 	/* address spaces */
 	struct mm_struct *blank_mm; /* the carrier's own, empty one */
@@ -553,8 +552,6 @@ struct klet_counters {
 	atomic_t on_spins;
 	atomic_t yield_tos;
 	atomic_t mm_switches;
-	atomic_t fpu_swaps;
-	atomic_t fpu_rejects;
 	/* Where a fatal signal to a carrier of the live sandbox was acted on. */
 	atomic_t kills_in_service;
 	atomic_t kills_in_kernelet;
@@ -792,8 +789,6 @@ enum klet_svc_op {
 	KLET_SVC_VCPU_IDLE,
 	KLET_SVC_VCPU_ON_SPIN,
 	KLET_SVC_TLS_BASE,
-	KLET_SVC_FPU_SAVE,
-	KLET_SVC_FPU_LOAD,
 	KLET_SVC_STOP,
 	KLET_SVC_CONSOLE_READ_BYTE,
 	KLET_SVC_VM_CREATE,
@@ -865,6 +860,7 @@ extern const struct carrier_event_hooks klet_carrier_hooks;
 struct file *klet_lifeline_create(struct klet_carrier *c);
 int klet_fpu_init(void);
 u64 klet_fpu_area_size(void);
+void klet_fpu_configure(struct klet_boot_args *boot);
 extern struct workqueue_struct *klet_wq;
 extern struct mutex klet_table_lock;
 extern struct klet_kind klet_kinds[KLET_MAX_KINDS];

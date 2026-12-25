@@ -1,0 +1,59 @@
+kernelet: keep carrier FPU state live and contain guest kernel faults
+
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -71,4 +71,8 @@
+ 	// No C caller may invoke this entry.
+ 	void (*flat_entry)(void);
++
++	// Redirect a synchronous fault in guest kernel text to a terminal exit.
++	// A true result asks Linux to reset the carrier's user FPU state.
++	bool (*on_kernel_fault)(struct pt_regs *regs, int trapnr);
+ };
+ 
+--- a/arch/x86/kernel/fpu/core.c
++++ b/arch/x86/kernel/fpu/core.c
+@@ -471,4 +471,10 @@
+ 	/* Toggle kernel_fpu_allowed back to true: */
+ 	WARN_ON_FPU(this_cpu_read(kernel_fpu_allowed));
++#ifdef CONFIG_KERNELET
++	// A carrier can resume guest XSAVE before returning to user mode.
++	// Restore while nested kernel FPU use is still excluded.
++	if (unlikely(current->carrier_hooks) && test_thread_flag(TIF_NEED_FPU_LOAD))
++		fpregs_restore_userregs();
++#endif
+ 	this_cpu_write(kernel_fpu_allowed, true);
+ 
+--- a/arch/x86/mm/extable.c
++++ b/arch/x86/mm/extable.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <linux/extable.h>
++#include <linux/kernelet.h>
+ #include <linux/uaccess.h>
+ #include <linux/sched/debug.h>
+@@ -7,4 +8,5 @@
+ 
+ #include <asm/fpu/api.h>
++#include <asm/fpu/signal.h>
+ #include <asm/fred.h>
+ #include <asm/sev.h>
+@@ -319,6 +321,17 @@
+ 
+ 	e = search_exception_tables(regs->ip);
+-	if (!e)
++	if (!e) {
++#ifdef CONFIG_KERNELET
++		// The guest image has no Linux exception table. An unsuccessful
++		// XRSTOR may already have replaced some of the carrier's registers.
++		if (!user_mode(regs) && current->carrier_hooks &&
++		    current->carrier_hooks->on_kernel_fault &&
++		    current->carrier_hooks->on_kernel_fault(regs, trapnr)) {
++			fpu__clear_user_states(x86_task_fpu(current));
++			return 1;
++		}
++#endif
+ 		return 0;
++	}
+ 
+ 	type = FIELD_GET(EX_DATA_TYPE_MASK, e->data);

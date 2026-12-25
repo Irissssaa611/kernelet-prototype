@@ -1398,7 +1398,31 @@ fn scenario_perf() {
 // Scenario 5: the floating-point swap
 // ---------------------------------------------------------------------------
 
+// Exercise the same mutable view that rt_sigreturn uses.
+fn check_fpu_import() {
+    const MXCSR: usize = 24;
+    const XSTATE_BV: usize = 512;
+    const XCOMP_BV: usize = 520;
+    const RESERVED: usize = 528;
+
+    let initial = FpuContext::new();
+    let mut image = initial.clone();
+    assert!(image.is_valid());
+    image.as_bytes_mut()[MXCSR + 3] |= 0x80;
+    assert!(!image.is_valid());
+    assert!(initial.is_valid());
+
+    if initial.features().is_some() {
+        for (offset, value) in [(XSTATE_BV, 1u64 << 63), (XCOMP_BV, 1 << 63), (RESERVED, 1)] {
+            image.as_bytes_mut().copy_from_slice(initial.as_bytes());
+            image.as_bytes_mut()[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            assert!(!image.is_valid());
+        }
+    }
+}
+
 fn scenario_fpu() {
+    check_fpu_import();
     let program = include_bytes!("../sched");
     let vm_a = new_vm_space(program);
     let vm_b = new_vm_space(program);

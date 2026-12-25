@@ -54,6 +54,7 @@ const KLET_BOOT_VM_REPLACE: u32 = 1 << 10;
 const KLET_BOOT_VM_COPY_BATCH: u32 = 1 << 11;
 const KLET_BOOT_VM_COLLECT: u32 = 1 << 12;
 const KLET_BOOT_VM_MAP_BATCH: u32 = 1 << 13;
+const KLET_BOOT_DIRECT_FPU: u32 = 1 << 14;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -86,8 +87,12 @@ pub struct BootArgs {
     pub gs_vrec: u64,
     /// The size in bytes of a floating-point save area.
     pub fpu_area_size: u64,
-    /// The alignment a floating-point save area must have.
-    pub fpu_area_align: u64,
+    /// Enabled tenant XCR0 components, or zero for FXSAVE.
+    pub fpu_mask: u64,
+    /// Bits accepted in the MXCSR control register.
+    pub mxcsr_mask: u32,
+    /// Whether restores need the AMD x87 pointer workaround.
+    pub fxsave_leak: u32,
     /// The cycle counter's frequency in kHz, or 0 if the host has no invariant
     /// counter to offer.
     pub tsc_khz: u64,
@@ -240,10 +245,6 @@ pub struct Services {
     /// Called by a spin lock that has spun for a long time: the holder may be
     /// a vCPU the host has descheduled.
     pub vcpu_on_spin: unsafe extern "C" fn(),
-    /// Saves this host task's live floating-point registers into `area`.
-    pub fpu_save: unsafe extern "C" fn(area: *mut u8, len: u64),
-    /// Loads `area` into this host task's floating-point registers.
-    pub fpu_load: unsafe extern "C" fn(area: *const u8, len: u64),
     /// Stops the instance. Never returns.
     pub stop: unsafe extern "C" fn(code: u64) -> !,
     /// Writes console bytes, including any caller-supplied newline.
@@ -424,6 +425,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_VM_COPY_BATCH
         | KLET_BOOT_VM_COLLECT
         | KLET_BOOT_VM_MAP_BATCH
+        | KLET_BOOT_DIRECT_FPU
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

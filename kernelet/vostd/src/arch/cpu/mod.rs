@@ -7,3 +7,5 @@ pub mod context;
 // is exposed to Asterinas.
 #[allow(dead_code)]
 pub mod cpuid;
+
+mod fpu;

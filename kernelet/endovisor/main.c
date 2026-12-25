@@ -618,10 +618,9 @@ static void __exit klet_exit(void)
 		atomic_read(&t->n.irq_returns), atomic_read(&t->n.service_ends),
 		atomic_read(&t->n.expiries), atomic_read(&t->n.revocations),
 		atomic_read(&t->n.timer_fires));
-	pr_info("kernelet: STATS sandboxes=%d on_spin=%d yield_to=%d mm_switch=%d fpu_swap=%d fpu_reject=%d stolen_ms=%d kstacks=%d\n",
+	pr_info("kernelet: STATS sandboxes=%d on_spin=%d yield_to=%d mm_switch=%d stolen_ms=%d kstacks=%d\n",
 		atomic_read(&t->sandboxes), atomic_read(&t->n.on_spins),
 		atomic_read(&t->n.yield_tos), atomic_read(&t->n.mm_switches),
-		atomic_read(&t->n.fpu_swaps), atomic_read(&t->n.fpu_rejects),
 		atomic_read(&t->n.stolen_ms), atomic_read(&t->kstack_total));
 	{
 		struct klet_mem_stats *m = &t->mem;

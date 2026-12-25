@@ -43,7 +43,7 @@ switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 | `src/error.rs`, `src/prelude.rs` | real OSTD's error type and prelude | [The first kernel we will run] |
 | `src/utils.rs` | a spin-initialised `Once`, so that vOSTD has no other dependency | – |
 | `src/user.rs` | `UserMode`, its hooks and return reasons | [User mode] |
-| `src/arch/cpu/context.rs` | `UserContext`, its `execute` loop over `user_run`, CPU exceptions, `FpuContext` on the `fpu_save`/`fpu_load` services | [User mode], [Tasks and virtual CPUs] |
+| `src/arch/cpu/context.rs` | `UserContext`, its `execute` loop over `user_run`, CPU exceptions, the tenant x86 `FpuContext` in `fpu.rs` | [User mode], [Tasks and virtual CPUs] |
 | `src/arch/trap.rs` | `RawUserContext::run`, the call of `user_run` | [User mode] |
 | `src/arch/mod.rs` | the architecture module: x86-64 only, and `read_tsc` | [Virtual interrupts] |
 | `src/arch/cpu/mod.rs` | the CPU module: `context` | [User mode] |
