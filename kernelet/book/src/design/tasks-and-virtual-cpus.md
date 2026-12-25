@@ -228,7 +228,7 @@ Linux preserves the carrier's floating-point and vector registers across schedul
 
 </div>
 
-The kernel proper tracks each thread's registers with `CpuSync`. If the same thread resumes after an ordinary syscall, the registers stay live. When another thread takes over, vOSTD saves the outgoing thread's live state and loads the incoming thread's state directly from its private `FpuContext`.
+The kernel proper tracks each thread's registers with `CpuSync`. If the same thread resumes after an ordinary syscall, the registers stay live. When another thread takes over, vOSTD saves the outgoing thread's registers if its memory copy is stale. Before the incoming thread enters user mode, vOSTD loads its registers directly from its private [`FpuContext`](../vostd/fpu-state-management.md).
 
 Signal return and ptrace update a private image through the existing OSTD interface. vOSTD marks the image as edited when it lends out a mutable view. Before restoring an edited image it checks the component mask, header and MXCSR control bits. A hardware save clears the marker. Ordinary tenant switches therefore need no staging copy or content checks.
 
