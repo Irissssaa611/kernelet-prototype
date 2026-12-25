@@ -1,54 +1,54 @@
 # Device discovery and configuration
 
-A frontend must find a device it is allowed to use and learn its limits before submitting I/O. `discover<P>` returns matching `Device<P>` handles; `config` exposes an attachment's configuration, and `open_queue` creates its request queue.
+A frontend discovers the attachments authorized for its kernelet, reads their immutable configuration and opens bounded request queues. A **device attachment** is the host record binding one protocol, one backend and its effective configuration to an instance. A `Device<P>` is the image’s validated handle to that record.
 
 <div class="background">
 
-**Protection: capabilities.** A capability is an unforgeable handle granting specified access to a particular resource, such as permission to read a file. Possession confers that access; a resource identifier alone does not. Systems that reuse handle slots can attach an object *generation* to distinguish a removed resource from its replacement and reject stale handles.
+**Protection: capabilities.** A capability is a handle granting specified operations on a resource. Private constructors prevent safe image code from forging TypedIO handles. The host still resolves every received identifier against its own instance records: an integer sent through the ABI is not itself proof of authority.
 
 </div>
 
-The **holder**, the host process that creates and controls a kernelet, attaches devices when it creates the kernelet, assigning a device instance and restricting its resources, peers, and access rights.
+The **holder**, the host process controlling the sandbox descriptor, configures devices through `KLET_ATTACH_DEVICE` before the first carrier starts. The existing declaration is in `endovisor/uapi/endovisor.h`; `endovisor/sandbox.c` currently returns `EOPNOTSUPP`. TypedIO extends that ioctl and the userspace helper rather than obtaining device configuration from the image.
 
-The set of attachments is fixed when the kernelet is created: live reconfiguration is a [non-goal](README.md#design-goals-and-requirements) of the initial design. An attachment exists from the creation of the kernelet until the kernelet stops, so a device handle never goes stale, and a driver needs no notice that a device has appeared or disappeared.
+A backend factory registered at module initialization constructs the backend and `P::Config` from the holder’s parameters and the retained host resource. It validates the parameters, derives actual capabilities, applies restrictions and stores the resulting configuration wire form in the attachment. Discovery returns that stored value; it does not recompute geometry or transfer a unique resource each time.
 
-`discover` is a query. It reports the attachments of the given protocol and changes no state: it claims no device and invalidates no earlier handle. Every call returns the same attachments, in the same order, as new handles. A driver normally calls it once, when it starts.
+| Attachment | Holder input and constructor responsibility |
+|---|---|
+| Block | An open regular-file or block-device descriptor and optional `KLET_DEVICE_READONLY`; take an independent file reference, derive capacity and transfer properties, and enforce the effective access policy. |
+| RAM disk | A size in bytes; allocate zeroed backing charged to the sandbox and construct block configuration for that size. |
+| Vsock | A context identifier (CID), the address of this kernelet in Vsock routing; require CID at least 3 and uniqueness among live sandboxes. CID 2 denotes the host. |
 
-Two handles to one attachment give no more authority than one. A handle only names an attachment, and the attachment, not the handle, limits what a kernelet may do with it. In particular, the attachment bounds the number of queues that can be open at once. A block attachment allows one, so a second `open_queue` fails, whichever handle it is called on.
+The constructor must reject invalid or unrepresentable inputs and roll back resource references, allocations and CID reservations on failure. A Vsock CID must fit the socket address representation; it cannot be silently truncated. The precise ioctl extension for RAM-disk size and CID remains to be defined while preserving the current layout where possible. The existing ioctl has only type, file descriptor, flags and padding, so the book does not imply that those new inputs already have a binary encoding. Subrange policy, additional peer restrictions and configurable attachment limits likewise need explicit UAPI fields before holders can request them.
 
-TypedIO’s device handles and kernelet buffers serve as capabilities. Trusted code constructs them with private fields, a device handle through discovery and a `KletBuf` from a DMA object, so safe code cannot forge one, and a `KletBuf`’s range limits the bytes that a request may access. Holding such an object is the authorization: the host makes no separate decision about whether a kernelet may use a device or a buffer that it holds.
+Attachment setup and first startup must share a cutoff: after the sandbox starts, no attachment can be added, replaced or removed. The attachment identity and advertised configuration remain stable until shutdown. Host files and devices can nevertheless fail or change externally; stable identity does not guarantee successful I/O. Backends must return device errors for unavailable resources and reject unusable queue opens. The initial design supplies no live configuration-change notification or recovery policy.
 
-A capability does not cross the boundary as a Rust reference, however. Its wire form carries an identifier, or for a buffer a range of the kernelet’s memory, which the host checks against its records of the submitting instance. The check serves two purposes. It rejects an identifier that no longer names a live record, such as that of a queue that the frontend has closed; possession cannot express that kind of withdrawal. It also keeps a fault in vOSTD from reaching another sandbox’s resources, as the endovisor’s [grant check](../design/tenant-memory-on-linux-page-tables.md#the-four-edits) does for page mappings.
+`discover<P>` enumerates the immutable attachment list in attachment-index order for protocol `P`. An index identifies an attachment only within the calling instance. Discovery claims no device and invalidates no earlier handle. Repeated successful calls yield new handles to the same attachments. The vector-returning API exposes handles only after validating the whole result; an allocation, compatibility or configuration-decoding error returns no handles from that call.
 
-Discovery checks the protocol identity, framework ABI version, and supported features. It also compares the type digests of the configuration, request, and reply types that the image computed with those that the host computed, and binds a device only if all three pairs are equal. The initial design requires equality because it defines no compatibility between different definitions of a message. A frontend and its backend therefore evolve together by being rebuilt from one revision, and a stale pair fails here instead of misreading memory. A later revision can relax this rule to let the two [evolve independently](where-the-backend-lives.md#what-separate-builds-cost-and-how-the-design-pays). The checked binding is retained in `Queue<P>`; submission obtains type information from `Message`, never from a caller-provided digest.
+The fixed discovery header contains the attachment index, ABI version, configuration length and the three type digests. The image validates that header and checks the length and digests before decoding `P::Config::Wire`. The validated binding belongs to `Device<P>` before `config()` is exposed and passes into each `Queue<P>`. Queue opening checks the binding again. The initial design has no optional-feature negotiation: matching definitions and explicit configuration limits determine supported behavior.
 
-Opening allocates everything that the queue will later need. In the kernelet, vOSTD allocates the queue’s state and the kernelet halves of its [buffer slots](kernelet-buffers.md#buffer-slots). In the host, the framework allocates the queue’s record with the host halves of the slots, the storage for return records, and the **completion credits**, one reply slot for each request that the queue can accept. A credit is reserved before accepting a request so a full reply queue cannot block cleanup.
+`KLET_VERSION` stays at `0` during prototyping. Its equality cannot establish compatibility between arbitrary builds; the endovisor, host tools and images must come from the same revision. Type digests detect definition mismatches, but not every change to generator code, resource hooks or semantics. Protocol identifiers and the discovery record’s exact field layout must be fixed in the shared ABI; the design does not define an independent version-evolution policy.
 
-This is the one place where a queue allocates, and that is its purpose: `try_submit`, completion, and the return of a buffer use only the storage reserved here, so they never wait for memory and never fail for lack of it. `open_queue` itself gives no such assurance. Its host half allocates with Linux’s ordinary allocation, which may sleep while Linux reclaims memory, so the call can take long. This places no special rule on its caller. A carrier can lose its processor at any point, whether Linux preempts it or it blocks inside a host call, and a kernelet stays correct in either case, as [Sharing a processor politely](../design/sharing-a-processor-politely.md) explains. A driver opens its queues during initialization simply because the I/O path should not pay for allocation.
+A handle authorizes only its designated resource and operations. It does not waive queue limits, resource state checks or backend validation. Buffer acceptance resolves currently backed data pages through the submitting instance’s private grant records and acquires page references. Tenant page mappings do not supply that check: vOSTD writes their leaves itself, as [Tenant memory on Linux’s page tables](../design/tenant-memory-on-linux-page-tables.md) explains.
 
-*Proposed discovery and opening APIs.*
+*Proposed discovery and opening APIs. `DiscoverError` distinguishes allocation failure, incompatible definitions and malformed configuration. `OpenError` distinguishes invalid options, incompatible binding, unavailable attachment, queue-limit exhaustion and allocation failure; their exact enum spellings are not fixed here.*
 
 ```rust
-/// An attachment authorized for the current kernelet.
-pub struct Device<P: Protocol> { /* private capability and config */ }
+pub struct Device<P: Protocol> { /* private binding and validated config */ }
 
-/// Returns a handle for each attachment of protocol `P`, after validating
-/// its type digests. A query without side effects: every call returns the
-/// same attachments, in the same order, as new handles.
-/// A digest mismatch returns an error rather than an unchecked typed device.
 pub fn discover<P: Protocol>() -> Result<Vec<Device<P>>, DiscoverError>;
 
 impl<P: Protocol> Device<P> {
-    /// Returns the validated configuration of this attachment, which is
-    /// fixed for the lifetime of the kernelet.
     pub fn config(&self) -> &P::Config;
-
-    /// Opens a bounded queue with negotiated features and completion credits.
-    /// Fails if the attachment allows no further queue.
-    /// Allocates all storage that the queue will need, so it can take long
-    /// and can fail for lack of memory; later queue operations cannot.
     pub fn open_queue(&self, options: QueueOptions) -> Result<Queue<P>, OpenError>;
 }
 ```
 
-The block configuration supplies capacity, logical-block size (the required transfer unit), transfer limits, and read-only policy. Selecting a device does not bypass those limits: the host checks each submitted operation against the attachment.
+`QueueOptions` contains `depth: u32`, the maximum outstanding requests including unread completions; `buffer_slots: u32`, the number of independently retained buffers; `max_buffer_pages: u32`, the page-pointer capacity of each slot; and configuration/request/reply digests supplied by the framework. Depth must be nonzero. A buffer-carrying protocol needs nonzero slot and page limits. Host policy bounds all values and checked allocation sizes. Opening either accepts the requested capacities or reports an error; it must not silently shrink them. No universal defaults or numerical attachment maxima are specified yet.
+
+Opening reserves image state and slot halves, and host request records, wire capture storage, completion slots, slot halves with page-pointer arrays and a return-record ring. A **completion credit** reserves one result slot before acceptance, so publishing a result never waits for another result to be consumed. Queue opening uses sleepable host allocation charged with `GFP_KERNEL_ACCOUNT`. It requires virtual interrupts enabled, following vOSTD’s sleeping-service contract; a guest preemption guard alone does not prohibit a host sleep.
+
+Two-sided setup must unwind completely on failure. If image allocation or IRQ setup fails after host opening, the image closes the unused host queue and releases its local state. Framework admission bookkeeping, completion publication and buffer return use reserved storage; backend work can still allocate, sleep during submission or report I/O failure. `try_submit` is therefore not an atomic-context API merely because its framework records are preallocated.
+
+A block attachment permits one queue. Closing its last frontend handle stops new acceptance, cancels outstanding requests when their backend owners finish and discards unread results safely. Occupied image slots survive on the closed-queue cleanup list. The attachment cannot open a replacement queue until the old queue and outstanding block work are quiescent, so a new flush cannot bypass old writes. Closing and cleanup are detailed in [Request submission and completion](requests-and-completions.md).
+
+`BlockConfig` exposes capacity in 512-byte sectors, logical-block size in bytes, maximum segments, maximum request bytes and read-only policy. These are distinct limits: sector numbering does not remove logical-block alignment requirements. The block protocol has a compile-time maximum of 32 segments; effective limits may be smaller. Vsock configuration exposes its constructor-assigned identity and effective connection/pipe limits. The [Block declarations](block.md) and [Vsock declarations](vsock.md#protocol-types-and-addressing) give the proposed fields and frontend rules. Flush capabilities, complete target-alignment restrictions, default limits and cross-peer pipe-capacity policy still need explicit definitions before these become complete implementation interfaces.

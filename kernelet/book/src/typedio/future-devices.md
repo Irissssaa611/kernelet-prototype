@@ -1,17 +1,21 @@
 # Future devices
 
-The two devices below are not designed in detail. Each note states what the common mechanisms already provide and what the device would still have to define.
+The two devices below are not designed in detail. Each note states which proposed common mechanisms it could reuse and which contracts it would still need.
 
 ## TypedIO Filesystem
 
-A filesystem device can reuse typed requests, kernelet buffers, completion credits, and capability-scoped handles. Its protocol must still define lookup, metadata, directory iteration, permissions, and cancellation semantics. Keeping host and kernelet page caches consistent, marking stale cached data invalid, and ordering their locks are additional protocol obligations, not consequences of the queue types. A first implementation should use explicit reads/writes and bounded server requests; host requests to an unresponsive frontend time out without allowing retained memory to be freed prematurely.
+A filesystem device could reuse typed requests, kernelet buffers, completion credits, and capability-scoped handles. Its protocol must define lookup, metadata, directory iteration, permissions, and cancellation. Explicit reads and writes do not by themselves keep host and guest caches consistent. The initial export must specify who may modify it and whether guest caching is disabled, the export is exclusively controlled, or an invalidation protocol maintains coherence.
+
+Host-originated invalidation or recall events need posted receive requests, as in Vsock, or another separately designed event channel. They are not reverse calls through the ordinary frontend submission queue. A timeout can end a frontend operation or abandon a protocol exchange; it cannot free storage still accessible to host work. Cache ownership, invalidation, and lock ordering must be settled before a filesystem frontend can rely on them.
 
 ## TypedIO Persistent Memory
 
 <div class="background">
 
-**Storage: persistent memory.** Persistent memory retains data across power loss and can be accessed with CPU loads and stores. A write visible to another CPU may still reside only in a volatile cache, so *durability* requires explicit persistence operations and ordering.
+**Storage: persistent memory.** Persistent memory retains data across power loss and supports CPU loads and stores. A write visible to another CPU may still reside in a volatile cache. Making it durable therefore requires persistence operations and ordering, not just a memory barrier for CPU visibility.
 
 </div>
 
-Persistent memory needs a longer-lived mapping capability, beyond the retention of DMA storage that a kernelet buffer provides. Such a capability must remain authoritative across mappings, withdraw access rights (revoke the capability) only after access has stopped, and define persistence ordering and failure behavior. CPU visibility does not imply durability. TypedIO discovery and accounting apply, but this design does not claim that byte pipes or block completion already provide safe direct-access persistent memory.
+Current grants contain ordinary Linux pages. vOSTD translates them using grant metadata and page backlinks; a host-owned persistent-memory range does not automatically satisfy that representation. A `KletBuf` lease retains pages for host I/O and supplies no authority to insert arbitrary host storage into tenant page tables.
+
+Direct mappings require a separate contract for backing provenance, mapping attributes, tenant page-table insertion and removal, translation-cache invalidation, revocation, and persistence operations. Revocation must stop access before reclaiming a mapping or its backing. TypedIO discovery and accounting could support such a device, but byte pipes and Block completion do not supply this mapping contract.

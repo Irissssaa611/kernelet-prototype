@@ -2,274 +2,185 @@
 
 ## Overview
 
-TypedIO Vsock multiplexes many socket connections over a device attachment. A **flow** is identified by its source and destination addresses, each containing a context identifier (CID) and port. The Asterinas frontend owns its local port bindings, listeners, accept backlogs, and socket state machines. The safe Vsock backend routes control messages between contexts and arranges generic byte pipes for established flows. vOSTD provides typed queues, resource transfer, byte pipes, and IRQ delivery; it does not interpret Vsock addresses or maintain socket tables.
+TypedIO Vsock multiplexes stream sockets over a device attachment. An **address** contains a context identifier (CID) and port. A **flow** has two endpoint addresses; a **connection attempt** also has an initiator-chosen attempt ID. Control messages orient the addresses from sender to recipient, and both orientations refer to the same connection.
 
-<div class="background">
+The Asterinas frontend owns local port bindings, listeners, accept backlogs, and socket state. The safe host backend routes control between CIDs and obtains two generic byte pipes for each established connection. The TypedIO core and vOSTD supply transfer, storage, and notification mechanisms; they do not interpret socket addresses.
 
-**VirtIO: Vsock flows.** VirtIO Vsock identifies traffic using `src_cid`, `src_port`, `dst_cid`, and `dst_port`. Connection establishment uses `REQUEST` and `RESPONSE`; `RST` rejects or resets a connection, and `SHUTDOWN` communicates direction closure. Binding a port, listening, and accepting are local socket operations rather than messages in that transport protocol. Payload packets and per-socket buffer credits carry the established stream. See [VirtIO 1.2, §5.10.6](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html).
+The host context has CID 2. The holder assigns a kernelet’s CID through the proposed Vsock form of `KLET_ATTACH_DEVICE` before startup. It must be unique among live sandboxes and at least 3. A host routing table maps each live CID to its attachment or the host context. Established payload travels through pipes, with one application-to-pipe copy and one pipe-to-application copy, and no backend forwarding copy.
 
-</div>
-
-TypedIO follows this flow-addressed control model. Once a connection is established, its payload uses two byte pipes instead of packets carrying a repeated flow header. Port allocation and connection policy remain in the frontend and safe backend; generic storage retention remains in vOSTD and the host framework.
-
-Consider endpoint A at `42:5000` connecting to a listener at B’s `7:8000`. B’s frontend admits the connection, and the backend obtains two pipes from the generic framework. Each endpoint receives a `Producer` for sending and a `Consumer` for receiving: A’s producer feeds B’s consumer, and B’s producer feeds A’s consumer.
-
-*Successful connection setup. Both frontends have posted receive slots; transport-send acknowledgements are omitted.*
-
-```mermaid
-sequenceDiagram
-    participant A as Endpoint A<br/>42:5000
-    participant H as Vsock backend
-    participant F as Generic pipe framework
-    participant B as Endpoint B<br/>7:8000
-
-    Note over B: Local listener is ready
-    A->>H: ConnectOffer: 42:5000 to 7:8000
-    H->>B: Deliver ConnectOffer
-    Note over B: Check listener and reserve backlog space
-    B->>H: ConnectAccept: 7:8000 to 42:5000
-    H->>F: Reserve two pipes and delivery resources
-    F-->>H: A-to-B: P_ab, C_ab<br/>B-to-A: P_ba, C_ba
-    H-->>A: Established<br/>tx = P_ab, rx = C_ba
-    H-->>B: Established<br/>tx = P_ba, rx = C_ab
-    Note over A,B: Each side now owns a Producer and a Consumer
-    A->>B: A-to-B pipe<br/>A.tx produces, B.rx consumes
-    B->>A: B-to-A pipe<br/>B.tx produces, A.rx consumes
-```
-
-`P_ab` and `C_ab` are the A-to-B pipe’s producer and consumer; `P_ba` and `C_ba` form the reverse pipe. `Established` attaches these roles to the local sockets.
+For example, A at `42:5000` offers a connection to B at `7:8000`. B checks its listener and backlog, then accepts the offer. The backend obtains pipes A-to-B and B-to-A. A receives the first pipe’s producer and the second pipe’s consumer; B receives the opposite endpoints. Only then does each frontend report connection establishment locally.
 
 ## Protocol types and addressing
 
-`VsockConfig` supplies the attachment’s assigned CID and limits on flows, pipe capacity, and control queues. Each local socket selects or binds a port within that CID. One attachment can therefore carry, for example, both `(42:5000 → 7:8000)` and `(42:5001 → 7:8000)`. The destination listener distinguishes these connections by their full address pairs.
-
-If an instance has several Vsock attachments, the frontend also selects the attachment whose configured CID owns the local address.
-
-`VsockRequest` selects a device operation; `VsockControlKind` describes a peer handshake or state change.
-
-*Proposed shared protocol types, known to both frontend and backend. Address and control types are ordinary exchangeable values; they require no Vsock-specific resource hooks in vOSTD.*
+*Proposed configuration fields. Counts are per attachment; pipe capacity is in bytes per direction. The backend constructor derives effective limits from host policy and the holder’s requested CID.*
 
 ```rust
-/// An operation submitted to the TypedIO Vsock device.
-/// Sending control and receiving events use separate queues.
+#[derive(Message)]
+pub struct VsockConfig {
+    pub cid: u32,
+    pub max_flows: u32,
+    pub pipe_capacity: u32,
+    pub max_control_queues: u32,
+    pub max_control_queue_depth: u32,
+}
+```
+
+An assigned CID must fit the existing Asterinas `u32` address field and must not equal the wildcard value `u32::MAX`. Zero flow or queue-depth limits cannot support this device. Pipe capacity must be a nonzero power of two. The initial frontend needs two control queues, with separate credits for sends and posted receives; `max_control_queues` must permit them. Queue opening independently validates the requested depth. Invalid attachment parameters must fail before the configuration is published.
+
+Configuration does not yet define defaults, how peers with different pipe capacities choose each direction’s actual capacity, or which attachment pays for cross-instance pipes and retained terminal state. Those choices remain [open](open-questions.md#vsock-limits-and-host-uapi); the backend must resolve and charge them before publishing endpoints. Multiple sockets on one attachment are required. Multiple-attachment selection by wildcard-bound guest sockets also needs an explicit rule.
+
+*Proposed shared protocol types. `Message` derives the checked fixed-layout transfer form. Pipe endpoints are the only resources in these messages.*
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct ContextId(pub u32);
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct Port(pub u32);
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct AttemptId(pub u64);
+
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct Address {
+    pub cid: ContextId,
+    pub port: Port,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct Flow {
+    pub source: Address,
+    pub destination: Address,
+}
+#[derive(Clone, Copy, Message)]
+pub struct VsockControlMessage {
+    pub flow: Flow,
+    pub attempt: AttemptId,
+    pub kind: VsockControlKind,
+}
+#[derive(Clone, Copy, Message)]
+pub enum ShutdownDirection { Send, Receive, Both }
+#[derive(Clone, Copy, Message)]
+pub enum VsockControlKind {
+    ConnectOffer,
+    ConnectAccept,
+    Shutdown(ShutdownDirection),
+    Reset,
+}
 #[derive(Message)]
 pub enum VsockRequest {
-    /// Submits a control message for validation and routing to its peer.
-    SendControl(
-        /// The addressed message and connection attempt it concerns.
-        VsockControlMessage,
-    ),
-    /// Posts one receive slot, completed when an incoming event is available.
+    SendControl(VsockControlMessage),
     ReceiveEvent,
 }
-
-/// The successful result of a device operation; failures use the error path.
 #[derive(Message)]
 pub enum VsockReply {
-    /// The backend accepted the control message; connection setup may be pending.
     ControlSent,
-    /// Delivers one incoming event and consumes its posted receive slot.
-    Event(
-        /// The event to dispatch to the frontend’s local socket state.
-        VsockEvent,
-    ),
+    Event(VsockEvent),
 }
-
-/// An incoming control message or the data endpoints of an established flow.
 #[derive(Message)]
 pub enum VsockEvent {
-    /// Delivers peer control to the recipient’s socket state machine.
-    Control(
-        /// The message’s destination identifies the local socket.
-        VsockControlMessage,
-    ),
-    /// Completes the handshake and transfers this side’s two pipe roles.
+    Control(VsockControlMessage),
     Established {
-        /// The source is the peer; the destination is this event’s recipient.
         flow: Flow,
-        /// Identifies the handshake that created these pipes.
         attempt: AttemptId,
-        /// Produces bytes from the local destination toward the peer source.
         tx: Producer,
-        /// Consumes bytes produced by the peer source for the local destination.
         rx: Consumer,
     },
 }
-
-/// A control message exchanged between two socket addresses.
-/// Its flow and attempt identify the connection whose state may change.
-/// Stream payload travels through the established byte pipes.
-#[derive(Clone, Copy, Message)]
-pub struct VsockControlMessage {
-    /// Identifies this message’s sender and recipient.
-    pub flow: Flow,
-    /// Distinguishes this handshake from earlier uses of the same address pair.
-    pub attempt: AttemptId,
-    /// Specifies the connection-state transition being communicated.
-    pub kind: VsockControlKind,
-}
-
-/// The meaning of a control message, independent of queue submission.
-#[derive(Clone, Copy, Message)]
-pub enum VsockControlKind {
-    /// Proposes a connection to the destination’s listener.
-    ConnectOffer,
-    /// Admits the peer’s offer; the backend must still establish the pipes.
-    /// This is a protocol response, not the application’s `accept` operation.
-    ConnectAccept,
-    /// Announces permanent closure of one or both sender-side directions.
-    Shutdown(
-        /// The directions being closed, from the control sender’s perspective.
-        ShutdownDirection,
-    ),
-    /// Rejects a pending offer or aborts an existing connection attempt.
-    Reset,
-}
-
-/// Selects which directions the sender of a shutdown message is closing.
-#[derive(Clone, Copy, Message)]
-pub enum ShutdownDirection {
-    /// The sender will produce no more bytes.
-    Send,
-    /// The sender will consume no more bytes from its peer.
-    Receive,
-    /// The sender ends both production and consumption.
-    Both,
-}
-
-/// The ordered address pair carried by a control message or incoming event.
-/// A peer’s response reverses the pair; socket lookup also uses `AttemptId`.
-#[derive(Clone, Copy, PartialEq, Eq, Message)]
-pub struct Flow {
-    /// The sender of control, or the peer of an established-event recipient.
-    pub source: Address,
-    /// The recipient of the control message or established event.
-    pub destination: Address,
-}
-
-/// A socket address within a host-assigned communication context.
-/// Addresses identify sockets but do not grant permission to access them.
-#[derive(Clone, Copy, PartialEq, Eq, Message)]
-pub struct Address {
-    /// The communication context containing the socket.
-    pub cid: ContextId,
-    /// The socket’s port within that context.
-    pub port: Port,
-}
-
-/// Identifies a communication context assigned to a Vsock attachment or the host.
-#[derive(Clone, Copy, PartialEq, Eq, Message)]
-pub struct ContextId(
-    /// The host-assigned numeric context identifier.
-    pub u64,
-);
-
-/// Identifies a local socket binding within one communication context.
-/// A connection is distinguished by both local and peer addresses.
-#[derive(Clone, Copy, PartialEq, Eq, Message)]
-pub struct Port(
-    /// The port number selected or bound by the local socket implementation.
-    pub u32,
-);
-
-/// Identifies one handshake and the connection established from it.
-/// The initiator chooses it and peers echo it throughout the connection.
-#[derive(Clone, Copy, PartialEq, Eq, Message)]
-pub struct AttemptId(
-    /// A value never reused for this address pair within an attachment.
-    pub u64,
-);
 ```
 
-`VsockProtocol` implements the common `Protocol` trait with `Config = VsockConfig`, `Request = VsockRequest`, and `Reply = VsockReply`. These definitions belong to the device protocol; vOSTD uses their generic `Message` implementations without interpreting their fields.
+`VsockProtocol` uses `VsockConfig`, `VsockRequest`, and `VsockReply` as its associated types. In `Established`, `flow.source` is the peer and `flow.destination` is the recipient. `tx` sends from that recipient to its peer; `rx` receives the reverse direction. `ShutdownDirection` is always from the control sender’s perspective.
 
-A reply from the peer reverses the control message’s source and destination and echoes its `AttemptId`. Each side indexes its connection state by `(local address, peer address, attempt)`.
+A reply reverses the addresses and echoes the attempt ID. Each frontend looks up `(local address, peer address, attempt)`. The backend must also include authenticated attachment identity when resolving a flow; CID reuse after death cannot revive an old connection. An initiator must not reuse an attempt ID for a still-observable attempt. The allocator, exhaustion behavior, retirement lifetime, and simultaneous-open policy are [not yet fixed](open-questions.md#vsock-connection-retirement).
 
-Attempt IDs prevent delayed messages from changing a later connection. The initiator must not reuse an attempt ID for the same address pair within an attachment; stale messages cannot update a new attempt. The backend checks the current attempt and connection state, and the end of an attachment, when its kernelet stops, invalidates its routes. These rules belong to the safe Vsock drivers.
-
-The backend obtains the sender’s attachment identity from `AcceptedRequest::caller`, verifies that the source CID belongs to it, and applies the attachment’s peer and port restrictions. A caller-supplied address is routing data, not authority. An unknown destination, disallowed route, or invalid state transition is rejected without allocating an unbounded flow record. Framework resource checks still apply independently when a message transfers pipe endpoints.
+`AcceptedRequest::caller` supplies the sender’s instance and attachment. The backend checks that the source CID belongs to that attachment and applies configured peer and port restrictions. Address fields supply routing data, not authority. Unknown destinations and invalid transitions must fail without allocating unbounded state. Wildcard CID and port handling belong to local bind/port allocation, not to routed messages; support for reserved CIDs and loopback remains to be specified rather than silently truncating or remapping addresses.
 
 ## Control delivery and connection setup
 
-Incoming connection attempts must reach a frontend even when it has sent no request for that flow. The driver keeps a bounded set of `VsockRequest::ReceiveEvent` operations posted on a receive queue. The backend holds each accepted operation until an event is available, then completes it with `VsockReply::Event(event)`; the driver drains that queue through its IRQ callback and replenishes receive slots. This uses the common request/completion mechanism and never blocks a host worker waiting for the kernelet.
+The frontend keeps a bounded set of `ReceiveEvent` requests posted on a receive queue. The backend holds them until events arrive and then completes each with one `Event`. The frontend’s serialized queue worker drains and replenishes them using the [IRQ handshake](interrupts.md). A held receive consumes a request credit but does not occupy a worker waiting for the guest.
 
-Control sends use a separate queue with independently reserved credits. Completing a send with `ControlSent` means that the backend accepted the control message; it does not mean that a connection is established. A receive queue occupied by pending receives cannot exhaust the send queue’s credits. Backend pending events, flow records, and pipe storage are bounded and charged; admission reserves space for terminal events so a new connection attempt cannot consume the resources needed to reset an existing flow.
+Control sends use another queue, so posted receives cannot exhaust send credits. `ControlSent` acknowledges backend acceptance of a control message, not completion of connect or shutdown. The request variant identifies the operation; the common queue-open interface currently has no Vsock queue-role field. Any enforcement of exclusive send/receive queue roles requires an additional definition and must not be assumed by the backend.
 
-Connection setup proceeds as follows:
+The framework calls `handle` inline and in submission order per queue. The Vsock backend must serialize changes to each connection and publication of its events across the two peers’ queues. It must not publish a delayed `Established` that revives a reset attempt. No framework lock is held across the handler; backend state synchronization and bounded pending-event storage remain its responsibility.
 
-1. The initiating frontend selects its local address, installs a connecting socket entry, and sends `ConnectOffer` with both addresses and a fresh attempt ID.
-2. The backend validates the source and routes the request to the destination context. The destination frontend looks up its local listener and reserves backlog space. It sends `ConnectAccept` if the connection can be admitted, or `Reset` otherwise. No application-level `accept` call is required to process this handshake.
-3. On a valid `ConnectAccept`, the safe backend reserves two generic byte pipes and event capacity for both peers. It publishes an `Established` event to each side, with the appropriate producer and consumer roles. Pipe creation and endpoint transfer use framework mechanisms; flow lookup and the decision to establish the connection belong to the Vsock backend.
-4. Each frontend associates the received endpoints with its socket entry. The initiator completes its local connect operation; the listener places the established socket on its local accept queue. An application’s `accept` dequeues that socket locally.
+Connection establishment follows four steps:
 
-Preparation publishes no pipe endpoints until both event deliveries have reserved storage. If allocation fails, the backend rejects the attempt and releases unpublished resources. If a peer disappears after publication, the backend resets the surviving side and closes the associated pipe directions; outstanding reservations retain their storage until access ends. Bounded timeouts can abandon protocol setup, but cannot override those storage lifetimes.
+1. The initiator installs a connecting socket entry and sends `ConnectOffer` with a fresh attempt ID.
+2. The recipient checks its listener and reserves backlog capacity. It sends `ConnectAccept`, or `Reset` if it refuses. The application need not already be blocked in `accept`.
+3. The backend reserves two pipes and event capacity for both peers before publishing either side’s endpoints. A failure releases unpublished resources and must terminate both sides’ setup state; merely failing the accept-send request would strand the initiator.
+4. Each frontend installs its received endpoints. The initiator completes connect; the listener queues a connected socket for the application’s later `accept`.
 
-`Shutdown` describes the sender’s direction closure. Ending production fences new reservations and publication and exposes end-of-file after already-published bytes drain; ending consumption informs the peer that further production cannot succeed. `Reset` aborts the flow; the backend applies these transitions through generic pipe closure.
+The following table states required outcomes. Exact wire error codes, duplicate-control policy, and failure notification after partial endpoint publication still require the [connection error contract](open-questions.md#vsock-connection-retirement).
 
-The backend rejects late messages for a retired attempt. It retains bounded retirement state until queued control and teardown work is resolved before permitting address-pair reuse.
+| State and input | Required transition or error |
+|---|---|
+| Unbound or bound socket starts connect | Install a fresh attempt and enter connecting; report immediate routing failure locally |
+| Listener receives offer | Reserve backlog space and accept, or send reset to refuse |
+| Connecting/accepted attempt receives matching `Established` | Install both endpoints once; complete connect or enqueue for accept |
+| No listener or full backlog | Refuse the attempt; wake the initiator with a connection failure |
+| Pipe allocation or endpoint transfer fails | Release unpublished resources; terminate both setup states and close any published peer roles |
+| Duplicate offer/accept or wrong attempt | Never allocate a second connection or replace live endpoints; exact reply remains to be specified |
+| Listener closes or local connect is cancelled during setup | Retire the attempt and notify the peer; a late accept cannot establish it |
+| Connected socket shuts down send | Close its producer; peer drains published bytes and then reads EOF |
+| Connected socket shuts down receive | Close its consumer; peer can no longer publish bytes to it |
+| Reset or peer detachment | Abort the connection, reset its pipes, and wake surviving waiters |
+| Late event for a retired attempt | Discard it and close any transferred roles; do not revive socket state |
+
+The backend retains each flow’s `PipeControl`s after transferring the data endpoints. `Backend::detached(caller)` runs once after that caller’s carriers stop; the backend removes its routes, resets peers, and releases held receives and flow state. Active reservations continue to retain storage until their access ends. `is_cancelled` exposes cancellation of held requests but supplies no immediate wakeup by itself. Queue closure while the instance remains alive, cancellation progress for a held receive, and serialization with detach require the [remaining lifecycle contract](open-questions.md#order-cancellation-and-death).
+
+Pending events and terminal notifications are bounded and charged. Cleanup must not depend on a dead or indefinitely stalled frontend posting another receive. How reset supersedes queued events, when retirement records release their credits, and how both sides learn of a failed `Established` transfer remain open. If encoding an endpoint-bearing reply fails, `Completer::finish` publishes `RequestError::ReplyTransfer` in the reserved completion slot and drops that reply’s resources; it cannot return an error to the backend. The connection design must account for this one-sided failure.
 
 ## Frontend and backend integration
 
-Asterinas already separates its local port, listener, and connection tables in the [Vsock transport state](https://github.com/asterinas/asterinas/blob/ab9a4cfdc726263b3f41ccea0337633e24b443fc/kernel/core/src/net/socket/vsock/transport/space.rs). Its current implementation is tied to VirtIO and supports one Vsock device.
+The current `../kernel/core/src/net/socket/vsock/mod.rs` retains address conversion for kernelet builds but excludes the VirtIO stream socket and transport. The `socket` syscall also excludes `AF_VSOCK` stream construction under that feature. Registering a device alone cannot enable guest sockets.
 
-TypedIO integration introduces a transport beneath those socket state machines. TypedIO puts socket operations above vOSTD’s generic mechanisms. Supporting multiple device attachments additionally requires extending device selection. Multiple sockets on one attachment are part of the flow model from the outset.
+The proposed TypedIO frontend belongs in the Asterinas integration code and is included from the core socket code under the `kernelet` feature, following the existing integration pattern in `asterinas/agent_channels.rs`. It reuses the common Vsock address type and follows the Unix stream and native Vsock socket interfaces. Boot initialization discovers the attachment, validates configuration, opens the two queues, posts receives, binds IRQs, and starts their workers before enabling socket creation. The native build continues to select its VirtIO implementation.
 
-*Proposed frontend receive dispatch. `sockets` is an Asterinas-side table; its helpers process control transitions or attach pipe endpoints to the identified local socket.*
+The frontend must provide bind, listen, accept, connect, send/receive, shutdown, close, poll/epoll, `getsockname`, and `getpeername`. Blocking, nonblocking, partial-I/O, and signal behavior are part of this socket interface. The existing `MultiRead`/`MultiWrite` traits feed pipe transfers; local connect and accept waiters wake from socket-state transitions, not `ControlSent`.
 
-```rust
-match event {
-    VsockEvent::Control(control) => sockets.on_control(control)?,
-    VsockEvent::Established { flow, attempt, tx, rx } => {
-        sockets.establish(
-            flow.destination, flow.source, attempt, tx, rx,
-        )?;
-    }
-}
-```
-
-The established socket’s send path uses `tx.try_reserve`, `produce`, and `commit`; its receive path uses the corresponding consumer operations. The frontend preserves the existing `MultiRead`/`MultiWrite` buffer interfaces, partial-I/O rules, and `Pollee` readiness notifications. Local connect and accept waiters are awakened by socket-state transitions, not by transport-send completion. See the existing [connected-stream layer](https://github.com/asterinas/asterinas/blob/ab9a4cfdc726263b3f41ccea0337633e24b443fc/kernel/core/src/net/socket/vsock/stream/connected.rs).
-
-*Proposed safe backend sketch. `route_control` implements the validation, routing, handshake, and bounded event publication above. `receivers.enqueue` uses the authenticated caller to select its incoming-event queue and retains the receive until it can complete with an event. Both helpers validate the queue’s configured send/receive role.*
-
-```rust
-impl Backend<VsockProtocol> for VsockBackend {
-    fn handle(&self, request: AcceptedRequest<VsockProtocol>) {
-        match request.message() {
-            VsockRequest::SendControl(control) => {
-                let result = self.route_control(request.caller(), *control);
-                match result {
-                    Ok(()) => request.finish(VsockReply::ControlSent),
-                    Err(error) => request.finish_error(error),
-                }
-            }
-            VsockRequest::ReceiveEvent => self.receivers.enqueue(request),
-        }
-    }
-}
-```
-
-The backend’s route and flow tables remain ordinary safe Rust state above TypedIO’s generic resource and notification mechanisms.
+The safe backend is compiled into the host half of TypedIO and linked into the C endovisor as a prebuilt Rust object. Trusted C shims provide Linux file operations and user copies. The [implementation plan](implementation-plan.md#foundation-and-the-memory-backed-disk) specifies this build and ownership boundary; a Rust trait object does not cross the image ABI.
 
 <div class="background">
 
-**Linux: files and descriptors.** A kernel file object holds an open file or endpoint’s state and operations. A file descriptor is an integer in a particular task’s descriptor table referring to that object. Creating a file on a worker does not install a descriptor in the application’s table.
+**Linux: endpoint files.** A file object owns an open endpoint’s state and operations. A file descriptor is an integer in a task’s descriptor table referring to that object. A miscellaneous character device supplies file operations through a named device node. Creating a connection on a worker does not install a descriptor in the application’s table; installation belongs to the calling task.
 
 </div>
 
-For host applications, a host-local socket adapter owns the host context’s port bindings, listeners, and accept backlog and participates in the same flow protocol. A trusted Linux file adapter exposes accept/read/write/poll, installs descriptors in the calling task, and retains file and pipe resources across asynchronous work. Failure to expose an established connection to an application resets that flow and closes its pipe endpoints safely. This proposed interface preserves Vsock addressing and stream behavior but does not support unchanged host `AF_VSOCK` binaries.
+Host applications open the proposed character device `/dev/klet-vsock`. `O_NONBLOCK` requests operations that do not wait for readiness; `O_CLOEXEC` closes the descriptor when the application executes another program. Each open creates an unbound endpoint in CID 2. A trusted file adapter owns host bindings, listeners, accept queues, and connected pipe endpoints. A small host helper library and tool wrap this interface; unchanged host `AF_VSOCK` binaries are not supported.
 
-The file adapter reports partial user-copy progress and commits only transferred prefixes; a faulting host copy may sleep while its reservation retains storage. A kernelet-to-host or kernelet-to-kernelet stream copies once from the sender’s application memory into a pipe and once from the pipe to the receiver’s memory, without an intermediate backend payload copy. The Vsock backend does not forward established stream payloads. **Zero-copy** here means eliminating a copy at that transport boundary, not eliminating application-memory copies.
+| Operation | Host application contract |
+|---|---|
+| `open` | Create an unbound endpoint; honor `O_NONBLOCK` and `O_CLOEXEC` |
+| `BIND {port}` | Bind the endpoint to a host-context port; reject conflicting bindings |
+| `LISTEN {backlog}` | Turn a bound endpoint into a listener with a bounded accept backlog |
+| `ACCEPT` | Return a new connected descriptor and peer address; block or report `EAGAIN` when empty |
+| `CONNECT {cid, port}` | Start a connection and report its final state through blocking or nonblocking semantics |
+| `SHUTDOWN {how}` | Close send, receive, or both directions |
+| `GETNAME` | Return the selected local or peer address; peer queries require a connection |
+| `read` / `write` | Transfer a prefix through connected pipes; honor faults, EOF, reset, and nonblocking mode |
+| `poll` | Register host waiters and report current readiness and terminal state |
+| `close` | Release the endpoint and initiate the corresponding connection cleanup |
+
+The UAPI must use fixed-width CID/port fields and define ioctl numbers, accepted flags, `GETNAME` selection, accepted-descriptor flags, and error codes before applications compile against it. Device-node access and any privileged-port or cross-sandbox restrictions must be enforced by the host. These details remain [open](open-questions.md#vsock-limits-and-host-uapi). Descriptor allocation, peer-address copy, and installation failure must leave no invisible live connection: release the new endpoint and reset its flow when it cannot be delivered to the caller.
+
+A complete host-server/guest-client sequence is:
+
+1. The holder creates a sandbox, attaches Vsock CID 3, and starts it.
+2. The server opens `/dev/klet-vsock`, binds port 8000, and calls `LISTEN` with a bounded backlog.
+3. A guest application creates an `AF_VSOCK` stream socket and connects to CID 2, port 8000. The guest frontend selects a local port and sends its offer.
+4. The host endpoint adapter admits the offer against the listener backlog. The backend creates the two pipes and delivers their endpoints to the host adapter and guest frontend. Guest connect completes.
+5. The server’s `ACCEPT` returns a connected descriptor and the guest’s CID/port. Server `read` receives guest writes; server `write` feeds guest reads. Either side may use poll instead of blocking.
+6. Guest send shutdown closes its producer. The server drains remaining bytes and observes EOF, finishes its reply, and shuts down or closes its endpoint. Both sides release their sockets and pipe roles.
+
+Host pipe endpoints subscribe through a host notifier callback that wakes Linux wait queues. Notification and file release must synchronize so a callback cannot use freed endpoint state. Host applications do not wait for a guest IRQ worker to learn that their pipe is ready.
 
 ## Data-path and waiting policy
 
-The default Vsock path uses direct pipe transfers, interest-gated IRQ delivery, and task-level waits. Waiting inside a Linux carrier would stop unrelated kernelet tasks on that vCPU; the frontend instead parks only the calling task. Busy polling remains an optional policy to evaluate.
+The guest send path reserves its producer, copies an available prefix, and commits it. Receive uses the corresponding consumer operations. Each guest-side prefix requires reserve and commit services, plus any tenant-memory access services needed by vOSTD. A bounded multi-prefix loop amortizes syscall and scheduling costs; it does not remove those per-prefix service calls. Combined fast paths are an optimization only if measurements justify them.
 
-The Asterinas adapter uses `Pollee`, its readiness registration/cache object, and preserves [its contract](https://github.com/asterinas/asterinas/blob/ab9a4cfdc726263b3f41ccea0337633e24b443fc/kernel/core/src/process/signal/poll.rs): register before checking, notify when readiness arrives, and invalidate cached readiness when it disappears. It exposes no subscriber-count API, so the initial adapter keeps poll interest enabled for exposed sockets, as in the common example. More precise tracking belongs above vOSTD and must account for subscription lifetimes, not just blocked callers.
+The frontend retains the connected object under the socket-state lock and releases that lock before copying. Independent transmit and receive serialization permits full-duplex traffic. It must not copy the native Vsock implementation’s practice of holding one socket-state mutex throughout both send and receive; that would serialize the two directions. Shutdown must use a documented lock order and must not wait while holding the state lock.
 
-The socket frontend keeps Asterinas’s signal-aware `SocketPrivate::block_on` / `Pollable::wait_events` path and timeout handling; a new wait queue would use the kernel’s `Pause` extension. Bare OSTD `WaitQueue::wait_until` is uninterruptible. Frontend guards balance demand on every return, honoring partial-I/O rules before reporting interruption.
+Asterinas’s `Pollee` registers pollers before checking readiness and caches the result. The TypedIO adapter uses the pipe’s side-effect-free snapshot, invalidates cached state when readiness can disappear, and notifies when it appears. Initially, ordinary pipe interest stays enabled for sockets exposed to polling because the current polling interface supplies no subscriber-count API. Terminal state remains observable even after its event is consumed.
 
-The host file adapter keeps blocking waits separate from poll/epoll delivery. A *wait generation* counts blocking notifications and terminal changes. The adapter snapshots it before testing the condition, registers demand before unlocking, and waits only while the generation is unchanged.
+Guest blocking operations park only the calling guest task, using Asterinas’s signal-aware socket waits and timeout handling. They release endpoint locks before waiting, register demand before the final condition check, and honor partial progress before reporting an interruption. Parking a Linux carrier for guest socket readiness would stop unrelated guest tasks on that vCPU.
 
-The active file operation retains its endpoint through lock reacquisition and balances demand on every return. Independent poll delivery and terminal wakeups preserve progress across zero-byte cancellation and peer-death races. Linux wait queues and socket policy remain outside vOSTD.
+The host adapter uses Linux’s register–check–sleep pattern: retain the endpoint, register a waiter and interest, recheck a locked readiness snapshot, and sleep only if the operation still cannot proceed. A signal, timeout, close, or reset causes another check and balanced waiter removal. Nonblocking operations return the available prefix or `EAGAIN`; successful partial progress takes precedence over waiting for more bytes. Payload copies hold no pipe metadata lock.
 
-A large application operation can transfer several available prefixes within a bounded byte/time budget, amortizing service and scheduling overhead. Each prefix is committed promptly, including partial progress before a fault or wait; the driver never waits to fill a batch before publishing a small write. Pipe capacity is negotiated and charged through `VsockConfig`, not fixed by the prototype's 64 KiB setting. Measure capacity, batching, and core placement together: larger buffers retain more memory and do not remove request/reply dependencies.
+Measure steady streaming separately from request/reply latency. Count two application-memory copies per delivered byte, guest reserve/commit calls per contiguous prefix, notification attempts, delivered IRQs, host wakes, worker runs, and unsuccessful retries. Pipe capacity, batching, contention, and shared-line callback fan-out can change those costs without changing the payload-copy count.

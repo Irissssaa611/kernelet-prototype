@@ -1,91 +1,62 @@
 # Byte pipes and reservations
 
-A stream needs to preserve byte order across calls and reuse storage as the reader consumes data. A **byte pipe** is shared storage that carries ordered bytes in one direction, from its `Producer` endpoint to its `Consumer` endpoint; a connection uses two pipes. A safe backend requests their creation through the host framework, which reserves capacity and transfers the data endpoints in a connection event. The backend retains generic pipe-close authority, described below.
+A **byte pipe** carries ordered bytes in one direction, from a move-only `Producer` endpoint to a move-only `Consumer` endpoint. A connection uses two pipes. The host framework creates each pipe for a safe backend and returns both endpoints and a `PipeControl`, the host-local authority to close that pipe.
 
-A pipe uses a circular buffer with host-owned, untyped, zero-initialized storage and trusted indexes. A **reservation** claims a contiguous range while bytes are transferred.
+Pipe storage is a zeroed, fully backed host allocation of the `vmalloc` class, outside every sandbox’s grant. Its capacity is a power of two and is charged before creation succeeds. Transferring an endpoint preserves the pipe’s published bytes; assigning storage to a new pipe requires zeroing it. Neither balloon reclaim nor sandbox teardown removes this allocation’s mapping.
 
-Each pipe has its own metadata lock and readiness state, avoiding the experiment’s global wake queue. Shared IRQ lines can still schedule several sources’ service routines. Registry lookup and accounting remain bounded operations whose contention must be measured separately.
+A host record owns the storage and contains the head and tail positions, active reservations, endpoint ownership, close/reset state, interest masks, latched events, and each endpoint’s IRQ binding or host notifier. One per-pipe interrupt-safe spinlock protects this metadata. Payload copies run outside the lock. Endpoint and reservation records keep the allocation and its mapping alive until all access has ended.
 
-`ProducerReservation::produce` transfers bytes into that range; `ConsumerReservation::consume` transfers bytes out. Both use `commit` to finalize recorded progress: the producer publishes a prefix, and the consumer releases a prefix for reuse. The direct transfer helpers report partial faults so correct callers can commit only the transferred bytes.
+A **reservation** claims a contiguous range for one transfer. There is at most one active producer reservation and one active consumer reservation. A producer reservation covers free storage and does not advance the published tail; a consumer reservation covers published bytes and does not advance the released head. These ranges cannot overlap. Commit advances the corresponding position by a prefix; unused capacity or unread bytes remain available. Ring positions wrap at the capacity boundary, so one reservation can be shorter than the requested limit.
 
-`try_reserve` never sleeps or waits for space or data. Its `limit` is an upper bound: any nonempty contiguous range can satisfy the call, even if it is shorter than requested. A zero limit is invalid. A full producer or empty open consumer returns `WouldBlock`; an empty closed consumer reports end-of-file. Wraparound is handled with successive reservations.
+The image endpoint is a checked endpoint identifier. `try_reserve` calls the proposed `PIPE_RESERVE` host service, which validates the caller’s role and returns a host address and contiguous length. The trusted image half constructs a bounded `VmReader` or `VmWriter` over that host range with vOSTD’s kernel-memory constructors. `produce`, `consume`, and their callback forms copy locally; their closures never cross the ABI. `commit` calls `PIPE_COMMIT`. Reservation drop also finalizes through the host, cancelling uncommitted progress. Interest changes and closure use `PIPE_SET_INTEREST` and `PIPE_CLOSE`; binding, taking events, and rearming use the common notification services. Readiness also requires a host query because the authoritative state is host-owned. The exact reservation/result layouts and readiness operation encoding remain [ABI requirements](open-questions.md#service-and-pipe-abi-details).
 
-Each reservation holds `&mut` access to its endpoint until it is committed or dropped. Endpoints are move-only, so safe code cannot create a second reservation or move an endpoint while that borrow is live. The frontend serializes concurrent application calls; vOSTD and the host still enforce reservation ownership at runtime, including when safe code forgets a reservation.
+Host endpoints perform these metadata operations by direct calls. Their `produce_from_user` and `consume_to_user` adapters use Linux user-copy shims that report partial progress. They notify a host callback, which wakes the file adapter’s Linux wait queues; they do not bind a kernelet IRQ line.
 
-*Proposed common byte-pipe APIs. Private fields also track the claimed range and transferred prefix. `produce` and `consume` may be called repeatedly within the reservation; each advances through its remaining range.*
+*Proposed host creation and image reservation interfaces. `PipeCreateError` reports invalid capacity or exhausted allocation/accounting limits; `PipeError` distinguishes invalid arguments, an occupied role, unavailable data or space, closure, and reset. The exact error discriminants remain to be fixed with the service ABI. `Error` is vOSTD’s memory-access error. The creation signature shows the returned ownership; its final form must also carry checked accounting authority.*
 
 ```rust
+// Host-only creation; the accounting-authority argument remains to be defined.
+pub fn create_pipe(capacity: usize)
+    -> Result<(Producer, Consumer, PipeControl), PipeCreateError>;
+
 impl Producer {
-    /// Reserves up to `limit` bytes without waiting; returns `WouldBlock` if full.
     pub fn try_reserve(&mut self, limit: usize)
         -> Result<ProducerReservation<'_>, PipeError>;
 }
-
-pub struct ProducerReservation<'a> {
-    producer: &'a mut Producer,
-    // Private range and progress state.
-}
-
-impl ProducerReservation<'_> {
-    /// Produces bytes directly from `src`, reporting partial progress on a fault.
-    pub fn produce(&mut self, src: &mut VmReader)
-        -> Result<usize, (Error, usize)>;
-
-    /// Publishes a produced prefix and releases unused capacity.
-    /// Rejects a length beyond the progress recorded by transfer operations.
-    pub fn commit(self, bytes: usize) -> Result<(), PipeError>;
-}
-
 impl Consumer {
-    /// Reserves available data without waiting; `Ok(None)` means end-of-file.
-    /// Returns `WouldBlock` if empty but still open.
     pub fn try_reserve(&mut self, limit: usize)
         -> Result<Option<ConsumerReservation<'_>>, PipeError>;
 }
-
-pub struct ConsumerReservation<'a> {
-    consumer: &'a mut Consumer,
-    // Private range and progress state.
+impl ProducerReservation<'_> {
+    pub fn produce(&mut self, src: &mut VmReader)
+        -> Result<usize, (Error, usize)>;
+    pub fn commit(self, bytes: usize) -> Result<(), PipeError>;
 }
-
 impl ConsumerReservation<'_> {
-    /// Consumes bytes directly into `dst`, reporting partial progress on a fault.
     pub fn consume(&mut self, dst: &mut VmWriter)
         -> Result<usize, (Error, usize)>;
-
-    /// Releases a consumed prefix; the remaining bytes stay available.
-    /// Rejects a length beyond the progress recorded by transfer operations.
     pub fn commit(self, bytes: usize) -> Result<(), PipeError>;
 }
 ```
 
-*Proposed production through a connected, mutable `tx: Producer`. `reader` is an OSTD `VmReader`; `partial_result` separates the transferred count from an optional memory fault.*
+`try_reserve` does not sleep or wait for data or space. A zero limit is invalid. A full producer or empty open consumer returns `WouldBlock`; an empty pipe whose producer has closed returns `Ok(None)` to its still-open consumer, meaning end-of-file (EOF). Repeated transfer calls advance within a reservation, and commit rejects a prefix longer than the recorded progress. User-memory access can fault and report partial progress even though reservation itself is nonblocking.
 
-```rust
-let mut reservation = tx.try_reserve(reader.remain())?;
-let (n, fault) = partial_result(reservation.produce(reader));
-reservation.commit(n)?;
-```
-
-The caller reports `n` and any fault using its device API’s partial-I/O rules. After `commit` returns, the mutable borrow ends and `tx` can be used again. The consumer follows the same sequence with `try_reserve`, `consume`, and `commit`, handling `Ok(None)` as end-of-file. Nonblocking reservation does not imply that accessing application memory cannot fault; no pipe metadata lock is held during the payload transfer.
+A reservation borrows its endpoint mutably. Host checks must also reject a second reservation or endpoint transfer while a reservation is active, because safe code can forget the first reservation. Forgetting it retains charged storage; it does not permit a second owner to reuse that range.
 
 ## Vectored I/O
 
-Asterinas socket callers supply `MultiRead` and `MultiWrite`, which operate on collections of application-memory ranges. Their [existing methods](https://github.com/asterinas/asterinas/blob/ab9a4cfdc726263b3f41ccea0337633e24b443fc/kernel/core/src/util/iovec.rs) need a bounded OSTD writer or reader, rather than exposing one underlying buffer. The following reservation-scoped callbacks bridge those interfaces without a staging copy or a dependency from vOSTD on kernel-local traits.
+Asterinas’s `MultiRead` and `MultiWrite` traits in `../kernel/core/src/util/iovec.rs` describe collections of application-memory ranges. Their transfer methods need a bounded VM writer or reader. The image-side callback forms provide that view without making the TypedIO core depend on kernel-local traits.
 
-*Proposed generic reservation extensions. `Infallible` describes the retained pipe-side memory; application-memory access can still report a fault.*
+*Proposed image-side reservation extensions. `Infallible` describes access to the retained pipe storage; application-memory faults still report a transferred prefix.*
 
 ```rust
 impl ProducerReservation<'_> {
-    /// Lends bounded pipe storage to a local producer and records its progress.
     pub fn produce_with<F>(&mut self, transfer: F) -> Result<usize, (Error, usize)>
     where
         F: for<'a> FnOnce(&mut VmWriter<'a, Infallible>)
             -> Result<usize, (Error, usize)>;
 }
-
 impl ConsumerReservation<'_> {
-    /// Lends bounded pipe data to a local consumer and records its progress.
     pub fn consume_with<F>(&mut self, transfer: F) -> Result<usize, (Error, usize)>
     where
         F: for<'a> FnOnce(&mut VmReader<'a, Infallible>)
@@ -93,106 +64,78 @@ impl ConsumerReservation<'_> {
 }
 ```
 
-The callback cannot retain its VM view beyond the reservation’s borrow. The framework checks reported progress against the offered range, then records that count for `commit`; the direct `produce`/`consume` helpers measure their own transfer progress. A faulty callback can misreport progress and corrupt its stream, but cannot access beyond the reservation or expose uninitialized storage. Pipe storage is initialized before first exposure to a new pipe or protection scope; returned counts never grant memory authority.
+The callback cannot retain its VM view beyond the borrow. The image half checks the reported count against the offered range. Incorrect counts can corrupt the stream but cannot extend memory authority. Guest application copies use vOSTD’s tenant fault-handling path; Linux user-copy helpers are for host applications, whose address spaces have Linux’s normal mapping machinery.
 
-*Proposed Asterinas adapter fragment. `source: &mut dyn MultiRead` is kernel-local; zero-length I/O returns before reservation. The adapter holds no socket-state spin lock during application-memory access.*
+The socket adapter returns immediately for zero-length I/O. Otherwise it reserves, transfers, and commits the successfully copied prefix. It must distinguish copying from publication: bytes copied into an unpublished producer reservation are not yet sent. A reset or close can reject publication after copying. Consumer copies can likewise modify application memory before a concurrent reset rejects commit; the syscall-visible partial-result rule for that race is [still required](open-questions.md#pipe-finalization-and-readiness).
 
-```rust
-let mut reservation = tx.try_reserve(source.sum_lens())?;
-let (n, fault) = partial_result(reservation.produce_with(|dst| source.read(dst)));
-reservation.commit(n)?;
-```
-
-The receive adapter similarly uses `consume_with(|src| destination.write(src))`. It commits the reported prefix, or commits zero when peeking without consuming. A driver serializes use of each endpoint with a sleepable lock and releases it before waiting for pipe readiness.
+Peeking copies from a consumer reservation and commits zero. A peek may stop at the contiguous boundary. Repeatedly reserving after `commit(0)` starts at the same unread byte and must not be used as a wraparound loop. Normal consuming I/O can cross the boundary with successive reservations.
 
 ## Closing a pipe
 
-Closing a connection needs authority that remains with its backend after the data endpoints move. Generic host pipe creation therefore also returns a host-local `PipeControl`, retained by the creator and not exchangeable. It identifies only that pipe and can be obtained only through checked creation; the safe Vsock backend owns the mapping from a flow to its pipe controls.
+`PipeControl` stays with the backend when endpoints move into replies. It is host-local and cannot be transferred in a message. Close and reset change logical state without waiting for a copy already in progress.
 
-*Proposed host-only control API; these methods return without waiting for active transfers.*
+*Proposed host-only control interface.*
 
 ```rust
 impl PipeControl {
-    /// Stops new production and later publication; published bytes drain to EOF.
     pub fn close_producer(&self);
-    /// Stops further reservations and production; notifies the producer of closure.
     pub fn close_consumer(&self);
-    /// Stops both endpoints and discards queued data.
     pub fn reset(&self);
 }
 ```
 
-Close, reset, reserve, and commit are ordered under the pipe’s host lock. Closing production rejects new producer reservations and later producer commits; closing consumption also rejects new consumer reservations and producer publication. Reset rejects new producer and consumer reservations and their commits.
+| Transition | Effect |
+|---|---|
+| Close producer | Reject new production and later producer publication; published bytes drain to EOF |
+| Close consumer | Reject new consumer reservations and producer publication; notify the producer |
+| Reset | Reject both roles’ new reservations and commits; discard queued data logically |
+| Drop reservation | Release its claim without publishing production or consuming data |
 
-An already-running transfer may finish, but its reservation still retains storage and can be finalized for cleanup. Unpublished production is discarded, so a forgotten reservation cannot delay logical closure, although it can retain charged storage until access is known to have ended.
+These transitions and commit are serialized under the host lock. Repeating close or reset does not reopen a role. A rejected finalization still releases its reservation; it must not leave a claim that the caller can accidentally retry. Storage remains retained until the transfer using that reservation has ended. Error precedence and consumer finalization after graceful consumer closure remain [open](open-questions.md#pipe-finalization-and-readiness).
 
-Dropping a reservation cancels uncommitted progress: a producer returns capacity, while a consumer leaves its data available. Both paths reevaluate readiness, including cancellation of a zero-byte prefix. Forgetting a reservation keeps it charged and prevents another reservation or endpoint transfer; explicit close/reset can still signal terminal state while retaining storage.
+Dropping a live `Producer` closes production; dropping a live `Consumer` closes consumption. Successful endpoint transfer relinquishes the sender’s role without closing it. Rejected transfer preserves the sender’s ownership. Dropping `PipeControl` releases that control handle without resetting other live handles. Final storage reclamation must occur in a context where freeing its host mapping is legal; the bounded cleanup handoff remains an implementation requirement.
 
-Dropping a live `Producer`, including one discarded with a completion, closes production and relinquishes its role; dropping a `Consumer` closes consumption and relinquishes its role. Successful transfer disarms the sender’s wrapper without closing the transferred role; rejection restores ownership.
-
-Dropping `PipeControl` releases only that control handle and does not reset live endpoints. These handle drops are bounded and non-sleeping; deferred reclamation uses already reserved records and never releases storage beneath a reservation.
-
-Forgotten handles remain charged. Instance death revokes its roles through host records after stopping carriers, without running `Drop`; active accesses still retain storage.
+Host reservation records identify the owning instance or host operation independently of guest objects. After all carriers of a dead instance have stopped, the framework can revoke that instance’s roles and cancel its abandoned reservations without invoking guest destructors. A reservation still used by a host copy or another instance continues to retain storage. Host metadata locks are acquired and released wholly inside host calls, so eviction cannot strand such a lock in guest execution.
 
 ## Notifications and readiness
 
-Notifications should announce possible progress to an interested driver. Reserving bytes publishes neither data nor returned capacity and sends no readiness notification. This follows the [Kernelet Vsock notification experiment](https://github.com/tatetian/kernelet/blob/6c084ce59c87e3bab00c8e068611ca1d233d8c9e/book/src/design-proposals/2026-11-06-kernelet-vsock.md#profiling-and-the-reviewed-optimization): avoiding needless wakeups matters even when payload already uses shared storage.
+**Readiness** is current state; an **event** is a latched reason to inspect that state. `SPACE_AVAILABLE` is a producer event for reusable capacity; `DATA_AVAILABLE` is a consumer event for published data. Each endpoint also records peer closure and reset as terminal events. `take_events` consumes causes, never the underlying EOF, closure, or reset state.
 
-**Readiness** means that an operation can proceed without waiting. `SpaceAvailable` means the producer can reserve at least one byte; `DataAvailable` means the consumer can reserve published data. These predicates include reservation ownership, not just ring positions. Readiness is advisory: callers still handle `WouldBlock` and a prefix shorter than requested.
+*Proposed side-effect-free snapshots. `free_bytes` and `available_bytes` are byte counts; `closed` reports peer-direction closure, and `reset` reports an aborted pipe.*
 
-Every commit or cancellation checks both endpoints and latches an interested cause when readiness changes from false to true. This includes releasing an occupied role with a zero-byte commit or reservation drop, even though no byte counter changes. Closure and errors have separate terminal causes.
+```rust
+pub struct ProducerReadiness {
+    pub free_bytes: usize,
+    pub closed: bool,
+    pub reset: bool,
+}
+pub struct ConsumerReadiness {
+    pub available_bytes: usize,
+    pub closed: bool,
+    pub reset: bool,
+}
+impl Producer {
+    pub fn readiness(&self) -> ProducerReadiness;
+}
+impl Consumer {
+    pub fn readiness(&self) -> ConsumerReadiness;
+}
+```
+
+The snapshot reads the host record under the pipe lock. It takes no reservation, changes no position, and latches no event. Counts describe storage, not permission to bypass an existing reservation. Socket `poll` uses this snapshot rather than reserve/cancel probes. EOF remains readable when the producer is closed and no bytes remain; a new poller can therefore observe EOF even after another caller consumed the close event.
 
 <div class="background">
 
-**I/O: readiness notification and polling.** Linux `poll` and `epoll` let applications wait for readiness, such as readable data, without issuing a blocking read. Their subscriptions can therefore exist independently of blocked readers or writers. Busy polling instead repeatedly checks for work while consuming CPU time, rather than sleeping for notification.
+**I/O: readiness and polling.** `poll` and `epoll` let applications subscribe to readable or writable state without issuing a blocking transfer. These subscriptions exist independently of blocked readers and writers. Busy polling instead repeatedly checks state while consuming CPU time.
 
 </div>
 
-A frontend supplies an **interest mask** selecting the readiness causes it needs. It combines local blocking demand with independent poll/epoll subscriptions; the absence of a blocked read or write never proves that nobody is polling. vOSTD sees only the aggregate mask and an IRQ binding, not socket policy or task-wakeup registrations. An empty mask suppresses ordinary readiness delivery, while terminal causes remain pending for a bound driver.
+An **interest mask** selects ordinary readiness causes. The frontend combines blocked callers’ demand with poll subscriptions. Empty interest suppresses ordinary readiness notification, but terminal events remain eligible. Binding starts with delivery suppressed. `set_interest` replaces the mask and suppresses delivery; enabling a cause checks current readiness so an already-ready endpoint cannot be missed. Disabling it clears obsolete ordinary causes, not terminal state.
 
-*Proposed endpoint notification APIs. `ProducerInterest` selects `SPACE_AVAILABLE`; `ConsumerInterest` selects `DATA_AVAILABLE`. Both support `empty()`. Event sets contain those readiness causes plus closure and errors.*
+The frontend must schedule its serialized service worker after each interest change. That worker takes events, obtains a readiness snapshot, updates local polling state, wakes waiters, and performs the [rearm handshake](interrupts.md#draining-and-re-enabling-notifications). Rearming checks pending eligible causes under the publication lock, not the continuously ready level, so a full pipe cannot generate an endless interrupt loop merely because it remains readable. Host notifiers must provide the equivalent publish/check/wake guarantee for host wait queues, without guest dispatch.
 
-```rust
-impl Producer {
-    /// Binds a line with empty readiness interest and delivery suppressed.
-    pub fn bind_irq(&mut self, line: &IrqLine) -> Result<(), BindError>;
-    /// Replaces readiness interest and suppresses delivery until service/rearm.
-    pub fn set_interest(&mut self, interest: ProducerInterest)
-        -> Result<(), PipeError>;
-    /// Takes pending causes without reserving bytes or changing interest.
-    pub fn take_events(&mut self) -> ProducerEvents;
-    /// Enables delivery only if no eligible cause remains; otherwise returns false.
-    pub fn rearm_irq(&mut self) -> bool;
-}
+Payload publication and capacity release can latch an interested cause. Reserving bytes alone sends no notification. Releasing a contended reservation, including a zero-byte commit, must wake a caller waiting for that role. The precise distinction between storage readiness and reservation contention remains [to be fixed](open-questions.md#pipe-finalization-and-readiness); treating every reserve/commit pair as a new readiness edge would create needless notifications.
 
-impl Consumer {
-    /// Binds a line with empty readiness interest and delivery suppressed.
-    pub fn bind_irq(&mut self, line: &IrqLine) -> Result<(), BindError>;
-    /// Replaces readiness interest and suppresses delivery until service/rearm.
-    pub fn set_interest(&mut self, interest: ConsumerInterest)
-        -> Result<(), PipeError>;
-    /// Takes pending causes without reserving bytes or changing interest.
-    pub fn take_events(&mut self) -> ConsumerEvents;
-    /// Enables delivery only if no eligible cause remains; otherwise returns false.
-    pub fn rearm_irq(&mut self) -> bool;
-}
-```
+A blocking frontend installs demand and registers its waiter before its final condition check. It releases the endpoint lock before sleeping and retries the full operation after waking. The snapshot is advisory: a competing caller may consume the available bytes first. Neither IRQ callbacks nor host notifier callbacks perform application-memory copies.
 
-Interest updates, reservation state changes, and rearming share the pipe's host lock. Enabling a previously disabled cause checks current readiness and latches it if already true; binding or updating interest also observes terminal state. Disabling a cause removes its obsolete readiness bit but preserves closure and errors. `rearm_irq` checks pending eligible causes, rather than repeatedly testing an already-ready level, so a continuously ready endpoint cannot cause an interrupt loop.
-
-*Proposed initial Asterinas receive setup. Keep read interest enabled for sockets exposed to polling until subscriber lifetimes can be tracked reliably. The preallocated worker services pending causes and rearms; the producer uses `SPACE_AVAILABLE` in the same way.*
-
-```rust
-rx.set_interest(ConsumerInterest::DATA_AVAILABLE)?;
-service.schedule();
-```
-
-A frontend with reliable subscription tracking updates the aggregate mask only when demand changes. It may select `empty()` only when neither blocking callers nor poll subscribers need ordinary readiness; every update schedules service before rearming.
-
-A blocking frontend installs demand before its final readiness check. Its local wait primitive registers before retrying the entire reserve–transfer–commit operation, then sleeps only if progress remains impossible. The [Asterinas adapter](vsock.md#data-path-and-waiting-policy) preserves signal-aware waits and balances each caller’s demand without removing other waiters or poll subscriptions.
-
-Publication before interest installation is found by the installation check or retry; publication afterward leaves a pending cause. The worker updates local readiness and wakes waiters before rearming.
-
-The endpoint lock serializes interest updates with local I/O and is released before sleeping. IRQ callbacks only schedule work; pending causes survive suppression and a reservation’s mutable borrow.
-
-The [shared IRQ rules](interrupts.md) still govern delivery and teardown. Terminal notification is never conditional on ordinary readiness interest. A close racing registration or rearming must either be observed synchronously or leave a pending terminal cause; it cannot require another data commit. Instance death must publish its terminal state without waiting for a lock held by an evicted carrier, with retained host records supporting any deferred cleanup.
+At the socket layer, readable payload or EOF supplies `IN`, reusable transmit capacity supplies `OUT`, receive-direction closure supplies `RDHUP`, and reset supplies `ERR`. Full closure supplies `HUP`. These names are socket poll flags, not pipe event bits; their exact combinations across half-close and reset must be tested with the socket state machine. Terminal state cannot disappear merely because a notification was consumed.
