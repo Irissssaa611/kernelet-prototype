@@ -89,6 +89,17 @@ impl Blocks {
         Some(self.take_from(self.first[order], limit_pages, 0))
     }
 
+    pub(super) fn take_largest(
+        &mut self,
+        limit_pages: usize,
+    ) -> Option<(MemoryRange, RangeOrigin)> {
+        if self.nonempty == 0 {
+            return None;
+        }
+        let order = (usize::BITS - 1 - self.nonempty.leading_zeros()) as usize;
+        Some(self.take_from(self.first[order], limit_pages, 0))
+    }
+
     // Find the smallest suitable order without walking the lists with IRQs off.
     pub(super) fn take_aligned_run(
         &mut self,

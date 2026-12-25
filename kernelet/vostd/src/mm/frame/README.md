@@ -6,7 +6,7 @@ The endovisor links each backed slot to its Linux `struct page` and stores a rev
 
 The [frame allocator](../../../../allocators/grant.rs) uses OSDK's per-vCPU caches, local buddy pools and shared buddy pool. On allocation failure the caller locks all local allocators in vCPU order and tries each one in turn. If none can supply the requested run, it returns their free pages to the shared pool and retries while still holding the local locks.
 
-`allocator.rs` stores the current and peak page counts in one atomic word. A page counts as in use from the time the frame allocator hands it to a caller until the caller returns it. This includes pages held by the Rust heap. Moving free pages between caches and pools leaves both counts unchanged.
+`allocator.rs` folds per-vCPU usage deltas into atomic current and peak page counts. A page counts as in use from the time the frame allocator hands it to a caller until the caller returns it. This includes pages held by the Rust heap. Moving free pages between caches and pools leaves both counts unchanged.
 
 The [balloon](allocator/README.md) transfers pages between Linux and the buddy pools. Only backed pages can enter the pools.
 

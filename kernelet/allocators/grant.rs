@@ -7,10 +7,7 @@ use core::alloc::Layout;
 use ostd::{
     cpu::{self, PinCurrentCpu},
     cpu_local, irq,
-    mm::{
-        PAGE_SIZE, Paddr,
-        frame::{GlobalFrameAllocator, allocator},
-    },
+    mm::{PAGE_SIZE, Paddr, frame::GlobalFrameAllocator},
     sync::{LocalIrqDisabled, SpinLock},
     util::id_set::Id,
 };
@@ -20,24 +17,6 @@ use crate::{cache::LocalAllocator, pools};
 /// Allocates data pages from the sandbox's buddy pools.
 pub struct FrameAllocator;
 
-// Keep balloon transfers out of the allocation path that triggers growth.
-struct Buddy;
-
-impl GlobalFrameAllocator for FrameAllocator {
-    fn alloc(&self, layout: Layout) -> Option<Paddr> {
-        allocator::balloon_allocator().alloc(layout)
-    }
-
-    fn dealloc(&self, addr: Paddr, size: usize) {
-        allocator::balloon_allocator().dealloc(addr, size);
-    }
-
-    fn add_free_memory(&self, addr: Paddr, size: usize) {
-        allocator::register_buddy(&Buddy);
-        allocator::balloon_allocator().add_free_memory(addr, size);
-    }
-}
-
 // Keep adjacent vCPUs' local allocators on separate cache lines.
 #[repr(align(64))]
 struct Local(SpinLock<LocalAllocator, LocalIrqDisabled>);
@@ -46,7 +25,7 @@ cpu_local! {
     static LOCAL: Local = Local(SpinLock::new(LocalAllocator::new()));
 }
 
-impl GlobalFrameAllocator for Buddy {
+impl GlobalFrameAllocator for FrameAllocator {
     fn alloc(&self, layout: Layout) -> Option<Paddr> {
         let size = layout.size();
         if size == 0 || !size.is_multiple_of(PAGE_SIZE) {

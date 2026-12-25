@@ -366,6 +366,7 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	init_waitqueue_head(&inst->arrive_wq);
 	init_waitqueue_head(&inst->exit_wq);
 	init_waitqueue_head(&inst->input_wq);
+	init_waitqueue_head(&inst->reclaim_wait);
 	INIT_KFIFO(inst->console_input);
 	INIT_LIST_HEAD(&inst->carriers);
 	INIT_LIST_HEAD(&inst->kstack_all);
@@ -678,7 +679,7 @@ struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index)
 		return NULL;
 	page_index = array_index_nospec(page_index, total);
 	page = smp_load_acquire(&inst->grant_pages[page_index]);
-	return IS_ERR(page) ? NULL : page;
+	return IS_ERR(page) || klet_page_is_reclaiming(page) ? NULL : page;
 }
 
 // Roll back an unpublished grant or release one after tenant teardown.
@@ -695,9 +696,13 @@ static void free_grant(struct page **pages, struct vm_struct *area,
 		struct klet_meta_slot *meta = area->addr;
 
 		for (i = 0; i < count; i++) {
-			if (!pages[i])
+			struct page *page = pages[i];
+
+			if (!page || IS_ERR(page))
 				continue;
-			pages[i]->__folio_index = 0;
+			page = klet_page_unmark(page);
+			pages[i] = page;
+			page->__folio_index = 0;
 			meta[i].page = NULL;
 			cond_resched();
 		}
@@ -705,9 +710,11 @@ static void free_grant(struct page **pages, struct vm_struct *area,
 		vm_unmap_aliases();
 	}
 	for (i = count; i > 0; i--) {
-		if (!pages[i - 1])
+		struct page *page = pages[i - 1];
+
+		if (!page || IS_ERR(page))
 			continue;
-		__free_page(pages[i - 1]);
+		__free_page(klet_page_unmark(page));
 		released++;
 		cond_resched();
 	}
@@ -814,8 +821,10 @@ static int klet_alloc_instance_memory(struct klet_inst *inst)
 	set_active_memcg(previous);
 	if (err)
 		css_put(css);
-	else
+	else {
 		inst->grant_css = css;
+		klet_balloon_register_sandbox(inst);
+	}
 	return err;
 }
 
@@ -918,6 +927,7 @@ void klet_end(struct klet_inst *inst, u32 how, s32 code, u32 reason)
 
 	if (first_mark) {
 		wake_up_interruptible(&inst->input_wq);
+		wake_up_all(&inst->reclaim_wait);
 		if (how == KLET_END_EXITED)
 			pr_info("kernelet: stopped, exit code %d\n", code);
 		else if (how == KLET_END_KILLED)

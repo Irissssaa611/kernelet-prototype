@@ -258,7 +258,7 @@ If no local allocator succeeds, the caller returns all cached runs and local fre
 
 The registered OSDK heap allocator uses these same frames for Rust objects such as `Vec`, `Box` and `Arc`. A slab divides a frame into equal-sized slots for small allocations. Larger allocations use whole pages. Freeing a frame returns it to the allocator. Linux can request these free pages under memory pressure.
 
-vOSTD stores the current and peak page counts in one atomic word. It counts a page as allocated while a caller, including the heap allocator, holds it. Refilling a frame cache or moving free blocks between pools leaves both counts unchanged.
+vOSTD folds per-vCPU usage deltas into atomic current and peak page counts. It counts a page as allocated while a caller, including the heap allocator, holds it. Refilling a frame cache or moving free blocks between pools leaves both counts unchanged.
 
 ## Resizing the grant
 
@@ -266,7 +266,7 @@ The balloon owns sandbox addresses without backing.
 It groups ranges by the largest aligned power-of-two run each can supply and keeps the lists in the permanently mapped slots.
 vOSTD asks for more pages when the allocator runs low.
 Only the host initiates reclaim.
-Both services accept at most 16 disjoint ranges covering up to 512 data pages per call.
+Both services accept at most 32 disjoint ranges covering up to 4,096 data pages per call.
 Each range holds a page-aligned sandbox address and a page count.
 Neither service sleeps.
 
@@ -277,11 +277,11 @@ Neither service sleeps.
 **Linux: shrinkers.** Under memory pressure, Linux calls a registered shrinker's `count_objects()` to estimate how much memory it can reclaim.
 It then gives `scan_objects()` a budget.
 Linux tracks [scan progress and the number of objects freed separately](https://elixir.bootlin.com/linux/v6.12/source/mm/shrinker.c#L435).
-The endovisor counts the pages requested in `nr_scanned` and returns zero on submission because a worker frees the pages later.
+For blocking callers outside the target sandbox, the endovisor waits for the worker batch and returns the pages freed; otherwise it counts the request in `nr_scanned` and returns zero on submission.
 
 </div>
 
-**Reclaim.** The endovisor posts a page count in the shared record and raises virtual interrupt 4 on vCPU 0.
+**Reclaim.** The endovisor posts a page count in the shared record and raises virtual interrupt 4 on an online carrier.
 vOSTD takes a free block from the allocator and claims its slots.
 Other vCPUs may have allocated pages since the scan, so vOSTD atomically deducts the block only if the remaining free count meets the low watermark.
 Otherwise it returns that block to the allocator.

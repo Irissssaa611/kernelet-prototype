@@ -6,7 +6,7 @@ use core::{any::Any, sync::atomic::Ordering};
 
 use super::meta::{
     FRAME_METADATA_MAX_ALIGN, FRAME_METADATA_MAX_SIZE, MetaSlot, REF_COUNT_MAX, REF_COUNT_UNIQUE,
-    REF_COUNT_UNUSED, mapping,
+    REF_COUNT_UNUSED, REF_COUNT_UNUSED_ZEROED, mapping,
 };
 use crate::{
     arch::mm::PagingConsts,
@@ -117,7 +117,17 @@ impl MetaSlot {
         metadata: M,
         as_unique_ptr: bool,
     ) -> Result<*const Self, GetFrameError> {
-        let slot = Self::claim(paddr)?;
+        Self::get_from_unused_checked(paddr, metadata, as_unique_ptr).map(|(slot, _)| slot)
+    }
+
+    /// Like [`Self::get_from_unused`], and also reports whether the page was
+    /// marked as already zeroed.
+    pub(super) fn get_from_unused_checked<M: AnyFrameMeta>(
+        paddr: Paddr,
+        metadata: M,
+        as_unique_ptr: bool,
+    ) -> Result<(*const Self, bool), GetFrameError> {
+        let (slot, prezeroed) = Self::claim_with_zeroed(paddr)?;
 
         // SAFETY: The slot now has a reference count of `0`, other threads will
         // not access the metadata slot so it is safe to have a mutable reference.
@@ -133,22 +143,39 @@ impl MetaSlot {
             slot.ref_count.store(1, Ordering::Release);
         }
 
-        Ok(slot as *const MetaSlot)
+        Ok((slot as *const MetaSlot, prezeroed))
     }
 
     /// Reserves an unused slot without making the frame accessible.
     #[inline]
+    #[allow(dead_code)]
     pub(super) fn claim(paddr: Paddr) -> Result<&'static Self, GetFrameError> {
+        Self::claim_with_zeroed(paddr).map(|(slot, _)| slot)
+    }
+
+    /// Reserves an unused slot and reports whether it holds all zeros.
+    #[inline]
+    pub(super) fn claim_with_zeroed(paddr: Paddr) -> Result<(&'static Self, bool), GetFrameError> {
         let slot = get_slot(paddr)?;
-        // Pairs with mark_unused before the previous owner returned the page.
-        slot.ref_count
-            .compare_exchange(REF_COUNT_UNUSED, 0, Ordering::Acquire, Ordering::Relaxed)
-            .map_err(|val| match val {
-                REF_COUNT_UNIQUE => GetFrameError::Unique,
-                0 => GetFrameError::Busy,
-                _ => GetFrameError::InUse,
-            })?;
-        Ok(slot)
+        loop {
+            let current = slot.ref_count.load(Ordering::Relaxed);
+            let prezeroed = match current {
+                REF_COUNT_UNUSED => false,
+                REF_COUNT_UNUSED_ZEROED => true,
+                REF_COUNT_UNIQUE => return Err(GetFrameError::Unique),
+                0 => return Err(GetFrameError::Busy),
+                _ => return Err(GetFrameError::InUse),
+            };
+            // Pairs with mark_unused / mark_unused_zeroed before the previous owner returned the page.
+            if slot
+                .ref_count
+                .compare_exchange_weak(current, 0, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok((slot, prezeroed));
+            }
+            core::hint::spin_loop();
+        }
     }
 
     /// Gets another owning pointer to the metadata slot from the given page.
@@ -158,7 +185,7 @@ impl MetaSlot {
         // Try to increase the reference count for an in-use frame. Otherwise fail.
         loop {
             match slot.ref_count.load(Ordering::Relaxed) {
-                REF_COUNT_UNUSED => return Err(GetFrameError::Unused),
+                REF_COUNT_UNUSED | REF_COUNT_UNUSED_ZEROED => return Err(GetFrameError::Unused),
                 REF_COUNT_UNIQUE => return Err(GetFrameError::Unique),
                 0 => return Err(GetFrameError::Busy),
                 last_ref_cnt => {
@@ -197,7 +224,11 @@ impl MetaSlot {
     #[inline]
     pub(super) unsafe fn inc_ref_count(&self) {
         let last_ref_cnt = self.ref_count.fetch_add(1, Ordering::Relaxed);
-        debug_assert!(last_ref_cnt != 0 && last_ref_cnt != REF_COUNT_UNUSED);
+        debug_assert!(
+            last_ref_cnt != 0
+                && last_ref_cnt != REF_COUNT_UNUSED
+                && last_ref_cnt != REF_COUNT_UNUSED_ZEROED
+        );
 
         if last_ref_cnt >= REF_COUNT_MAX {
             // This follows the same principle as the `Arc::clone` implementation to prevent the
@@ -279,7 +310,9 @@ impl MetaSlot {
     #[inline]
     pub(super) unsafe fn release_ref(&self) -> bool {
         let previous = self.ref_count.fetch_sub(1, Ordering::Release);
-        debug_assert!(previous != 0 && previous != REF_COUNT_UNUSED);
+        debug_assert!(
+            previous != 0 && previous != REF_COUNT_UNUSED && previous != REF_COUNT_UNUSED_ZEROED
+        );
         if previous != 1 {
             return false;
         }
@@ -317,6 +350,19 @@ impl MetaSlot {
         debug_assert_eq!(self.ref_count.load(Ordering::Relaxed), 0);
         // Pairs with claim so the next owner observes completed destruction.
         self.ref_count.store(REF_COUNT_UNUSED, Ordering::Release);
+    }
+
+    /// # Safety
+    ///
+    /// The caller must exclusively own a busy slot with no live metadata, and
+    /// every byte of the backing page must be zero.
+    #[inline]
+    #[allow(dead_code)]
+    pub(super) unsafe fn mark_unused_zeroed(&self) {
+        debug_assert_eq!(self.ref_count.load(Ordering::Relaxed), 0);
+        // Pairs with claim_with_zeroed so the next owner observes the zeroed page.
+        self.ref_count
+            .store(REF_COUNT_UNUSED_ZEROED, Ordering::Release);
     }
 
     /// Drops the metadata of a slot in place.

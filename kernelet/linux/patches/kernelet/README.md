@@ -5,8 +5,9 @@ It also lets the endovisor redirect guest kernel faults to the exit stub
 and resets the carrier's user FPU state before that stub executes.
 
 `0010-sparse-grants.patch` preallocates kernel page tables for a sandbox,
-installs individual 4 KiB mappings without allocating page tables and
-invalidates a batch of removed mappings before Linux reuses their pages.
+maps 4 KiB grant pages without allocating page tables, invalidates removed
+mappings before Linux reuses their pages, and wires memcg shrinker tracking
+for balloon reclaim.
 
 `0002-carrier-user-gs.patch` exports the x86 helpers for accessing the inactive GS base.
 

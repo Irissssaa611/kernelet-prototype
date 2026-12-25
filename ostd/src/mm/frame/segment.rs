@@ -125,15 +125,37 @@ impl<M: AnyFrameMeta> Segment<M> {
         // A callback can try to acquire any page by its physical address.
         // Reserve the entire run before invoking the first callback.
         let mut pending = ReservedFrames(range.start..range.start);
+        let mut zero_run: Option<Range<Paddr>> = None;
         for addr in range.clone().step_by(PAGE_SIZE) {
-            MetaSlot::claim(addr).expect("allocator returned a frame that is not unused");
+            let (_, prezeroed) = MetaSlot::claim_with_zeroed(addr)
+                .expect("allocator returned a frame that is not unused");
             pending.0.end += PAGE_SIZE;
+            if zeroed {
+                if !prezeroed {
+                    match &mut zero_run {
+                        Some(run) if run.end == addr => run.end = addr + PAGE_SIZE,
+                        Some(run) => {
+                            let ptr = paddr_to_vaddr(run.start) as *mut u8;
+                            // SAFETY: All slots are exclusively reserved and no frame has
+                            // been published.
+                            unsafe { core::ptr::write_bytes(ptr, 0, run.len()) };
+                            *run = addr..addr + PAGE_SIZE;
+                        }
+                        None => zero_run = Some(addr..addr + PAGE_SIZE),
+                    }
+                } else if let Some(run) = zero_run.take() {
+                    let ptr = paddr_to_vaddr(run.start) as *mut u8;
+                    // SAFETY: All slots are exclusively reserved and no frame has
+                    // been published.
+                    unsafe { core::ptr::write_bytes(ptr, 0, run.len()) };
+                }
+            }
         }
-        if zeroed {
-            let ptr = paddr_to_vaddr(range.start) as *mut u8;
+        if let Some(run) = zero_run {
+            let ptr = paddr_to_vaddr(run.start) as *mut u8;
             // SAFETY: All slots are exclusively reserved and no frame has
-            // been published. The run covers the whole region being zeroed.
-            unsafe { core::ptr::write_bytes(ptr, 0, range.len()) };
+            // been published.
+            unsafe { core::ptr::write_bytes(ptr, 0, run.len()) };
         }
 
         Self::from_frames(range, |addr| {

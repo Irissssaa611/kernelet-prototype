@@ -49,9 +49,9 @@ impl FrameAllocOptions {
     pub fn alloc_frame_with<M: AnyFrameMeta>(&self, metadata: M) -> Result<Frame<M>> {
         let single_layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
         let paddr = alloc_usable_memory(single_layout)?;
-        let frame = UniqueFrame::from_unused(paddr, metadata).unwrap();
+        let (frame, prezeroed) = UniqueFrame::from_unused_checked(paddr, metadata).unwrap();
 
-        if self.zeroed {
+        if self.zeroed && !prezeroed {
             let addr = paddr_to_vaddr(frame.paddr()) as *mut u8;
             // SAFETY: The unique handle prevents other owners during zeroing.
             unsafe { core::ptr::write_bytes(addr, 0, PAGE_SIZE) }

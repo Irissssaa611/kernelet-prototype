@@ -592,20 +592,41 @@ enum klet_agent_channel {
 	KLET_AGENT_CHANNELS,
 };
 
-#define KLET_RECLAIM_RANGES 16
-#define KLET_RECLAIM_PAGES 512
+#define KLET_RECLAIM_RANGES 32
+#define KLET_RECLAIM_PAGES 4096
+#define KLET_PAGE_RECLAIMING 1UL
 
-// Shared with vOSTD.
+static inline bool klet_page_is_reclaiming(const struct page *page)
+{
+	return ((unsigned long)page & KLET_PAGE_RECLAIMING) != 0;
+}
+
+static inline struct page *klet_page_unmark(struct page *page)
+{
+	return (struct page *)((unsigned long)page & ~KLET_PAGE_RECLAIMING);
+}
+
+// Shared with vOSTD. Keep free_pages on its own cache line from host fields.
 struct klet_balloon {
 	atomic_long_t free_pages;
+	u8 pad0[64 - sizeof(atomic_long_t)];
 	atomic_long_t low;
 	// Bits 0 and 1 hold Empty (0), Busy (1) or Done (2).
 	// The upper bits hold the next request's page count. A scan can post
 	// it during Done, so vOSTD clears only the phase when collecting.
 	atomic_long_t state;
 	unsigned long nr_ranges;
+	u8 pad1[64 - 3 * sizeof(unsigned long)];
 	struct kernelet_range ranges[KLET_RECLAIM_RANGES];
-};
+} __aligned(64);
+
+static_assert(offsetof(struct klet_balloon, free_pages) == 0);
+static_assert(offsetof(struct klet_balloon, low) == 64);
+static_assert(offsetof(struct klet_balloon, state) == 72);
+static_assert(offsetof(struct klet_balloon, nr_ranges) == 80);
+static_assert(offsetof(struct klet_balloon, ranges) == 128);
+static_assert(sizeof(struct klet_balloon) ==
+	      128 + KLET_RECLAIM_RANGES * sizeof(struct kernelet_range));
 
 struct klet_inst {
 	refcount_t refs; /* the sandbox file's, and each carrier record's */
@@ -631,6 +652,10 @@ struct klet_inst {
 	struct klet_balloon balloon;
 	// Only the endovisor can change a submitted batch.
 	atomic_t reclaim_active;
+	wait_queue_head_t reclaim_wait;
+	atomic64_t reclaim_seq;
+	atomic64_t reclaimed_total;
+	unsigned int reclaim_vcpu;
 	struct list_head reclaim_link;
 	unsigned int nr_reclaim;
 	struct kernelet_range reclaim[KLET_RECLAIM_RANGES];
@@ -770,6 +795,7 @@ static inline bool klet_in_kernelet(struct klet_carrier *c)
 struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index);
 int klet_balloon_init(void);
 void klet_balloon_exit(void);
+void klet_balloon_register_sandbox(struct klet_inst *inst);
 void klet_balloon_drain(struct klet_inst *inst);
 s64 klet_mem_assign(struct klet_inst *inst, const struct kernelet_range *ranges,
 		    u64 nr);

@@ -41,6 +41,21 @@ impl<M: AnyFrameMeta> UniqueFrame<M> {
         })
     }
 
+    /// Like [`Self::from_unused`], and also reports whether the page is already zeroed.
+    pub(super) fn from_unused_checked(
+        paddr: Paddr,
+        metadata: M,
+    ) -> Result<(Self, bool), GetFrameError> {
+        let (ptr, prezeroed) = MetaSlot::get_from_unused_checked(paddr, metadata, true)?;
+        Ok((
+            Self {
+                ptr,
+                _marker: PhantomData,
+            },
+            prezeroed,
+        ))
+    }
+
     /// Gets the metadata of this page.
     pub fn meta(&self) -> &M {
         // SAFETY: The type is tracked by the type system.

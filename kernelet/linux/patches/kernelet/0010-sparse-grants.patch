@@ -2,10 +2,11 @@ kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
 
 --- a/include/linux/kernelet.h
 +++ b/include/linux/kernelet.h
-@@ -17,3 +17,15 @@
+@@ -17,3 +17,20 @@
  struct pt_regs;
 +struct vm_struct;
 +struct page;
++struct mem_cgroup;
 +
 +// Each caller owns its ranges until the last invalidation completes.
 +struct kernelet_range {
@@ -15,16 +16,45 @@ kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
 +
 +struct vm_struct *kernelet_reserve_grant(unsigned long size);
 +int kernelet_map_grant_page(unsigned long addr, struct page *page);
++int kernelet_map_grant_range(unsigned long start, struct page **pages,
++			     unsigned long nr_pages);
 +void kernelet_unmap_grant_ranges(const struct kernelet_range *ranges, unsigned int nr);
++void kernelet_set_shrinker_bit(struct mem_cgroup *memcg, int shrinker_id);
++void kernelet_account_reclaimed_pages(unsigned long pages);
  
  #define KERNELET_RESCHED_MASK (_TIF_NEED_RESCHED | _TIF_NEED_RESCHED_LAZY)
+--- a/mm/shrinker.c
++++ b/mm/shrinker.c
+@@ -2,2 +2,3 @@
+ #include <linux/memcontrol.h>
++#include <linux/kernelet.h>
+ #include <linux/rwsem.h>
+@@ -809,3 +810,18 @@
+ 	call_rcu(&shrinker->rcu, shrinker_free_rcu_cb);
+ }
+ EXPORT_SYMBOL_GPL(shrinker_free);
++
++#ifdef CONFIG_KERNELET
++void kernelet_set_shrinker_bit(struct mem_cgroup *memcg, int shrinker_id)
++{
++#ifdef CONFIG_MEMCG
++	int nid;
++
++	if (!memcg || mem_cgroup_is_root(memcg))
++		return;
++	for_each_online_node(nid)
++		set_shrinker_bit(memcg, nid, shrinker_id);
++#endif
++}
++EXPORT_SYMBOL_GPL(kernelet_set_shrinker_bit);
++#endif
 --- a/mm/vmalloc.c
 +++ b/mm/vmalloc.c
 @@ -11,2 +11,3 @@
  #include <linux/vmalloc.h>
 +#include <linux/kernelet.h>
  #include <linux/mm.h>
-@@ -758,1 +759,54 @@
+@@ -758,1 +759,102 @@
 +#ifdef CONFIG_KERNELET
 +// Reserve and populate the page tables while the carrier may sleep.
 +// Growth later runs with the guest's local interrupts disabled.
@@ -57,6 +87,54 @@ kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
 +}
 +EXPORT_SYMBOL_GPL(kernelet_map_grant_page);
 +
++// Map a batch of exclusively reserved 4 KiB grant pages, walking each upper
++// level once per PMD boundary. All page tables were preallocated at startup.
++int kernelet_map_grant_range(unsigned long start, struct page **pages,
++			     unsigned long nr_pages)
++{
++	unsigned long addr = start;
++	unsigned long end = start + nr_pages * PAGE_SIZE;
++	unsigned long done = 0;
++
++	while (addr < end) {
++		unsigned long next = pmd_addr_end(addr, end);
++		pgd_t *pgd = pgd_offset_k(addr);
++		p4d_t *p4d;
++		pud_t *pud;
++		pmd_t *pmd;
++		pte_t *pte;
++
++		if (pgd_none(*pgd) || pgd_bad(*pgd))
++			goto fail;
++		p4d = p4d_offset(pgd, addr);
++		if (p4d_none(*p4d) || p4d_bad(*p4d))
++			goto fail;
++		pud = pud_offset(p4d, addr);
++		if (pud_none(*pud) || pud_bad(*pud) || pud_leaf(*pud))
++			goto fail;
++		pmd = pmd_offset(pud, addr);
++		if (pmd_none(*pmd) || pmd_bad(*pmd) || pmd_leaf(*pmd))
++			goto fail;
++		pte = pte_offset_kernel(pmd, addr);
++		for (; addr < next; addr += PAGE_SIZE, pte++, done++) {
++			if (!pte_none(ptep_get(pte)))
++				goto fail;
++			set_pte_at(&init_mm, addr, pte,
++				   mk_pte(pages[done], PAGE_KERNEL));
++		}
++	}
++	flush_cache_vmap(start, end);
++	return 0;
++
++fail:
++	if (done) {
++		vunmap_range_noflush(start, start + done * PAGE_SIZE);
++		flush_tlb_kernel_range(start, start + done * PAGE_SIZE);
++	}
++	return -EINVAL;
++}
++EXPORT_SYMBOL_GPL(kernelet_map_grant_range);
++
 +// Only the validated ranges lose mappings. The intervening addresses
 +// share a TLB flush because all grants live in the kernel address space.
 +void kernelet_unmap_grant_ranges(const struct kernelet_range *ranges, unsigned int nr)
@@ -79,3 +157,46 @@ kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
 +#endif
 +
  int is_vmalloc_or_module_addr(const void *x)
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -153,4 +153,7 @@
+ struct reclaim_state {
+ 	/* pages reclaimed outside of LRU-based reclaim */
+ 	unsigned long reclaimed;
++#ifdef CONFIG_KERNELET
++	unsigned long memcg_reclaimed;
++#endif
+ #ifdef CONFIG_LRU_GEN
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -15,2 +15,3 @@
+ #include <linux/mm.h>
++#include <linux/kernelet.h>
+ #include <linux/sched/mm.h>
+@@ -338,6 +339,12 @@
+ 	 */
+-	if (current->reclaim_state && root_reclaim(sc)) {
+-		sc->nr_reclaimed += current->reclaim_state->reclaimed;
+-		current->reclaim_state->reclaimed = 0;
++	if (current->reclaim_state) {
++		if (root_reclaim(sc)) {
++			sc->nr_reclaimed += current->reclaim_state->reclaimed;
++			current->reclaim_state->reclaimed = 0;
++		}
++#ifdef CONFIG_KERNELET
++		sc->nr_reclaimed += current->reclaim_state->memcg_reclaimed;
++		current->reclaim_state->memcg_reclaimed = 0;
++#endif
+ 	}
+ }
+@@ -7764,1 +7771,10 @@
+ EXPORT_SYMBOL_GPL(check_move_unevictable_folios);
++
++#ifdef CONFIG_KERNELET
++void kernelet_account_reclaimed_pages(unsigned long pages)
++{
++	if (current->reclaim_state)
++		current->reclaim_state->memcg_reclaimed += pages;
++}
++EXPORT_SYMBOL_GPL(kernelet_account_reclaimed_pages);
++#endif

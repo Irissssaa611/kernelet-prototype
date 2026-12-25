@@ -878,17 +878,10 @@ fn check_grant() {
 }
 
 fn check_frame_references(options: &FrameAllocOptions) {
-    use core::alloc::Layout;
-
-    use ostd::{
-        FrameAllocator,
-        mm::{Frame, frame::GlobalFrameAllocator},
-    };
+    use ostd::mm::Frame;
 
     let before = allocator::frames_in_use();
-    let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
-    let raw = FrameAllocator.alloc(layout).unwrap();
-    let frame = Frame::from_unused(raw, ()).unwrap();
+    let frame = options.alloc_frame().unwrap();
     assert_eq!(allocator::frames_in_use(), before + 1);
     drop(frame);
     assert_eq!(allocator::frames_in_use(), before);

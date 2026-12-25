@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -361,10 +362,15 @@ static int configure_balloon(struct experiment_opts *opt, const char *cmdline)
 
 // Trigger Linux reclaim and acknowledge the observed shrink before regrowth.
 static int observe_balloon(struct sandbox *sb, const char *phase,
-			   unsigned int min_mib, unsigned int max_mib)
+			   unsigned int min_mib, unsigned int max_mib,
+			   bool use_memcg)
 {
 	struct klet_stats st = {};
 	unsigned long long before;
+	const char *path = use_memcg ? CGROUP "/memory.reclaim" :
+				       "/proc/sys/vm/drop_caches";
+	const char *val = use_memcg ? "1048576\n" : "2";
+	size_t val_len = strlen(val);
 	char marker[64];
 	int fd, i;
 
@@ -383,15 +389,14 @@ static int observe_balloon(struct sandbox *sb, const char *phase,
 		     min_mib, max_mib, before >> 10);
 		return -1;
 	}
-	fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
+	fd = open(path, O_WRONLY);
 	if (fd < 0) {
-		outf("RUN-MEM: %s open drop_caches: %s\n", phase,
-		     strerror(errno));
+		outf("RUN-MEM: %s open %s: %s\n", phase, path, strerror(errno));
 		return -1;
 	}
-	ssize_t n = write(fd, "2", 1);
-	if (n != 1) {
-		outf("RUN-MEM: %s write drop_caches: %s\n", phase,
+	ssize_t n = write(fd, val, val_len);
+	if (n != (ssize_t)val_len) {
+		outf("RUN-MEM: %s write %s: %s\n", phase, path,
 		     n < 0 ? strerror(errno) : "short write");
 		close(fd);
 		return -1;
@@ -405,8 +410,9 @@ static int observe_balloon(struct sandbox *sb, const char *phase,
 			return -1;
 		}
 		if (st.memory_granted && st.memory_granted < before) {
-			outf("MEM-CHECK ok balloon shrink %llu -> %llu KiB\n",
-			     before >> 10, st.memory_granted >> 10);
+			outf("MEM-CHECK ok balloon shrink (%s) %llu -> %llu KiB\n",
+			     use_memcg ? "memcg" : "global", before >> 10,
+			     st.memory_granted >> 10);
 			n = write(sb->fd, "+", 1);
 			if (n != 1) {
 				outf("RUN-MEM: %s send reclaim acknowledgment: %s\n",
@@ -419,8 +425,9 @@ static int observe_balloon(struct sandbox *sb, const char *phase,
 			return wait_kmsg(marker, 10);
 		}
 	}
-	outf("RUN-MEM: %s reclaim timed out, %llu -> %llu KiB\n", phase,
-	     before >> 10, st.memory_granted >> 10);
+	outf("RUN-MEM: %s reclaim (%s) timed out, %llu -> %llu KiB\n", phase,
+	     use_memcg ? "memcg" : "global", before >> 10,
+	     st.memory_granted >> 10);
 	return -1;
 }
 
@@ -451,9 +458,9 @@ static void observe_carriers(struct sandbox *sb,
 	if (strcmp(mode, "balloon") == 0) {
 		unsigned int max = opt->memory_max_mib;
 
-		if (observe_balloon(sb, "INITIAL", opt->memory_initial_mib,
-				    max) ||
-		    observe_balloon(sb, "FULL", max, max)) {
+		if (observe_balloon(sb, "INITIAL", opt->memory_initial_mib, max,
+				    true) ||
+		    observe_balloon(sb, "FULL", max, max, false)) {
 			out("MEM-CHECK FAIL balloon reclaim\n");
 			ioctl(sb->fd, KLET_KILL, &(__u32){ 1 });
 		}
@@ -539,8 +546,26 @@ int main(void)
 	sandbox_opts_init(&opt.carriers);
 	opt.cgroup = CGROUP;
 	opt.kernel_log = 1;
-	if (!strcmp(mode, "balloon") && configure_balloon(&opt, cmdline))
-		return 1;
+	if (!strcmp(mode, "balloon")) {
+		int ctrl;
+
+		if (configure_balloon(&opt, cmdline))
+			return 1;
+		ctrl = open("/sys/fs/cgroup/cgroup.subtree_control",
+			    O_WRONLY | O_CLOEXEC);
+		if (ctrl < 0) {
+			outf("RUN-MEM: open /sys/fs/cgroup/cgroup.subtree_control: %s\n",
+			     strerror(errno));
+			return 1;
+		}
+		if (write(ctrl, "+memory", 7) != 7) {
+			outf("RUN-MEM: enable cgroup memory controller: %s\n",
+			     strerror(errno));
+			close(ctrl);
+			return 1;
+		}
+		close(ctrl);
+	}
 
 	sys_fd = open_system();
 	register_kind(sys_fd, "mem", IMAGE_PATH);

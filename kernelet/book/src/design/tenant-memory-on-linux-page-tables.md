@@ -179,7 +179,7 @@ struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index)
 		return NULL;
 	page_index = array_index_nospec(page_index, total);
 	page = smp_load_acquire(&inst->grant_pages[page_index]);
-	return IS_ERR(page) ? NULL : page;
+	return IS_ERR(page) || klet_page_is_reclaiming(page) ? NULL : page;
 }
 
 bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,

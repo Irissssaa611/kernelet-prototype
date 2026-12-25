@@ -26,6 +26,7 @@ pub(super) type ListId = u32;
 pub(super) type AtomicListId = AtomicU32;
 pub(super) const REF_COUNT_UNUSED: u32 = u32::MAX;
 pub(super) const REF_COUNT_UNIQUE: u32 = u32::MAX - 1;
+pub(super) const REF_COUNT_UNUSED_ZEROED: u32 = u32::MAX - 2;
 pub(super) const REF_COUNT_MAX: u32 = i32::MAX as u32;
 
 // The endovisor changes the last word only while the balloon owns this slot.
@@ -103,8 +104,10 @@ pub(crate) unsafe fn init(args: &BootArgs) {
     for i in reserved / PAGE_SIZE..initial / PAGE_SIZE {
         // SAFETY: All slots lie in the reserved prefix and no other CPU
         // can access them yet. The prefix itself stays inaccessible to get_slot.
+        // The endovisor zeroes all initial grant data pages with `__GFP_ZERO`.
         let slot = unsafe { &*(base as *const MetaSlot).add(i) };
-        slot.ref_count.store(REF_COUNT_UNUSED, Ordering::Relaxed);
+        slot.ref_count
+            .store(REF_COUNT_UNUSED_ZEROED, Ordering::Relaxed);
     }
     MIN_PADDR.store(base + reserved, Ordering::Relaxed);
     MAX_PADDR.store(end, Ordering::Relaxed);

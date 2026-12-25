@@ -96,11 +96,12 @@ pub(in crate::mm) struct MetaSlot {
     ///
     /// Specifically, the reference count has the following meaning:
     ///  - `REF_COUNT_UNUSED`: The page is not in use.
+    ///  - `REF_COUNT_UNUSED_ZEROED`: The page is not in use and holds all zeros.
     ///  - `REF_COUNT_UNIQUE`: The page is owned by a [`UniqueFrame`].
     ///  - `0`: The page is being constructed ([`Frame::from_unused`])
     ///    or destructured ([`drop_last_in_place`]).
     ///  - `1..REF_COUNT_MAX`: The page is in use.
-    ///  - `REF_COUNT_MAX..REF_COUNT_UNIQUE`: Illegal values to
+    ///  - `REF_COUNT_MAX..REF_COUNT_UNUSED_ZEROED`: Illegal values to
     ///    prevent the reference count from overflowing. Otherwise,
     ///    overflowing the reference count will cause soundness issue.
     ///
@@ -126,6 +127,7 @@ pub(in crate::mm) struct MetaSlot {
 
 pub(super) const REF_COUNT_UNUSED: u64 = u64::MAX;
 pub(super) const REF_COUNT_UNIQUE: u64 = u64::MAX - 1;
+pub(super) const REF_COUNT_UNUSED_ZEROED: u64 = u64::MAX - 2;
 pub(super) const REF_COUNT_MAX: u64 = i64::MAX as u64;
 
 type FrameMetaVtablePtr = core::ptr::DynMetadata<dyn AnyFrameMeta>;
