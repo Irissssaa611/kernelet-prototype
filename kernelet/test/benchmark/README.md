@@ -83,6 +83,10 @@ and links to individual samples. To inspect a collection in progress, pass
 `--partial` to the reporting tool. Its `partial-summary.md` lists completed
 and pending samples and displays a median once all three samples are available.
 
+## Balloon benchmarks
+
+See [Kernelet balloon benchmarks](balloon/README.md) for the HyperAlloc-derived dynamic grant suite (`hotpath-fixed`, `hotpath-dynamic`, `inflate`, `stream`, `ftq`, and `multivm`).
+
 ## CI performance trends
 
 The [Trends page](https://tongminglaic.github.io/kernelet/benchmarks/trends/) opens

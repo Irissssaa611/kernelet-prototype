@@ -1,0 +1,14 @@
+{
+  "hyperalloc-stream": {
+    "url": "https://github.com/luhsra/hyperalloc-stream.git",
+    "commit": "54ab9af3610da6011ce9c9f597fed8dd96367165"
+  },
+  "hyperalloc-ftq": {
+    "url": "https://github.com/luhsra/hyperalloc-ftq.git",
+    "commit": "44a1a06107a8388883f3355bdc91b02ff9a7f306"
+  },
+  "llfree-rs": {
+    "url": "https://github.com/luhsra/llfree-rs.git",
+    "commit": "ad8929725441d4ffada8fa8f561076e1ce97ce1f"
+  }
+}
