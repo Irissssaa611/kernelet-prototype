@@ -1,23 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 # Re-enable the listed workloads when the stated prerequisite is available.
-Needs a mounted ext2 block device:
-- fio/ext2_seq_read_bw
-- fio/ext2_seq_read_bw_direct
+Selects whether the standalone VM has an IOMMU, which a kernelet does not have (run the workload without the suffix):
 - fio/ext2_seq_read_bw_direct_no_iommu
 - fio/ext2_seq_read_bw_no_iommu
-- fio/ext2_seq_write_bw
-- fio/ext2_seq_write_bw_direct
 - fio/ext2_seq_write_bw_direct_no_iommu
 - fio/ext2_seq_write_bw_no_iommu
-- lmbench/ext2_copy_files_bw
-- lmbench/ext2_create_delete_files_0k_ops
-- lmbench/ext2_create_delete_files_10k_ops
-- lmbench/mem_mmap_bw
-- lmbench/mem_mmap_lat
-- lmbench/mem_pagefault_lat
-- lmbench/signal_prot_lat
-- lmbench/vfs_read_pagecache_bw
-- sqlite/ext2_benchmarks
 Needs an NVMe device:
 - fio/nvme_seq_read_bw_direct
 - fio/nvme_seq_read_bw_direct_no_iommu

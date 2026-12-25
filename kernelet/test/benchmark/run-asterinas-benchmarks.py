@@ -20,7 +20,42 @@ BLOCKLIST = KERNELET / "test/benchmark/benchmark-blocklist.yaml"
 NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 
 
+def fio_measurement(rule, serial):
+    """Reads one successful single-job FIO result as decimal MB/s.
+
+    This applies the checks of test/initramfs/src/benchmark/fio/common/parse_result.sh.
+    """
+    direction = rule["direction"]
+    if direction not in ("read", "write"):
+        raise ValueError(f"invalid FIO result direction {direction!r}")
+    lines = [line.rstrip("\r") for line in serial.splitlines()]
+    if lines.count("FIO_RESULT_BEGIN") != 1 or lines.count("FIO_RESULT_END") != 1:
+        raise ValueError("expected exactly one complete FIO result block")
+    begin, end = lines.index("FIO_RESULT_BEGIN"), lines.index("FIO_RESULT_END")
+    # The enclosing Linux kernel can print its own lines inside the block.
+    block = [line for line in lines[begin + 1:end] if not line.startswith("kernelet:")]
+    try:
+        report = json.loads("\n".join(block))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"invalid FIO result block: {error}") from error
+    jobs = report.get("jobs")
+    if not isinstance(jobs, list) or len(jobs) != 1:
+        raise ValueError("expected exactly one FIO job")
+    job = jobs[0]
+    if job.get("error") != 0:
+        raise ValueError("FIO job failed")
+    configured = job.get("job options", {}).get("rw", report.get("global options", {}).get("rw"))
+    if configured != direction:
+        raise ValueError("FIO job direction does not match the result configuration")
+    rate = job.get(direction, {}).get("bw_bytes")
+    if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
+        raise ValueError("FIO bandwidth must be a positive finite number")
+    return rate / 1000000, f"{direction} bw_bytes={rate}"
+
+
 def measurement(spec, serial):
+    if spec["result_extraction"].get("parser") == "fio_json":
+        return fio_measurement(spec["result_extraction"], serial)
     # lmdd and its shell label write separately. The enclosing Linux kernel
     # can print shutdown messages between the label and the guest's result.
     serial = re.sub(r"(?m)^((?:lmdd result|Simple syscall): )(?:kernelet:[^\n]*\n)+(?=[0-9])", r"\1", serial)
@@ -77,11 +112,38 @@ def benchmark_settings(name, cpus):
     }
 
 
-def benchmark_command(name, cpus, run, serial):
+# The standalone comparators give their guest this disk as its first VirtIO block
+# device. Keep the options in step with test/initramfs/src/benchmark/bench_linux_and_aster.sh.
+TEST_DISK_DEVICE = (
+    "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vext2,disable-legacy=on,"
+    "disable-modern=off,queue-size=64,num-queues=1,request-merging=off,backend_defaults=off,"
+    "discard=off,write-zeroes=off,event_idx=off,indirect_desc=off,queue_reset=off"
+)
+
+
+def make_test_disk(image):
+    """Formats the ext2 volume that the guest's init script mounts at /ext2.
+
+    The size and the disabled features are those of the comparators' disk
+    (prepare_fs in test/initramfs/src/benchmark/common/prepare_host.sh).
+    """
+    with image.open("wb") as file:
+        file.truncate(2 << 30)
+    subprocess.run(
+        ["mke2fs", "-q", "-F", "-O", "^ext_attr", "-O", "^resize_inode", "-O", "^dir_index", image],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+
+
+def benchmark_command(name, cpus, run, serial, disk):
+    # The outer Linux kernel sees the disk as /dev/vda. The holder attaches it
+    # as a TypedIO Block device, which the kernelet also names /dev/vda.
     return [
         "make", "-s", "-C", str(KERNELET), "asterinas",
         "AUTO_TEST=none", "ASTER_COMMAND=", f"BENCHMARK={name}", f"SMP={cpus}",
         f"ASTER_NATIVE_RUN={run}", f"ASTER_NATIVE_SERIAL={serial}",
+        "ASTER_BLOCK=/dev/vda",
+        f"QEMU_EXTRA=-drive if=none,format=raw,id=x0,file={disk} -device {TEST_DISK_DEVICE}",
     ]
 
 
@@ -100,9 +162,15 @@ def run_benchmark(name, directory, run):
     digest = run / "archive.sha256"
     digest.unlink(missing_ok=True)
     serial.unlink(missing_ok=True)
-    command = benchmark_command(name, cpus, run, serial)
-    with (run / "run.log").open("w") as log:
-        rc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
+    disk = run / "ext2.img"
+    make_test_disk(disk)
+    command = benchmark_command(name, cpus, run, serial, disk)
+    try:
+        with (run / "run.log").open("w") as log:
+            rc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
+    finally:
+        # A workload can fill the volume. Do not keep one per sample.
+        disk.unlink(missing_ok=True)
     record = {"status": "failed", **settings}
     if digest.exists():
         words = digest.read_text().split()
