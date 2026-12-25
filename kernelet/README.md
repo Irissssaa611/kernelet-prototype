@@ -41,6 +41,10 @@ make -C kernelet asterinas AUTO_TEST=conformance CONFORMANCE_TEST_SUITE=gvisor
 make -C kernelet asterinas BENCHMARK=lmbench/process_exec_lat
 ```
 
+`ASTER_MEMORY_INITIAL_MIB` defaults to `ASTER_MEMORY_MIB`, the maximum. Choose an initial size between 1 MiB and the maximum. The endovisor rounds both sizes up to multiples of 2 MiB, so an initial size of 3 MiB and a maximum of 4 MiB both give 4 MiB. After rounding, the initial grant must hold the slot array (1/64 of the maximum) and at least one data page.
+
+Linux can reclaim free pages even below the initial size. Run `make -C kernelet/poc mem-balloon` in the development container to check growth, host reclaim and regrowth.
+
 Use `ASTER_NATIVE_RUN` to keep each run’s archive hash, configuration and serial log in a separate directory. An automated command returns failure when its guest result or sandbox teardown fails. The conformance runner accepts the upstream suite and case selectors. For filesystem coverage on the in-memory guest, select `PJDFSTEST_FS_TYPE=ramfs` or `XFSTESTS_FS_TYPE=tmpfs` with the corresponding suite.
 
 With Python 3 and PyYAML, run the benchmark inventory once and save each workload’s metrics, units, logs and skip reason. Repeat the command with the same output directory to resume. Append an individual workload name to rerun it.

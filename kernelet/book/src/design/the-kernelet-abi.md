@@ -32,7 +32,7 @@ The image ABI has three structures. Here they are, trimmed to what this chapter 
 pub struct BootArgs {
     pub abi_version: u64,
     pub grant_base: u64,         // first sandbox address, also the metadata array
-    pub grant_len: u64,          // total bytes, including the metadata array
+    pub grant_initial_bytes: u64, // initially backed bytes, including the metadata array
     pub vmemmap_base: u64,       // base of Linux's page descriptor array
     pub sizeof_struct_page: u64, // bytes per Linux page descriptor
     pub linear_map_base: u64,    // base of Linux's direct map
@@ -49,6 +49,8 @@ pub struct BootArgs {
     pub realtime_ns: u64,        // Unix time at the paired TSC sample
     pub realtime_tsc: u64,
     pub rng_seed: [u8; 32],
+    pub grant_max_bytes: u64,    // bytes reserved at grant_base
+    pub balloon_shared: u64,     // address of this instance's shared record
 }
 
 /// The host functions the kernelet may call. Its only way out.
@@ -73,6 +75,9 @@ pub struct Services {
     // ... console_write, console_read_byte, agent_xfer
     pub slice_yield: unsafe extern "C" fn(u64),
     pub(crate) tls_base: unsafe extern "C" fn() -> u64,
+    // ... batch mapping and page-table services
+    pub(crate) mem_assign: unsafe extern "C" fn(*const MemoryRange, usize) -> i64,
+    pub(crate) mem_reclaim: unsafe extern "C" fn() -> i64,
 }
 
 /// The kernelet functions the host may call.
@@ -114,6 +119,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER
         | KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS
         | KLET_BOOT_NO_PKU | KLET_BOOT_SYSCALL_FRAME | KLET_BOOT_FIXED_GRANT
+        | KLET_BOOT_DIRECT_FPU | KLET_BOOT_BALLOON
         | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
@@ -152,7 +158,12 @@ A user thread can change access permissions with `WRPKRU` without making a sysca
 The guest context has no field for these permissions, so the endovisor refuses to load when Linux enables them.
 Older endovisors reject the unknown bit at image registration.
 
-Bits 7 and 8 are mandatory. `KLET_BOOT_SYSCALL_FRAME` selects the syscall frame layout. `KLET_BOOT_FIXED_GRANT` requires the [fixed grant](#the-grant-and-the-direct-map), the boot fields that describe it and the five-argument `vm_map` service. Registration returns `ENOEXEC` if either bit is missing.
+Registration also requires the following four bits. If any is missing, registration returns `ENOEXEC`.
+
+- Bit 7, `KLET_BOOT_SYSCALL_FRAME`, selects the syscall frame layout.
+- Bit 8, `KLET_BOOT_FIXED_GRANT`, identifies the [slot layout](#the-grant-and-the-direct-map) and the five-argument `vm_map` service.
+- Bit 14, `KLET_BOOT_DIRECT_FPU`, indicates that vOSTD saves and restores tenant FPU state directly.
+- Bit 15, `KLET_BOOT_BALLOON`, requires the additional boot fields and [memory services](#resizing-the-grant).
 
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.
@@ -171,7 +182,7 @@ The displacement belongs to the running host build.
 
 ## The grant and the direct map
 
-The holder requests a **grant** of RAM with `memory_initial`. The endovisor rounds the request up to a multiple of 2 MiB and accepts grants up to 4 GiB. The first carrier obtains zeroed pages at startup and charges them to the sandbox's control group. The size stays fixed until [destruction](stopping-a-kernelet.md#the-shape-of-a-death).
+The holder sets the startup size of the **grant** with `memory_initial` and its maximum size with `memory_max`. The endovisor rounds both up to multiples of 2 MiB and accepts a maximum of 4 GiB. Linux charges the zeroed pages to the sandbox's control group, including pages added after startup.
 
 <div class="background">
 
@@ -179,7 +190,7 @@ The holder requests a **grant** of RAM with `memory_initial`. The endovisor roun
 
 </div>
 
-The endovisor reserves a kernel virtual range and maps each page of the grant individually. Its first kernel virtual address becomes the sandbox's first **physical** address, `grant_base`. vOSTD calls an address in this range a `Paddr`. To copy the example program with `segment.write_bytes(0, program)`, it uses the segment's `Paddr` directly. Two consecutive sandbox pages form a contiguous buffer even if their **host** physical addresses (`HostPaddr`) are far apart.
+The endovisor reserves the maximum range in Linux's kernel virtual address space and prepares the page tables for that range. Its first address becomes the sandbox's first **physical** address, `grant_base`. vOSTD calls an address in this range a `Paddr`. To copy the example program with `segment.write_bytes(0, program)`, it uses the segment's `Paddr` directly. Two consecutive mapped sandbox pages form a contiguous buffer even if their **host** physical addresses (`HostPaddr`) are far apart.
 
 <div class="background">
 
@@ -192,26 +203,30 @@ The endovisor reserves a kernel virtual range and maps each page of the grant in
 ```c
 	inst->boot.abi_version = KLET_VERSION;
 	inst->boot.grant_base = (unsigned long)inst->grant_meta;
-	inst->boot.grant_len = inst->memory_initial;
+	inst->boot.grant_initial_bytes = inst->memory_initial;
+	inst->boot.grant_max_bytes = inst->memory_max;
+	inst->boot.balloon_shared = (unsigned long)&inst->balloon;
 	inst->boot.vmemmap_base = (unsigned long)vmemmap;
 	inst->boot.sizeof_struct_page = sizeof(struct page);
 	inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
 ```
 
-The first bytes of the grant hold a 64-byte `MetaSlot` for **every** 4 KiB page, including the pages occupied by the array itself. For example, a 2 MiB grant contains 512 pages. Its 512 slots occupy 32 KiB, leaving pages 8 through 511 for the frame allocator. Page 8 begins at `grant_base + 32 KiB`, and its slot begins at `grant_base + 8 × 64`.
+The grant starts with one 64-byte `MetaSlot` for **every** 4 KiB page up to the rounded maximum, including pages without backing and those occupied by the array itself. If `memory_initial` and `memory_max` are both 2 MiB, the 512 slots occupy 32 KiB. The allocator receives pages 8 through 511 at boot. Page 8 begins at `grant_base + 32 KiB`, and its slot begins at `grant_base + 8 × 64`.
 
 *Unchanged from `endovisor/kernelet.h`: `klet_meta_slot`.*
 
 ```c
 struct klet_meta_slot {
-	u8 vostd[56];
+	u8 storage[40];
+	u32 ref_count;
+	u8 vostd[12];
 	struct page *page;
 };
 ```
 
-The endovisor sets each slot's last word to the Linux page descriptor. It stores a pointer back to the slot in a word reserved for the page owner, `__folio_index` at offset 32 on the project's Linux 6.16 build. The endovisor checks that offset at compile time. The links stay fixed while the sandbox runs. vOSTD uses the first 56 bytes for frame metadata, including the reference count. A `Frame` points to its slot.
+The endovisor sets each backed slot's last word to the Linux page descriptor. It stores a pointer back to the slot in a word reserved for the page owner, `__folio_index` at offset 32 on the project's Linux 6.16 build. The endovisor checks that offset at compile time. The links stay fixed while a frame is live. An unbacked slot has a null page pointer. vOSTD uses the first 56 bytes for frame metadata, including the reference count. A `Frame` points to its slot.
 
-The endovisor keeps a private array of pointers to the Linux page descriptors outside the grant. It allocates pages in batches, falling back to smaller batches when necessary, and splits each run into individually owned pages. If allocation or mapping fails, it returns all pages acquired so far. It publishes the grant only once the mapping and both links for every page are ready.
+The endovisor keeps a private array of pointers to the Linux page descriptors outside the grant. It allocates pages in batches, falling back to smaller batches when necessary, and splits each run into individually owned pages. If allocation or mapping fails, it returns all pages acquired so far. It publishes the grant only once the mapping and both links for every initial page are ready.
 
 For a [tenant mapping](tenant-memory-on-linux-page-tables.md#the-four-edits), vOSTD subtracts `vmemmap_base` from the descriptor address and divides by `sizeof_struct_page` to obtain the host PFN. Reading a tenant page table or copying through a tenant mapping uses Linux's direct map and a `HostPaddr`. The two conversions in vOSTD make the distinction explicit.
 
@@ -233,17 +248,25 @@ pub(crate) fn host_paddr_to_vaddr(paddr: HostPaddr) -> Vaddr {
 
 ## Frames and the heap
 
-At boot, `vostd/src/mm/frame/meta.rs` initializes the data pages' reference counts and passes their address range to the registered frame allocator. The OSDK buddy allocator keeps free blocks whose sizes are powers of two. It can split a block in half to satisfy a request. Two free blocks of the same size can merge if they are the two halves of a single aligned block.
+At boot, `vostd/src/mm/frame/meta.rs` initializes the backed data pages' reference counts and passes only their address range to the registered frame allocator. The OSDK buddy allocator keeps free blocks whose sizes are powers of two. It can split a block in half to satisfy a request. Two free blocks of the same size can merge if they are the two halves of a single aligned block.
 
 Each virtual CPU caches runs of one to four pages and has a local buddy pool. The local pools exchange blocks with a shared buddy pool. If a cache refill fails, the allocator tries to allocate just the requested run.
 
-With a fixed grant, the last free pages may be in an idle virtual CPU's cache. If allocation fails, the caller locks all local allocators in virtual CPU order and tries the request on each one. For example, a peer might have exactly three pages cached as a single run. That run can satisfy a three-page request even when the buddy pools have no aligned four-page block to split.
+The last free pages may be in an idle virtual CPU's cache. If allocation fails, the caller locks all local allocators in virtual CPU order and tries the request on each one. For example, a peer might have exactly three pages cached as a single run. That run can satisfy a three-page request even when the buddy pools have no aligned four-page block to split.
 
-If no local allocator succeeds, the caller returns all cached runs and local free blocks to the shared pool. This lets free buddies from different pools merge. The caller retries the original request before releasing the local locks. If the retry fails, `FrameAllocOptions` reports `Error::NoMemory`.
+If no local allocator succeeds, the caller returns all cached runs and local free blocks to the shared pool. This lets free buddies from different pools merge. The caller retries the original request before releasing the local locks. If it still fails, vOSTD tries to grow the grant. Another vCPU may take the newly mapped pages before the caller retries. The caller can request another aligned run as long as the previous transfer supplied a full run. Otherwise it retries once before reporting `Error::NoMemory`.
 
-The registered OSDK heap allocator uses these same frames for Rust objects such as `Vec`, `Box` and `Arc`. A slab divides a frame into equal-sized slots for small allocations. Larger allocations use whole pages. Allocating and freeing these objects requires no host service. Free pages remain mapped and charged to the sandbox until the endovisor releases the grant.
+The registered OSDK heap allocator uses these same frames for Rust objects such as `Vec`, `Box` and `Arc`. A slab divides a frame into equal-sized slots for small allocations. Larger allocations use whole pages. Freeing a frame returns it to the allocator. Linux can request these free pages under memory pressure.
 
 vOSTD stores the current and peak page counts in one atomic word. It counts a page as allocated while a caller, including the heap allocator, holds it. Refilling a frame cache or moving free blocks between pools leaves both counts unchanged.
+
+## Resizing the grant
+
+The balloon owns sandbox addresses without backing. It keeps the list in the permanently mapped slots. vOSTD asks for more pages when the allocator runs low. Only the host initiates reclaim. Both services accept at most 16 disjoint ranges covering up to 512 data pages per call. Each range holds a page-aligned sandbox address and a page count. Neither service sleeps.
+
+**Growth.** `mem_assign(ranges, nr)` borrows the array for the call. The endovisor processes ranges in array order, mapping each from high to low addresses. It stops at the first failure and returns the number of pages mapped, or a negative error if none succeeded. This order lets vOSTD identify the mapped pages from the count alone. It gives those pages to the buddy allocator and returns the rest to the balloon.
+
+**Reclaim.** A Linux shrinker posts a page count in the shared record and raises virtual interrupt 4 on vCPU 0. vOSTD removes free pages from the allocator, claims their slots and submits the ranges with `mem_reclaim()`. A negative return leaves all mappings intact. On success the endovisor copies the batch and returns zero. Its worker removes the mappings, flushes the kernel TLB, releases the backing pages and publishes completion. Only then can vOSTD reuse those addresses.
 
 ## Three small services
 
@@ -289,6 +312,6 @@ What remains unexplained is where `kernelet_entry` is *called from*: on which Li
 
 <div class="recap">
 
-**Recap.** The host supplies boot arguments and a service table, then calls `kernelet_entry` through the image's entry table. vOSTD sets aside the grant's metadata array and makes the rest available for frames and the heap before entering the kernel proper. Sandbox addresses access the grant directly. Linux page tables contain host physical addresses.
+**Recap.** The host supplies boot arguments and a service table, then calls `kernelet_entry` through the image's entry table. vOSTD sets aside the grant's metadata array and gives the backed data pages to the frame allocator before entering the kernel proper. Sandbox addresses access the grant directly. Linux page tables contain host physical addresses.
 
 </div>

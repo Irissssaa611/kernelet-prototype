@@ -23,7 +23,7 @@ else ifeq ($(filter $(KLET_KERNEL),piecheck paniccheck),)
 $(error unknown PoC kernel $(KLET_KERNEL))
 endif
 TESTS := hello pie probe yield sched-policy sched-preempt sched-stop sched-fpu sched-migrate \
-         mem-func mem-r2 mem-conc mem-kill mem-pressure panic-test
+         mem-func mem-balloon mem-r2 mem-conc mem-kill mem-pressure panic-test
 
 STAGE = $(BUILD)/stage-poc
 INIT = $(BUILD)/poc-init
@@ -529,6 +529,15 @@ mem-func:
 	@grep -qF 'MEM-CHECK ok shared grant exhaustion and recovery' $(MEM_LOGDIR)/func.log
 	@$(SUITE_MAKE) --no-print-directory check-mem-log MEM_LOG=func
 
+.PHONY: mem-balloon
+BALLOON_MAX_MIB ?= 8
+mem-balloon:
+	$(SUITE_MAKE) mem-boot MEM_ARGS="mode=balloon max_mib=$(BALLOON_MAX_MIB)" MEM_RUNMODE=balloon MEM_LOG=balloon
+	@$(SUITE_MAKE) --no-print-directory check-mem-log MEM_LOG=balloon
+	@grep -qF 'MEM-CHECK ok balloon shrink' $(MEM_LOGDIR)/balloon.log
+	@grep -qF 'MEM-CHECK ok balloon regrowth' $(MEM_LOGDIR)/balloon.log
+	@grep -qF ", $$(( $(BALLOON_MAX_MIB) * 1024 )) KiB granted" $(MEM_LOGDIR)/balloon.log
+
 # E5: Linux sleeps during vm_map while the guest task retains its spin lock.
 mem-r2:
 	$(SUITE_MAKE) mem-boot MEM_ARGS="mode=r2" MEM_LOG=r2 MEM_MODPARAMS="klet_test_hooks=1 klet_test_sleep_ms=20"
@@ -683,7 +692,7 @@ check-mem-perf:
 	  test -n "$(REPORT_ONLY)" || exit 1; fi
 
 # The mem tests; mem-perf is a measurement, run by `bench`.
-mem: mem-func mem-r2 mem-conc mem-kill mem-pressure
+mem: mem-func mem-balloon mem-r2 mem-conc mem-kill mem-pressure
 
 # --- boot and validation ------------------------------------------------
 
@@ -869,7 +878,7 @@ check-probe-seccomp:
 	exit $$rc
 
 # uapi-check's checks, every one of which must pass (poc/tests/hello/uapi-check.c).
-UAPI_CHECKS := 143
+UAPI_CHECKS := 146
 # The probe ended by KLET_KILL: the sandbox is marked dying first, so the
 # return hook and the eviction sweep can both catch the spinning carrier.
 check-probe-klet-kill:

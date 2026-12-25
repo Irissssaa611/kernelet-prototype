@@ -9,6 +9,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+GRANT_UNIT_MIB = 2
+SLOTS_PER_PAGE = 4096 // 64
+
+
+def rounded_grant_mib(mib):
+    return ((mib + GRANT_UNIT_MIB - 1) // GRANT_UNIT_MIB) * GRANT_UNIT_MIB
+
 
 def configure(path, archive):
     env = os.environ
@@ -76,14 +83,20 @@ def configure(path, archive):
         sys.exit("native kernel command line is too long or contains a newline")
     cpus = int(env.get("SMP") or 1)
     mib = int(env["ASTER_MEMORY_MIB"])
+    initial = int(env.get("ASTER_MEMORY_INITIAL_MIB") or mib)
     if not 1 <= cpus <= 8:
         sys.exit("SMP must be between 1 and 8")
     if not 1 <= mib <= 4096:
         sys.exit("ASTER_MEMORY_MIB must be between 1 and 4096")
+    if not 1 <= initial <= mib:
+        sys.exit("ASTER_MEMORY_INITIAL_MIB must be between 1 and ASTER_MEMORY_MIB")
+    if rounded_grant_mib(initial) * SLOTS_PER_PAGE <= rounded_grant_mib(mib):
+        sys.exit("After rounding up to 2 MiB, ASTER_MEMORY_INITIAL_MIB must cover "
+                 "metadata for the entire grant and at least one data page")
     max_tasks = int(env.get("ASTER_MAX_TASKS") or 1024)
     if not 1 <= max_tasks <= 0xffffffff:
         sys.exit("invalid ASTER_MAX_TASKS")
-    path.write_text(f"{cpus} {mib} {int(not command)} {max_tasks}\n{line}\n")
+    path.write_text(f"{cpus} {mib} {int(not command)} {max_tasks} {initial}\n{line}\n")
     # The development container can run as a different UID from the checkout owner.
     checkout = Path(__file__).resolve().parents[3]
     revision = subprocess.check_output(
@@ -97,6 +110,7 @@ def configure(path, archive):
         "command": command,
         "guest_vcpus": cpus,
         "guest_memory_mib": mib,
+        "guest_memory_initial_mib": initial,
         "max_tasks": max_tasks,
     }
     if not env.get("ASTER_INITRAMFS"):

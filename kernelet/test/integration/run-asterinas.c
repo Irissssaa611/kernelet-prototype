@@ -26,6 +26,7 @@ enum {
 
 struct instance {
 	unsigned int cpus;
+	unsigned long long memory_initial_bytes;
 	const char *marker, *archive;
 	struct sandbox sb;
 	FILE *console;
@@ -36,10 +37,12 @@ struct instance {
 
 static struct instance instances[] = {
 	{ .cpus = 1,
+	  .memory_initial_bytes = GRANT_BYTES,
 	  .marker = "one",
 	  .archive = "/one.cpio",
 	  .sb = { .fd = -1 } },
 	{ .cpus = 2,
+	  .memory_initial_bytes = 4U << 20,
 	  .marker = "two",
 	  .archive = "/two.cpio.gz",
 	  .sb = { .fd = -1 } },
@@ -90,7 +93,7 @@ static void launch(struct instance *s)
 	struct klet_create create = {
 		.kind = kind,
 		.nr_vcpus = s->cpus,
-		.memory_initial = GRANT_BYTES,
+		.memory_initial = s->memory_initial_bytes,
 		.memory_max = GRANT_BYTES,
 		.max_tasks = 64,
 		.cmdline = (unsigned long)command,

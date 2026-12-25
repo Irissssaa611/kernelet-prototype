@@ -2,7 +2,7 @@
 
 With the `kernelet` Cargo feature enabled, the Asterinas kernel and the [Kernelet allocators](../allocators/README.md) include the Rust modules in this directory. For example, the [TTY subsystem](../../kernel/core/src/device/tty/mod.rs) uses [`console.rs`](console.rs) to connect the guest serial TTY to the endovisor console through vOSTD.
 
-[`aster-core`](../../kernel/core/src/vm/mod.rs) registers the OSDK frame and heap allocators. [`memory.rs`](memory.rs) reports the usable part of the fixed grant after reserving frame metadata. Current and peak usage include heap pages. The `Slab` field in `/proc/meminfo` counts the pages committed to slab caches. [`cpu_local_allocator.rs`](cpu_local_allocator.rs) supplies dynamically allocated per-vCPU storage.
+[`aster-core`](../../kernel/core/src/vm/mod.rs) registers the OSDK frame and heap allocators. [`memory.rs`](memory.rs) reports the sandbox capacity after reserving frame metadata. Current and peak usage include heap pages. The `Slab` field in `/proc/meminfo` counts the pages committed to slab caches. [`cpu_local_allocator.rs`](cpu_local_allocator.rs) supplies dynamically allocated per-vCPU storage.
 
 The other modules handle guest wall-clock calibration, initramfs unpacking and devpts mount permissions. The guest agent uses the devices implemented in `agent_channels.rs` to exchange data with the host and query whether a workload has executed its program.
 

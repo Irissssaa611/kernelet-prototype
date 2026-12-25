@@ -6,7 +6,7 @@
 enum {
 	CONSOLE_PAYLOAD_BYTES = 600,
 	EXCHANGE_TOKEN = 73,
-	// The fixed grant covers the kernel heap, including socket buffers.
+	// Maximum grant, including the kernel heap and socket buffers.
 	GRANT_BYTES = 16U << 20
 };
 

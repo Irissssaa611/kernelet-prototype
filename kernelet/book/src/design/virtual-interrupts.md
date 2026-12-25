@@ -11,8 +11,11 @@ A virtual interrupt is a bit in the `pending` word of a [virtual CPU's record](t
 | TICK | this processor's watch period (the watch timer's one-millisecond period, below) expired while this carrier was current; also raised whenever the virtual CPU wakes from `vcpu_idle` | the watch timer, below; `vcpu_idle` on waking |
 | KICK | another virtual CPU wants this one to look at its run queue | the `vcpu_kick` service |
 | CONSOLE | input is available for the serial TTY on vCPU 0 | the sandbox descriptor when a host process queues console bytes |
+| BALLOON | vCPU 0 should [return free pages](the-kernelet-abi.md#resizing-the-grant) | the endovisor's Linux shrinker |
 
-Each bit stands in for a hardware interrupt the kernel proper already handles. The kernel proper's *timer callbacks*, functions it registers with OSTD to run on every timer interrupt, run from TICK as they would from a hardware timer interrupt. One of them, registered by OSTD when the kernel proper calls `enable_preemption_on_cpu`, calls the injected run queue's `update_current(Tick)` and sets *need-preempt*, a bit in OSTD's preemption word meaning *switch tasks at the next chance*, if the run queue asks for it. KICK does what a reschedule interrupt does on a machine: it makes the virtual CPU ask its scheduler whether something more urgent has become runnable.
+TICK and KICK stand in for hardware interrupts the kernel proper already handles. The kernel proper's *timer callbacks*, functions it registers with OSTD to run on every timer interrupt, run from TICK as they would from a hardware timer interrupt. One of them, registered by OSTD when the kernel proper calls `enable_preemption_on_cpu`, calls the injected run queue's `update_current(Tick)` and sets *need-preempt*, a bit in OSTD's preemption word meaning *switch tasks at the next chance*, if the run queue asks for it. KICK makes the virtual CPU ask its scheduler whether something more urgent has become runnable.
+
+Linux initiates memory reclaim through BALLOON. The endovisor asks vOSTD on vCPU 0 to select free pages and return them to Linux.
 
 Several watch ticks can arrive while a vCPU has virtual interrupts masked. The endovisor increments `user_ticks` when the watch interrupts guest userspace and `kernel_ticks` for other samples on the carrier. vOSTD drains the two counters when it takes TICK. Asterinas charges each batch to the corresponding CPU clock. An idle wake without a watch sample checks pending deadlines and charges zero CPU time. The first-level handler also wakes the vCPU's softirq daemon when callbacks are pending. The daemon runs those callbacks with virtual interrupts unmasked.
 
@@ -147,6 +150,7 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
             if kernel != 0 { deliver(kernel, PrivilegeLevel::Kernel); }
             if user == 0 && kernel == 0 { deliver(0, interrupted); }
         }
+        if pending & VIRQ_BALLOON != 0 { crate::irq::enter(crate::mm::frame::allocator::inflate, interrupted); }
         if pending & VIRQ_CONSOLE != 0 { crate::irq::enter(crate::console::notify_input, interrupted); }
         if pending & (VIRQ_KICK | VIRQ_LINES) != 0 { cpu_local::set_need_preempt(); }
         end_dispatch(rec);

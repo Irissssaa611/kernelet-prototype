@@ -167,14 +167,15 @@ Everything the kernel proper's cursor does to a space is one of four services. E
 // Resolve the index against the instance's private array.
 struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index)
 {
-	unsigned long total = inst->memory_initial >> PAGE_SHIFT;
-	unsigned long first =
-		DIV_ROUND_UP(total * sizeof(struct klet_meta_slot), PAGE_SIZE);
+	unsigned long total = inst->memory_max >> PAGE_SHIFT;
+	unsigned long first = klet_grant_meta_pages(inst->memory_max);
+	struct page *page;
 
 	if (page_index < first || page_index >= total)
 		return NULL;
 	page_index = array_index_nospec(page_index, total);
-	return inst->grant_pages[page_index];
+	page = smp_load_acquire(&inst->grant_pages[page_index]);
+	return IS_ERR(page) ? NULL : page;
 }
 
 bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,

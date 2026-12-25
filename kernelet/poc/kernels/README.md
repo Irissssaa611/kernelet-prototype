@@ -11,7 +11,7 @@ Five kernels embed a tenant program (`<name>.S`, assembled by the Makefile into 
 | `probe/` | demand paging, a refused allocation, exceptions that are not page faults, and the kills and signals that end a sandbox | [User mode], [Stopping a kernelet] |
 | `yield/` | host progress during guarded computation under all three Linux preemption models | [Virtual interrupts], [Processor sharing] |
 | `sched/` | a scheduler of the kernelet's own, fairness and performance measurements | [Tasks and virtual CPUs], [Measurements] |
-| `mem/` | frame and heap allocation from a fixed grant, tenant memory on Linux page tables, and its measurements | [Tenant memory], [vOSTD memory management], [Measurements] |
+| `mem/` | frame and heap allocation, balloon growth and reclaim, tenant memory on Linux page tables, and its measurements | [Tenant memory], [vOSTD memory management], [Measurements] |
 | `panic/` | `make -C poc panic-test` verifies sandbox termination under abort and cleanup under unwind | panic recovery |
 
 [Endovisor UAPI]: ../../book/src/design/the-endovisor-uapi.md

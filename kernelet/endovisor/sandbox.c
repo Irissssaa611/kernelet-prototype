@@ -331,7 +331,9 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	max = round_up(cr.memory_max, KLET_GRANT_UNIT);
 	if (initial > max)
 		return -EINVAL;
-	if (initial == 0 || initial > KLET_GRANT_MAX)
+	// All metadata and at least one data page must fit at startup.
+	if (max > KLET_GRANT_MAX ||
+	    (initial >> PAGE_SHIFT) <= klet_grant_meta_pages(max))
 		return -EINVAL;
 
 	/* The caller's group on the unified hierarchy; never the root. */
@@ -669,14 +671,15 @@ static_assert(sizeof_field(struct page, __folio_index) == sizeof(void *));
 // Resolve the index against the instance's private array.
 struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index)
 {
-	unsigned long total = inst->memory_initial >> PAGE_SHIFT;
-	unsigned long first =
-		DIV_ROUND_UP(total * sizeof(struct klet_meta_slot), PAGE_SIZE);
+	unsigned long total = inst->memory_max >> PAGE_SHIFT;
+	unsigned long first = klet_grant_meta_pages(inst->memory_max);
+	struct page *page;
 
 	if (page_index < first || page_index >= total)
 		return NULL;
 	page_index = array_index_nospec(page_index, total);
-	return inst->grant_pages[page_index];
+	page = smp_load_acquire(&inst->grant_pages[page_index]);
+	return IS_ERR(page) ? NULL : page;
 }
 
 bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
@@ -693,7 +696,7 @@ bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
 static void free_grant(struct page **pages, struct vm_struct *area,
 		       unsigned long count)
 {
-	unsigned long i;
+	unsigned long i, released = 0;
 
 	if (!pages)
 		return;
@@ -701,6 +704,8 @@ static void free_grant(struct page **pages, struct vm_struct *area,
 		struct klet_meta_slot *meta = area->addr;
 
 		for (i = 0; i < count; i++) {
+			if (!pages[i])
+				continue;
 			pages[i]->__folio_index = 0;
 			meta[i].page = NULL;
 			cond_resched();
@@ -709,10 +714,13 @@ static void free_grant(struct page **pages, struct vm_struct *area,
 		vm_unmap_aliases();
 	}
 	for (i = count; i > 0; i--) {
+		if (!pages[i - 1])
+			continue;
 		__free_page(pages[i - 1]);
+		released++;
 		cond_resched();
 	}
-	atomic64_add(count, &klet_totals.grant_released);
+	atomic64_add(released, &klet_totals.grant_released);
 	kvfree(pages);
 }
 
@@ -732,9 +740,9 @@ static int alloc_grant(struct klet_inst *inst)
 	unsigned long i;
 	int err = -ENOMEM;
 
-	pages = kvmalloc_array(total, sizeof(*pages),
-			       GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL |
-				       __GFP_NOWARN);
+	pages = kvcalloc(inst->memory_max >> PAGE_SHIFT, sizeof(*pages),
+			 GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL |
+				 __GFP_NOWARN);
 	if (!pages)
 		return -ENOMEM;
 	while (done < total) {
@@ -760,7 +768,7 @@ static int alloc_grant(struct klet_inst *inst)
 			pages[done++] = page + i;
 		cond_resched();
 	}
-	area = kernelet_reserve_grant(inst->memory_initial);
+	area = kernelet_reserve_grant(inst->memory_max);
 	if (!area)
 		goto fail;
 	meta = area->addr;
@@ -790,6 +798,7 @@ static int alloc_grant(struct klet_inst *inst)
 	}
 	inst->grant_meta = meta;
 	inst->grant_area = area;
+	atomic_long_set(&inst->granted_pages, total);
 	inst->grant_pages = pages;
 	spin_unlock(&inst->lock);
 	return 0;
@@ -812,7 +821,10 @@ static int klet_alloc_instance_memory(struct klet_inst *inst)
 	if (!err)
 		err = alloc_grant(inst);
 	set_active_memcg(previous);
-	css_put(css);
+	if (err)
+		css_put(css);
+	else
+		inst->grant_css = css;
 	return err;
 }
 
@@ -842,7 +854,9 @@ int klet_sandbox_start(struct klet_inst *inst)
 
 	inst->boot.abi_version = KLET_VERSION;
 	inst->boot.grant_base = (unsigned long)inst->grant_meta;
-	inst->boot.grant_len = inst->memory_initial;
+	inst->boot.grant_initial_bytes = inst->memory_initial;
+	inst->boot.grant_max_bytes = inst->memory_max;
+	inst->boot.balloon_shared = (unsigned long)&inst->balloon;
 	inst->boot.vmemmap_base = (unsigned long)vmemmap;
 	inst->boot.sizeof_struct_page = sizeof(struct page);
 	inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
@@ -855,7 +869,7 @@ int klet_sandbox_start(struct klet_inst *inst)
 	inst->boot.pgtable_levels = pgtable_l5_enabled() ? 5 : 4;
 	pr_info("kernelet: sandbox %d prepared: kind \"%s\" loaded as its instance (%zu bytes of private data), grant %llu KiB, charged to its control group\n",
 		inst->slot, inst->kind->name, inst->kind->data_size,
-		inst->boot.grant_len >> 10);
+		inst->boot.grant_initial_bytes >> 10);
 	return 0;
 }
 
@@ -1007,8 +1021,12 @@ static long klet_sandbox_destroy(struct klet_inst *inst)
 	klet_agent_put(inst->agent_sockets);
 	klet_out_free(&inst->console);
 	klet_out_free(&inst->log);
+	klet_balloon_drain(inst);
 	free_grant(inst->grant_pages, inst->grant_area,
-		   inst->memory_initial >> PAGE_SHIFT);
+		   inst->memory_max >> PAGE_SHIFT);
+	if (inst->grant_css)
+		css_put(inst->grant_css);
+	atomic_long_set(&inst->granted_pages, 0);
 	inst->grant_pages = NULL;
 	inst->grant_meta = NULL;
 	kvfree((void *)inst->boot.initramfs_ptr);
@@ -1100,7 +1118,8 @@ static long klet_get_stats(struct klet_inst *inst,
 	}
 	spin_lock(&inst->lock);
 	st.state = klet_sandbox_state(inst);
-	st.memory_granted = inst->grant_pages ? inst->memory_initial : 0;
+	st.memory_granted = (u64)atomic_long_read(&inst->granted_pages)
+			    << PAGE_SHIFT;
 	memset(&st.exit, 0, sizeof(st.exit));
 	if (inst->exited)
 		st.exit = inst->exit;

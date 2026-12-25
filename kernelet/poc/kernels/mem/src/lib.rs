@@ -610,6 +610,10 @@ pub fn main() {
             perf_main();
             finish();
         }),
+        "balloon" => spawn(0, || {
+            balloon_main();
+            finish();
+        }),
         "pressure" => spawn(0, || {
             pressure_main();
             finish();
@@ -1431,12 +1435,60 @@ fn e9(t: &mut Tenant, pool: &[UFrame], rounds: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// pressure: E7
+// Balloon growth, host reclaim and regrowth
 // ---------------------------------------------------------------------------
 
-/// 512 mapped pages, then a long wait in user mode while the runtime's hog
-/// pushes the guest into swap: Linux's reclaim must leave every entry of the
-/// area present and pointing at the frame it was.
+// The driver sends a byte after it observes the drop in backed pages.
+fn wait_for_reclaim(phase: &str) {
+    println!("BALLOON-READY-{}", phase);
+    let mut ack = [0];
+    assert_eq!(ostd::console::read_bytes(&mut ack), 1);
+    assert_eq!(ack[0], b'+');
+    println!("BALLOON-ACK-{}", phase);
+}
+
+// Keep a tenant mapping alive while the Linux test driver invokes the
+// system shrinkers. Exhausting the grant again requires remapping the holes.
+fn balloon_main() {
+    let mut tenant = new_tenant();
+    let total = allocator::total_frames();
+    const SLOT_BYTES: usize = 64;
+    let pages = (arg_u64("max_mib", 0) as usize) * (1 << 20) / PAGE_SIZE;
+    assert_eq!(total, pages - (pages * SLOT_BYTES).div_ceil(PAGE_SIZE));
+    let live = new_frames(64);
+    map_frames(&tenant.space, REGION_A, &live, rw());
+    tenant.run(CMD_TOUCH_WRITE, REGION_A, live.len(), 0x77, 0);
+    let mut held = Vec::with_capacity(total);
+    // Reclaim puts a small block ahead of the unused startup range. Only
+    // the latter can supply the aligned 2 MiB run while these frames live.
+    let occupied = new_frames(512);
+    wait_for_reclaim("INITIAL");
+    let segment = FrameAllocOptions::new()
+        .alloc_segment(512)
+        .expect("a small reclaimed block must not hide the aligned 2 MiB run");
+    assert!(segment.paddr().is_multiple_of(512 * PAGE_SIZE));
+    drop(segment);
+    drop(occupied);
+    for round in 0..2 {
+        while let Ok(frame) = FrameAllocOptions::new().alloc_frame() {
+            held.push(frame);
+        }
+        assert_eq!(allocator::frames_in_use(), total);
+        held.clear();
+        if round == 0 {
+            wait_for_reclaim("FULL");
+        }
+    }
+    let bad = tenant.run(CMD_CHECK, REGION_A, live.len(), 0x77, 0);
+    assert_eq!(unmap_pages(&tenant.space, REGION_A, live.len()), live.len());
+    expect(
+        "balloon regrowth preserves live mappings",
+        bad == 0,
+        format_args!("mismatches={bad}"),
+    );
+}
+
+/// Keep 512 mappings live while a Linux process drives the host into swap.
 fn pressure_main() {
     let mut t = new_tenant();
     let n = 512;

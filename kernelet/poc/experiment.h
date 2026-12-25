@@ -4,6 +4,7 @@
 
 struct experiment_opts {
 	struct sandbox_opts carriers;
+	unsigned int memory_max_mib;
 	const char *cgroup;
 	int kernel_log;
 	const char *console_path, *log_path;

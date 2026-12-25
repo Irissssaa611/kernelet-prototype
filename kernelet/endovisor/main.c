@@ -561,6 +561,12 @@ static int __init klet_init(void)
 		return err;
 	}
 
+	err = klet_balloon_init();
+	if (err) {
+		klet_space_fs_exit();
+		destroy_workqueue(klet_wq);
+		return err;
+	}
 	klet_evict_init();
 	klet_watch_init();
 	klet_sched_init();
@@ -571,6 +577,7 @@ static int __init klet_init(void)
 		klet_sched_exit();
 		klet_watch_exit();
 		klet_evict_exit();
+		klet_balloon_exit();
 		klet_space_fs_exit();
 		destroy_workqueue(klet_wq);
 		return err;
@@ -591,6 +598,7 @@ static void __exit klet_exit(void)
 	unregister_binfmt(&klet_format);
 	/* Waits for a destroy that a release left to the exit path, and the drains. */
 	destroy_workqueue(klet_wq);
+	klet_balloon_exit();
 	klet_watch_exit();
 	klet_evict_exit();
 	klet_sched_exit();

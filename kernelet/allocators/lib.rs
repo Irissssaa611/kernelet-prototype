@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! OSDK buddy and slab allocation over a fixed Kernelet grant.
+//! OSDK buddy and slab allocation over a resizable Kernelet grant.
 
 #![no_std]
 #![deny(unsafe_code)]

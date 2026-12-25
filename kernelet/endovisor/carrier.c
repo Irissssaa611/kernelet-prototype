@@ -1964,6 +1964,13 @@ void klet_svc_body(struct klet_svc_args *args)
 	case KLET_SVC_VM_ACTIVATE:
 		args->ret = (u64)klet_do_vm_activate(c, args->a0);
 		break;
+	case KLET_SVC_MEM_ASSIGN:
+		args->ret =
+			klet_mem_assign(c->inst, (void *)args->a0, args->a1);
+		break;
+	case KLET_SVC_MEM_RECLAIM:
+		args->ret = klet_mem_reclaim(c->inst);
+		break;
 	case KLET_SVC_VM_MAP:
 		args->ret = (u64)klet_do_vm_map(c, args->a0, args->a1, args->a2,
 						(u32)args->a3, args->a4);
@@ -2126,6 +2133,16 @@ static s64 klet_svc_agent_xfer(u64 channel, u64 send, void *buf, u64 size)
 static s64 klet_svc_console_read_byte(void)
 {
 	return (s64)klet_svc_enter(KLET_SVC_CONSOLE_READ_BYTE, 0, 0, 0);
+}
+
+static s64 klet_svc_mem_assign(const struct kernelet_range *ranges, u64 nr)
+{
+	return (s64)klet_svc_enter(KLET_SVC_MEM_ASSIGN, (u64)ranges, nr, 0);
+}
+
+static s64 klet_svc_mem_reclaim(void)
+{
+	return (s64)klet_svc_enter(KLET_SVC_MEM_RECLAIM, 0, 0, 0);
 }
 
 static s64 klet_svc_vm_create(void)
@@ -2317,4 +2334,6 @@ const struct klet_services klet_services = {
 	.vm_copy_batch = klet_svc_vm_copy_batch,
 	.vm_collect = klet_svc_vm_collect,
 	.vm_map_batch = klet_svc_vm_map_batch,
+	.mem_assign = klet_svc_mem_assign,
+	.mem_reclaim = klet_svc_mem_reclaim,
 };

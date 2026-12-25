@@ -389,8 +389,10 @@ struct klet_kind_list {
 // `kind` identifies the registered image (`ENOENT` for an unknown kind).
 // `nr_vcpus` must be in the inclusive range from one through
 // `min(image_max_vcpus, KLET_MAX_VCPUS)`.
-// `memory_initial` sets the fixed grant for frame metadata, frames and the heap.
-// `memory_max` bounds that grant at creation.
+// `memory_initial` sets the bytes backed by Linux at startup.
+// `memory_max` sets the reserved address range and bounds the backing.
+// The metadata array takes 1/64 of that range and stays mapped.
+// Free data pages may be reclaimed below the initial size.
 // Both are in bytes, rounded up to whole 2 MiB units.
 // `max_tasks` bounds the kernelet's own tasks,
 // each of which costs the host a kernelet stack.
@@ -399,7 +401,9 @@ struct klet_kind_list {
 // Currently, `flags` must be zero.
 //
 // The ioctl fails with `EINVAL` if `nr_vcpus` is out of range,
-// `memory_initial` is zero or exceeds 4 GiB or `memory_max` after rounding,
+// the rounded `memory_max` exceeds 4 GiB,
+// the rounded `memory_initial` exceeds the maximum
+// or leaves no data pages after reserving the metadata array,
 // either memory size overflows during rounding, `cmdline_len` exceeds `KLET_CMDLINE_MAX`,
 // or `flags` is nonzero.
 // It fails with `ENOSPC` if the endovisor's table of sandboxes is full.
@@ -424,7 +428,7 @@ struct klet_kind_list {
 //
 // # Implementation limits
 //
-// The initial grant rounds up to a multiple of 2 MiB and must fit in
+// The maximum grant rounds up to a multiple of 2 MiB and must fit in
 // `KLET_GRANT_MAX` (`EINVAL` otherwise).
 #define KLET_GRANT_MAX (4ULL << 30)
 struct klet_create {
@@ -444,7 +448,7 @@ struct klet_create {
 ##### Per-image vCPU limit
 
 The image declares its vCPU limit and boot requirements in the entry table.
-Registration rejects a zero CPU limit, unknown requirement bits or a missing [mandatory requirement](the-kernelet-abi.md#the-three-tables). Every image must set `KLET_BOOT_IRQ_STACK`, `KLET_BOOT_SYSCALL_FRAME` and `KLET_BOOT_FIXED_GRANT`.
+Registration rejects a zero CPU limit, unknown requirement bits or a missing mandatory bit. Every image must set `KLET_BOOT_IRQ_STACK`, `KLET_BOOT_SYSCALL_FRAME`, `KLET_BOOT_FIXED_GRANT`, `KLET_BOOT_DIRECT_FPU` and `KLET_BOOT_BALLOON`. The [image ABI](the-kernelet-abi.md#the-three-tables) lists the boot requirements and their meanings.
 For an image declaring eight vCPUs, `KLET_CREATE` accepts eight and rejects nine with `EINVAL`.
 vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT` and `KLET_BOOT_NO_PKU`.
 The endovisor checks the host paging mode before entering the image.
@@ -696,9 +700,11 @@ struct klet_exit {
 
 #### `KLET_GET_STATS`
 
-`memory_granted` stays zero until the endovisor publishes the complete [grant](the-kernelet-abi.md#the-grant-and-the-direct-map). From then on, even in `KLET_STATE_EXITED`, it reports the rounded size in bytes, including the metadata array. Allocating or freeing a frame inside the sandbox leaves this number unchanged.
+`memory_granted` stays zero until the endovisor publishes the initial [grant](the-kernelet-abi.md#the-grant-and-the-direct-map). It then reports the bytes currently backed by Linux, including the permanent metadata array. Growth raises the count as pages are mapped. A reclaim batch lowers it after the kernel TLB flush and page release.
 
-Inside an Asterinas sandbox, `/proc/meminfo` reports memory in KiB. `MemTotal` excludes the pages reserved for metadata. `MemFree` and `MemAvailable` both count the remaining free frames. Heap pages count as allocated, and `Slab` reports the memory committed to slab caches. `KerneletGrantPeak` records the largest amount of usable memory allocated at any one time since boot, including heap pages.
+Inside an Asterinas sandbox, `/proc/meminfo` reports memory in KiB. `MemTotal` is the rounded maximum minus the metadata array. `MemFree` and `MemAvailable` subtract allocated frames from that capacity, so they include pages that Linux has yet to back. Use `KLET_GET_STATS.memory_granted` for the current backing in bytes, including metadata.
+
+Heap pages count as allocated, and `Slab` reports the memory committed to slab caches. `KerneletGrantPeak` records the largest amount of usable memory allocated at any one time since boot, including heap pages.
 
 *Unchanged from `endovisor/uapi/endovisor.h`: `klet_stats`, `klet_vcpu_stat`, `KLET_GET_STATS`.*
 
@@ -709,6 +715,7 @@ Inside an Asterinas sandbox, `/proc/meminfo` reports memory in KiB. `MemTotal` e
 // The endovisor sets `nr_vcpus` to the sandbox's number of virtual CPUs
 // and fills in `min(capacity, nr_vcpus)` rows.
 // It also reports the sandbox's `slot`, `state`, counters, and `exit` record.
+// `memory_granted` counts currently backed bytes including the metadata array.
 // `exit` is zero until `state` is `KLET_STATE_EXITED`;
 // it then holds the same final record as `read`, without blocking.
 // The rows let a tool find the sandbox's carriers without walking its control group;
@@ -764,7 +771,7 @@ The exec changes two aspects of how those task interfaces work. First, the carri
 
 Second, signals control the carrier's execution but do not deliver events to the tenant. `SIGSTOP` stops the virtual CPU until `SIGCONT`; `SIGKILL` to any carrier ends the whole sandbox. Other signals are discarded. The runtime can therefore stop the sandbox through `kill -KILL` on a carrier or `cgroup.kill` on its group, as well as through `KLET_KILL` on the sandbox descriptor.
 
-**Current limitations.** The endovisor has no devices, so `KLET_ATTACH_DEVICE` fails with `EOPNOTSUPP`. The endovisor sends unconfigured output to the host kernel log. Its memory is one fixed grant rounded to 2 MiB units up to 4 GiB, selected by `memory_initial` at creation; `memory_max` is recorded, but there is no mechanism to grow the grant. A panic ends the kernelet as a power-off does, with no message in the exit record, and of the endovisor's own kill reasons it detects only a lost carrier. Each of those is named where the book reaches the place it would go.
+**Current limitations.** The endovisor has no devices, so `KLET_ATTACH_DEVICE` fails with `EOPNOTSUPP`. The endovisor sends unconfigured output to the host kernel log. A panic ends the kernelet as a power-off does, with no message in the exit record, and of the endovisor's own kill reasons it detects only a lost carrier. Each of those is named where the book reaches the place it would go.
 
 <div class="recap">
 

@@ -128,8 +128,10 @@ struct klet_kind_list {
 // `kind` identifies the registered image (`ENOENT` for an unknown kind).
 // `nr_vcpus` must be in the inclusive range from one through
 // `min(image_max_vcpus, KLET_MAX_VCPUS)`.
-// `memory_initial` sets the fixed grant for frame metadata, frames and the heap.
-// `memory_max` bounds that grant at creation.
+// `memory_initial` sets the bytes backed by Linux at startup.
+// `memory_max` sets the reserved address range and bounds the backing.
+// The metadata array takes 1/64 of that range and stays mapped.
+// Free data pages may be reclaimed below the initial size.
 // Both are in bytes, rounded up to whole 2 MiB units.
 // `max_tasks` bounds the kernelet's own tasks,
 // each of which costs the host a kernelet stack.
@@ -138,7 +140,9 @@ struct klet_kind_list {
 // Currently, `flags` must be zero.
 //
 // The ioctl fails with `EINVAL` if `nr_vcpus` is out of range,
-// `memory_initial` is zero or exceeds 4 GiB or `memory_max` after rounding,
+// the rounded `memory_max` exceeds 4 GiB,
+// the rounded `memory_initial` exceeds the maximum
+// or leaves no data pages after reserving the metadata array,
 // either memory size overflows during rounding, `cmdline_len` exceeds `KLET_CMDLINE_MAX`,
 // or `flags` is nonzero.
 // It fails with `ENOSPC` if the endovisor's table of sandboxes is full.
@@ -163,7 +167,7 @@ struct klet_kind_list {
 //
 // # Implementation limits
 //
-// The initial grant rounds up to a multiple of 2 MiB and must fit in
+// The maximum grant rounds up to a multiple of 2 MiB and must fit in
 // `KLET_GRANT_MAX` (`EINVAL` otherwise).
 #define KLET_GRANT_MAX (4ULL << 30)
 struct klet_create {
@@ -389,6 +393,7 @@ struct klet_exit {
 // The endovisor sets `nr_vcpus` to the sandbox's number of virtual CPUs
 // and fills in `min(capacity, nr_vcpus)` rows.
 // It also reports the sandbox's `slot`, `state`, counters, and `exit` record.
+// `memory_granted` counts currently backed bytes including the metadata array.
 // `exit` is zero until `state` is `KLET_STATE_EXITED`;
 // it then holds the same final record as `read`, without blocking.
 // The rows let a tool find the sandbox's carriers without walking its control group;

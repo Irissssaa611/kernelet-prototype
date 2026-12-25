@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Frame allocation and usage of the fixed grant, including heap pages.
+//! Frame allocation and usage of the sandbox grant, including heap pages.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+
+mod balloon;
+
+pub(crate) use balloon::inflate;
+pub(super) use balloon::init;
+pub use balloon::with_balloon;
 
 pub(super) use super::alloc_api::registered_allocator as get_global_frame_allocator;
 pub use super::alloc_api::{FrameAllocOptions, GlobalFrameAllocator};
@@ -13,13 +19,13 @@ use crate::mm::PAGE_SIZE;
 static USAGE: AtomicU64 = AtomicU64::new(0);
 const PEAK_SHIFT: u32 = u32::BITS;
 
-/// Returns the number of pages available after reserving the metadata array.
+/// Returns the maximum number of data pages, excluding the permanent slots.
 pub fn total_frames() -> usize {
     (super::max_paddr() - super::min_paddr()) / PAGE_SIZE
 }
 
 /// Charges pages handed to a caller, excluding internal cache refills.
-pub fn report_allocated(pages: usize) {
+fn report_allocated(pages: usize) {
     USAGE.update(Ordering::Relaxed, Ordering::Relaxed, |usage| {
         let used = u64::from(usage as u32) + pages as u64;
         let peak = (usage >> PEAK_SHIFT).max(used);
@@ -28,7 +34,7 @@ pub fn report_allocated(pages: usize) {
 }
 
 /// Stops charging pages returned by a caller, even if they remain cached.
-pub fn report_deallocated(pages: usize) {
+fn report_deallocated(pages: usize) {
     let old = USAGE.fetch_sub(pages as u64, Ordering::Relaxed);
     debug_assert!((old as u32 as usize) >= pages);
 }

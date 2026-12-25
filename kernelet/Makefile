@@ -569,6 +569,7 @@ stage-asterinas-workload: asterinas-initramfs
 endif
 # Pass workload values through the environment to preserve shell metacharacters in filters.
 stage-asterinas-workload: export ASTER_MEMORY_MIB := $(ASTER_MEMORY_MIB)
+stage-asterinas-workload: export ASTER_MEMORY_INITIAL_MIB := $(ASTER_MEMORY_INITIAL_MIB)
 stage-asterinas-workload:
 	@mkdir -p "$(BUILD)" "$(ASTER_NATIVE_STAGE)/modules" "$(ASTER_NATIVE_STAGE)/tests"
 	+@flock "$(BUILD)/.native-components.lock" $(MAKE) \

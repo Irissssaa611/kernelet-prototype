@@ -371,6 +371,14 @@ static int klet_image_cpu_local(struct klet_kind *kind)
 // Validate entry pointers before any sandbox maps or executes the image.
 static int klet_image_entry(struct klet_kind *kind)
 {
+	const u32 required = KLET_BOOT_IRQ_STACK | KLET_BOOT_SYSCALL_FRAME |
+			     KLET_BOOT_FIXED_GRANT | KLET_BOOT_DIRECT_FPU |
+			     KLET_BOOT_BALLOON;
+	const u32 supported = required | KLET_BOOT_PLATFORM_REQUIREMENTS |
+			      KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT |
+			      KLET_BOOT_DEFER_TLS | KLET_BOOT_VM_REPLACE |
+			      KLET_BOOT_VM_COPY_BATCH | KLET_BOOT_VM_COLLECT |
+			      KLET_BOOT_VM_MAP_BATCH;
 	const struct klet_image_segment *seg;
 	const struct klet_entry_table *entry;
 	const size_t offsets[] = {
@@ -379,7 +387,6 @@ static int klet_image_entry(struct klet_kind *kind)
 		offsetof(struct klet_entry_table, virq_entry),
 	};
 	unsigned int i, j;
-	u32 unsupported;
 
 	// Older ABIs can have a shorter table.
 	// Read only the common version first.
@@ -394,21 +401,10 @@ static int klet_image_entry(struct klet_kind *kind)
 	if (!klet_image_range(kind->entry_offset - seg->offset, sizeof(*entry),
 			      seg->filesz))
 		return -ENOEXEC;
-	unsupported = entry->boot_requirements &
-		      ~KLET_BOOT_PLATFORM_REQUIREMENTS;
-	unsupported &= ~(KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT |
-			 KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS |
-			 KLET_BOOT_SYSCALL_FRAME | KLET_BOOT_FIXED_GRANT |
-			 KLET_BOOT_VM_REPLACE | KLET_BOOT_VM_COPY_BATCH |
-			 KLET_BOOT_VM_COLLECT | KLET_BOOT_VM_MAP_BATCH |
-			 KLET_BOOT_DIRECT_FPU);
 	// Reject incompatible task, user context and grant layouts
 	// before the first carrier starts.
-	if (!entry->max_vcpus || unsupported ||
-	    !(entry->boot_requirements & KLET_BOOT_IRQ_STACK) ||
-	    !(entry->boot_requirements & KLET_BOOT_SYSCALL_FRAME) ||
-	    !(entry->boot_requirements & KLET_BOOT_FIXED_GRANT) ||
-	    !(entry->boot_requirements & KLET_BOOT_DIRECT_FPU))
+	if (!entry->max_vcpus || (entry->boot_requirements & ~supported) ||
+	    (entry->boot_requirements & required) != required)
 		return -ENOEXEC;
 	kind->max_vcpus = entry->max_vcpus;
 	kind->boot_requirements = entry->boot_requirements;

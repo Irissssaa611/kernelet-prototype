@@ -323,6 +323,9 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
                 deliver_fn(0, interrupted);
             }
         }
+        if pending & abi::VIRQ_BALLOON != 0 {
+            crate::irq::enter(crate::mm::frame::allocator::inflate, interrupted);
+        }
         if pending & abi::VIRQ_CONSOLE != 0 {
             crate::irq::enter(crate::console::notify_input, interrupted);
         }

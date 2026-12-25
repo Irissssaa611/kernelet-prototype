@@ -174,19 +174,21 @@ int main(void)
 	struct klet_exit ex;
 	struct termios raw;
 	int output = STDOUT_FILENO, flags;
-	unsigned int memory_mib, interactive;
+	unsigned int memory_mib, initial_mib, interactive;
 	FILE *config = fopen("/asterinas.conf", "re");
 
 	check(config != NULL, "open workload config");
-	check(fscanf(config, "%u %u %u %llu\n", &create.nr_vcpus, &memory_mib,
-		     &interactive, &create.max_tasks) == 4 &&
+	check(fscanf(config, "%u %u %u %llu %u\n", &create.nr_vcpus,
+		     &memory_mib, &interactive, &create.max_tasks,
+		     &initial_mib) == 5 &&
 		      create.nr_vcpus > 0 && create.nr_vcpus <= KLET_MAX_VCPUS,
 	      "read workload resources");
 	check(fgets(command, sizeof(command), config) && strchr(command, '\n'),
 	      "read kernel command line");
 	command[strcspn(command, "\n")] = 0;
 	fclose(config);
-	create.memory_initial = create.memory_max = (__u64)memory_mib << 20;
+	create.memory_initial = (__u64)initial_mib << 20;
+	create.memory_max = (__u64)memory_mib << 20;
 	create.cmdline_len = strlen(command);
 
 	sandbox_who = "launch-asterinas";

@@ -55,6 +55,7 @@ const KLET_BOOT_VM_COPY_BATCH: u32 = 1 << 11;
 const KLET_BOOT_VM_COLLECT: u32 = 1 << 12;
 const KLET_BOOT_VM_MAP_BATCH: u32 = 1 << 13;
 const KLET_BOOT_DIRECT_FPU: u32 = 1 << 14;
+const KLET_BOOT_BALLOON: u32 = 1 << 15;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -73,8 +74,8 @@ pub struct BootArgs {
     pub abi_version: u64,
     /// First sandbox physical address, also the base of the metadata array.
     pub grant_base: u64,
-    /// The length of the grant in bytes.
-    pub grant_len: u64,
+    /// Bytes backed at startup, including the permanent metadata array.
+    pub grant_initial_bytes: u64,
     /// Address of Linux's descriptor for host PFN zero.
     pub vmemmap_base: u64,
     /// Stride of the host's `struct page` array, in bytes.
@@ -123,6 +124,10 @@ pub struct BootArgs {
     pub realtime_tsc: u64,
     /// Seed from the host cryptographic RNG, fresh for this instance.
     pub rng_seed: [u8; 32],
+    /// Size of the reserved sandbox address range in bytes.
+    pub grant_max_bytes: u64,
+    /// Address of the shared balloon request and free page count.
+    pub balloon_shared: u64,
 }
 
 /// The vm_* services' errors, returned negated.
@@ -275,6 +280,13 @@ pub struct Services {
     /// Maps a sorted list of frames with uniform permissions. Returns the
     /// installed prefix or a negative error if no PTE was installed. May sleep.
     pub(crate) vm_map_batch: unsafe extern "C" fn(u64, *const VmPage, u64, u32) -> i64,
+    /// Maps ranges in array order, from high to low addresses within each.
+    /// Stops at the first failure and returns the number of pages mapped,
+    /// or a negative error if none were mapped. Never sleeps.
+    pub(crate) mem_assign: unsafe extern "C" fn(*const MemoryRange, usize) -> i64,
+    /// Submits the shared reclaim batch. Zero transfers ownership until Done.
+    /// A negative error leaves every page mapped. Never sleeps.
+    pub(crate) mem_reclaim: unsafe extern "C" fn() -> i64,
 }
 
 #[repr(C)]
@@ -402,6 +414,14 @@ pub const VIRQ_KICK: u32 = 1 << 1;
 pub const VIRQ_LINES: u32 = 1 << 2;
 /// Console input is available to read. Delivered to the boot vCPU.
 pub const VIRQ_CONSOLE: u32 = 1 << 3;
+pub(crate) const VIRQ_BALLOON: u32 = 1 << 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MemoryRange {
+    pub start: usize,
+    pub nr_pages: usize,
+}
 
 /// The one symbol the endovisor resolves in the kernelet image.
 #[unsafe(no_mangle)]
@@ -426,6 +446,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_VM_COLLECT
         | KLET_BOOT_VM_MAP_BATCH
         | KLET_BOOT_DIRECT_FPU
+        | KLET_BOOT_BALLOON
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

@@ -22,7 +22,7 @@ its entry table. A carrier enters through a syscall or resume hook.
 Native x86-64 syscalls can use a dedicated assembly entry.
 A separate hook checks interrupts returning to guest kernel code.
 
-When the first carrier arrives, the endovisor reserves a kernel virtual range for the rounded `memory_initial` grant and maps each 4 KiB page individually. Each page has a 64-byte metadata slot in the grant's prefix. vOSTD manages the remaining pages for frames and heap allocations. The endovisor keeps a private array of Linux pages to validate both the page index and host physical address passed to `vm_map`. It also uses this array to release the entire grant after exit and last close, even when the guest ran no destructors.
+At the first carrier's arrival the endovisor reserves `memory_max` bytes and maps `memory_initial` bytes. Every 4 KiB of capacity has a permanent 64-byte metadata slot in the grant's prefix. vOSTD manages the remaining pages for frames and heap allocations. The endovisor keeps a private array of Linux pages to validate both the page index and host physical address passed to `vm_map`. It also uses this array to release the entire grant after exit and last close, even when the guest ran no destructors.
 
 It depends on the patch (`../linux/patches`) and on nothing else that is not
 exported to modules, bar the one prototype it repeats for `flush_tlb_mm_range`.
@@ -63,6 +63,7 @@ Guest preemption guards and virtual IRQ masks cannot prevent this check.
 | `space.c` | tenant memory: a `VmSpace` as a Linux address space with one PFN-mapped area; the area's fault handlers; `vm_create`, `vm_destroy`, `vm_activate`, `vm_map`, `vm_unmap`, `vm_protect`, `vm_flush`, `vm_wait`, `vm_wake`; adoption (`klet_space_adopt`) and `klet_leave_space` | [Tenant memory], [vOSTD memory management] |
 | `watch.c` | the virtual clock | [Virtual interrupts] |
 | `irq_return.c` | termination, scheduling and virtual IRQ delivery on return to guest kernel code | [Virtual interrupts], [Processor sharing] |
+| `balloon.c` | nonblocking page assignment, one shared Linux shrinker and asynchronous batch reclaim | [Resizing the grant](../book/src/design/the-kernelet-abi.md#resizing-the-grant) |
 | `slice.c` | time slice grants, early returns and revocation | [Processor sharing] |
 | `sched.c` | the preempt notifiers (`klet_sched_in`/`out`: publishing the vCPU record pointer, arming the watch, accounting for stolen time) and `vcpu_on_spin` | [Tasks and virtual CPUs], [Virtual interrupts], [Processor sharing] |
 | `evict.c` | the eviction sweep: taking a processor back from kernelet code of a dying sandbox, armed by every end of a sandbox while it has carriers | [Stopping a kernelet] |

@@ -79,6 +79,7 @@ enum {
 	KLET_BOOT_SYSCALL_FRAME = 1U << 7,
 	KLET_BOOT_FIXED_GRANT = 1U << 8,
 	KLET_BOOT_DIRECT_FPU = 1U << 14,
+	KLET_BOOT_BALLOON = 1U << 15,
 };
 
 enum {
@@ -141,6 +142,7 @@ static void malformed_images(int sys_fd, const char *path)
 		OLD_SYSCALL_FRAME_ABI,
 		OLD_GRANT_ABI,
 		OLD_FPU_ABI,
+		OLD_BALLOON_ABI,
 		WRITABLE_RELOCATIONS,
 		BAD_LOCAL_START,
 		BAD_LOCAL_ALIGN,
@@ -173,6 +175,7 @@ static void malformed_images(int sys_fd, const char *path)
 		"image without the syscall frame contract",
 		"image without the fixed grant contract",
 		"image without the direct FPU contract",
+		"image without balloon services",
 		"writable relocation table",
 		"unaligned CPU-local template",
 		"invalid CPU-local alignment",
@@ -361,7 +364,8 @@ static void malformed_images(int sys_fd, const char *path)
 		case OLD_STACK_ABI:
 		case OLD_SYSCALL_FRAME_ABI:
 		case OLD_GRANT_ABI:
-		case OLD_FPU_ABI: {
+		case OLD_FPU_ABI:
+		case OLD_BALLOON_ABI: {
 			// Clear one mandatory bit in the entry's boot requirements.
 			static const Elf64_Word masks[] = {
 				[OLD_STACK_ABI] = KLET_BOOT_IRQ_STACK,
@@ -369,6 +373,7 @@ static void malformed_images(int sys_fd, const char *path)
 					KLET_BOOT_SYSCALL_FRAME,
 				[OLD_GRANT_ABI] = KLET_BOOT_FIXED_GRANT,
 				[OLD_FPU_ABI] = KLET_BOOT_DIRECT_FPU,
+				[OLD_BALLOON_ABI] = KLET_BOOT_BALLOON,
 			};
 			size_t entry = ph[writable].p_offset + eh->e_entry -
 				       ph[writable].p_vaddr;
@@ -1119,6 +1124,10 @@ int main(int argc, char **argv)
 		"KLET_CREATE refuses memory_initial above the grant limit (EINVAL)");
 	refused(create(sys_fd, kind, 1, 4 << 20, 2 << 20, 0, 0), EINVAL,
 		"KLET_CREATE refuses memory_initial above memory_max (EINVAL)");
+	refused(create(sys_fd, kind, 1, 4 << 20, KLET_GRANT_MAX + 1, 0, 0),
+		EINVAL, "KLET_CREATE refuses a maximum over 4 GiB");
+	refused(create(sys_fd, kind, 1, 2 << 20, 128 << 20, 0, 0), EINVAL,
+		"KLET_CREATE requires space beyond the metadata array");
 	refused(create(sys_fd, kind, 1, 4 << 20, 4 << 20, KLET_CMDLINE_MAX + 1,
 		       0),
 		EINVAL,

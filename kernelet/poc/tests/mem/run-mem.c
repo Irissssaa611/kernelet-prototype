@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -171,7 +172,10 @@ static int wait_kmsg(const char *needle, int timeout_s)
 			}
 			if (errno == EPIPE)
 				continue;
-			break;
+			outf("RUN-MEM: read /dev/kmsg waiting for %s: %s\n",
+			     needle, strerror(errno));
+			close(fd);
+			return -1;
 		}
 		rec[n] = 0;
 		if (strstr(rec, needle)) {
@@ -181,6 +185,7 @@ static int wait_kmsg(const char *needle, int timeout_s)
 			return 0;
 		}
 	}
+	outf("RUN-MEM: timed out waiting for %s\n", needle);
 	close(fd);
 	return -1;
 }
@@ -331,6 +336,70 @@ static void stop_and_continue(long pid)
 
 static char mode[64];
 
+// Trigger Linux reclaim and acknowledge the observed shrink before regrowth.
+static int observe_balloon(struct sandbox *sb, const char *phase,
+			   unsigned int expected_mib)
+{
+	struct klet_stats st = {};
+	unsigned long long before;
+	char marker[64];
+	int fd, i;
+
+	snprintf(marker, sizeof(marker), "BALLOON-READY-%s", phase);
+	if (wait_kmsg(marker, 30))
+		return -1;
+	if (ioctl(sb->fd, KLET_GET_STATS, &st)) {
+		outf("RUN-MEM: %s KLET_GET_STATS before reclaim: %s\n", phase,
+		     strerror(errno));
+		return -1;
+	}
+	before = st.memory_granted;
+	if (before != ((unsigned long long)expected_mib << 20)) {
+		outf("RUN-MEM: %s expected %u MiB, got %llu KiB\n", phase,
+		     expected_mib, before >> 10);
+		return -1;
+	}
+	fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
+	if (fd < 0) {
+		outf("RUN-MEM: %s open drop_caches: %s\n", phase,
+		     strerror(errno));
+		return -1;
+	}
+	ssize_t n = write(fd, "2", 1);
+	if (n != 1) {
+		outf("RUN-MEM: %s write drop_caches: %s\n", phase,
+		     n < 0 ? strerror(errno) : "short write");
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	for (i = 0; i < 150; i++) {
+		usleep(10000);
+		if (ioctl(sb->fd, KLET_GET_STATS, &st)) {
+			outf("RUN-MEM: %s KLET_GET_STATS during reclaim: %s\n",
+			     phase, strerror(errno));
+			return -1;
+		}
+		if (st.memory_granted && st.memory_granted < before) {
+			outf("MEM-CHECK ok balloon shrink %llu -> %llu KiB\n",
+			     before >> 10, st.memory_granted >> 10);
+			n = write(sb->fd, "+", 1);
+			if (n != 1) {
+				outf("RUN-MEM: %s send reclaim acknowledgment: %s\n",
+				     phase,
+				     n < 0 ? strerror(errno) : "short write");
+				return -1;
+			}
+			snprintf(marker, sizeof(marker), "BALLOON-ACK-%s",
+				 phase);
+			return wait_kmsg(marker, 10);
+		}
+	}
+	outf("RUN-MEM: %s reclaim timed out, %llu -> %llu KiB\n", phase,
+	     before >> 10, st.memory_granted >> 10);
+	return -1;
+}
+
 /* What the mode does while the sandbox runs: called once every carrier is forked. */
 static void observe_carriers(struct sandbox *sb)
 {
@@ -431,10 +500,23 @@ int main(void)
 	sandbox_opts_init(&opt.carriers);
 	opt.cgroup = CGROUP;
 	opt.kernel_log = 1;
+	if (!strcmp(mode, "balloon") &&
+	    (sscanf(cmdline, "mode=balloon max_mib=%u", &opt.memory_max_mib) !=
+		     1 ||
+	     opt.memory_max_mib < 8 || opt.memory_max_mib % 2)) {
+		out("RUN-MEM: BALLOON_MAX_MIB must be an even number of at least 8 MiB\n");
+		return 1;
+	}
 
 	sys_fd = open_system();
 	register_kind(sys_fd, "mem", IMAGE_PATH);
 	experiment_start(&sb, sys_fd, "mem", nr_vcpus, cmdline, &opt);
+	if (!strcmp(mode, "balloon") &&
+	    (observe_balloon(&sb, "INITIAL", 4) ||
+	     observe_balloon(&sb, "FULL", opt.memory_max_mib))) {
+		out("MEM-CHECK FAIL balloon reclaim\n");
+		ioctl(sb.fd, KLET_KILL, &(__u32){ 1 });
+	}
 	observe_carriers(&sb);
 	status = experiment_finish(&sb);
 	close(sys_fd);

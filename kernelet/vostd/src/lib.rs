@@ -4,7 +4,7 @@
 //!
 //! Kernels import this crate as `ostd`. It implements a subset of Asterinas's
 //! OSTD API and shares the frame and heap implementations with OSTD.
-//! The [`klet`] module and fixed-grant statistics in [`mm::frame::allocator`]
+//! The [`klet`] module and grant statistics in [`mm::frame::allocator`]
 //! are specific to kernelets.
 //!
 //! Where real OSTD talks to hardware, vOSTD talks to the host through the service
@@ -99,8 +99,8 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     task::preempt::cpu_local::unmask_without_delivery();
 
     time::init(args.tsc_khz);
-    // SAFETY: Only the boot CPU enters here. The endovisor retains the exclusive
-    // mapping and all descriptor links until the last carrier exits.
+    // SAFETY: Only the boot CPU enters here. The endovisor keeps the slot
+    // array and balloon record mapped until the last carrier exits.
     unsafe { mm::frame::meta::init(args) };
     arch::cpu::context::init_fpu(args);
 
@@ -132,7 +132,7 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
 
     crate::early_println!(
         "vOSTD up: grant {} KiB, linear map {:#x}, {} vCPU(s), tsc {} kHz, fpu area {} B",
-        args.grant_len / 1024,
+        args.grant_initial_bytes / 1024,
         args.linear_map_base,
         args.nr_vcpus,
         args.tsc_khz,

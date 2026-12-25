@@ -61,6 +61,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_VM_COLLECT BIT(12)
 #define KLET_BOOT_VM_MAP_BATCH BIT(13)
 #define KLET_BOOT_DIRECT_FPU BIT(14)
+#define KLET_BOOT_BALLOON BIT(15)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
@@ -138,17 +139,27 @@ struct klet_mem_stats {
 // The grant begins with one slot per 4 KiB page, including the array itself.
 // Only the endovisor writes `page`. vOSTD owns the remaining bytes.
 struct klet_meta_slot {
-	u8 vostd[56];
+	u8 storage[40];
+	u32 ref_count;
+	u8 vostd[12];
 	struct page *page;
 };
 
 static_assert(sizeof(struct klet_meta_slot) == 64);
 static_assert(offsetof(struct klet_meta_slot, page) == 56);
 
+// A permanent slot for every page, including the metadata pages themselves.
+static inline unsigned long klet_grant_meta_pages(u64 max_bytes)
+{
+	unsigned long pages = max_bytes >> PAGE_SHIFT;
+
+	return DIV_ROUND_UP(pages * sizeof(struct klet_meta_slot), PAGE_SIZE);
+}
+
 struct klet_boot_args {
 	u64 abi_version;
 	u64 grant_base;
-	u64 grant_len;
+	u64 grant_initial_bytes;
 	u64 vmemmap_base;
 	u64 sizeof_struct_page;
 	u64 linear_map_base;
@@ -174,6 +185,8 @@ struct klet_boot_args {
 	u64 initramfs_ptr, initramfs_len;
 	u64 realtime_ns, realtime_tsc;
 	u8 rng_seed[32];
+	u64 grant_max_bytes;
+	u64 balloon_shared;
 };
 
 // The first fifteen words of x86-64 pt_regs, in the same order.
@@ -247,6 +260,7 @@ struct klet_vcpu_rec {
 /* The summary bit for device lines. No device currently raises it. */
 #define KLET_VIRQ_LINES (1u << 2)
 #define KLET_VIRQ_CONSOLE (1u << 3)
+#define KLET_VIRQ_BALLOON (1u << 4)
 
 #define KLET_VM_BATCH_MAX 60
 
@@ -306,6 +320,8 @@ struct klet_services {
 	// Install a sorted list into empty slots and return the installed prefix.
 	s64 (*vm_map_batch)(u64 space, const struct klet_vm_page *entries,
 			    u64 count, u32 prot);
+	s64 (*mem_assign)(const struct kernelet_range *ranges, u64 nr);
+	s64 (*mem_reclaim)(void);
 };
 
 struct klet_entry_table {
@@ -614,6 +630,21 @@ enum klet_agent_channel {
 	KLET_AGENT_CHANNELS,
 };
 
+#define KLET_RECLAIM_RANGES 16
+#define KLET_RECLAIM_PAGES 512
+
+// Shared with vOSTD.
+struct klet_balloon {
+	atomic_long_t free_pages;
+	atomic_long_t low;
+	// Bits 0 and 1 hold Empty (0), Busy (1) or Done (2).
+	// The upper bits hold the next request's page count. A scan can post
+	// it during Done, so vOSTD clears only the phase when collecting.
+	atomic_long_t state;
+	unsigned long nr_ranges;
+	struct kernelet_range ranges[KLET_RECLAIM_RANGES];
+};
+
 struct klet_inst {
 	refcount_t refs; /* the sandbox file's, and each carrier record's */
 	struct klet_kind *kind;
@@ -633,6 +664,14 @@ struct klet_inst {
 	struct page **grant_pages;
 	struct klet_meta_slot *grant_meta;
 	struct vm_struct *grant_area;
+	struct cgroup_subsys_state *grant_css;
+	atomic_long_t granted_pages;
+	struct klet_balloon balloon;
+	// Only the endovisor can change a submitted batch.
+	atomic_t reclaim_active;
+	struct list_head reclaim_link;
+	unsigned int nr_reclaim;
+	struct kernelet_range reclaim[KLET_RECLAIM_RANGES];
 	struct klet_boot_args boot;
 
 	unsigned int nr_vcpus;
@@ -767,6 +806,12 @@ static inline bool klet_in_kernelet(struct klet_carrier *c)
 }
 
 struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index);
+int klet_balloon_init(void);
+void klet_balloon_exit(void);
+void klet_balloon_drain(struct klet_inst *inst);
+s64 klet_mem_assign(struct klet_inst *inst, const struct kernelet_range *ranges,
+		    u64 nr);
+s64 klet_mem_reclaim(struct klet_inst *inst);
 bool klet_owns_frame(const struct klet_inst *inst, u64 host_paddr,
 		     u64 page_index);
 
@@ -808,6 +853,8 @@ enum klet_svc_op {
 	KLET_SVC_VM_COPY_BATCH,
 	KLET_SVC_VM_COLLECT,
 	KLET_SVC_VM_MAP_BATCH,
+	KLET_SVC_MEM_ASSIGN,
+	KLET_SVC_MEM_RECLAIM,
 };
 
 /*

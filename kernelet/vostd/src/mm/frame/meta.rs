@@ -5,7 +5,7 @@
 use core::{
     cell::UnsafeCell,
     mem::{MaybeUninit, offset_of},
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 pub(super) use super::metadata::get_slot;
@@ -28,15 +28,14 @@ pub(super) const REF_COUNT_UNUSED: u32 = u32::MAX;
 pub(super) const REF_COUNT_UNIQUE: u32 = u32::MAX - 1;
 pub(super) const REF_COUNT_MAX: u32 = i32::MAX as u32;
 
-// Mirrors struct klet_meta_slot. The endovisor owns the last word and
-// never changes it while any carrier can still execute the image.
+// The endovisor changes the last word only while the balloon owns this slot.
 #[repr(C, align(64))]
 pub(in crate::mm) struct MetaSlot {
     pub(super) storage: UnsafeCell<MaybeUninit<[u8; FRAME_METADATA_MAX_SIZE]>>,
     pub(super) ref_count: AtomicU32,
     pub(super) in_list: AtomicListId,
     pub(super) vtable_ptr: UnsafeCell<MaybeUninit<core::ptr::DynMetadata<dyn AnyFrameMeta>>>,
-    page: Vaddr,
+    page: AtomicUsize,
 }
 
 const _: () = {
@@ -74,17 +73,18 @@ fn grant() -> &'static Grant {
 /// # Safety
 ///
 /// Call once on vCPU 0 before any allocation.
-/// The endovisor must supply zeroed, exclusively owned pages with stable
-/// descriptor links and keep the grant mapped for the lifetime of the image.
+/// The endovisor supplies a zeroed initial grant and keeps the slot array
+/// and shared balloon record mapped for the lifetime of the image.
 pub(crate) unsafe fn init(args: &BootArgs) {
     let base = args.grant_base as usize;
-    let len = args.grant_len as usize;
+    let len = args.grant_max_bytes as usize;
+    let initial = args.grant_initial_bytes as usize;
     let end = base.checked_add(len).expect("grant address overflow");
     assert!(base != 0 && base.is_multiple_of(PAGE_SIZE));
     assert!(len.is_multiple_of(PAGE_SIZE));
     let count = len / PAGE_SIZE;
     let reserved = (count * size_of::<MetaSlot>()).next_multiple_of(PAGE_SIZE);
-    assert!(reserved < len);
+    assert!(reserved < initial && initial <= len && initial.is_multiple_of(PAGE_SIZE));
     let page_stride = args.sizeof_struct_page as usize;
     assert!(page_stride >= BACK_PTR_OFFSET + size_of::<Vaddr>());
     assert!(page_stride.is_multiple_of(align_of::<Vaddr>()));
@@ -96,7 +96,8 @@ pub(crate) unsafe fn init(args: &BootArgs) {
 
     // The host has zeroed in_list and initialized page. The other private
     // fields may remain uninitialized until the frame is first acquired.
-    for i in reserved / PAGE_SIZE..count {
+    // The remaining slots stay busy (zero) until mem_assign succeeds.
+    for i in reserved / PAGE_SIZE..initial / PAGE_SIZE {
         // SAFETY: All slots lie in the reserved prefix and no other CPU
         // can access them yet. The prefix itself stays inaccessible to get_slot.
         let slot = unsafe { &*(base as *const MetaSlot).add(i) };
@@ -104,7 +105,9 @@ pub(crate) unsafe fn init(args: &BootArgs) {
     }
     MIN_PADDR.store(base + reserved, Ordering::Relaxed);
     MAX_PADDR.store(end, Ordering::Relaxed);
-    allocator::get_global_frame_allocator().add_free_memory(base + reserved, len - reserved);
+    // SAFETY: The boot contract keeps the shared record valid. No data
+    // pages have been handed to the allocator yet.
+    unsafe { allocator::init(args, base + reserved, base + initial, end) };
 }
 
 pub(super) mod mapping {
@@ -128,6 +131,7 @@ pub(in crate::mm) fn to_host(paddr: Paddr) -> (HostPaddr, usize) {
     let slot = get_slot(paddr).expect("mapping outside the data pages");
     let offset = slot
         .page
+        .load(Ordering::Acquire)
         .checked_sub(grant.vmemmap)
         .expect("invalid Linux page");
     assert!(offset.is_multiple_of(grant.page_stride));
@@ -149,7 +153,7 @@ pub(in crate::mm) unsafe fn from_host(host: HostPaddr) -> Paddr {
     let grant = grant();
     let page = grant.vmemmap + host.0 / PAGE_SIZE * grant.page_stride;
     // SAFETY: The caller guarantees a live descriptor and the host owns
-    // this word exclusively from grant initialization through teardown.
+    // this word exclusively while the frame has a mapping reference.
     let back = unsafe { *((page + BACK_PTR_OFFSET) as *const Vaddr) };
     let offset = back
         .checked_sub(grant.base)
@@ -159,7 +163,11 @@ pub(in crate::mm) unsafe fn from_host(host: HostPaddr) -> Paddr {
     assert!(index < (super::max_paddr() - grant.base) / PAGE_SIZE);
     let paddr = grant.base + index * PAGE_SIZE;
     let slot = get_slot(paddr).expect("leaf maps reserved metadata");
-    assert_eq!(slot.page, page, "inconsistent grant links");
+    assert_eq!(
+        slot.page.load(Ordering::Acquire),
+        page,
+        "inconsistent grant links"
+    );
     assert!((1..REF_COUNT_MAX).contains(&slot.ref_count.load(Ordering::Acquire)));
     OWNER_CHECKS.fetch_add(1, Ordering::Relaxed);
     paddr

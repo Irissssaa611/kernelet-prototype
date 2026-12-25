@@ -91,7 +91,9 @@ The host in this book is **Linux**. The project builds Linux 6.16 for x86-64 wit
 
 The book runs five small teaching kernels as kernelets inside that Linux. Through them it exercises the hardest parts of OSTD's interface with the real Linux mechanisms. The first is a teaching example from the Asterinas project, run **with its source unchanged**: a kernel of about a hundred lines of safe Rust that runs one user program and serves its two system calls, `write` and `exit`. The other four, written for Kernelet, exercise what the hundred lines do not reach: a scheduler of the kernelet's own, the host taking a processor back from kernel code, exceptions and being stopped, and a tenant address space under load. A sixth kernel tests the PIE image format by running concurrent instances with shared code and private state.
 
-The endovisor gives each sandbox a fixed **grant** of RAM at startup. It rounds the holder's request up to a multiple of 2 MiB and accepts grants up to 4 GiB. The grant holds the sandbox's page metadata, kernel heap and tenant data pages. The kernel image has its own mapping. Sandboxes of the same kind can run concurrently, sharing physical code pages while keeping their writable data private. The tests exercise this separation without proving isolation against every possible kernel bug. Device attachment remains unsupported.
+The holder chooses an initial size (`memory_initial`) and a maximum (`memory_max`) for the sandbox's **grant** of RAM. The endovisor rounds both up to multiples of 2 MiB, up to 4 GiB. Linux backs the initial grant at startup. As demand changes, the sandbox can grow to the maximum or return free pages to Linux.
+
+The grant holds the sandbox's page metadata, kernel heap and tenant data pages. The kernel image has its own mapping. Sandboxes of the same kind can run concurrently, sharing physical code pages while keeping their writable data private. The tests exercise this separation without proving isolation against every possible kernel bug. Device attachment remains unsupported.
 
 The teaching kernels and the Asterinas kernel use the same OSDK frame and heap allocators with vOSTD. The memory test kernel also uses a small instrumentation module to read counters and slow one service down.
 
@@ -109,7 +111,7 @@ These are used in one sense throughout the book.
 | **endovisor** | the component of the host kernel that creates, serves and destroys kernelets. *Endo-* because it sits inside the host kernel, beside the kernelets, where a hypervisor sits beneath its guests. In this book, a Linux kernel module |
 | **vOSTD** | the framework inside a kernelet: OSTD's interface with a different implementation underneath |
 | **service table** | the fixed list of host functions vOSTD may call; its only way to call the host |
-| **grant** | a sandbox's fixed RAM allocation, shared by its page metadata, heap and frame allocations |
+| **grant** | a sandbox's RAM for page metadata, heap and frame allocations, with a fixed maximum and variable host backing |
 | **[virtual CPU](../design/tasks-and-virtual-cpus.md)** | one of the fixed number of processors a kernelet is given when it is created; the kernelet schedules its tasks on them as a kernel does on real processors |
 | **[carrier](../design/carriers.md)** | a Linux task (Linux's word for a thread) that carries one of a kernelet's virtual CPUs: Linux schedules the task, and the kernelet runs its own code and the tenant's programs on it |
 | **[kernelet runtime](../design/the-endovisor-uapi.md#the-holder-runtime)** | the host program that creates and configures sandboxes, as a container runtime does |

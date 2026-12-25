@@ -2,7 +2,7 @@
 
 vOSTD provides the OSTD API for kernels running as kernelets on Linux. Asterinas depends on the `vostd` package and registers the OSDK frame and heap allocators in [`aster-core`](../../kernel/core/src/vm/mod.rs). The teaching kernels use [`poc-ostd`](../poc/kernels/ostd/README.md) as `ostd`. It reexports vOSTD and registers the same allocators, so the [100-line kernel](../poc/kernels/hello/README.md) builds unchanged.
 
-vOSTD implements a subset of Asterinas's OSTD API. The shared frame and heap code provides the same allocation and ownership interfaces on both platforms. The `ostd::klet` module exposes kernelet-specific services and test hooks. The fixed-grant counters `total_frames`, `frames_in_use` and `peak_frames_in_use` in `ostd::mm::frame::allocator` are also vOSTD extensions.
+vOSTD implements a subset of Asterinas's OSTD API. The shared frame and heap code provides the same allocation and ownership interfaces on both platforms. The `ostd::klet` module exposes kernelet-specific services and test hooks. The grant counters `total_frames`, `frames_in_use` and `peak_frames_in_use` in `ostd::mm::frame::allocator` are also vOSTD extensions.
 
 Where real OSTD talks to hardware, vOSTD talks to the endovisor through the
 image ABI (`src/abi.rs`): a table of services the kernelet may call, a table
@@ -64,7 +64,7 @@ switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 | `src/task/scheduler/` | scheduler injection, `might_preempt`, `reschedule`, `vcpu_idle_loop`, the default FIFO scheduler, and OSTD's shared task scheduling information | [Tasks and virtual CPUs] |
 | `src/task/utils.rs` | task helper shared with OSTD | – |
 | `src/timer/mod.rs`, `src/timer/jiffies.rs` | tick callbacks, run by the TICK virtual interrupt; `Jiffies` computed from the clock | [Virtual interrupts] |
-| [`src/mm/mod.rs`](src/mm/README.md) | sandbox addresses (`Paddr`) in the fixed grant and host physical addresses (`HostPaddr`) in Linux page tables | [Kernelet ABI] |
+| [`src/mm/mod.rs`](src/mm/README.md) | sandbox addresses (`Paddr`) in the reserved range and host physical addresses (`HostPaddr`) in Linux page tables | [Kernelet ABI] |
 | [`src/mm/frame/`](src/mm/frame/README.md) | grant layout, page metadata, frame ownership, allocation and accounting | [Kernelet ABI], [vOSTD memory management] |
 | [`src/mm/heap/`](src/mm/heap/README.md) | OSTD's Rust allocation dispatcher, slabs and heap slots backed by grant pages | [Kernelet ABI] |
 | `src/mm/backend.rs` | `Backend`: one Linux address space, and the `vm_*` services that change it | [Tenant memory] |
