@@ -6,7 +6,8 @@
 // reads that exact message back before sending the next, then SHUT_WR and EOF.
 // Message size affects local calls only. Pair source with sink; roundtrip with
 // echo. --bytes is an exact bound; --seconds is checked between messages.
-// All reports go to stderr; PASS requires clean EOF and verified byte contents.
+// All reports go to stderr; PASS requires clean EOF. Default mode verifies bytes;
+// --fast pre-fills buffers and omits generation/verification in the timed region.
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -127,9 +128,10 @@ int main(int argc, char **argv)
 	const char *usage =
 		"Usage: PROGRAM {sink|source|echo|roundtrip} "
 		"{listen PORT|connect CID PORT} [--bytes N|--seconds N] "
-		"[--size N]\nDefault: 256 MiB, message size 65536. "
+		"[--size N] [--fast]\nDefault: 256 MiB, message size 65536. "
 		"Sink/echo end at peer EOF.\n";
-	int server, fd, index, source, echo, roundtrip;
+	int server, fd, index, source, echo, roundtrip, fast = 0;
+	uint64_t roundtrips = 0;
 	uint64_t cid = 0, port, limit = 256ULL * 1024 * 1024, total = 0;
 	size_t size = 65536;
 	double seconds = 0, start, elapsed;
@@ -159,6 +161,11 @@ int main(int argc, char **argv)
 	if (cid >= UINT32_MAX || !port || port >= UINT32_MAX)
 		return 2;
 	while (index < argc) {
+		if (!strcmp(argv[index], "--fast")) {
+			fast = 1;
+			index++;
+			continue;
+		}
 		if (index + 1 == argc)
 			return 2;
 		uint64_t n = number(argv[index + 1]);
@@ -183,13 +190,16 @@ int main(int argc, char **argv)
 	reply = malloc(size);
 	if (!buf || !reply)
 		fail("malloc");
+	// Fault in and initialize buffers before the timed region.
+	memset(buf, 0xa5, size);
+	memset(reply, 0, size);
 	fd = endpoint(server, cid, port);
 	start = now();
 	if (source || roundtrip) {
 		while (total < limit && (!seconds || now() - start < seconds)) {
 			size_t n = limit - total < size ? limit - total : size;
 
-			for (size_t j = 0; j < n; j++)
+			for (size_t j = 0; !fast && j < n; j++)
 				buf[j] = (total + j) % 251;
 			send_all(fd, buf, n);
 			if (roundtrip) {
@@ -203,10 +213,11 @@ int main(int argc, char **argv)
 					}
 					got += r;
 				}
-				if (memcmp(buf, reply, n)) {
+				if (!fast && memcmp(buf, reply, n)) {
 					errno = EILSEQ;
 					fail("echo contents");
 				}
+				roundtrips++;
 			}
 			total += n;
 		}
@@ -224,7 +235,7 @@ int main(int argc, char **argv)
 			if (echo) {
 				send_all(fd, buf, n);
 			} else {
-				for (ssize_t j = 0; j < n; j++) {
+				for (ssize_t j = 0; !fast && j < n; j++) {
 					if (buf[j] != (total + j) % 251) {
 						fprintf(stderr,
 							"FAIL vsock-bench offset=%" PRIu64
@@ -246,8 +257,9 @@ int main(int argc, char **argv)
 	close(fd);
 	fprintf(stderr,
 		"PASS vsock-bench mode=%s bytes=%" PRIu64
-		" seconds=%.6f MiB/s=%.3f size=%zu\n",
-		argv[1], total, elapsed, total / 1048576.0 / elapsed, size);
+		" seconds=%.6f MiB/s=%.3f size=%zu fast=%d roundtrips/s=%.3f\n",
+		argv[1], total, elapsed, total / 1048576.0 / elapsed, size,
+		fast, roundtrips / elapsed);
 	free(buf);
 	free(reply);
 	return 0;

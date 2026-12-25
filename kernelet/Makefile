@@ -584,6 +584,9 @@ stage-asterinas-workload:
 	cp $(ENDOVISOR_KO) "$(ASTER_NATIVE_STAGE)/modules/"
 	echo endovisor.ko > "$(ASTER_NATIVE_STAGE)/modules/order"
 	cp $(BUILD)/launch-asterinas "$(ASTER_NATIVE_STAGE)/tests/10-native"
+	$(if $(ASTER_HOST_TEST),cp $(BUILD)/launch-asterinas "$(ASTER_NATIVE_STAGE)/vsock-launch")
+	$(if $(ASTER_HOST_TEST),cp "$(ASTER_HOST_TEST)" "$(ASTER_NATIVE_STAGE)/tests/10-native")
+	$(if $(ASTER_HOST_BENCH),cp "$(ASTER_HOST_BENCH)" "$(ASTER_NATIVE_STAGE)/klet-vsock-bench")
 	@if ! test "$(ASTER_NATIVE_ARCHIVE)" -ef "$(ASTER_NATIVE_STAGE)/native.cpio"; then \
 	  cp --remove-destination --reflink=auto "$(ASTER_NATIVE_ARCHIVE)" "$(ASTER_NATIVE_STAGE)/native.cpio"; \
 	fi
@@ -591,7 +594,7 @@ stage-asterinas-workload:
 	python3 tools/asterinas/run-asterinas.py configure "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_ARCHIVE)"
 	$(MAKE) initramfs STAGE="$(ASTER_NATIVE_STAGE)" INIT="$(ASTER_NATIVE_RUN)/init" INITRAMFS="$(ASTER_NATIVE_RUN)/host.cpio.gz" \
 	  INITRAMFS_LIST="$(ASTER_NATIVE_RUN)/host.list" \
-	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image native.cpio asterinas.conf tests/10-native'
+	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image native.cpio asterinas.conf tests/10-native $(if $(ASTER_HOST_TEST),vsock-launch) $(if $(ASTER_HOST_BENCH),klet-vsock-bench)'
 
 asterinas:
 	@mkdir -p "$(ASTER_NATIVE_RUN)"
@@ -772,3 +775,26 @@ typedio-block-archive: $(ASTER_FIXTURES)/typedio-block $(TYPEDIO_BLOCK_FIXTURES)
 typedio-block-test: export ASTER_BLOCK := $(ASTER_BLOCK)
 typedio-block-test: typedio-block-archive
 	+python3 test/integration/test-typedio-block.py --make '$(MAKE)' --build '$(BUILD)'
+
+# AF_VSOCK fixtures and benchmark tools share the same guest ABI as native Linux.
+TYPEDIO_VSOCK_FIXTURES := $(BUILD)/typedio-vsock
+.PHONY: typedio-vsock-archive typedio-vsock-test typedio-vsock-bench
+typedio-vsock-archive: $(GEN_INIT_CPIO)
+	$(MAKE) -C endovisor/userspace
+	mkdir -p $(TYPEDIO_VSOCK_FIXTURES)
+	printf '%s\n' 'dir /dev 0755 0 0' 'file /init $(BUILD)/vsock-tools/typedio-vsock-guest 0755 0 0' > $(TYPEDIO_VSOCK_FIXTURES)/guest.list
+	$(GEN_INIT_CPIO) $(TYPEDIO_VSOCK_FIXTURES)/guest.list > $(TYPEDIO_VSOCK_FIXTURES)/guest.cpio
+
+typedio-vsock-test: typedio-vsock-archive
+	+python3 test/integration/test-typedio-vsock.py --make '$(MAKE)' --build '$(BUILD)'
+
+.PHONY: typedio-vsock-bench-archive
+typedio-vsock-bench-archive: $(GEN_INIT_CPIO)
+	$(MAKE) -C endovisor/userspace
+	mkdir -p $(TYPEDIO_VSOCK_FIXTURES)
+	printf '%s\n' 'dir /dev 0755 0 0' 'file /init $(BUILD)/vsock-tools/typedio-vsock-bench-guest 0755 0 0' \
+	  'file /vsock_bench $(BUILD)/vsock-tools/vsock_bench 0755 0 0' > $(TYPEDIO_VSOCK_FIXTURES)/bench.list
+	$(GEN_INIT_CPIO) $(TYPEDIO_VSOCK_FIXTURES)/bench.list > $(TYPEDIO_VSOCK_FIXTURES)/bench.cpio
+
+typedio-vsock-bench: typedio-vsock-bench-archive
+	+python3 test/integration/bench-typedio-vsock.py --make '$(MAKE)' --build '$(BUILD)' --cpus '$(SMP)'

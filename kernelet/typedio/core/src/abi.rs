@@ -199,3 +199,23 @@ pub const fn endpoint_digest(producer: bool) -> u64 {
         },
     ))
 }
+
+/// PIPE_COPY(endpoint, PipeCopy*, 0, 0): reserve, tenant copy, and commit in one
+/// service. At most 1 MiB and one contiguous ring prefix per call. flags bit 0
+/// selects production (otherwise consumption); bit 1 requests consume/peek.
+/// Input bytes/fault/status must be zero. Output bytes counts copied bytes;
+/// status is a positive commit errno (zero on success), fault is an x86 page
+/// fault error code or u64::MAX on success. Copy faults commit their successful
+/// prefix; the image resolves the fault and can retry the remaining suffix.
+/// No reservation survives the call. The copy itself never sleeps.
+pub const PIPE_COPY: u64 = 17;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PipeCopy {
+    pub address: u64,
+    pub len: u64,
+    pub bytes: u64,
+    pub fault: u64,
+    pub flags: u32,
+    pub status: i32,
+}

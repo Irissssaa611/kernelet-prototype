@@ -185,6 +185,13 @@ impl<'a> VmWriterArray<'a> {
 
 /// Trait defining the read behavior for a collection of [`VmReader`]s.
 pub(crate) trait MultiRead: ReadCString {
+    /// Transfers one contiguous prefix directly into a TypedIO pipe.
+    #[cfg(feature = "kernelet")]
+    fn read_pipe(
+        &mut self,
+        pipe: &mut typed_io::Producer,
+    ) -> Result<usize, typed_io::TransportError>;
+
     /// Reads the exact number of bytes required to exhaust `self` or fill `writer`,
     /// accumulating total bytes read.
     ///
@@ -213,6 +220,14 @@ pub(crate) trait MultiRead: ReadCString {
 
 /// Trait defining the write behavior for a collection of [`VmWriter`]s.
 pub(crate) trait MultiWrite {
+    /// Transfers one contiguous prefix directly from a TypedIO pipe.
+    #[cfg(feature = "kernelet")]
+    fn write_pipe(
+        &mut self,
+        pipe: &mut typed_io::Consumer,
+        peek: bool,
+    ) -> Result<usize, typed_io::TransportError>;
+
     /// Writes the exact number of bytes required to exhaust `writer` or fill `self`,
     /// accumulating total bytes read.
     ///
@@ -241,6 +256,23 @@ pub(crate) trait MultiWrite {
 }
 
 impl MultiRead for VmReaderArray<'_> {
+    #[cfg(feature = "kernelet")]
+    fn read_pipe(
+        &mut self,
+        pipe: &mut typed_io::Producer,
+    ) -> Result<usize, typed_io::TransportError> {
+        let mut r = pipe.try_reserve(self.sum_lens())?;
+        let n = match r.produce_with(|dst| self.read(dst)) {
+            Ok(n) | Err((_, n)) => n,
+        };
+        r.commit(n)?;
+        if n == 0 {
+            Err(typed_io::TransportError(typed_io::abi::EFAULT))
+        } else {
+            Ok(n)
+        }
+    }
+
     fn read(&mut self, writer: &mut VmWriter<'_, Infallible>) -> Result<usize, (OstdError, usize)> {
         let mut total_len = 0;
 
@@ -274,6 +306,14 @@ impl MultiRead for VmReaderArray<'_> {
 }
 
 impl MultiRead for VmReader<'_> {
+    #[cfg(feature = "kernelet")]
+    fn read_pipe(
+        &mut self,
+        pipe: &mut typed_io::Producer,
+    ) -> Result<usize, typed_io::TransportError> {
+        pipe.produce(self)
+    }
+
     fn read(&mut self, writer: &mut VmWriter<'_, Infallible>) -> Result<usize, (OstdError, usize)> {
         self.read_fallible(writer)
     }
@@ -302,6 +342,27 @@ impl dyn MultiRead + '_ {
 }
 
 impl MultiWrite for VmWriterArray<'_> {
+    #[cfg(feature = "kernelet")]
+    fn write_pipe(
+        &mut self,
+        pipe: &mut typed_io::Consumer,
+        peek: bool,
+    ) -> Result<usize, typed_io::TransportError> {
+        let Some(mut r) = pipe.try_reserve(self.sum_lens())? else {
+            return Ok(0);
+        };
+        let n = match r.consume_with(|src| self.write(src)) {
+            Ok(n) | Err((_, n)) => n,
+        };
+        let committed = r.commit(if peek { 0 } else { n });
+        if n != 0 {
+            Ok(n)
+        } else {
+            committed?;
+            Err(typed_io::TransportError(typed_io::abi::EFAULT))
+        }
+    }
+
     fn write(
         &mut self,
         reader: &mut VmReader<'_, Infallible>,
@@ -338,6 +399,15 @@ impl MultiWrite for VmWriterArray<'_> {
 }
 
 impl MultiWrite for VmWriter<'_> {
+    #[cfg(feature = "kernelet")]
+    fn write_pipe(
+        &mut self,
+        pipe: &mut typed_io::Consumer,
+        peek: bool,
+    ) -> Result<usize, typed_io::TransportError> {
+        pipe.consume(self, peek)
+    }
+
     fn write(
         &mut self,
         reader: &mut VmReader<'_, Infallible>,

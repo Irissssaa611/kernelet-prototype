@@ -69,6 +69,22 @@ struct State {
     reset: bool,
     sides: [Side; 2],
 }
+impl State {
+    fn retire(&mut self, side: usize) {
+        let e = &mut self.sides[side];
+        // The peer and PipeControl can retain the ring after this role is gone.
+        // They must never publish to its released (and possibly reused) IRQ.
+        e.line = None;
+        e.armed = false;
+        e.instance = None;
+        e.notifier = None;
+        e.interest = 0;
+        e.events = 0;
+        if !core::mem::replace(&mut e.closed, true) {
+            self.sides[1 - side].publish(PIPE_PEER_CLOSED);
+        }
+    }
+}
 struct Pipe {
     storage: UnsafeCell<Vec<u8>>,
     capacity: usize,
@@ -121,7 +137,7 @@ pub(super) struct Endpoint {
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        self.pipe.close(self.side);
+        self.pipe.state.lock().retire(self.side);
     }
 }
 impl Endpoint {
@@ -211,19 +227,62 @@ impl Endpoint {
         }
         result
     }
+    pub(super) fn copy_tenant(&self, out: &mut PipeCopy) -> Result<(), i32> {
+        if out.flags > 3
+            || (out.flags & 1 != 0) != (self.side == 0)
+            || out.flags == 3
+            || out.bytes != 0
+            || out.fault != 0
+            || out.status != 0
+        {
+            return Err(EINVAL);
+        }
+        // Never allow the untrusted caller to name kernel memory as tenant data.
+        if out.address >= 0x0000_8000_0000_0000 || out.len > 0x0000_8000_0000_0000 - out.address {
+            return Err(EFAULT);
+        }
+        let Some(r) = self.reserve((out.len as usize).min(1024 * 1024))? else {
+            out.fault = u64::MAX;
+            return Ok(());
+        };
+        // SAFETY: The reservation retains and exclusively owns the host range;
+        // the checked lower-half range is accessed by the tenant fault fixup shim.
+        out.bytes = unsafe {
+            super::sys::tio_c_pipe_tenant_copy(
+                r.address,
+                out.address,
+                r.len as usize,
+                self.side == 0,
+                &mut out.fault,
+            )
+        } as u64;
+        out.status = self
+            .finish(
+                r.token,
+                if out.flags & 2 != 0 {
+                    0
+                } else {
+                    out.bytes as usize
+                },
+                false,
+            )
+            .err()
+            .unwrap_or(0);
+        Ok(())
+    }
     pub(super) fn close_idle(&self) -> Result<(), i32> {
         let mut s = self.pipe.state.lock();
         if s.sides[self.side].active.is_some() {
             return Err(EBUSY);
         }
-        s.sides[self.side].closed = true;
-        s.sides[1 - self.side].publish(PIPE_PEER_CLOSED);
+        s.retire(self.side);
         Ok(())
     }
     pub(super) fn revoke(&self) {
         // Only after all carriers have stopped; there can be no remaining copy.
-        self.pipe.state.lock().sides[self.side].active = None;
-        self.pipe.close(self.side);
+        let mut s = self.pipe.state.lock();
+        s.sides[self.side].active = None;
+        s.retire(self.side);
     }
     pub(super) fn transfer(&self, instance: &Arc<Instance>) -> Result<(), TransferError> {
         let mut s = self.pipe.state.lock();

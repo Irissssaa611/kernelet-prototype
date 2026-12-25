@@ -63,6 +63,8 @@ struct tio_vsock_wait;
 void tio_c_vsock_wait_get(struct tio_vsock_wait *wait);
 void tio_c_vsock_wait_put(struct tio_vsock_wait *wait);
 void tio_c_vsock_wake(struct tio_vsock_wait *wait);
+size_t tio_c_pipe_tenant_copy(u64 host, u64 user, size_t len, bool write,
+			      u64 *fault);
 size_t tio_c_pipe_user_copy(u64 host, u64 user, size_t len, bool write);
 s64 tio_vsock_open(unsigned long wait);
 void tio_vsock_close(u64 id);

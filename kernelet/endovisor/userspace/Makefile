@@ -3,7 +3,7 @@ CC ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra -Werror
 LDFLAGS ?= -static
 OUT ?= ../../.build/vsock-tools
-TOOLS := klet-vsock-listen klet-vsock-connect klet-vsock-bench vsock_bench vsock-host-bench klet-vsock-test
+TOOLS := klet-vsock-listen klet-vsock-connect klet-vsock-bench vsock_bench vsock-host-bench klet-vsock-test typedio-vsock-guest typedio-vsock-host
 .PHONY: all clean help
 all: $(addprefix $(OUT)/,$(TOOLS))
 help:
@@ -42,3 +42,14 @@ qemu-test: stage
 	grep -q 'INIT: /tests/10-vsock exited 0' $(VSOCK_LOG)
 	grep -q 'kernelet: endovisor unloaded' $(VSOCK_LOG)
 	! grep -E 'FAIL klet-vsock|Kernel panic|BUG:|Oops:' $(VSOCK_LOG)
+
+$(OUT)/typedio-vsock-guest: typedio-vsock-test.c | $(OUT)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
+$(OUT)/typedio-vsock-host: typedio-vsock-test.c klet_vsock.c | $(OUT)
+	$(CC) $(CFLAGS) $(LDFLAGS) -DTEST_HOST -o $@ $^
+
+all: $(OUT)/typedio-vsock-bench-guest $(OUT)/typedio-vsock-bench-host
+$(OUT)/typedio-vsock-bench-guest: typedio-vsock-bench-run.c | $(OUT)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
+$(OUT)/typedio-vsock-bench-host: typedio-vsock-bench-run.c | $(OUT)
+	$(CC) $(CFLAGS) $(LDFLAGS) -DTEST_HOST -o $@ $<

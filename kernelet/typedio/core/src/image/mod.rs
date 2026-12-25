@@ -2,7 +2,7 @@
 //! Image-side devices, bounded queue ownership, and retained grant buffers.
 mod buffer;
 mod endpoint;
-pub use endpoint::{Consumer, Producer};
+pub use endpoint::{Consumer, ConsumerReservation, PipeObserver, Producer, ProducerReservation};
 mod queue;
 
 pub use buffer::{KletBuf, Permits};

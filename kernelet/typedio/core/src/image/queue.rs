@@ -312,7 +312,10 @@ impl Drop for EncodeCx<'_> {
     }
 }
 #[derive(Default)]
-pub struct DecodeCx<'a>(PhantomData<&'a ()>);
+pub struct DecodeCx<'a> {
+    pub(super) discard: bool,
+    lifetime: PhantomData<&'a ()>,
+}
 
 /// An image queue. Submission may sleep in the host; other methods are IRQ-safe.
 pub struct Queue<P: Protocol> {
@@ -530,9 +533,15 @@ impl<P: Protocol> Drop for Queue<P> {
 }
 
 fn decode_reply<P: Protocol>(out: &abi::PopOut) -> Result<P::Reply, RequestError> {
+    decode_reply_with::<P>(out, &mut DecodeCx::default())
+}
+fn decode_reply_with<P: Protocol>(
+    out: &abi::PopOut,
+    cx: &mut DecodeCx<'_>,
+) -> Result<P::Reply, RequestError> {
     match out.error {
         0 => wire_from_bytes::<P::Reply>(&out.reply[..out.reply_len as usize])
-            .and_then(|wire| P::Reply::decode(&wire, &mut DecodeCx::default()))
+            .and_then(|wire| P::Reply::decode(&wire, cx))
             .map_err(|_| RequestError::Transfer),
         1 => Err(RequestError::Cancelled),
         2 => Err(RequestError::BackendDropped),
@@ -542,7 +551,13 @@ fn decode_reply<P: Protocol>(out: &abi::PopOut) -> Result<P::Reply, RequestError
 
 fn discard_reply<P: Protocol>(out: &abi::PopOut) {
     // Decode and drop resource fields even when no frontend will observe the result.
-    drop(decode_reply::<P>(out));
+    drop(decode_reply_with::<P>(
+        out,
+        &mut DecodeCx {
+            discard: true,
+            ..Default::default()
+        },
+    ));
 }
 
 fn cleanup_closed() {

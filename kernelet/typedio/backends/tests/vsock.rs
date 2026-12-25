@@ -197,6 +197,71 @@ fn image_handshake_transfer_service_and_detach_reset() {
         instance.service(0, PIPE_COMMIT, [tx, reservation.token, 4, 0]),
         -(EINVAL as i64)
     );
+    let mut copied = PipeCopy {
+        address: b"fast".as_ptr() as u64,
+        len: 4,
+        flags: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        instance.service(0, PIPE_COPY, [tx, &mut copied as *mut _ as u64, 0, 0]),
+        0
+    );
+    assert_eq!(
+        (copied.bytes, copied.fault, copied.status),
+        (4, u64::MAX, 0)
+    );
+    assert_eq!(host.read(out.as_mut_ptr() as u64, 4), Ok(4));
+    assert_eq!(&out, b"fast");
+    assert_eq!(host.write(b"peek".as_ptr() as u64, 4), Ok(4));
+    let mut copied = PipeCopy {
+        address: out.as_mut_ptr() as u64,
+        len: 4,
+        flags: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        instance.service(0, PIPE_COPY, [rx, &mut copied as *mut _ as u64, 0, 0]),
+        0
+    );
+    assert_eq!(&out, b"peek");
+    assert_eq!(copied.bytes, 4);
+    let mut copied = PipeCopy {
+        address: out.as_mut_ptr() as u64,
+        len: 4,
+        ..Default::default()
+    };
+    assert_eq!(
+        instance.service(0, PIPE_COPY, [rx, &mut copied as *mut _ as u64, 0, 0]),
+        0
+    );
+    assert_eq!(copied.bytes, 4);
+    assert_eq!(&out, b"peek");
+    let mut copied = PipeCopy {
+        address: 0,
+        len: 4,
+        flags: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        instance.service(0, PIPE_COPY, [tx, &mut copied as *mut _ as u64, 0, 0]),
+        0
+    );
+    assert_eq!((copied.bytes, copied.fault), (0, 0));
+    // A fault finalizes its claim; a subsequent reservation must succeed.
+    assert_eq!(
+        instance.service(
+            0,
+            PIPE_RESERVE,
+            [tx, 4, &mut reservation as *mut _ as u64, 0]
+        ),
+        1
+    );
+    assert_eq!(
+        instance.service(0, PIPE_CANCEL, [tx, reservation.token, 0, 0]),
+        0
+    );
+    eprintln!("PASS combined pipe copy, peek, fault cancellation and progress");
     // A second attachment accepts an explicitly routed offer.
     let mock_b = Box::new(support::MockHost::new());
     // SAFETY: This mock outlives the second instance and its service calls.
@@ -322,6 +387,34 @@ fn image_handshake_transfer_service_and_detach_reset() {
     );
     router.close(abandoned_peer);
     eprintln!("PASS vsock provisional-endpoints/closed-queue-transfer-abort");
+    let mut copied = PipeCopy {
+        address: b"last".as_ptr() as u64,
+        len: 4,
+        flags: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        instance.service(0, PIPE_COPY, [tx, &mut copied as *mut _ as u64, 0, 0]),
+        0
+    );
+    assert_eq!(copied.bytes, 4);
+    assert_eq!(instance.service(0, BIND_IRQ, [tx, 42, 0, 0]), 0);
+    assert_eq!(
+        instance.service(
+            0,
+            PIPE_SET_INTEREST,
+            [tx, PIPE_SPACE_AVAILABLE as u64, 0, 0]
+        ),
+        0
+    );
+    assert!(instance.service(0, TAKE_EVENTS, [tx, 0, 0, 0]) >= 0);
+    assert_eq!(instance.service(0, REARM, [tx, 0, 0, 0]), 1);
+    assert_eq!(instance.service(0, PIPE_CLOSE, [tx, 0, 0, 0]), 0);
+    let notifications = mock.notification_count();
+    assert_eq!(host.read(out.as_mut_ptr() as u64, 4), Ok(4));
+    assert_eq!(&out, b"last");
+    assert_eq!(mock.notification_count(), notifications);
+    eprintln!("PASS pipe retirement clears IRQ route before peer drains buffered data");
     instance.detach();
     assert_eq!(host.read(out.as_mut_ptr() as u64, 4), Err(ECONNRESET));
     assert_ne!(host.poll() & 8, 0);

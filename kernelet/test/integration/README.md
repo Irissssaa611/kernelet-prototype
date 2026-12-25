@@ -48,3 +48,10 @@ as ordinary block-file access; this test does not claim a distinct cache bypass.
 The archive includes an ext2 image made by the development host's `mke2fs`, so no
 formatter is required inside Asterinas. RAM-disk flush tests ordering, not
 power-loss durability. The runner accepts `--help`.
+
+`test-typedio-vsock.py` runs paired guest/host AF_VSOCK regression fixtures on
+one and two vCPUs. `bench-typedio-vsock.py` runs both stream directions and a
+request/response case, prints a result table and writes CSV. Invoke them through
+`make -C kernelet typedio-vsock-test` and `typedio-vsock-bench`; their `--help`
+options describe standalone arguments. Both use the normal Asterinas runner to
+check guest exit and module teardown.

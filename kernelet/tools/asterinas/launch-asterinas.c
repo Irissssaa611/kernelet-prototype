@@ -23,6 +23,20 @@ static int system_fd = -1, kind = -1;
 static struct sandbox sb = { .fd = -1 };
 static struct termios saved_terminal;
 static int terminal_is_raw;
+static volatile sig_atomic_t vsock_kill_fd = -1;
+#define VSOCK_KILL_REASON 0x56534f43u
+
+// Enabled only by the paired Vsock teardown fixture after it has an open flow.
+static void vsock_kill_handler(int signo)
+{
+	int saved_errno = errno;
+	__u32 reason = VSOCK_KILL_REASON;
+
+	(void)signo;
+	if (vsock_kill_fd >= 0)
+		ioctl(vsock_kill_fd, KLET_KILL, &reason);
+	errno = saved_errno;
+}
 
 static void check(int ok, const char *operation)
 {
@@ -164,8 +178,17 @@ error:
 	return NULL;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	bool vsock_kill_test = argc == 2 &&
+			       !strcmp(argv[1], "--vsock-kill-test");
+
+	if (argc == 2 && !strcmp(argv[1], "--help")) {
+		puts("Usage: launch-asterinas [--vsock-kill-test]; reads /asterinas.conf. The test option maps SIGUSR1 to KLET_KILL.");
+		return 0;
+	}
+	check(argc == 1 || vsock_kill_test, "launcher arguments");
+
 	char command[KLET_CMDLINE_MAX + 1];
 	struct klet_create create = { .cmdline = (unsigned long)command };
 	struct sandbox_opts opts;
@@ -266,6 +289,13 @@ int main(void)
 		terminal_is_raw = 1;
 	}
 
+	if (vsock_kill_test) {
+		struct sigaction action = { .sa_handler = vsock_kill_handler };
+		sigemptyset(&action.sa_mask);
+		vsock_kill_fd = sb.fd;
+		check(!sigaction(SIGUSR1, &action, NULL),
+		      "install vsock kill test handler");
+	}
 	sandbox_opts_init(&opts);
 	start_carriers(&sb, &opts);
 	if (interactive) {
@@ -289,6 +319,11 @@ int main(void)
 		close(spool.serial_fd);
 		errno = spool.error;
 		check(!errno, "relay batch console");
+	}
+	if (vsock_kill_test && ex.how == KLET_END_KILLED &&
+	    ex.reason == VSOCK_KILL_REASON) {
+		puts("TYPEDIO-VSOCK: PASS launcher KLET_KILL with open connection");
+		return 0;
 	}
 	if (ex.how != KLET_END_EXITED) {
 		sandbox_say(

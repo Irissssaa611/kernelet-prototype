@@ -25,3 +25,13 @@ unsafe extern "C" {
     pub fn tio_c_panic() -> !;
     pub fn tio_c_print(bytes: *const u8, len: usize);
 }
+
+unsafe extern "C" {
+    pub fn tio_c_pipe_tenant_copy(
+        host: u64,
+        user: u64,
+        len: usize,
+        write: bool,
+        fault: *mut u64,
+    ) -> usize;
+}

@@ -26,9 +26,66 @@ This builds/stages the module and test in a separate initramfs, boots the existi
 
 ```text
 PROGRAM {sink|source|echo|roundtrip} {listen PORT|connect CID PORT}
-        [--bytes N|--seconds N] [--size N]
+        [--bytes N|--seconds N] [--size N] [--fast]
 ```
 
 Default transfer is 256 MiB with 64 KiB calls. Sink and echo finish at peer EOF. Example host sink: `klet-vsock-bench sink listen 8000`; guest source: `vsock_bench source connect 2 8000 --bytes 1073741824 --size 65536`. Reverse direction: guest `vsock_bench sink listen 8001`, host `klet-vsock-bench source connect 3 8001 --seconds 10 --size 65536`. Pair `echo listen` with `roundtrip connect` for request/response tests. Substitute `vsock-host-bench` for the host tool when measuring native VirtIO vsock.
 
 Wire behavior is a raw stream with no header: source byte at absolute offset N is N modulo 251. Source shuts down send after the byte/time bound; sink validates and discards bytes until EOF and sends no response. Echo returns every byte unchanged then closes on EOF; roundtrip sends one message and checks its exact echo before continuing. Reports include PASS/FAIL, bytes, seconds, message size, and MiB/s. The source includes pattern generation and the sink includes verification in measured time; this is an end-to-end verified throughput benchmark, not a memcpy-only measurement. The source/header files are all in this directory and can be built without the host helper for either AF_VSOCK binary.
+
+## Image integration tests and throughput
+
+`make -C kernelet typedio-vsock-test` (from the repository root) builds static
+`typedio-vsock-test.c` twice: a guest AF_VSOCK fixture and an outer Linux host
+controller using `/dev/klet-vsock`. It runs 1 and 2 vCPUs. Each run requires
+`PASS guest ALL`, `PASS host ALL`, and the normal runner's clean module unload.
+Logs are in `kernelet/.build/typedio-vsock/cpu{1,2}/`.
+The final guest retains a live socket and synchronizes with the host over it.
+The controller signals the launcher's explicit `--vsock-kill-test` mode to issue
+`KLET_KILL`; the surviving host peer must wake with EOF or reset. This exercises
+forced sandbox teardown, including carrier stopping, without relying on guest
+socket destructors. Multi-sandbox routing still has native host-model
+coverage; this fixture uses one sandbox.
+
+`make -C kernelet typedio-vsock-bench SMP=1` runs pre-filled, unverified streams
+in both directions at 4 KiB, 16 KiB, 64 KiB, 256 KiB and 1 MiB, 256 MiB per case,
+plus 5000 64-byte request/response round trips. Repeat with `SMP=2`. It prints
+a table and writes `.build/typedio-vsock/bench-cpuN/results.csv`. The controllers
+are `typedio-vsock-bench-run.c`; the timed program is `vsock_bench.c` for guests
+and `klet-vsock-bench.c` for host device peers. `--fast` initializes and faults
+in buffers before timing, omitting byte pattern generation and verification.
+The default without `--fast` still verifies stream contents. Timed regions
+include the final half-close/EOF exchange, but exclude connection setup.
+
+### Native Asterinas VirtIO comparison
+
+Use the normal Asterinas development environment with KVM and `/dev/vhost-vsock`
+available (load `vhost_vsock` on the host first). From the repository root:
+
+```sh
+export CARGO_NET_OFFLINE=true
+export VDSO_LIBRARY_DIR=/root/linux_vdso
+export LINUX_MIRROR=file:///opt/kernelet/linux
+# Optional: prove the shared guest program is packaged in the kernelet Nix image.
+make -C kernelet asterinas-initramfs BENCHMARK=vsock/stream
+# Start all native host peers, then build/boot the native Asterinas VM:
+SMP=1 kernelet/endovisor/userspace/bench-virtio-vsock.sh
+```
+
+The helper invokes `make run_kernel VSOCK=on BENCHMARK=vsock/stream AUTO_TEST=none
+SMP=1` from the repository root. `tools/qemu_args.sh` assigns guest CID 3.
+The Nix benchmark package builds the same canonical `vsock_bench.c` and header
+through source links under `test/initramfs/src/benchmark/vsock`. The guest case
+runs all eleven cases against native `vsock-host-bench` listeners on ports
+9000 through 9010. No `/dev/klet-vsock` or TypedIO module is used in this run.
+Success requires eleven guest `PASS vsock-bench` lines, `VIRTIO-VSOCK-BENCH:
+PASS guest ALL`, and `VIRTIO-VSOCK-BENCH: PASS host ALL`. Host logs are in
+`kernelet/.build/typedio-vsock/virtio-host/`. Record guest `MiB/s` for the ten
+stream cases and `roundtrips/s` for the latency case. Repeat with `SMP=2`.
+The scripts provide `--help` without starting builds or peers.
+
+For individual comparisons, pair `vsock-host-bench sink listen PORT --fast`
+with guest `vsock_bench source connect 2 PORT --bytes 268435456 --size SIZE
+--fast`. Reverse source/sink for host-to-guest; use echo/roundtrip and
+`--size 64 --bytes 320000 --fast` for latency. Keep sizes, volume, CPU model and
+CPU count equal between TypedIO and VirtIO runs.

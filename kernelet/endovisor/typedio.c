@@ -413,3 +413,19 @@ void klet_typedio_exit(void)
 	// return to workqueue code before the module's text can be unmapped.
 	destroy_workqueue(typedio_wq);
 }
+
+// Copies tenant memory with the same no-VMA fault fixup as vOSTD user_access.
+// The Rust adapter bounds the user range and retains the reserved host range.
+size_t tio_c_pipe_tenant_copy(u64 host, u64 user, size_t len, bool write,
+			      u64 *fault)
+{
+	struct klet_user_access_op op = {
+		.kind = KLET_ACCESS_COPY,
+		.src = (const void *)(write ? user : host),
+	};
+	struct klet_access_result result =
+		klet_user_access((void *)(write ? host : user), len, op);
+
+	*fault = result.error_code;
+	return len - result.value;
+}

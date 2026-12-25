@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Routed stream control. Established flows use two independent byte pipes.
-//! Enable the endpoint-bearing definitions for `image` alongside its Producer/
-//! Consumer implementation; the host ABI and all control types are shared now.
 use typed_io::Message;
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "image"))]
 use typed_io::Protocol;
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "image"))]
 use typed_io::{Consumer, Producer};
 
 pub const HOST_CID: u32 = 2;
@@ -90,20 +88,20 @@ pub enum VsockError {
     NoResources,
     Reset,
 }
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "image"))]
 #[derive(Message)]
 pub enum VsockRequest {
     SendControl(VsockControlMessage),
     ReceiveEvent,
 }
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "image"))]
 #[derive(Message)]
 pub enum VsockReply {
     ControlSent,
     Event(VsockEvent),
     Error(VsockError),
 }
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "image"))]
 #[derive(Message)]
 pub enum VsockEvent {
     Control(VsockControlMessage),
@@ -121,7 +119,7 @@ pub enum VsockEvent {
     },
 }
 pub struct VsockProtocol;
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "image"))]
 impl Protocol for VsockProtocol {
     type Config = VsockConfig;
     type Request = VsockRequest;

@@ -16,3 +16,15 @@ pub unsafe fn service(op: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     // SAFETY: The caller supplies the operation-specific ownership guarantees.
     unsafe { (crate::abi::svc().typed_io)(op, a0, a1, a2, a3) }
 }
+
+/// Resolves a tenant fault returned by the combined pipe copy service.
+///
+/// # Safety
+/// `address` must be the failing address in the active VmSpace and `error_code`
+/// must come from that copy's host fault fixup. No reservation may remain active.
+pub unsafe fn resolve_copy_fault(address: usize, error_code: u64) -> bool {
+    crate::mm::fault::handle(
+        address,
+        crate::arch::cpu::context::PageFaultErrorCode::from_bits_truncate(error_code as usize),
+    )
+}

@@ -5,4 +5,5 @@ mod selftest;
 
 pub(crate) fn init() {
     block::init();
+    crate::net::socket::vsock::init();
 }

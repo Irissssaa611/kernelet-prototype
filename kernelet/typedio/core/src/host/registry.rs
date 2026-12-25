@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     mem::size_of,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use super::{
@@ -150,12 +150,17 @@ struct InstanceState {
     detached: bool,
     next_queue: u64,
     next_endpoint: u64,
-    endpoints: Vec<(u64, Arc<super::pipe::Endpoint>, bool)>,
     attachments: Vec<Arc<Attachment>>,
     queues: Vec<(u64, Arc<Queue>)>,
 }
+type EndpointSlot = SpinLock<Option<(u64, Arc<super::pipe::Endpoint>, bool)>>;
+
 pub struct Instance {
     id: u64,
+    // Service calls stop before detach. Unlike notifications, synchronous copies
+    // need no shared routing lock to keep the C instance alive.
+    service_handle: AtomicUsize,
+    endpoints: Vec<EndpointSlot>,
     // Lock order: queue state -> route -> C inst lock. Detach clears route before
     // closing queues, and never calls backend code while holding any of these.
     route: SpinLock<usize>,
@@ -170,15 +175,20 @@ impl Instance {
         let id = NEXT_INSTANCE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| EOVERFLOW)?;
+        let mut endpoints = queue::reserve_vec(MAX_ENDPOINTS)?;
+        for _ in 0..MAX_ENDPOINTS {
+            endpoints.push(SpinLock::new(None).map_err(TransferError::errno)?);
+        }
         Arc::try_new(Self {
             id,
+            service_handle: AtomicUsize::new(handle),
+            endpoints,
             route: SpinLock::new(handle).map_err(TransferError::errno)?,
             setup: Mutex::new(()).map_err(TransferError::errno)?,
             state: SpinLock::new(InstanceState {
                 detached: false,
                 next_queue: 1,
                 next_endpoint: PIPE_SOURCE,
-                endpoints: queue::reserve_vec(MAX_ENDPOINTS)?,
                 attachments: queue::reserve_vec(MAX_ATTACHMENTS)?,
                 queues: queue::reserve_vec(MAX_QUEUES)?,
             })
@@ -192,7 +202,8 @@ impl Instance {
     pub fn detach(&self) {
         let _setup = self.setup.lock();
         *self.route.lock() = 0; // Synchronizes with every notification and pin.
-        let (queues, attachments, endpoints) = {
+        self.service_handle.store(0, Ordering::Release);
+        let (queues, attachments) = {
             let mut s = self.state.lock();
             if s.detached {
                 return;
@@ -201,12 +212,14 @@ impl Instance {
             (
                 core::mem::take(&mut s.queues),
                 core::mem::take(&mut s.attachments),
-                core::mem::take(&mut s.endpoints),
             )
         };
         drop(_setup);
-        for (_, endpoint, _) in endpoints {
-            endpoint.revoke();
+        for slot in &self.endpoints {
+            let removed = slot.lock().take();
+            if let Some((_, endpoint, _)) = removed {
+                endpoint.revoke();
+            }
         }
         for (_, q) in &queues {
             q.close();
@@ -248,24 +261,26 @@ impl Instance {
         }
     }
     pub(super) fn copy_from(&self, bytes: &mut [u8], ptr: u64) -> Result<(), i32> {
-        let route = self.route.lock();
-        if *route == 0 {
+        let route = self.service_handle.load(Ordering::Acquire);
+        if route == 0 {
             return Err(ESHUTDOWN);
         }
-        // SAFETY: C checks the source is within this instance, then uses nofault copy.
-        if unsafe { sys::tio_c_copy_from(*route, bytes.as_mut_ptr(), ptr, bytes.len()) } == 0 {
+        // SAFETY: The constructor requires services to stop before detach; this
+        // synchronous caller retains the C instance. C checks ownership and faults.
+        if unsafe { sys::tio_c_copy_from(route, bytes.as_mut_ptr(), ptr, bytes.len()) } == 0 {
             Ok(())
         } else {
             Err(EFAULT)
         }
     }
     fn copy_to(&self, ptr: u64, bytes: &[u8]) -> Result<(), i32> {
-        let route = self.route.lock();
-        if *route == 0 {
+        let route = self.service_handle.load(Ordering::Acquire);
+        if route == 0 {
             return Err(ESHUTDOWN);
         }
-        // SAFETY: C checks destination ownership before a bounded nofault copy.
-        if unsafe { sys::tio_c_copy_to(*route, ptr, bytes.as_ptr(), bytes.len()) } == 0 {
+        // SAFETY: Services stop before detach by the constructor contract. C checks
+        // destination ownership before a bounded nofault copy.
+        if unsafe { sys::tio_c_copy_to(route, ptr, bytes.as_ptr(), bytes.len()) } == 0 {
             Ok(())
         } else {
             Err(EFAULT)
@@ -285,30 +300,39 @@ impl Instance {
         if s.detached {
             return Err(TransferError::Invalid);
         }
-        if s.endpoints.len() == MAX_ENDPOINTS || s.next_endpoint >= i64::MAX as u64 {
-            return Err(TransferError::WouldBlock);
+        // Registration is cold and serialized. The low bits select a slot;
+        // the entire monotonic ID is checked so a stale handle cannot reach reuse.
+        for _ in 0..MAX_ENDPOINTS {
+            if s.next_endpoint >= i64::MAX as u64 {
+                break;
+            }
+            let id = s.next_endpoint;
+            s.next_endpoint += 1;
+            let mut slot = self.endpoints[id as usize % MAX_ENDPOINTS].lock();
+            if slot.is_none() {
+                endpoint.transfer(self)?;
+                *slot = Some((id, endpoint, false));
+                return Ok(id);
+            }
         }
-        endpoint.transfer(self)?;
-        let id = s.next_endpoint;
-        s.next_endpoint += 1;
-        s.endpoints.push((id, endpoint, false));
-        Ok(id)
+        Err(TransferError::WouldBlock)
     }
     pub(super) fn publish_endpoints(&self, ids: &[u64]) {
-        let mut s = self.state.lock();
         for id in ids {
-            if let Some(entry) = s.endpoints.iter_mut().find(|(n, _, _)| n == id) {
+            let mut slot = self.endpoints[*id as usize % MAX_ENDPOINTS].lock();
+            if let Some(entry) = slot.as_mut().filter(|e| e.0 == *id) {
                 entry.2 = true;
             }
         }
     }
     pub(super) fn remove_endpoint(&self, id: u64, rollback: bool) {
         let removed = {
-            let mut s = self.state.lock();
-            s.endpoints
-                .iter()
-                .position(|(n, _, _)| *n == id)
-                .map(|i| s.endpoints.swap_remove(i))
+            let mut slot = self.endpoints[id as usize % MAX_ENDPOINTS].lock();
+            if slot.as_ref().is_some_and(|e| e.0 == id) {
+                slot.take()
+            } else {
+                None
+            }
         };
         if let Some((_, e, published)) = removed {
             if !published {
@@ -324,10 +348,9 @@ impl Instance {
             return Err(EINVAL);
         }
         let e = {
-            let s = self.state.lock();
-            s.endpoints
-                .iter()
-                .find(|(id, _, published)| *id == a[0] && *published)
+            let slot = self.endpoints[a[0] as usize % MAX_ENDPOINTS].lock();
+            slot.as_ref()
+                .filter(|(id, _, published)| *id == a[0] && *published)
                 .ok_or(ENOENT)?
                 .1
                 .clone()
@@ -336,6 +359,16 @@ impl Instance {
             return Err(EINVAL);
         }
         match op {
+            PIPE_COPY => {
+                let mut bytes = [0u8; size_of::<PipeCopy>()];
+                self.copy_from(&mut bytes, a[1])?;
+                // SAFETY: PipeCopy contains only initialized integer fields.
+                let mut out =
+                    unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<PipeCopy>()) };
+                e.copy_tenant(&mut out)?;
+                self.copy_to_record(a[1], &out)?;
+                Ok(0)
+            }
             PIPE_RESERVE => {
                 let reservation = e.reserve(usize::try_from(a[1]).map_err(|_| EINVAL)?)?;
                 let out = reservation.unwrap_or_default();
@@ -458,7 +491,7 @@ impl Instance {
                 Ok(id as i64)
             }
             PIPE_RESERVE | PIPE_COMMIT | PIPE_CANCEL | PIPE_SET_INTEREST | PIPE_CLOSE
-            | PIPE_READINESS => self.pipe_service(vcpu, op, a),
+            | PIPE_READINESS | PIPE_COPY => self.pipe_service(vcpu, op, a),
             BIND_IRQ | TAKE_EVENTS | REARM if a[0] & PIPE_SOURCE != 0 => {
                 self.pipe_service(vcpu, op, a)
             }

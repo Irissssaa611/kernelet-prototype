@@ -20,6 +20,12 @@ struct tio_block_info {
 	u32 logical_block_size;
 	u32 flush_supported;
 };
+// States of tio_block_request.inline_state.
+enum {
+	TIO_BLOCK_SUBMITTING, // read_iter or write_iter has not returned yet
+	TIO_BLOCK_RETURNED, // it returned; the callback owns the request
+	TIO_BLOCK_RETRY, // the callback asked the submitter to queue a retry
+};
 struct tio_block_request {
 	struct work_struct work;
 	struct kiocb iocb;
@@ -34,6 +40,9 @@ struct tio_block_request {
 	size_t bytes;
 	size_t vectors;
 	u32 operation;
+	// The inline attempt's hand-off between its submitter and its callback.
+	atomic_t inline_state;
+	bool nowait;
 	bool write_started;
 	struct bio_vec bvec[];
 };
@@ -126,6 +135,19 @@ static void tio_block_complete(struct kiocb *iocb, long result)
 
 	if (request->write_started)
 		kiocb_end_write(iocb);
+	// A NOWAIT bio that the block layer would have to split, or for which no
+	// tag is free, ends with EAGAIN from its completion. Positional I/O can
+	// be issued again in full, without NOWAIT, on a worker. The file may
+	// still use the iterator until the submitter's call returns, so a retry
+	// requested before that is queued by the submitter. Either way this
+	// callback's reference becomes the worker's.
+	if (request->nowait && result == -EAGAIN) {
+		request->write_started = false;
+		if (atomic_cmpxchg(&request->inline_state, TIO_BLOCK_SUBMITTING,
+				   TIO_BLOCK_RETRY) != TIO_BLOCK_SUBMITTING)
+			tio_c_queue_work(&request->work);
+		return;
+	}
 	// Rust releases all leases before publishing the protocol completion.
 	request->done(request->data, result);
 	tio_block_put(request);
@@ -160,6 +182,8 @@ static void tio_block_issue(struct tio_block_request *request, bool nowait)
 	iov_iter_bvec(&request->iter, write ? ITER_SOURCE : ITER_DEST,
 		      request->bvec, request->vectors, request->bytes);
 	request->write_started = false;
+	request->nowait = nowait;
+	atomic_set(&request->inline_state, TIO_BLOCK_SUBMITTING);
 	result = rw_verify_area(write ? WRITE : READ, file,
 				&request->iocb.ki_pos, request->bytes);
 	if (result) {
@@ -185,6 +209,11 @@ static void tio_block_issue(struct tio_block_request *request, bool nowait)
 		write ? file->f_op->write_iter(&request->iocb, &request->iter) :
 			file->f_op->read_iter(&request->iocb, &request->iter);
 	if (result == -EIOCBQUEUED) {
+		// The callback may have run already and asked for a retry.
+		if (nowait &&
+		    atomic_cmpxchg(&request->inline_state, TIO_BLOCK_SUBMITTING,
+				   TIO_BLOCK_RETURNED) == TIO_BLOCK_RETRY)
+			tio_c_queue_work(&request->work);
 		tio_block_put(request);
 		return;
 	}
@@ -197,6 +226,8 @@ static void tio_block_issue(struct tio_block_request *request, bool nowait)
 		tio_block_put(request); // Unused callback reference.
 		goto defer;
 	}
+	// A synchronous result is final: only the cases above are retried.
+	request->nowait = false;
 	tio_block_complete(&request->iocb, result);
 	tio_block_put(request);
 	return;
@@ -273,6 +304,19 @@ void tio_c_block_vector(void *opaque, size_t index, struct page *page,
 
 	bvec_set_page(&request->bvec[index], page, len, offset);
 }
+// A request beyond the device's limits is split by the block layer, which it
+// refuses to do for NOWAIT I/O. Vectors bound the segments from above.
+static bool tio_block_needs_split(struct file *file,
+				  const struct tio_block_request *request)
+{
+	struct request_queue *queue;
+
+	if (!S_ISBLK(file_inode(file)->i_mode))
+		return false;
+	queue = bdev_get_queue(file_bdev(file));
+	return request->bytes > (u64)queue_max_sectors(queue) << SECTOR_SHIFT ||
+	       request->vectors > queue_max_segments(queue);
+}
 void tio_c_block_start(void *opaque, bool deferred)
 {
 	struct tio_block_request *request = opaque;
@@ -282,7 +326,8 @@ void tio_c_block_start(void *opaque, bool deferred)
 	// Unsupported or temporarily blocking direct I/O retries on reserved work.
 	if (deferred || request->operation == 2 ||
 	    !(file->f_flags & O_DIRECT) || !(file->f_mode & FMODE_NOWAIT) ||
-	    !(file->f_mode & FMODE_CAN_ODIRECT)) {
+	    !(file->f_mode & FMODE_CAN_ODIRECT) ||
+	    tio_block_needs_split(file, request)) {
 		tio_c_queue_work(&request->work);
 		return;
 	}

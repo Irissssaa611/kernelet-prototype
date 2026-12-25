@@ -149,6 +149,22 @@ fn do_sys_writev(
 
     let user_space = ctx.user_space();
     let mut reader_array = VmReaderArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;
+    #[cfg(feature = "kernelet")]
+    if let Some(socket) = file.as_socket()
+        && matches!(
+            socket.addr(),
+            Ok(crate::net::socket::util::SocketAddr::Vsock(_))
+        )
+    {
+        if reader_array.readers_mut().is_empty() {
+            return Ok(0);
+        }
+        return socket.sendmsg(
+            &mut reader_array,
+            crate::net::socket::util::MessageHeader::new(None, Vec::new()),
+            crate::net::socket::util::SendFlags::empty(),
+        );
+    }
     for reader in reader_array.readers_mut() {
         debug_assert!(reader.has_remain());
 

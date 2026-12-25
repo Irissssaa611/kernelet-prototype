@@ -153,6 +153,25 @@ fn do_sys_readv(
 
     let user_space = ctx.user_space();
     let mut writer_array = VmWriterArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;
+    #[cfg(feature = "kernelet")]
+    if let Some(socket) = file.as_socket()
+        && matches!(
+            socket.addr(),
+            Ok(crate::net::socket::util::SocketAddr::Vsock(_))
+        )
+    {
+        if writer_array.writers_mut().is_empty() {
+            return Ok(0);
+        }
+        // One socket operation preserves partial progress and direction locking
+        // across vectors; a per-vector read may sleep again after making progress.
+        return socket
+            .recvmsg(
+                &mut writer_array,
+                crate::net::socket::util::RecvFlags::empty(),
+            )
+            .map(|(output, _)| output.len());
+    }
     for writer in writer_array.writers_mut() {
         debug_assert!(writer.has_avail());
 

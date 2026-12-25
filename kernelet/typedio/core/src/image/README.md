@@ -21,7 +21,10 @@ at most one completion and sixteen returns per closed queue; timer ticks continu
 work when that budget expires. Explicit host retirement precedes local release.
 Live queues are never drained by this hook.
 
-`endpoint.rs` provides rejecting, uninhabited Producer/Consumer placeholders so
-concurrently developed Vsock protocols compile with the image feature. It must be
-replaced by the Vsock image implementation; no endpoint ownership is accepted yet.
-Do not open a Vsock queue using these placeholders.
+`endpoint.rs` implements move-only byte pipe roles, borrowed reservations,
+partial-fault VM copies, metadata observers, readiness and IRQ binding. The
+combined `PIPE_COPY` path transfers a contiguous user-memory prefix directly
+between the tenant address space and retained host storage in one service.
+Generic callback views remain available for vectored operations and kernel
+buffers. Dropping a forgotten reservation's endpoint unbinds its notification
+route; host storage remains retained until instance teardown.

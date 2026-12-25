@@ -409,3 +409,14 @@ fn concurrent_completion_batches_and_slot_acknowledgement() {
     assert_eq!(returns.return_count, 1);
     instance.detach();
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn tio_c_pipe_tenant_copy(
+    _: u64,
+    _: u64,
+    _: usize,
+    _: bool,
+    _: *mut u64,
+) -> usize {
+    panic!("queue lifecycle tests must not invoke tenant pipe copy")
+}

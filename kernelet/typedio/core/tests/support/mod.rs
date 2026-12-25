@@ -47,6 +47,9 @@ pub struct MockHost {
     notifications: AtomicUsize,
 }
 impl MockHost {
+    pub fn notification_count(&self) -> usize {
+        self.notifications.load(Ordering::Relaxed)
+    }
     pub fn new() -> Self {
         Self {
             pages: (0..2)
@@ -163,4 +166,19 @@ unsafe extern "C" fn tio_c_pipe_user_copy(host: u64, user: u64, len: usize, writ
         }
     };
     len
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn tio_c_pipe_tenant_copy(
+    host: u64,
+    user: u64,
+    len: usize,
+    write: bool,
+    fault: *mut u64,
+) -> usize {
+    // SAFETY: Test supplies the fault output and valid buffers, as in the user-copy mock.
+    unsafe {
+        *fault = if user == 0 { 0 } else { u64::MAX };
+        tio_c_pipe_user_copy(host, user, len, write)
+    }
 }
