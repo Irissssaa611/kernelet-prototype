@@ -1545,28 +1545,37 @@ fn wait_for_reclaim(phase: &str) {
     println!("BALLOON-ACK-{}", phase);
 }
 
+// In the 4-to-8 MiB fixture only the startup range can supply this run.
+fn check_aligned_run() {
+    const RUN_BYTES: usize = 2 * 1024 * 1024;
+    const RUN_PAGES: usize = RUN_BYTES / PAGE_SIZE;
+
+    let _occupied = new_frames(RUN_PAGES);
+    wait_for_reclaim("INITIAL");
+    let segment = FrameAllocOptions::new()
+        .alloc_segment(RUN_PAGES)
+        .expect("a small reclaimed block must not hide the aligned 2 MiB run");
+    assert!(segment.paddr().is_multiple_of(RUN_BYTES));
+}
+
 // Keep a tenant mapping alive while the Linux test driver invokes the
 // system shrinkers. Exhausting the grant again requires remapping the holes.
 fn balloon_main() {
     let mut tenant = new_tenant();
     let total = allocator::total_frames();
     const SLOT_BYTES: usize = 64;
-    let pages = (arg_u64("max_mib", 0) as usize) * (1 << 20) / PAGE_SIZE;
+    let max_mib = arg_u64("max_mib", 0) as usize;
+    let pages = max_mib * (1 << 20) / PAGE_SIZE;
     assert_eq!(total, pages - (pages * SLOT_BYTES).div_ceil(PAGE_SIZE));
     let live = new_frames(64);
     map_frames(&tenant.space, REGION_A, &live, rw());
     tenant.run(CMD_TOUCH_WRITE, REGION_A, live.len(), 0x77, 0);
+    if max_mib == 8 {
+        check_aligned_run();
+    } else {
+        wait_for_reclaim("INITIAL");
+    }
     let mut held = Vec::with_capacity(total);
-    // Reclaim puts a small block ahead of the unused startup range. Only
-    // the latter can supply the aligned 2 MiB run while these frames live.
-    let occupied = new_frames(512);
-    wait_for_reclaim("INITIAL");
-    let segment = FrameAllocOptions::new()
-        .alloc_segment(512)
-        .expect("a small reclaimed block must not hide the aligned 2 MiB run");
-    assert!(segment.paddr().is_multiple_of(512 * PAGE_SIZE));
-    drop(segment);
-    drop(occupied);
     for round in 0..2 {
         while let Ok(frame) = FrameAllocOptions::new().alloc_frame() {
             held.push(frame);
@@ -1586,7 +1595,7 @@ fn balloon_main() {
     );
 }
 
-/// Keep 512 mappings live while a Linux process drives the host into swap.
+/// Keeps 512 mappings live while a Linux process drives the host into swap.
 fn pressure_main() {
     let mut t = new_tenant();
     let n = 512;

@@ -28,6 +28,26 @@ const BUSY: usize = 1;
 const DONE: usize = 2;
 const COUNT_SHIFT: usize = 2;
 
+#[repr(C)]
+struct SharedRange {
+    start: AtomicUsize,
+    nr_pages: AtomicUsize,
+}
+
+impl SharedRange {
+    fn load(&self) -> MemoryRange {
+        MemoryRange {
+            start: self.start.load(Ordering::Relaxed),
+            nr_pages: self.nr_pages.load(Ordering::Relaxed),
+        }
+    }
+
+    fn store(&self, range: MemoryRange) {
+        self.start.store(range.start, Ordering::Relaxed);
+        self.nr_pages.store(range.nr_pages, Ordering::Relaxed);
+    }
+}
+
 // Only vOSTD writes ranges. Linux copies them during mem_reclaim and
 // publishes Done after the kernel flush and release of the last page.
 #[repr(C)]
@@ -38,10 +58,55 @@ struct Shared {
     // hold the next requested page count. Collecting Done preserves it.
     state: AtomicUsize,
     nr_ranges: AtomicUsize,
-    ranges: [[AtomicUsize; 2]; MAX_RANGES],
+    ranges: [SharedRange; MAX_RANGES],
 }
 
 const _: () = assert!(size_of::<Shared>() == 32 + MAX_RANGES * size_of::<MemoryRange>());
+
+impl Shared {
+    // A concurrent allocation may have spent part of the original budget.
+    fn try_charge_reclaim(&self, pages: usize, low: usize) -> bool {
+        self.free_pages
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                free.checked_sub(pages).filter(|&left| left >= low)
+            })
+            .is_ok()
+    }
+
+    // The available-block lock serializes collection and request pickup.
+    fn collect(&self, available: &mut Blocks) {
+        if self.state.load(Ordering::Acquire) & PHASE != DONE {
+            return;
+        }
+        let nr = self.nr_ranges.load(Ordering::Relaxed);
+        for range in &self.ranges[..nr] {
+            available.insert(range.load(), RangeOrigin::Reclaimed);
+        }
+        // A second host scan can post a count while the phase is Done.
+        self.state.fetch_and(!PHASE, Ordering::Release);
+    }
+
+    fn take_request(&self) -> Option<usize> {
+        let state = self.state.load(Ordering::Acquire);
+        if state == 0 || state & PHASE != 0 {
+            return None;
+        }
+        self.state
+            .compare_exchange(state, BUSY, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()?;
+        Some((state >> COUNT_SHIFT).min(MAX_PAGES))
+    }
+
+    // No worker owns the ranges if submission failed or was skipped.
+    fn abort_request(&self, balloon: &Balloon) {
+        let nr = self.nr_ranges.load(Ordering::Relaxed);
+        for range in &self.ranges[..nr] {
+            let range = range.load();
+            balloon.return_backed(range.start, range.nr_pages, RangeOrigin::Reclaimed);
+        }
+        self.state.store(0, Ordering::Release);
+    }
+}
 
 struct Balloon {
     buddy: spin::Once<&'static dyn GlobalFrameAllocator>,
@@ -57,22 +122,24 @@ fn get() -> &'static Balloon {
     BALLOON.get().expect("balloon not initialized")
 }
 
-/// Binds the registered allocator's buddy pools on the first call at boot.
-/// Both direct allocation and FrameAllocOptions use this same adapter.
-pub fn with_balloon(buddy: &'static dyn GlobalFrameAllocator) -> &'static dyn GlobalFrameAllocator {
-    let balloon = get();
-    balloon.buddy.call_once(|| buddy);
-    balloon
+/// Binds the buddy pools when the registered allocator receives its first pages.
+pub fn register_buddy(buddy: &'static dyn GlobalFrameAllocator) {
+    get().buddy.call_once(|| buddy);
+}
+
+/// Returns the allocator shared by direct callers and `FrameAllocOptions`.
+pub fn balloon_allocator() -> &'static dyn GlobalFrameAllocator {
+    get()
 }
 
 /// # Safety
 ///
-/// Call once at boot with exclusive access to the data pages, excluding
-/// the metadata array. All three addresses must be page aligned and satisfy
-/// `first < backed_end <= end`. Pages in `[first, backed_end)` must be
-/// mapped with unused slots. Those in `[backed_end, end)` must be unmapped
-/// with busy slots. `args.balloon_shared` must point to a zeroed, properly
-/// aligned `Shared` that stays mapped until all carriers stop.
+/// Call once at boot with exclusive access to the data pages, excluding the metadata array.
+/// All three addresses must be page aligned and satisfy `first < backed_end <= end`.
+/// Pages in `[first, backed_end)` must be mapped with unused slots.
+/// Pages in `[backed_end, end)` must be unmapped with busy slots.
+/// `args.balloon_shared` must point to a zeroed, properly aligned `Shared`
+/// that stays mapped until all carriers stop.
 pub(in crate::mm::frame) unsafe fn init(
     args: &BootArgs,
     first: Paddr,
@@ -162,32 +229,12 @@ impl Balloon {
         *self.buddy.get().expect("missing buddy allocator")
     }
 
-    // Serialization with inflate prevents two vCPUs from collecting a batch.
-    fn collect(&self, available: &mut Blocks) {
-        let shared = self.shared;
-        if shared.state.load(Ordering::Acquire) & PHASE != DONE {
-            return;
-        }
-        let nr = shared.nr_ranges.load(Ordering::Relaxed);
-        for [start, pages] in &shared.ranges[..nr] {
-            available.insert(
-                MemoryRange {
-                    start: start.load(Ordering::Relaxed),
-                    nr_pages: pages.load(Ordering::Relaxed),
-                },
-                RangeOrigin::Reclaimed,
-            );
-        }
-        // A second host scan can post a count while the phase is Done.
-        shared.state.fetch_and(!PHASE, Ordering::Release);
-    }
-
     fn deflate_for_alloc(&self, order_pages: usize) -> bool {
         // Reserve the whole run before dropping the lock, even if mapping it
         // takes several calls. Other vCPUs can still take unrelated ranges.
         let run = {
             let mut available = self.available.lock();
-            self.collect(&mut available);
+            self.shared.collect(&mut available);
             available.take_aligned_run(order_pages)
         };
         let Some((range, origin)) = run else {
@@ -219,7 +266,7 @@ impl Balloon {
             let mut requested = 0;
             {
                 let mut available = self.available.lock();
-                self.collect(&mut available);
+                self.shared.collect(&mut available);
                 let limit = want.min(MAX_PAGES);
                 while requested < limit && nr < MAX_RANGES {
                     let Some((range, origin)) = available.take(limit - requested) else {
@@ -270,13 +317,17 @@ impl Balloon {
         }
     }
 
-    fn return_backed(&self, start: Paddr, pages: usize, origin: RangeOrigin) {
+    fn release_slots(start: Paddr, pages: usize) {
         for i in 0..pages {
             let slot = meta::get_slot(start + i * PAGE_SIZE).unwrap();
-            // SAFETY: The balloon holds the busy slot exclusively. The
-            // endovisor has installed the mapping and both descriptor links.
+            // SAFETY: The balloon owns the busy slot exclusively and the
+            // host mapping and descriptor links are present.
             unsafe { slot.mark_unused() };
         }
+    }
+
+    fn return_backed(&self, start: Paddr, pages: usize, origin: RangeOrigin) {
+        Self::release_slots(start, pages);
         let size = pages * PAGE_SIZE;
         match origin {
             RangeOrigin::Startup => self.add_free_memory(start, size),
@@ -287,12 +338,17 @@ impl Balloon {
         }
     }
 
+    // Candidates stay in the free count until we commit to reclaiming them.
+    fn return_candidate(&self, start: Paddr, pages: usize) {
+        Self::release_slots(start, pages);
+        self.buddy().dealloc(start, pages * PAGE_SIZE);
+    }
+
     fn take_free(&self, budget: usize) -> Option<MemoryRange> {
         let mut pages = 1 << budget.ilog2();
         while pages > 0 {
             let layout = Layout::from_size_align(pages * PAGE_SIZE, PAGE_SIZE).unwrap();
             if let Some(start) = self.buddy().alloc(layout) {
-                self.shared.free_pages.fetch_sub(pages, Ordering::Relaxed);
                 return Some(MemoryRange {
                     start,
                     nr_pages: pages,
@@ -312,12 +368,10 @@ impl Balloon {
             if addr.is_some_and(|addr| meta::MetaSlot::claim(addr).is_ok()) {
                 continue;
             }
+            // The other owner keeps this page. Only it leaves the free count.
+            self.shared.free_pages.fetch_sub(1, Ordering::Relaxed);
             if first < i {
-                self.return_backed(
-                    range.start + first * PAGE_SIZE,
-                    i - first,
-                    RangeOrigin::Reclaimed,
-                );
+                self.return_candidate(range.start + first * PAGE_SIZE, i - first);
             }
             first = i + 1;
         }
@@ -325,11 +379,7 @@ impl Balloon {
             return true;
         }
         if first < range.nr_pages {
-            self.return_backed(
-                range.start + first * PAGE_SIZE,
-                range.nr_pages - first,
-                RangeOrigin::Reclaimed,
-            );
+            self.return_candidate(range.start + first * PAGE_SIZE, range.nr_pages - first);
         }
         false
     }
@@ -342,23 +392,16 @@ pub(crate) fn inflate() {
     let shared = balloon.shared;
     let mut budget = {
         let mut available = balloon.available.lock();
-        balloon.collect(&mut available);
-        let state = shared.state.load(Ordering::Acquire);
-        if state & PHASE != 0
-            || state == 0
-            || shared
-                .state
-                .compare_exchange(state, BUSY, Ordering::AcqRel, Ordering::Relaxed)
-                .is_err()
-        {
+        shared.collect(&mut available);
+        let Some(budget) = shared.take_request() else {
             return;
-        }
-        (state >> COUNT_SHIFT).min(MAX_PAGES)
+        };
+        budget
     };
 
     let mut nr = 0;
     let mut conflict = false;
-    for [start, pages] in &shared.ranges {
+    for entry in &shared.ranges {
         let free = shared.free_pages.load(Ordering::Relaxed);
         let limit = budget.min(free.saturating_sub(balloon.low));
         if limit == 0 {
@@ -371,8 +414,11 @@ pub(crate) fn inflate() {
             conflict = true;
             break;
         }
-        start.store(range.start, Ordering::Relaxed);
-        pages.store(range.nr_pages, Ordering::Relaxed);
+        if !shared.try_charge_reclaim(range.nr_pages, balloon.low) {
+            balloon.return_candidate(range.start, range.nr_pages);
+            break;
+        }
+        entry.store(range);
         budget -= range.nr_pages;
         nr += 1;
     }
@@ -382,12 +428,5 @@ pub(crate) fn inflate() {
     if !conflict && nr > 0 && unsafe { (abi::svc().mem_reclaim)() } == 0 {
         return;
     }
-    for [start, pages] in &shared.ranges[..nr] {
-        balloon.return_backed(
-            start.load(Ordering::Relaxed),
-            pages.load(Ordering::Relaxed),
-            RangeOrigin::Reclaimed,
-        );
-    }
-    shared.state.store(0, Ordering::Release);
+    shared.abort_request(balloon);
 }

@@ -667,6 +667,7 @@ $(BZIMAGE): $(PATCH_STAMP) $(CONFIG)
 KLET_QEMU_CPU_EXCLUSIONS = ,-la57,-amx-tile,-amx-int8,-amx-bf16,-pku
 QEMU_CPU ?= host
 KLET_QEMU_CPU = $(QEMU_CPU)$(KLET_QEMU_CPU_EXCLUSIONS)
+KLET_HOST_MEMORY ?= 512M
 ASTER_QEMU_CPU ?= $(KLET_QEMU_CPU),+invtsc
 
 .PHONY: print-qemu-cpu print-asterinas-config
@@ -683,7 +684,7 @@ run: $(BZIMAGE) $(INITRAMFS)
 	@echo "booting with $(QEMU): $$($(QEMU) --version 2>&1 | head -1)"
 	@echo "booting (timeout $(TIMEOUT)s), serial -> $(SERIAL)"
 	@timeout $(TIMEOUT) $(QEMU) \
-	  -enable-kvm -cpu $(KLET_QEMU_CPU) -smp 2 -m 512M \
+	  -enable-kvm -cpu $(KLET_QEMU_CPU) -smp 2 -m $(KLET_HOST_MEMORY) \
 	  -nographic -no-reboot -monitor none \
 	  -kernel $(BZIMAGE) -initrd $(INITRAMFS) \
 	  -append "$(KERNEL_CMDLINE)" \

@@ -531,8 +531,12 @@ mem-func:
 
 .PHONY: mem-balloon
 BALLOON_MAX_MIB ?= 8
+# Leave space for Linux when the test fills a large grant.
 mem-balloon:
-	$(SUITE_MAKE) mem-boot MEM_ARGS="mode=balloon max_mib=$(BALLOON_MAX_MIB)" MEM_RUNMODE=balloon MEM_LOG=balloon
+	@ram=512; max='$(BALLOON_MAX_MIB)'; \
+	if [ "$$max" -gt 256 ] && [ "$$max" -le 4096 ]; then ram=$$((max + 256)); fi; \
+	$(SUITE_MAKE) mem-boot MEM_ARGS="mode=balloon max_mib=$$max" MEM_RUNMODE=balloon \
+	  MEM_LOG=balloon KLET_HOST_MEMORY=$${ram}M
 	@$(SUITE_MAKE) --no-print-directory check-mem-log MEM_LOG=balloon
 	@grep -qF 'MEM-CHECK ok balloon shrink' $(MEM_LOGDIR)/balloon.log
 	@grep -qF 'MEM-CHECK ok balloon regrowth' $(MEM_LOGDIR)/balloon.log

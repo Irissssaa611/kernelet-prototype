@@ -101,8 +101,9 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     task::preempt::cpu_local::unmask_without_delivery();
 
     time::init(args.tsc_khz);
-    // SAFETY: Only the boot CPU enters here. The endovisor keeps the slot
-    // array and balloon record mapped until the last carrier exits.
+    // SAFETY: Only the boot CPU owns the grant. The endovisor initializes
+    // the mapped prefix and leaves the rest unmapped. The slot array and
+    // the aligned, zeroed balloon record stay mapped until all carriers exit.
     unsafe { mm::frame::meta::init(args) };
     arch::cpu::context::init_fpu(args);
 

@@ -73,8 +73,11 @@ fn grant() -> &'static Grant {
 /// # Safety
 ///
 /// Call once on vCPU 0 before any allocation.
-/// The endovisor supplies a zeroed initial grant and keeps the slot array
-/// and shared balloon record mapped for the lifetime of the image.
+/// The boot CPU must have exclusive access to the grant's data pages.
+/// The endovisor must map and zero the initial prefix of `grant_initial_bytes`,
+/// initialize its host page links and leave the rest of the range unmapped.
+/// `args.balloon_shared` must point to a zeroed, properly aligned `Shared` outside the grant.
+/// The record and the slot array must stay mapped until the last carrier exits.
 pub(crate) unsafe fn init(args: &BootArgs) {
     let base = args.grant_base as usize;
     let len = args.grant_max_bytes as usize;
@@ -105,8 +108,9 @@ pub(crate) unsafe fn init(args: &BootArgs) {
     }
     MIN_PADDR.store(base + reserved, Ordering::Relaxed);
     MAX_PADDR.store(end, Ordering::Relaxed);
-    // SAFETY: The boot contract keeps the shared record valid. No data
-    // pages have been handed to the allocator yet.
+    // SAFETY: The boot contract guarantees exclusive access and a live shared
+    // record. The checked boundaries exclude the array. Only mapped data
+    // slots were marked unused above. All other slots retain the busy value.
     unsafe { allocator::init(args, base + reserved, base + initial, end) };
 }
 

@@ -9,7 +9,7 @@ use ostd::{
     cpu_local, irq,
     mm::{
         PAGE_SIZE, Paddr,
-        frame::{GlobalFrameAllocator, allocator::with_balloon},
+        frame::{GlobalFrameAllocator, allocator},
     },
     sync::{LocalIrqDisabled, SpinLock},
     util::id_set::Id,
@@ -25,15 +25,16 @@ struct Buddy;
 
 impl GlobalFrameAllocator for FrameAllocator {
     fn alloc(&self, layout: Layout) -> Option<Paddr> {
-        with_balloon(&Buddy).alloc(layout)
+        allocator::balloon_allocator().alloc(layout)
     }
 
     fn dealloc(&self, addr: Paddr, size: usize) {
-        with_balloon(&Buddy).dealloc(addr, size);
+        allocator::balloon_allocator().dealloc(addr, size);
     }
 
     fn add_free_memory(&self, addr: Paddr, size: usize) {
-        with_balloon(&Buddy).add_free_memory(addr, size);
+        allocator::register_buddy(&Buddy);
+        allocator::balloon_allocator().add_free_memory(addr, size);
     }
 }
 

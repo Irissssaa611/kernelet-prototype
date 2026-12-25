@@ -336,9 +336,32 @@ static void stop_and_continue(long pid)
 
 static char mode[64];
 
+// The 8 MiB case needs the original 4 MiB layout for the aligned run.
+// Larger grants need room for a 64-byte slot per 4 KiB page at boot.
+static int configure_balloon(struct experiment_opts *opt, const char *cmdline)
+{
+	unsigned long long max;
+	unsigned int meta_mib;
+	char extra;
+
+	if (sscanf(cmdline, "mode=balloon max_mib=%llu %c", &max, &extra) !=
+		    1 ||
+	    max < 8 || max % 2 || max > (KLET_GRANT_MAX >> 20)) {
+		outf("RUN-MEM: BALLOON_MAX_MIB must be even and between 8 and %llu MiB\n",
+		     KLET_GRANT_MAX >> 20);
+		return -1;
+	}
+	meta_mib = (max + 63) / 64;
+	opt->memory_max_mib = max;
+	opt->memory_initial_mib = POC_INITIAL_MIB;
+	if (max > 8)
+		opt->memory_initial_mib += (meta_mib + 1) & ~1U;
+	return 0;
+}
+
 // Trigger Linux reclaim and acknowledge the observed shrink before regrowth.
 static int observe_balloon(struct sandbox *sb, const char *phase,
-			   unsigned int expected_mib)
+			   unsigned int min_mib, unsigned int max_mib)
 {
 	struct klet_stats st = {};
 	unsigned long long before;
@@ -354,9 +377,10 @@ static int observe_balloon(struct sandbox *sb, const char *phase,
 		return -1;
 	}
 	before = st.memory_granted;
-	if (before != ((unsigned long long)expected_mib << 20)) {
-		outf("RUN-MEM: %s expected %u MiB, got %llu KiB\n", phase,
-		     expected_mib, before >> 10);
+	if (before < ((__u64)min_mib << 20) ||
+	    before > ((__u64)max_mib << 20)) {
+		outf("RUN-MEM: %s expected %u..%u MiB, got %llu KiB\n", phase,
+		     min_mib, max_mib, before >> 10);
 		return -1;
 	}
 	fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
@@ -419,11 +443,21 @@ static void check_empty_maps(long pid)
 }
 
 /* What the mode does while the sandbox runs: called once every carrier is forked. */
-static void observe_carriers(struct sandbox *sb)
+static void observe_carriers(struct sandbox *sb,
+			     const struct experiment_opts *opt)
 {
 	long cpid = sb->nr_vcpus > 1 ? sb->pids[1] : -1;
 
-	if (strcmp(mode, "kill") == 0) {
+	if (strcmp(mode, "balloon") == 0) {
+		unsigned int max = opt->memory_max_mib;
+
+		if (observe_balloon(sb, "INITIAL", opt->memory_initial_mib,
+				    max) ||
+		    observe_balloon(sb, "FULL", max, max)) {
+			out("MEM-CHECK FAIL balloon reclaim\n");
+			ioctl(sb->fd, KLET_KILL, &(__u32){ 1 });
+		}
+	} else if (strcmp(mode, "kill") == 0) {
 		if (cpid > 0 && wait_kmsg("MEM-KILL-ME", 30) == 0) {
 			usleep(500 *
 			       1000); /* let the sibling fault for a while first */
@@ -505,24 +539,13 @@ int main(void)
 	sandbox_opts_init(&opt.carriers);
 	opt.cgroup = CGROUP;
 	opt.kernel_log = 1;
-	if (!strcmp(mode, "balloon") &&
-	    (sscanf(cmdline, "mode=balloon max_mib=%u", &opt.memory_max_mib) !=
-		     1 ||
-	     opt.memory_max_mib < 8 || opt.memory_max_mib % 2)) {
-		out("RUN-MEM: BALLOON_MAX_MIB must be an even number of at least 8 MiB\n");
+	if (!strcmp(mode, "balloon") && configure_balloon(&opt, cmdline))
 		return 1;
-	}
 
 	sys_fd = open_system();
 	register_kind(sys_fd, "mem", IMAGE_PATH);
 	experiment_start(&sb, sys_fd, "mem", nr_vcpus, cmdline, &opt);
-	if (!strcmp(mode, "balloon") &&
-	    (observe_balloon(&sb, "INITIAL", 4) ||
-	     observe_balloon(&sb, "FULL", opt.memory_max_mib))) {
-		out("MEM-CHECK FAIL balloon reclaim\n");
-		ioctl(sb.fd, KLET_KILL, &(__u32){ 1 });
-	}
-	observe_carriers(&sb);
+	observe_carriers(&sb, &opt);
 	status = experiment_finish(&sb);
 	close(sys_fd);
 	outf("RUN-MEM: the sandbox's holder status %d\n", status);

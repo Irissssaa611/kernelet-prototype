@@ -12,7 +12,7 @@ use super::{MemoryRange, PAGE_SIZE, Paddr, meta};
 const HEAD: u32 = u32::MAX;
 const TAIL: u32 = HEAD - 1;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum RangeOrigin {
     /// Never registered with the buddy allocator. Use `add_free_memory()`.
     Startup,
@@ -33,9 +33,30 @@ const _: () = {
     assert!(align_of::<Block>() <= align_of::<meta::MetaSlot>());
 };
 
-#[derive(Default)]
+// One bit per possible order in the page number space.
+const ORDERS: usize = (usize::BITS - PAGE_SIZE.trailing_zeros()) as usize;
+
 pub(super) struct Blocks {
-    first: Paddr,
+    first: [Paddr; ORDERS],
+    nonempty: usize,
+}
+
+impl Default for Blocks {
+    fn default() -> Self {
+        Self {
+            first: [0; ORDERS],
+            nonempty: 0,
+        }
+    }
+}
+
+// If the largest power of two fits only without alignment, half of it
+// always fits with alignment, regardless of the starting page.
+fn aligned_order(start: Paddr, pages: usize) -> usize {
+    let order = pages.ilog2() as usize;
+    let size = 1 << order;
+    let suffix = (start / PAGE_SIZE + pages) % size;
+    order - usize::from(pages - suffix < size)
 }
 
 fn slot(addr: Paddr) -> &'static meta::MetaSlot {
@@ -60,28 +81,27 @@ impl Blocks {
     }
 
     pub(super) fn take(&mut self, limit_pages: usize) -> Option<(MemoryRange, RangeOrigin)> {
-        if self.first == 0 {
+        if self.nonempty == 0 {
             return None;
         }
-        Some(self.take_from(self.first, limit_pages, 0))
+        // Consume smaller holes first to preserve large aligned runs.
+        let order = self.nonempty.trailing_zeros() as usize;
+        Some(self.take_from(self.first[order], limit_pages, 0))
     }
 
-    // Take the highest aligned run in the first block that fits.
+    // Find the smallest suitable order without walking the lists with IRQs off.
     pub(super) fn take_aligned_run(
         &mut self,
         order_pages: usize,
     ) -> Option<(MemoryRange, RangeOrigin)> {
         debug_assert!(order_pages.is_power_of_two());
-        let mut head = self.first;
-        while head != 0 {
-            let block = self.block(head);
-            let suffix = (head / PAGE_SIZE + block.pages) % order_pages;
-            if block.pages >= order_pages + suffix {
-                return Some(self.take_from(head, order_pages, suffix));
-            }
-            head = block.next;
+        let candidates = self.nonempty & !(order_pages - 1);
+        if candidates == 0 {
+            return None;
         }
-        None
+        let head = self.first[candidates.trailing_zeros() as usize];
+        let suffix = (head / PAGE_SIZE + self.block(head).pages) % order_pages;
+        Some(self.take_from(head, order_pages, suffix))
     }
 
     fn head(&self, addr: Paddr) -> Option<Paddr> {
@@ -113,7 +133,11 @@ impl Blocks {
     fn unlink(&mut self, head: Paddr) -> Block {
         let block = *self.block(head);
         if block.prev == 0 {
-            self.first = block.next;
+            let order = aligned_order(head, block.pages);
+            self.first[order] = block.next;
+            if block.next == 0 {
+                self.nonempty &= !(1 << order);
+            }
         } else {
             self.block_mut(block.prev).next = block.next;
         }
@@ -130,9 +154,10 @@ impl Blocks {
     }
 
     fn push(&mut self, start: Paddr, pages: usize, origin: RangeOrigin) {
+        let order = aligned_order(start, pages);
         let block = Block {
             prev: 0,
-            next: self.first,
+            next: self.first[order],
             pages,
             origin,
         };
@@ -149,10 +174,11 @@ impl Blocks {
             unsafe { tail.storage.get().cast::<Paddr>().write(start) };
             tail.in_list.store(TAIL, Ordering::Relaxed);
         }
-        if self.first != 0 {
-            self.block_mut(self.first).prev = start;
+        if block.next != 0 {
+            self.block_mut(block.next).prev = start;
         }
-        self.first = start;
+        self.first[order] = start;
+        self.nonempty |= 1 << order;
     }
 
     fn take_from(

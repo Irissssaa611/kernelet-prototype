@@ -262,11 +262,34 @@ vOSTD stores the current and peak page counts in one atomic word. It counts a pa
 
 ## Resizing the grant
 
-The balloon owns sandbox addresses without backing. It keeps the list in the permanently mapped slots. vOSTD asks for more pages when the allocator runs low. Only the host initiates reclaim. Both services accept at most 16 disjoint ranges covering up to 512 data pages per call. Each range holds a page-aligned sandbox address and a page count. Neither service sleeps.
+The balloon owns sandbox addresses without backing.
+It groups ranges by the largest aligned power-of-two run each can supply and keeps the lists in the permanently mapped slots.
+vOSTD asks for more pages when the allocator runs low.
+Only the host initiates reclaim.
+Both services accept at most 16 disjoint ranges covering up to 512 data pages per call.
+Each range holds a page-aligned sandbox address and a page count.
+Neither service sleeps.
 
 **Growth.** `mem_assign(ranges, nr)` borrows the array for the call. The endovisor processes ranges in array order, mapping each from high to low addresses. It stops at the first failure and returns the number of pages mapped, or a negative error if none succeeded. This order lets vOSTD identify the mapped pages from the count alone. It gives those pages to the buddy allocator and returns the rest to the balloon.
 
-**Reclaim.** A Linux shrinker posts a page count in the shared record and raises virtual interrupt 4 on vCPU 0. vOSTD removes free pages from the allocator, claims their slots and submits the ranges with `mem_reclaim()`. A negative return leaves all mappings intact. On success the endovisor copies the batch and returns zero. Its worker removes the mappings, flushes the kernel TLB, releases the backing pages and publishes completion. Only then can vOSTD reuse those addresses.
+<div class="background">
+
+**Linux: shrinkers.** Under memory pressure, Linux calls a registered shrinker's `count_objects()` to estimate how much memory it can reclaim.
+It then gives `scan_objects()` a budget.
+Linux tracks [scan progress and the number of objects freed separately](https://elixir.bootlin.com/linux/v6.12/source/mm/shrinker.c#L435).
+The endovisor counts the pages requested in `nr_scanned` and returns zero on submission because a worker frees the pages later.
+
+</div>
+
+**Reclaim.** The endovisor posts a page count in the shared record and raises virtual interrupt 4 on vCPU 0.
+vOSTD takes a free block from the allocator and claims its slots.
+Other vCPUs may have allocated pages since the scan, so vOSTD atomically deducts the block only if the remaining free count meets the low watermark.
+Otherwise it returns that block to the allocator.
+It submits the accepted ranges with `mem_reclaim()`.
+A negative return leaves all mappings intact.
+On success the endovisor copies the batch and returns zero.
+Its worker removes the mappings, flushes the kernel TLB, releases the backing pages and publishes completion.
+Only then can vOSTD reuse those addresses.
 
 ## Three small services
 

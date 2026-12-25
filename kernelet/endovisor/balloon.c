@@ -229,32 +229,42 @@ void klet_balloon_drain(struct klet_inst *inst)
 	flush_work(&reclaim_work);
 }
 
-// klet_table_lock stabilizes the table and serializes the round-robin cursor.
-// The carrier reference keeps the interrupt target alive past inst->lock.
-static unsigned long scan_sandbox(struct klet_inst *inst, unsigned long budget,
-				  bool post)
+// Both shrinker callbacks check eligibility under inst->lock.
+static unsigned long reclaimable_pages(struct klet_inst *inst,
+				       unsigned long state)
+{
+	struct klet_balloon *shared = &inst->balloon;
+	unsigned long free, low;
+
+	lockdep_assert_held(&inst->lock);
+	if (inst->dying || !inst->vcpus[0])
+		return 0;
+	if (state != EMPTY && state != DONE)
+		return 0;
+	low = atomic_long_read_acquire(&shared->low);
+	free = atomic_long_read(&shared->free_pages);
+	return low && free > low ? free - low : 0;
+}
+
+static unsigned long request_reclaim(struct klet_inst *inst,
+				     unsigned long budget)
 {
 	struct klet_balloon *shared = &inst->balloon;
 	struct klet_carrier *target = NULL;
-	unsigned long free, low, state, n = 0;
+	unsigned long state, n;
 
 	spin_lock_irq(&inst->lock);
-	if (inst->dying || !inst->vcpus[0])
-		goto out;
-	low = atomic_long_read_acquire(&shared->low);
-	free = atomic_long_read(&shared->free_pages);
 	state = atomic_long_read(&shared->state);
-	if (!low || free <= low || (state != EMPTY && state != DONE))
+	n = min(reclaimable_pages(inst, state), budget);
+	if (!n)
 		goto out;
-	n = min(free - low, budget);
-	if (post) {
-		if (atomic_long_cmpxchg(&shared->state, state,
-					state | (n << COUNT_SHIFT)) != state) {
-			n = 0;
-			goto out;
-		}
-		target = klet_carrier_get(inst->vcpus[0]);
+	if (atomic_long_cmpxchg(&shared->state, state,
+				state | (n << COUNT_SHIFT)) != state) {
+		n = 0;
+		goto out;
 	}
+	// Keep the interrupt target alive past inst->lock.
+	target = klet_carrier_get(inst->vcpus[0]);
 out:
 	spin_unlock_irq(&inst->lock);
 	if (target) {
@@ -272,9 +282,16 @@ static unsigned long count_objects(struct shrinker *s,
 
 	if (!mutex_trylock(&klet_table_lock))
 		return 0;
-	for (i = 0; i < KLET_MAX_SANDBOXES; i++)
-		if (klet_sandboxes[i])
-			n += scan_sandbox(klet_sandboxes[i], ULONG_MAX, false);
+	for (i = 0; i < KLET_MAX_SANDBOXES; i++) {
+		struct klet_inst *inst = klet_sandboxes[i];
+
+		if (!inst)
+			continue;
+		spin_lock_irq(&inst->lock);
+		n += reclaimable_pages(inst,
+				       atomic_long_read(&inst->balloon.state));
+		spin_unlock_irq(&inst->lock);
+	}
 	mutex_unlock(&klet_table_lock);
 	return n ?: SHRINK_EMPTY;
 }
@@ -291,8 +308,8 @@ static unsigned long scan_objects(struct shrinker *s, struct shrink_control *sc)
 
 		next_sandbox = (next_sandbox + 1) % KLET_MAX_SANDBOXES;
 		if (inst)
-			budget -= scan_sandbox(
-				inst, min(budget, KLET_RECLAIM_PAGES), true);
+			budget -= request_reclaim(
+				inst, min(budget, KLET_RECLAIM_PAGES));
 	}
 	mutex_unlock(&klet_table_lock);
 

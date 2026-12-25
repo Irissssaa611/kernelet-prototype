@@ -32,11 +32,12 @@ void experiment_start(struct sandbox *sb, int sys_fd, const char *name,
 		      unsigned int nr_vcpus, const char *cmdline,
 		      const struct experiment_opts *opt)
 {
+	unsigned int initial = opt->memory_initial_mib ?: POC_INITIAL_MIB;
 	struct klet_create create = {
 		.kind = (__u32)find_kind(sys_fd, name),
 		.nr_vcpus = nr_vcpus,
-		.memory_initial = 4 << 20,
-		.memory_max = (__u64)(opt->memory_max_mib ?: 4) << 20,
+		.memory_initial = (__u64)initial << 20,
+		.memory_max = (__u64)(opt->memory_max_mib ?: initial) << 20,
 		.max_tasks = 256,
 		.cmdline = (__u64)(unsigned long)cmdline,
 		.cmdline_len = (__u32)strlen(cmdline),

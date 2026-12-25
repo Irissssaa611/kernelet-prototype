@@ -8,7 +8,7 @@ mod balloon;
 
 pub(crate) use balloon::inflate;
 pub(super) use balloon::init;
-pub use balloon::with_balloon;
+pub use balloon::{balloon_allocator, register_buddy};
 
 pub(super) use super::alloc_api::registered_allocator as get_global_frame_allocator;
 pub use super::alloc_api::{FrameAllocOptions, GlobalFrameAllocator};
