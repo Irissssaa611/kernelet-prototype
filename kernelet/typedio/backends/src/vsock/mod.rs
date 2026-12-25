@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bounded CID router and host socket state. All control runs in process context.
-//! Lock order: router -> endpoint metadata; data copies only lock their direction.
+//! Lock order: router -> posted receives -> queue metadata, or router -> pipe
+//! metadata. Cancellation takes only posted receives -> queue metadata; it never
+//! takes the sleeping router lock. Data copies only lock their direction.
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use typed_io::{
     RequestError,
     abi::*,
     host::{
         AcceptedRequest, Attachment, Backend, Caller, Completer, Consumer, Mutex, PipeControl,
-        Producer,
+        Producer, SpinLock,
         pipe::{Notifier, create_pipe},
     },
 };
@@ -52,7 +55,7 @@ struct Context {
     caller: Option<Caller>,
     config: VsockConfig,
     events: VecDeque<VsockEvent>,
-    receives: VecDeque<Completer<VsockProtocol>>,
+    receives: Arc<SpinLock<VecDeque<Completer<VsockProtocol>>>>,
 }
 struct Connection {
     flow: Flow,
@@ -66,6 +69,7 @@ pub struct Connected {
     tx: Mutex<Producer>,
     rx: Mutex<Consumer>,
     controls: [PipeControl; 2],
+    polled: AtomicBool,
 }
 impl Connected {
     fn new(
@@ -84,6 +88,7 @@ impl Connected {
             tx: Mutex::new(tx).map_err(|e| e.errno())?,
             rx: Mutex::new(rx).map_err(|e| e.errno())?,
             controls,
+            polled: AtomicBool::new(false),
         })
         .map_err(|_| ENOMEM)
     }
@@ -101,7 +106,15 @@ impl Connected {
         };
         let n = r.consume_to_user(user, len);
         r.commit(n)?;
-        if n == 0 { Err(EFAULT) } else { Ok(n) }
+        if n == 0 {
+            return Err(EFAULT);
+        }
+        if n < len && self.polled.load(Ordering::Relaxed) {
+            // Short I/O is a not-ready observation for edge-triggered polling.
+            // Requests use poll's threshold and report racing progress immediately.
+            let _ = self.request(1, false);
+        }
+        Ok(n)
     }
     pub fn write(&self, user: u64, len: usize) -> Result<usize, i32> {
         if len == 0 {
@@ -111,7 +124,13 @@ impl Connected {
         let mut r = tx.try_reserve(len)?;
         let n = r.produce_from_user(user, len);
         r.commit(n)?;
-        if n == 0 { Err(EFAULT) } else { Ok(n) }
+        if n == 0 {
+            return Err(EFAULT);
+        }
+        if n < len && self.polled.load(Ordering::Relaxed) {
+            let _ = self.request(1, true);
+        }
+        Ok(n)
     }
     /// Requests one notification before a file task sleeps or returns EAGAIN.
     pub fn request(&self, len: usize, write: bool) -> Result<(), i32> {
@@ -123,6 +142,7 @@ impl Connected {
         }
     }
     pub fn poll(&self) -> u32 {
+        self.polled.store(true, Ordering::Relaxed);
         let tx = self.controls[0].producer_readiness();
         let rx = self.controls[1].consumer_readiness();
         let mut mask = 0;
@@ -131,9 +151,9 @@ impl Connected {
         } else {
             let _ = self.controls[1].request_consumer(1);
         }
-        if tx.bytes != 0 && tx.flags == 0 {
+        if tx.bytes != 0 || tx.flags != 0 {
             mask |= 0x4 | 0x100;
-        } else if tx.flags == 0 {
+        } else {
             let _ = self.controls[0].request_producer(1);
         }
         if rx.flags & 5 != 0 {
@@ -182,6 +202,7 @@ struct HostSocket {
     notifier: Arc<dyn Notifier>,
     state: SocketState,
     waiting: bool,
+    polled: bool,
 }
 impl HostSocket {
     fn notify(&mut self) {
@@ -204,6 +225,7 @@ pub struct VsockBackend {
     router: Arc<Router>,
     cid: u32,
     generation: u64,
+    receives: Arc<SpinLock<VecDeque<Completer<VsockProtocol>>>>,
 }
 impl Router {
     pub fn new() -> Result<Arc<Self>, i32> {
@@ -238,7 +260,8 @@ impl Router {
             return Err(EINVAL);
         }
         let events = deque(EVENT_LIMIT)?;
-        let receives = deque(EVENT_LIMIT)?;
+        let receives = Arc::try_new(SpinLock::new(deque(EVENT_LIMIT)?).map_err(|e| e.errno())?)
+            .map_err(|_| ENOMEM)?;
         let generation = {
             let mut s = self.state.lock();
             if s.contexts.iter().any(|c| c.cid == config.cid) {
@@ -256,7 +279,7 @@ impl Router {
                 caller: None,
                 config,
                 events,
-                receives,
+                receives: receives.clone(),
             });
             generation
         };
@@ -266,6 +289,7 @@ impl Router {
                 router: self.clone(),
                 cid: config.cid,
                 generation,
+                receives,
             },
             config,
             2,
@@ -283,6 +307,7 @@ impl Router {
             notifier,
             state: SocketState::Idle,
             waiting: false,
+            polled: false,
         });
         Ok(id)
     }
@@ -383,6 +408,15 @@ impl Router {
             s.sockets[i].waiting = true;
             return Err(EAGAIN);
         };
+        // Accept consumes the listener's edge without necessarily seeing EAGAIN.
+        // The router lock serializes this one-shot request with new connections.
+        if s.sockets[i].polled {
+            s.sockets[i].waiting = true;
+            if matches!(&s.sockets[i].state, SocketState::Listening { pending, .. } if !pending.is_empty())
+            {
+                s.sockets[i].notify();
+            }
+        }
         c.tx.lock().set_notifier(Some(notifier.clone()));
         c.rx.lock().set_notifier(Some(notifier.clone()));
         let peer = c.peer;
@@ -393,6 +427,7 @@ impl Router {
             notifier,
             state: SocketState::Connected(c),
             waiting: false,
+            polled: false,
         });
         Ok((new_id, peer))
     }
@@ -420,6 +455,7 @@ impl Router {
         let Ok(i) = s.socket(id) else {
             return 0x18;
         };
+        s.sockets[i].polled = true;
         match &s.sockets[i].state {
             SocketState::Connected(c) => c.poll(),
             SocketState::Failed(_) => 0x1c,
@@ -508,7 +544,8 @@ impl State {
         }
         let i = self.context(cid).ok_or(VsockError::UnknownDestination)?;
         let c = &mut self.contexts[i];
-        while let Some(receive) = c.receives.pop_front() {
+        let mut receives = c.receives.lock();
+        while let Some(receive) = receives.pop_front() {
             if receive.is_cancelled() {
                 receive.finish_error(RequestError::Cancelled);
                 continue;
@@ -581,6 +618,7 @@ impl State {
                     self.sockets[i].notifier.clone(),
                 )
                 .map_err(|_| VsockError::NoResources)?;
+                let polled = self.sockets[i].polled;
                 match &mut self.sockets[i].state {
                     SocketState::Listening { backlog, pending } => {
                         if pending.len() >= *backlog {
@@ -588,7 +626,10 @@ impl State {
                         }
                         pending.push_back(c);
                     }
-                    state => *state = SocketState::Connected(c),
+                    state => {
+                        c.polled.store(polled, Ordering::Relaxed);
+                        *state = SocketState::Connected(c);
+                    }
                 }
                 self.sockets[i].notify();
                 Ok(())
@@ -792,11 +833,13 @@ impl State {
                     .ok_or(VsockError::Invalid)?;
                 let p = f.controls.as_ref().ok_or(VsockError::Invalid)?;
                 let tx = usize::from(f.flow != m.flow);
-                if matches!(how, ShutdownDirection::Send | ShutdownDirection::Both) {
-                    p[tx].close_producer();
-                }
+                // Close the receiving role first, as socket close does: a peer
+                // that reads end-of-file must already get EPIPE for its writes.
                 if matches!(how, ShutdownDirection::Receive | ShutdownDirection::Both) {
                     p[1 - tx].close_consumer();
+                }
+                if matches!(how, ShutdownDirection::Send | ShutdownDirection::Both) {
+                    p[tx].close_producer();
                 }
                 // Pipes carry durable terminal state even if control-event capacity is exhausted.
                 self.reap();
@@ -828,15 +871,19 @@ impl Backend<VsockProtocol> for VsockBackend {
             return;
         }
         c.caller = Some(caller);
-        // Cancellation needs no extra worker; the next control/receive reaps
-        // abandoned credits before considering the bounded posted-receive cap.
-        c.receives.retain(|receive| !receive.is_cancelled());
         match message {
             VsockRequest::ReceiveEvent => {
+                let mut receives = c.receives.lock();
+                // Serialize insertion with cancellation's scan. If the callback
+                // ran before dispatch reached us, the flag still prevents retention.
+                if done.is_cancelled() {
+                    done.finish_error(RequestError::Cancelled);
+                    return;
+                }
                 if let Some(e) = c.events.pop_front() {
                     done.finish(VsockReply::Event(e));
-                } else if c.receives.len() < EVENT_LIMIT {
-                    c.receives.push_back(done);
+                } else if receives.len() < EVENT_LIMIT {
+                    receives.push_back(done);
                 } else {
                     done.finish(VsockReply::Error(VsockError::NoResources));
                 }
@@ -850,6 +897,12 @@ impl Backend<VsockProtocol> for VsockBackend {
                 done.finish(r.map_or_else(VsockReply::Error, |()| VsockReply::ControlSent));
             }
         }
+    }
+    fn cancelled(&self) {
+        // Bounded by EVENT_LIMIT, with no sleeping router lock or allocation.
+        self.receives
+            .lock()
+            .retain(|receive| !receive.is_cancelled());
     }
     fn detached(&self, _: Caller) {
         self.remove();
@@ -865,7 +918,7 @@ impl VsockBackend {
             return;
         }
         let c = s.contexts.swap_remove(i);
-        for r in c.receives {
+        while let Some(r) = c.receives.lock().pop_front() {
             r.finish_error(RequestError::Cancelled);
         }
         while let Some(f) = s

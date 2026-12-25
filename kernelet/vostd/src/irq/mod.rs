@@ -112,7 +112,8 @@ pub fn register_bottom_half_handler_l1(handler_fn: BottomHalf) {
 /// The endovisor serializes virtual interrupts on each vCPU.
 pub fn register_bottom_half_handler_l2(_handler_fn: fn(u8)) {}
 
-pub(crate) fn finish_tick() {
+/// Runs the first-level bottom half, which wakes the softirq daemon if work is pending.
+pub(crate) fn run_bottom_half() {
     if let Some(handler_fn) = BOTTOM_HALF.get() {
         drop(handler_fn(disable_local(), TIMER_VECTOR));
     }

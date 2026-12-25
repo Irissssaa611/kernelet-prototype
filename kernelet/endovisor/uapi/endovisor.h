@@ -30,7 +30,7 @@
 
 // The endovisor UAPI and the kernelet image ABI share this version.
 // Keep it at `0` throughout prototyping, even for incompatible changes.
-// Rebuild the endovisor, host tools and images from the same revision.
+// Matching development versions do not guarantee compatibility.
 #define KLET_VERSION 0
 
 // The ioctl type byte is used by the endovisor.
@@ -239,28 +239,50 @@ struct klet_create {
 // and with `ESRCH` if the sandbox has been killed.
 #define KLET_GET_VCPU_EXEC_FD _IOW(KLET_IOC, 0x10, __u32)
 
-// The ioctl for attaching a TypedIO device before the sandbox starts.
+// The ioctl for attaching a TypedIO device to the sandbox.
 //
-// Returns the instance-local attachment index. RAMDISK uses `fd = -1`,
-// `value` = size in bytes (nonzero, a multiple of 512, at most 1 GiB), and
-// optionally `KLET_DEVICE_READONLY`. Memory is charged to the sandbox's cgroup.
-// BLOCK uses `fd` for a regular file or block device, `value = 0`, and optional
-// READONLY; its implementation will take its own file reference.
-// VSOCK uses `fd = -1`, `flags = 0`, and `value` = CID (at least 3).
-// VSOCK requires a unique live CID below UINT32_MAX (`EADDRINUSE` on conflict)
-// and routes to other attachments and CID 2.
-// Host applications use `/dev/klet-vsock` (see `klet_vsock.h`).
-// NET currently returns `EOPNOTSUPP` without retaining anything.
-// Other errors include `EINVAL` for parameters, `ENOMEM` for allocation,
-// `ENOSPC` for attachment quota (16), `EFAULT` for an unreadable argument,
-// and `EBUSY` after startup or shutdown begins.
+// `type` selects the device type.
+// The meaning of `fd`, `flags`, and `value` depends on it:
+//
+// - `KLET_DEVICE_BLOCK` is a disk backed by `fd`, a regular file or a block device.
+//   `value` must be 0.
+//   The endovisor takes its own reference to the file;
+//   the caller may close `fd` afterwards.
+//   The file must be readable, and writable unless `flags` has `KLET_DEVICE_READONLY`.
+//   It must not be open for appending.
+//   I/O bypasses the host page cache if the caller opened the file with `O_DIRECT`.
+// - `KLET_DEVICE_RAMDISK` is a disk backed by host memory, charged to the sandbox's control group.
+//   `fd` must be -1, and `value` is the size in bytes:
+//   a nonzero multiple of 512 that is at most 1 GiB.
+//   `flags` may have `KLET_DEVICE_READONLY`.
+// - `KLET_DEVICE_VSOCK` gives the kernelet a Vsock context.
+//   `fd` must be -1, `flags` must be 0, and `value` is the context ID,
+//   which is at least 3 and less than `U32_MAX`.
+//   The context reaches the other sandboxes' contexts and the host's, which is 2.
+//   Host applications use `/dev/klet-vsock` (see `klet_vsock.h`).
+// - `KLET_DEVICE_NET` is reserved.
+//
+// Attaching is legal until the sandbox starts (`EBUSY` after).
+// A sandbox's devices never change once it has started.
+//
+// The ioctl returns the device's index among the sandbox's attachments,
+// which the kernelet discovers in this order.
+//
+// It fails with `EINVAL` for a field that breaks the rules above,
+// with `EBADF` or `EACCES` for a file that cannot back a disk,
+// with `EROFS` for a writable disk on a read-only block device,
+// with `EADDRINUSE` for a context ID that a live sandbox has,
+// with `ENOSPC` for more than 16 attachments,
+// with `ENOMEM` if memory or the control group's limit is exhausted,
+// and with `EOPNOTSUPP` for a reserved or unknown type.
 //
 // # Security
 //
-// The caller must be in the sandbox's control group (`EPERM` otherwise).
+// The calling task must be in the sandbox's control group (`EPERM` otherwise).
+// A disk is backed by a file the caller opened under its own permissions.
 enum klet_device_type {
-	KLET_DEVICE_BLOCK = 1, // `fd`: a regular file or a block device
-	KLET_DEVICE_NET = 2, // Reserved for a TAP interface.
+	KLET_DEVICE_BLOCK = 1,
+	KLET_DEVICE_NET = 2,
 	KLET_DEVICE_RAMDISK = 3,
 	KLET_DEVICE_VSOCK = 4,
 };
@@ -269,10 +291,7 @@ struct klet_device {
 	__u32 type; // `enum klet_device_type`
 	__s32 fd;
 	__u32 flags; // `KLET_DEVICE_*`
-	union {
-		__u32 value; // Size in bytes for RAMDISK, CID for VSOCK.
-		__u32 pad; // Legacy name; zero for BLOCK.
-	};
+	__u32 value;
 };
 #define KLET_ATTACH_DEVICE _IOW(KLET_IOC, 0x11, struct klet_device)
 

@@ -26,7 +26,11 @@ notification before returning EAGAIN or sleeping. A sender requests the smaller
 of its remaining length and half the ring capacity; a receiver requests one byte.
 Poll requests one byte for each direction it finds unready. Concurrent requests
 coalesce at the smaller threshold. Successful I/O invalidates Pollee's readiness
-cache and installs no new demand. A failed producer commit does not count as
+cache. On a socket ever polled with a registered poller, successful short I/O
+also requests one byte in the corresponding direction before returning. This
+preserves edge-triggered wakeups when the application stops without EAGAIN;
+never-polled sockets install no extra demand. Listener control processing
+notifies on each established connection, independently of accept attempts. A failed producer commit does not count as
 sent bytes; bytes already copied to a receiver count as progress even if reset rejects the final commit.
 
 The host endpoint registry uses fixed separately locked slots with monotonically

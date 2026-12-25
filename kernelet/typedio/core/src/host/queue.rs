@@ -354,6 +354,8 @@ impl Queue {
                 }
             }
         }
+        drop(state);
+        self.attachment.cancelled();
     }
     pub fn retired(&self) -> bool {
         let s = self.state.lock();
@@ -361,9 +363,15 @@ impl Queue {
             && !s.records.iter().any(|r| r.occupied)
             && s.slots.iter().all(|s| *s == SlotState::Free)
     }
-    pub fn pop(&self, ptr: u64) -> Result<i64, i32> {
+    pub fn pop(&self, ptr: u64, prefix: bool) -> Result<i64, i32> {
         let mut s = self.state.lock();
-        *s.pop = PopOut::default();
+        // Prefix callers never observe the unused reply tail. Keep the header
+        // initialized without clearing 4 KiB for each eight-byte block reply.
+        s.pop.request = 0;
+        s.pop.tag = 0;
+        s.pop.error = 0;
+        s.pop.reply_len = 0;
+        s.pop.returns.fill(0);
         let completion = s.completions.front().copied();
         if let Some(index) = completion {
             let State { records, pop, .. } = &mut *s;
@@ -382,7 +390,14 @@ impl Queue {
         s.pop.more_returns = (s.returns.len() > n) as u32;
         // No record is consumed on a failed/partial copy. The caller must ignore
         // PopOut on EFAULT. Concurrent drains serialize with this bounded copy.
-        self.instance.copy_to_record(ptr, &*s.pop)?;
+        if prefix {
+            let len = core::mem::offset_of!(PopOut, reply) + s.pop.reply_len as usize;
+            self.instance.copy_to_record_prefix(ptr, &*s.pop, len)?;
+        } else {
+            let len = s.pop.reply_len as usize;
+            s.pop.reply[len..].fill(0);
+            self.instance.copy_to_record(ptr, &*s.pop)?;
+        }
         for _ in 0..n {
             let slot = s.returns.pop_front().unwrap();
             s.slots[slot as usize] = SlotState::Free;
@@ -405,9 +420,11 @@ impl Queue {
         let r = s
             .records
             .iter_mut()
-            .find(|r| r.occupied && r.sequence == sequence)
+            .find(|r| r.occupied && !r.done && r.sequence == sequence)
             .ok_or(ENOENT)?;
         r.cancelled = true;
+        drop(s);
+        self.attachment.cancelled();
         Ok(0)
     }
     pub fn bind(&self, line: u64, vcpu: u32) -> Result<i64, i32> {
@@ -429,9 +446,12 @@ impl Queue {
         s.armed = false;
         core::mem::take(&mut s.events) as i64
     }
-    pub fn rearm(&self, vcpu: u32) -> i64 {
+    pub fn rearm(&self, vcpu: u32, acknowledge: bool) -> i64 {
         let mut s = self.state.lock();
         s.vcpu = vcpu;
+        if acknowledge {
+            s.events = 0;
+        }
         s.armed =
             s.events == 0 && s.completions.is_empty() && s.returns.is_empty() && s.line.is_some();
         s.armed as i64

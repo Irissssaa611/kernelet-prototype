@@ -23,10 +23,19 @@ pub struct Caller {
 /// non-sleeping: the final reference can be released in interrupt context.
 pub trait Backend<P: Protocol>: Send + Sync + 'static {
     fn handle(&self, request: AcceptedRequest<P>);
+    /// Reaps retained requests whose cancellation flag is set.
+    ///
+    /// Called after CANCEL or CLOSE_QUEUE, without framework locks. May race
+    /// with handle (including before insertion), completion, and other callbacks.
+    /// Must be bounded, non-sleeping, and allocation-free. Backends retaining
+    /// requests must check cancellation while serializing insertion with this
+    /// callback. The default leaves cancellation to normal backend completion.
+    fn cancelled(&self) {}
     fn detached(&self, _caller: Caller) {}
 }
 trait Dispatch: Send + Sync {
     fn dispatch(&self, queue: &Arc<Queue>, index: usize, bytes: &[u8]) -> Result<(), i32>;
+    fn cancelled(&self);
     fn detached(&self, caller: Caller);
 }
 struct Typed<P: Protocol, B: Backend<P>> {
@@ -40,6 +49,9 @@ impl<P: Protocol, B: Backend<P>> Dispatch for Typed<P, B> {
         self.backend
             .handle(AcceptedRequest::new(message, Arc::clone(q), index));
         Ok(())
+    }
+    fn cancelled(&self) {
+        self.backend.cancelled();
     }
     fn detached(&self, caller: Caller) {
         self.backend.detached(caller);
@@ -91,6 +103,9 @@ impl Attachment {
             })
             .map_err(|_| ENOMEM)?,
         })
+    }
+    pub(super) fn cancelled(&self) {
+        self.backend.cancelled();
     }
     pub(super) fn dispatch(&self, q: &Arc<Queue>, i: usize, bytes: &[u8]) -> Result<(), i32> {
         self.backend.dispatch(q, i, bytes)
@@ -287,10 +302,19 @@ impl Instance {
         }
     }
     pub(super) fn copy_to_record<T: Copy>(&self, ptr: u64, record: &T) -> Result<(), i32> {
+        self.copy_to_record_prefix(ptr, record, size_of::<T>())
+    }
+    pub(super) fn copy_to_record_prefix<T: Copy>(
+        &self,
+        ptr: u64,
+        record: &T,
+        len: usize,
+    ) -> Result<(), i32> {
+        assert!(len <= size_of::<T>());
         // SAFETY: Only fully initialized, padding-free ABI records are used here.
         let bytes =
             unsafe { core::slice::from_raw_parts((record as *const T).cast(), size_of::<T>()) };
-        self.copy_to(ptr, bytes)
+        self.copy_to(ptr, &bytes[..len])
     }
     pub(super) fn register_endpoint(
         self: &Arc<Self>,
@@ -505,12 +529,12 @@ impl Instance {
                     let s = self.state.lock();
                     Arc::clone(&s.queues.iter().find(|(id, _)| *id == a[0]).ok_or(ENOENT)?.1)
                 };
-                if op != SUBMIT && (a[2] != 0 || a[3] != 0) {
+                if op != SUBMIT && ((op != POP && a[2] != 0) || a[3] != 0) {
                     return Err(EINVAL);
                 }
                 match op {
                     SUBMIT => q.submit(a[1], a[2], a[3]),
-                    POP => q.pop(a[1]),
+                    POP if a[2] <= 1 => q.pop(a[1], a[2] == 1),
                     CANCEL => q.cancel(a[1]),
                     BIND_IRQ => q.bind(a[1], vcpu),
                     CLOSE_QUEUE if a[1] == 0 => {
@@ -518,7 +542,7 @@ impl Instance {
                         Ok(0)
                     }
                     TAKE_EVENTS if a[1] == 0 => Ok(q.take_events()),
-                    REARM if a[1] == 0 => Ok(q.rearm(vcpu)),
+                    REARM if a[1] <= 1 => Ok(q.rearm(vcpu, a[1] == 1)),
                     RETIRE_QUEUE if a[1] == 0 => {
                         if !q.retired() {
                             return Err(EBUSY);

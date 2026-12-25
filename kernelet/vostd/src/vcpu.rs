@@ -307,7 +307,7 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
                 crate::irq::enter(
                     || {
                         crate::timer::call_timer_callback_functions(samples);
-                        crate::irq::finish_tick();
+                        crate::irq::run_bottom_half();
                         crate::irq::cleanup_transport();
                     },
                     privilege,
@@ -331,7 +331,17 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
             crate::irq::enter(crate::console::notify_input, interrupted);
         }
         if pending & abi::VIRQ_LINES != 0 {
-            crate::irq::enter(crate::irq::dispatch_lines, interrupted);
+            crate::irq::enter(
+                || {
+                    crate::irq::dispatch_lines();
+                    // A line callback may raise a softirq, as a completed
+                    // block request does. Run the bottom half now, as OSTD
+                    // does after every hardware interrupt, so that the work
+                    // does not wait for the next tick.
+                    crate::irq::run_bottom_half();
+                },
+                interrupted,
+            );
         }
         if pending & abi::VIRQ_KICK != 0 {
             // What a reschedule IPI means: look again at who should run.

@@ -306,25 +306,47 @@ fn copy_tenant(
     len: usize,
     flags: u32,
 ) -> Result<usize, TransportError> {
+    // Bytes that earlier calls of this loop moved. Once some have moved, a
+    // later failure ends the transfer with that progress, and the caller's
+    // next attempt reports the failure.
+    let mut total = 0;
     loop {
         let mut out = abi::PipeCopy {
-            address: address as u64,
-            len: len as u64,
+            address: (address + total) as u64,
+            len: (len - total) as u64,
             flags,
             ..Default::default()
         };
-        endpoint.call(abi::PIPE_COPY, [&mut out as *mut _ as u64, 0, 0])?;
+        if let Err(error) = endpoint.call(abi::PIPE_COPY, [&mut out as *mut _ as u64, 0, 0]) {
+            return if total != 0 { Ok(total) } else { Err(error) };
+        }
         if out.status != 0 && (flags & 1 != 0 || out.bytes == 0) {
-            return Err(TransportError(out.status));
+            return if total != 0 {
+                Ok(total)
+            } else {
+                Err(TransportError(out.status))
+            };
         }
-        if out.bytes != 0 || out.fault == u64::MAX {
-            return Ok(out.bytes as usize);
+        total += out.bytes as usize;
+        // The copy stopped at the end of the pipe's contiguous bytes or space,
+        // or at the end of the user range. A peek releases no bytes, so a
+        // second call would copy the same bytes again.
+        if out.fault == u64::MAX || total == len || (flags & 2 != 0 && total != 0) {
+            return Ok(total);
         }
-        // SAFETY: The caller supplies a live VmReader/Writer in the active space;
-        // no progress means its cursor is the fault address. PIPE_COPY finalized
-        // the claim before returning, so fault handling cannot strand a reservation.
-        if !unsafe { ostd::typed_io::resolve_copy_fault(address, out.fault) } {
-            return Err(TransportError(abi::EFAULT));
+        // The copy stopped at a page that is not present. Resolve the fault
+        // and continue, so that a transfer is short only when the pipe is
+        // full or empty, as a socket's caller expects.
+        // SAFETY: The caller supplies a live VmReader/Writer in the active space,
+        // and the copy stopped at the fault address, `address + total`.
+        // PIPE_COPY finalized the claim before returning, so fault handling
+        // cannot strand a reservation.
+        if !unsafe { ostd::typed_io::resolve_copy_fault(address + total, out.fault) } {
+            return if total != 0 {
+                Ok(total)
+            } else {
+                Err(TransportError(abi::EFAULT))
+            };
         }
     }
 }

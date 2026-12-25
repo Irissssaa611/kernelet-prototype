@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Queue slots are retained independently of frontend lifetime.
 //! Lock order is registry, then queue state; the registry is never held in a service.
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     marker::PhantomData,
     mem::size_of,
@@ -153,6 +153,7 @@ impl<P: Protocol> Device<P> {
             state: SpinLock::new(State {
                 slots,
                 saved,
+                spare: Some(new_pop_out()),
                 tags,
                 binding: None,
                 events: 0,
@@ -207,7 +208,11 @@ struct Slot {
 struct State {
     slots: Vec<Option<Slot>>,
     // Raw saved results keep cancellation independent of protocol reply types.
-    saved: VecDeque<abi::PopOut>,
+    saved: VecDeque<Box<abi::PopOut>>,
+    // A pop record is larger than a page, and completions are popped from
+    // interrupt callbacks and deep call chains. Keep it off the stack and
+    // reuse one allocation.
+    spare: Option<Box<abi::PopOut>>,
     tags: Vec<Option<RequestTag>>,
     binding: Option<IrqLine>,
     events: u32,
@@ -413,15 +418,16 @@ impl<P: Protocol> Queue<P> {
         };
         drop(returned);
         out.map(|out| {
-            let result = decode_reply::<P>(&out);
-            Completion {
+            let completion = Completion {
                 id: RequestId {
                     queue: self.inner.id.load(Ordering::Acquire),
                     sequence: out.request,
                 },
                 tag: RequestTag(out.tag),
-                result,
-            }
+                result: decode_reply::<P>(&out),
+            };
+            self.inner.recycle(out);
+            completion
         })
     }
     pub fn cancel(&self, id: RequestId) -> Result<(), CancelError> {
@@ -429,6 +435,8 @@ impl<P: Protocol> Queue<P> {
             return Err(TransportError(abi::EINVAL));
         }
         let result = service(abi::CANCEL, [id.queue, id.sequence, 0, 0]).map(|_| ());
+        // ENOENT also means a completed request whose record still needs POP.
+        // Drain regardless of CANCEL's result and preserve the completion below.
         let returned = {
             let mut state = self.inner.state.lock();
             let (out, returned) = self.inner.pop(&mut state);
@@ -478,16 +486,37 @@ impl<P: Protocol> Queue<P> {
             != 0;
         state.armed
     }
+    /// Acknowledges coalesced causes and rearms after a bounded drain.
+    ///
+    /// Returns false if completions or buffer returns still need draining.
+    /// The caller must retry blocked submissions after this call: capacity
+    /// causes are acknowledged even when records remain. Publication after
+    /// successful rearming raises the bound IRQ, including on another vCPU.
+    pub fn take_events_and_rearm(&self) -> bool {
+        let mut state = self.inner.state.lock();
+        state.events = 0;
+        state.armed = false;
+        if !state.saved.is_empty() {
+            return false;
+        }
+        state.armed = service(abi::REARM, [self.inner.id.load(Ordering::Acquire), 1, 0, 0])
+            .expect("TypedIO acknowledge/REARM failed")
+            != 0;
+        state.armed
+    }
 }
 impl Inner {
-    fn pop(&self, state: &mut State) -> (Option<abi::PopOut>, [Option<Slot>; abi::RETURN_BATCH]) {
-        let mut out = abi::PopOut::default();
+    fn pop(
+        &self,
+        state: &mut State,
+    ) -> (Option<Box<abi::PopOut>>, [Option<Slot>; abi::RETURN_BATCH]) {
+        let mut out = state.spare.take().unwrap_or_else(new_pop_out);
         let present = service(
             abi::POP,
             [
                 self.id.load(Ordering::Acquire),
-                &mut out as *mut _ as u64,
-                0,
+                &mut *out as *mut abi::PopOut as u64,
+                1,
                 0,
             ],
         )
@@ -512,8 +541,24 @@ impl Inner {
         if out.return_count != 0 {
             state.capacity();
         }
-        (if present == 1 { Some(out) } else { None }, returned)
+        if present == 1 {
+            (Some(out), returned)
+        } else {
+            state.spare = Some(out);
+            (None, returned)
+        }
     }
+    /// Keeps a decoded pop record for the next pop.
+    fn recycle(&self, out: Box<abi::PopOut>) {
+        let spare = self.state.lock().spare.replace(out);
+        drop(spare);
+    }
+}
+/// Allocates a pop record. The host overwrites the header and the live reply
+/// bytes of each pop, so a reused record needs no clearing.
+#[inline(never)]
+fn new_pop_out() -> Box<abi::PopOut> {
+    Box::new(abi::PopOut::default())
 }
 impl<P: Protocol> Drop for Queue<P> {
     fn drop(&mut self) {
@@ -602,6 +647,7 @@ fn cleanup_closed() {
         drop(returned);
         if let Some(out) = completion {
             (inner.discard_reply)(&out);
+            inner.recycle(out);
         }
         if retired {
             // Serialize registry retirement across vCPUs before another cleanup pass.

@@ -269,6 +269,11 @@ fn rollback_credits_returns_irqs_close_and_detach() {
         .unwrap();
     assert_eq!(&h.pages[0].bytes.lock().unwrap()[..2], &[8, 9]);
     request.finish(99);
+    // A completed but unread request is no longer cancellable. Its reply survives.
+    assert_eq!(
+        call(&instance, CANCEL, [q, sequence as u64, 0, 0]),
+        -(ENOENT as i64)
+    );
     assert_eq!(h.notifications.load(Ordering::Relaxed), 1);
     assert_eq!(call(&instance, REARM, [q, 0, 0, 0]), 0);
     assert_eq!(
@@ -419,4 +424,87 @@ unsafe extern "C" fn tio_c_pipe_tenant_copy(
     _: *mut u64,
 ) -> usize {
     panic!("queue lifecycle tests must not invoke tenant pipe copy")
+}
+
+#[test]
+fn prefix_pop_and_acknowledge_rearm_preserve_records_and_notifications() {
+    let _test = TEST_LOCK.lock().unwrap();
+    let host = Box::new(MockHost::new());
+    // SAFETY: The mock remains live through detach; no services outlive this test.
+    let instance = unsafe { Instance::new(&*host as *const _ as usize) }.unwrap();
+    let mut registry = Registry::new().unwrap();
+    registry.register(3, factory).unwrap();
+    registry.attach(&instance, 3, 0, 0).unwrap();
+    let mut info = DeviceInfo::default();
+    assert_eq!(
+        call(&instance, DISCOVER, [42, 0, &mut info as *mut _ as u64, 0]),
+        0
+    );
+    let options = QueueOptions {
+        depth: 1,
+        buffer_slots: 1,
+        max_buffer_pages: 1,
+        reserved: 0,
+        digests: info.digests,
+    };
+    let queue = call(
+        &instance,
+        OPEN_QUEUE,
+        [0, &options as *const _ as u64, 0, 0],
+    ) as u64;
+    assert_eq!(call(&instance, BIND_IRQ, [queue, 3, 0, 0]), 0);
+    assert_eq!(call(&instance, REARM, [queue, 1, 0, 0]), 1);
+    assert_eq!(submit(&instance, queue, &request_wire(&[0]), 123), 1);
+    let (message, completer) = REQUESTS.lock().unwrap().pop().unwrap().into_parts();
+    completer.finish(99);
+    // Acknowledging flags cannot hide an unread result.
+    assert_eq!(call(&instance, REARM, [queue, 1, 0, 0]), 0);
+    let mut out = PopOut {
+        reply: [0xa5; MAX_WIRE_SIZE],
+        ..PopOut::default()
+    };
+    let args = [queue, &mut out as *mut _ as u64, 1, 0];
+    host.fail_copy.store(true, Ordering::Relaxed);
+    assert_eq!(call(&instance, POP, args), -(EFAULT as i64));
+    assert_eq!(call(&instance, REARM, [queue, 1, 0, 0]), 0);
+    host.fail_copy.store(false, Ordering::Relaxed);
+    assert_eq!(
+        call(&instance, POP, [queue, args[1], 2, 0]),
+        -(EINVAL as i64)
+    );
+    assert_eq!(call(&instance, POP, args), 1);
+    assert_eq!(out.tag, 123);
+    assert_eq!(out.reply_len, 8);
+    assert_eq!(u64::from_le_bytes(out.reply[..8].try_into().unwrap()), 99);
+    assert!(out.reply[8..].iter().all(|byte| *byte == 0xa5));
+    assert_eq!(out.return_count, 0);
+    assert_eq!(call(&instance, REARM, [queue, 1, 0, 0]), 1);
+    let notifications = host.notifications.load(Ordering::Relaxed);
+    // Returns arriving after rearm must notify even without another completion.
+    drop(message);
+    assert_eq!(
+        host.notifications.load(Ordering::Relaxed),
+        notifications + 1
+    );
+    assert_eq!(call(&instance, REARM, [queue, 1, 0, 0]), 0);
+    assert_eq!(call(&instance, POP, args), 0);
+    assert_eq!(out.return_count, 1);
+    assert_eq!(out.returns[0], 0);
+    assert_eq!(out.reply_len, 0);
+    assert_eq!(call(&instance, REARM, [queue, 1, 0, 0]), 1);
+    // Publication racing the combined check either prevents arming or notifies.
+    for tag in 0..128 {
+        assert!(submit(&instance, queue, &request_wire(&[]), tag) > 0);
+        let request = REQUESTS.lock().unwrap().pop().unwrap();
+        let notifications = host.notifications.load(Ordering::Relaxed);
+        let armed = std::thread::scope(|scope| {
+            scope.spawn(move || request.finish(tag));
+            call(&instance, REARM, [queue, 1, 0, 0])
+        });
+        assert!(armed == 0 || host.notifications.load(Ordering::Relaxed) > notifications);
+        assert_eq!(call(&instance, POP, args), 1);
+        assert_eq!(out.tag, tag);
+        assert_eq!(call(&instance, REARM, [queue, 1, 0, 0]), 1);
+    }
+    instance.detach();
 }

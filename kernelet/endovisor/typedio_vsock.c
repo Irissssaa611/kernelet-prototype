@@ -183,6 +183,8 @@ static __poll_t vsock_poll(struct file *file, poll_table *table)
 {
 	struct vsock_file *v = file->private_data;
 
+	// Register before the Rust poll requests readiness, which can wake immediately.
+	// Rust also remembers this poll for short-I/O and accept one-shot requests.
 	poll_wait(file, &v->wait->queue, table);
 	return tio_vsock_poll(v->socket);
 }

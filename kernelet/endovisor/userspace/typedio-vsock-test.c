@@ -269,6 +269,87 @@ static void server(int listen_fd, int count)
 	for (int i = 0; i < count; i++)
 		reap(children[i]);
 }
+// Exercise each direction without an EAGAIN call or a fresh epoll registration.
+// Local peers let the test order publication after the short operation exactly.
+static void edge_event(int ep, uint32_t events)
+{
+	struct epoll_event event;
+	check(epoll_wait(ep, &event, 1, 5000) == 1 && (event.events & events),
+	      "edge-triggered event timeout");
+}
+static void edge_io(int fd, int peer)
+{
+	struct epoll_event event = { .events = EPOLLIN | EPOLLET,
+				     .data.fd = fd };
+	char small[8];
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	check(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event),
+	      "edge read registration");
+	check(write(peer, "a", 1) == 1, "edge first publication");
+	edge_event(ep, EPOLLIN);
+	check(read(fd, small, sizeof(small)) == 1 && small[0] == 'a',
+	      "edge short read without EAGAIN");
+	check(epoll_wait(ep, &event, 1, 0) == 0,
+	      "edge consumed readable event");
+	check(write(peer, "b", 1) == 1, "edge later publication");
+	edge_event(ep, EPOLLIN);
+	check(read(fd, small, 1) == 1 && small[0] == 'b', "edge later read");
+	close(ep);
+
+	ep = epoll_create1(EPOLL_CLOEXEC);
+	event = (struct epoll_event){ .events = EPOLLOUT | EPOLLET,
+				      .data.fd = fd };
+	check(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event),
+	      "edge write registration");
+	edge_event(ep, EPOLLOUT);
+	size_t len = 8 * 1024 * 1024;
+	char *large = calloc(1, len);
+	check(large != NULL, "edge write buffer");
+	ssize_t n = write(fd, large, len);
+	check(n > 0 && (size_t)n < len, "edge short write without EAGAIN");
+	check(epoll_wait(ep, &event, 1, 0) == 0,
+	      "edge consumed writable event");
+	check(read(peer, small, 1) == 1, "edge peer frees one byte");
+	edge_event(ep, EPOLLOUT);
+	read_all(peer, large, n - 1);
+	free(large);
+	close(ep);
+}
+static void edge_polling(void)
+{
+#ifdef TEST_HOST
+	uint32_t cid = 2;
+#else
+	uint32_t cid = 3;
+#endif
+	int l = listener(8100);
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	struct epoll_event event = { .events = EPOLLIN | EPOLLET,
+				     .data.fd = l };
+	check(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, l, &event),
+	      "edge listener registration");
+	// Accept exactly one connection per event, never probing an empty backlog.
+	for (int i = 0; i < 2; i++) {
+		int fd = client(cid, 8100, 0);
+		edge_event(ep, EPOLLIN);
+		int peer = accept_socket(l);
+		check(peer >= 0, "edge accept");
+		check(!fcntl(fd, F_SETFL, O_NONBLOCK) &&
+			      !fcntl(peer, F_SETFL, O_NONBLOCK),
+		      "edge nonblocking peers");
+		// Use a fresh TX ring for each direction, so the short write fills
+		// the pipe instead of stopping at a wrap with space still available.
+		edge_io(i == 0 ? fd : peer, i == 0 ? peer : fd);
+		close(peer);
+		close(fd);
+		check(epoll_wait(ep, &event, 1, 0) == 0,
+		      "edge listener drained");
+	}
+	close(ep);
+	close(l);
+	printf("TYPEDIO-VSOCK: PASS %s edge-triggered short read/write/accept\n",
+	       SIDE);
+}
 static void roundtrip(size_t size, int nonblock, unsigned mode)
 {
 #ifdef TEST_HOST
@@ -397,6 +478,7 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IONBF, 0);
 	signal(SIGPIPE, SIG_IGN);
 	alarm(240);
+	edge_polling();
 #ifdef TEST_HOST
 	check(!pipe2(kill_ready, O_CLOEXEC), "kill synchronization pipe");
 	int l = listener(8000);

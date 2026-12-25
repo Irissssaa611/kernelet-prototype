@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Transport regression probes enabled only by the dedicated block fixture command.
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use aster_block::{
+    BlockDevice,
+    bio::{Bio, BioDirection, BioSegment, BioStatus, BioType},
+    id::Sid,
+};
+use io_util::batch::IoBatch;
 use ostd::{
     irq::IrqLine,
     mm::{
-        HasDaddr, HasPaddr, HasSize, PAGE_SIZE, Split,
+        HasDaddr, HasPaddr, HasSize, PAGE_SIZE, Split, VmIo,
         dma::{DmaCoherent, DmaStream, FromAndToDevice, FromDevice, ToDevice},
         io::util::HasVmReaderWriter,
     },
@@ -71,6 +77,8 @@ fn reopen(device: &Device<BlockProtocol>, options: QueueOptions) -> Queue<BlockP
     }
 }
 
+// Keep the test's large locals out of the caller's frame.
+#[inline(never)]
 pub(super) fn run(device: &Device<BlockProtocol>) {
     let dma = DmaStream::<FromAndToDevice>::alloc(2, false).unwrap();
     assert_eq!(
@@ -85,6 +93,11 @@ pub(super) fn run(device: &Device<BlockProtocol>) {
     let retained = KletBuf::<Writable>::new(&dma, 512..PAGE_SIZE + 512).unwrap();
     assert_eq!(retained.len(), PAGE_SIZE);
     drop(retained);
+    let owned = dma.segment().slice(&(0..PAGE_SIZE));
+    let retained = KletBuf::<Writable>::from_owned_segment(owned, 512..1024).unwrap();
+    assert_eq!(retained.len(), 512);
+    drop(retained);
+    assert!(KletBuf::<Writable>::from_owned_segment(dma.segment().clone(), 0..512).is_err());
     let (dma, tail) = dma.split(PAGE_SIZE);
     assert_eq!(tail.paddr(), dma.paddr() + PAGE_SIZE);
     assert_eq!(tail.size(), PAGE_SIZE);
@@ -261,6 +274,69 @@ pub(super) fn run(device: &Device<BlockProtocol>) {
     );
 }
 
+/// Forces atomic-context staging and then submits a barrier from task context.
+/// This uses more BIOs than the pending table and IRQ budget, on disjoint pages.
+// Keep the test's large locals out of the caller's frame.
+#[inline(never)]
+pub(super) fn run_frontend(disk: &dyn BlockDevice) {
+    const COUNT: usize = 192;
+    let mut writes = Vec::with_capacity(COUNT);
+    for index in 0..COUNT {
+        let segment = BioSegment::alloc(1, BioDirection::ToDevice);
+        segment.write_bytes(0, &[index as u8; PAGE_SIZE]).unwrap();
+        writes.push(Bio::new(
+            BioType::Write,
+            Sid::from_offset(index * PAGE_SIZE),
+            vec![segment],
+            None,
+        ));
+    }
+    let mut batch = IoBatch::with_capacity(COUNT);
+    // Both guards must select staging. A second vCPU may drain concurrently.
+    let preempt = ostd::task::disable_preempt();
+    let mut writes = writes.into_iter();
+    for bio in writes.by_ref().take(COUNT / 2) {
+        bio.submit(disk, &mut batch).unwrap();
+    }
+    let irq = ostd::irq::disable_local();
+    for bio in writes {
+        bio.submit(disk, &mut batch).unwrap();
+    }
+    drop(irq);
+    drop(preempt);
+    // Do not wait for the writes before accepting the flush. It must stay
+    // behind any staged head, including a head temporarily outside the lock.
+    assert_eq!(
+        Bio::new(BioType::Flush, Sid::from_offset(0), vec![], None)
+            .submit_and_wait(disk)
+            .unwrap(),
+        BioStatus::Complete
+    );
+    for index in 0..COUNT {
+        let segment = BioSegment::alloc(1, BioDirection::FromDevice);
+        assert_eq!(
+            Bio::new(
+                BioType::Read,
+                Sid::from_offset(index * PAGE_SIZE),
+                vec![segment.clone()],
+                None
+            )
+            .submit_and_wait(disk)
+            .unwrap(),
+            BioStatus::Complete
+        );
+        let mut bytes = [0; PAGE_SIZE];
+        segment.read_bytes(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [index as u8; PAGE_SIZE]);
+    }
+    batch.wait_all().unwrap();
+    ostd::console_println!(
+        "TYPEDIO-BLOCK: PASS atomic staging, flush barrier and IRQ continuation"
+    );
+}
+
+// Keep the test's large locals out of the caller's frame.
+#[inline(never)]
 pub(super) fn open_after_tests(
     device: &Device<BlockProtocol>,
     options: QueueOptions,

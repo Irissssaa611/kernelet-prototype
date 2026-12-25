@@ -304,8 +304,12 @@ void tio_c_block_vector(void *opaque, size_t index, struct page *page,
 
 	bvec_set_page(&request->bvec[index], page, len, offset);
 }
-// A request beyond the device's limits is split by the block layer, which it
-// refuses to do for NOWAIT I/O. Vectors bound the segments from above.
+// A request beyond the device's byte limit must be split by the block layer,
+// which refuses to do so for `NOWAIT` I/O.
+// Do not compare the page-vector count to `queue_max_segments()`: adjacent pages
+// can merge into a single device segment, so that test would defer unsplit I/O.
+// Let the `NOWAIT` attempt check the actual segment and boundary limits;
+// the `EAGAIN` completion handshake retries requests that really need splitting.
 static bool tio_block_needs_split(struct file *file,
 				  const struct tio_block_request *request)
 {
@@ -314,8 +318,7 @@ static bool tio_block_needs_split(struct file *file,
 	if (!S_ISBLK(file_inode(file)->i_mode))
 		return false;
 	queue = bdev_get_queue(file_bdev(file));
-	return request->bytes > (u64)queue_max_sectors(queue) << SECTOR_SHIFT ||
-	       request->vectors > queue_max_segments(queue);
+	return request->bytes > (u64)queue_max_sectors(queue) << SECTOR_SHIFT;
 }
 void tio_c_block_start(void *opaque, bool deferred)
 {

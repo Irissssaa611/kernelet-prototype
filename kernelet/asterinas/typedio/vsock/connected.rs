@@ -225,7 +225,7 @@ impl Connected {
             }
         }
     }
-    pub(super) fn send(&self, reader: &mut dyn MultiRead) -> Result<usize> {
+    pub(super) fn send(&self, reader: &mut dyn MultiRead, polled: &AtomicBool) -> Result<usize> {
         if reader.is_empty() {
             return Ok(0);
         }
@@ -245,9 +245,19 @@ impl Connected {
                 break;
             }
         }
+        if !reader.is_empty() && polled.load(Ordering::Relaxed) {
+            // A short write lets edge-triggered callers stop without EAGAIN.
+            // Request poll's threshold; racing peer progress reports immediately.
+            let _ = self.tx_events.request(abi::PIPE_SPACE_AVAILABLE, 1);
+        }
         Ok(total)
     }
-    pub(super) fn recv(&self, writer: &mut dyn MultiWrite, peek: bool) -> Result<usize> {
+    pub(super) fn recv(
+        &self,
+        writer: &mut dyn MultiWrite,
+        peek: bool,
+        polled: &AtomicBool,
+    ) -> Result<usize> {
         if writer.is_empty() {
             return Ok(0);
         }
@@ -266,6 +276,9 @@ impl Connected {
             if peek || writer.is_empty() {
                 break;
             }
+        }
+        if total != 0 && !writer.is_empty() && polled.load(Ordering::Relaxed) {
+            let _ = self.rx_events.request(abi::PIPE_DATA_AVAILABLE, 1);
         }
         Ok(total)
     }

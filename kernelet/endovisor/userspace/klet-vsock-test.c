@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sys/epoll.h>
 #include "klet_vsock.h"
 
 #define CHECK(condition)                                                            \
@@ -29,6 +30,97 @@ static void timeout(int sig)
 	(void)ignored;
 	_exit(1);
 }
+static void edge_check(int condition, const char *what)
+{
+	if (!condition)
+		fprintf(stderr, "FAIL klet-vsock %s\n", what);
+	CHECK(condition);
+}
+// Exercise each direction without an EAGAIN call or a fresh epoll registration.
+// Local peers let the test order publication after the short operation exactly.
+static void edge_event(int ep, uint32_t events)
+{
+	struct epoll_event event;
+	edge_check(epoll_wait(ep, &event, 1, 5000) == 1 &&
+			   (event.events & events),
+		   "edge-triggered event timeout");
+}
+static void edge_io(int fd, int peer)
+{
+	struct epoll_event event = { .events = EPOLLIN | EPOLLET,
+				     .data.fd = fd };
+	char small[8];
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	edge_check(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event),
+		   "edge read registration");
+	edge_check(write(peer, "a", 1) == 1, "edge first publication");
+	edge_event(ep, EPOLLIN);
+	edge_check(read(fd, small, sizeof(small)) == 1 && small[0] == 'a',
+		   "edge short read without EAGAIN");
+	edge_check(epoll_wait(ep, &event, 1, 0) == 0,
+		   "edge consumed readable event");
+	edge_check(write(peer, "b", 1) == 1, "edge later publication");
+	edge_event(ep, EPOLLIN);
+	edge_check(read(fd, small, 1) == 1 && small[0] == 'b',
+		   "edge later read");
+	close(ep);
+
+	ep = epoll_create1(EPOLL_CLOEXEC);
+	event = (struct epoll_event){ .events = EPOLLOUT | EPOLLET,
+				      .data.fd = fd };
+	edge_check(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event),
+		   "edge write registration");
+	edge_event(ep, EPOLLOUT);
+	size_t len = 8 * 1024 * 1024;
+	char *large = calloc(1, len);
+	edge_check(large != NULL, "edge write buffer");
+	ssize_t n = write(fd, large, len);
+	edge_check(n > 0 && (size_t)n < len, "edge short write without EAGAIN");
+	edge_check(epoll_wait(ep, &event, 1, 0) == 0,
+		   "edge consumed writable event");
+	edge_check(read(peer, small, 1) == 1, "edge peer frees one byte");
+	edge_event(ep, EPOLLOUT);
+	for (size_t left = n - 1; left;) {
+		ssize_t got = read(peer, large, left);
+		CHECK(got > 0 && (size_t)got <= left);
+		left -= got;
+	}
+	free(large);
+	close(ep);
+}
+static void edge_polling(void)
+{
+	struct klet_vsock_addr address;
+	int l = klet_vsock_open(O_CLOEXEC);
+	CHECK(l >= 0 && !klet_vsock_bind(l, 0) && !klet_vsock_listen(l, 2));
+	CHECK(!klet_vsock_name(l, 0, &address));
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	struct epoll_event event = { .events = EPOLLIN | EPOLLET,
+				     .data.fd = l };
+	edge_check(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, l, &event),
+		   "edge listener registration");
+	// Accept exactly one connection per event, never probing an empty backlog.
+	for (int i = 0; i < 2; i++) {
+		int fd = klet_vsock_open(O_CLOEXEC);
+		CHECK(fd >= 0 && !klet_vsock_connect(fd, 2, address.port));
+		edge_event(ep, EPOLLIN);
+		int peer = klet_vsock_accept(l, O_CLOEXEC, NULL);
+		edge_check(peer >= 0, "edge accept");
+		edge_check(!fcntl(fd, F_SETFL, O_NONBLOCK) &&
+				   !fcntl(peer, F_SETFL, O_NONBLOCK),
+			   "edge nonblocking peers");
+		// Use a fresh TX ring for each direction, so the short write fills
+		// the pipe instead of stopping at a wrap with space still available.
+		edge_io(i == 0 ? fd : peer, i == 0 ? peer : fd);
+		close(peer);
+		close(fd);
+		edge_check(epoll_wait(ep, &event, 1, 0) == 0,
+			   "edge listener drained");
+	}
+	close(ep);
+	close(l);
+	puts("PASS klet-vsock edge-triggered short read/write/accept");
+}
 int main(int argc, char **argv)
 {
 	int listener, client, peer, other, status;
@@ -47,6 +139,7 @@ int main(int argc, char **argv)
 	signal(SIGALRM, timeout);
 	signal(SIGPIPE, SIG_IGN);
 	alarm(20);
+	edge_polling();
 	listener = klet_vsock_open(O_CLOEXEC | O_NONBLOCK);
 	CHECK(listener >= 0);
 	CHECK(klet_vsock_bind(listener, 0) == 0);

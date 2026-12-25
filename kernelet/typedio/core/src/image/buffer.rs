@@ -59,6 +59,25 @@ impl<A: Access> KletBuf<A> {
             access: PhantomData,
         })
     }
+    /// Lends an already retained covering segment without cloning its frames.
+    ///
+    /// The nonempty range must start in the first page and end in the last page.
+    /// This accepts the exact covering storage exported by a BIO DMA slice.
+    pub fn from_owned_segment(segment: USegment, range: Range<usize>) -> Result<Self, BufferError> {
+        if range.start >= range.end
+            || range.start >= PAGE_SIZE
+            || range.end > segment.size()
+            || segment.size() - range.end >= PAGE_SIZE
+        {
+            return Err(TransferError::Invalid);
+        }
+        Ok(Self {
+            segment,
+            offset: range.start,
+            len: range.len(),
+            access: PhantomData,
+        })
+    }
     pub fn len(&self) -> usize {
         self.len
     }

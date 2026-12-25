@@ -33,15 +33,17 @@ For workload launches, `ASTER_RAMDISK_MIB=64` attaches a writable volatile RAM d
 | OPEN_QUEUE | 2 | attachment, QueueOptions pointer, 0, 0 | positive queue ID |
 | CLOSE_QUEUE | 3 | queue, 0, 0, 0 | 0; queue remains drainable |
 | SUBMIT | 4 | queue, wire pointer, exact length, tag | positive request sequence |
-| POP | 5 | queue, PopOut pointer, 0, 0 | 0 or 1 completion; either can return buffers |
+| POP | 5 | queue, PopOut pointer, mode (0 full / 1 prefix), 0 | 0 or 1 completion; either can return buffers |
 | CANCEL | 6 | queue, request sequence, 0, 0 | 0 or ENOENT; separately POP returns |
 | BIND_IRQ | 7 | queue, line 0..255 or u64::MAX to unbind, 0, 0 | 0, delivery suppressed |
 | TAKE_EVENTS | 8 | queue, 0, 0, 0 | latched bits, atomically cleared |
-| REARM | 9 | queue, 0, 0, 0 | 1 armed, 0 requires another drain |
+| REARM | 9 | queue, mode (0 check / 1 acknowledge causes), 0, 0 | 1 armed, 0 requires another drain |
 | PIPE_RESERVE/COMMIT/SET_INTEREST/CLOSE | 10..13 | reserved | EOPNOTSUPP |
 | RETIRE_QUEUE | 14 | closed queue, 0, 0, 0 | 0, or EBUSY until all records/leases drain |
 
 IDs are never reused within an instance; request sequences are never reused within a queue. Tags must be unique among accepted requests and unread completions. CLOSE rejects further submissions, marks unfinished requests cancelled, and retains queues for late returns. After draining, RETIRE releases the registry reference. The image's closed-queue IRQ list must keep polling/acknowledging until RETIRE succeeds. Polling/unbound queues need not use REARM. BIND and REARM record the submitting vCPU; notifications fall back to another live carrier. After unbinding, a previously latched line bit may still cause a harmless empty callback; synchronize image callbacks/workers before reusing their state.
+
+Queue REARM mode 1 consumes latched causes and checks completion/return records under the publication lock. The frontend must retry blocked submissions even when rearming succeeds, since capacity causes were acknowledged. Endpoint REARM still accepts only mode 0.
 
 The C-layout control records use native little-endian integers:
 
@@ -50,7 +52,7 @@ The C-layout control records use native little-endian integers:
 * `QueueOptions { depth:u32, buffer_slots:u32, max_buffer_pages:u32, reserved:u32, digests:Digests }`, 40 bytes. Limits: depth 1..256, slots 0..1024, pages per buffer 1..256; at most 64 queues and 16 attachments per instance. RAM disks permit one queue each.
 * `BufferDescriptor { paddr:u64, len:u64, slot:u32, access:u32 }`, 24 bytes. `paddr` is an absolute address in the sandbox grant (not a Linux physical address). Access 1 means host-readable, 2 host-writable. Empty buffers, metadata pages, overflow, unbacked pages, excessive page spans, and duplicate/occupied slots are rejected.
 * `EndpointDescriptor { id:u64 }`, reserved for pipes.
-* `PopOut { request:u64, tag:u64, error:u32, reply_len:u32, return_count:u32, more_returns:u32, returns:[u32;16], reply:[u8;4096] }`, 4192 bytes. `more_returns` is 0/1. Unused bytes are zero. Ignore the entire output on EFAULT; no records are consumed on a failed copy. Successful copies acknowledge returned slots before they can be reused. Drain while `more_returns` even when POP returns zero.
+* `PopOut { request:u64, tag:u64, error:u32, reply_len:u32, return_count:u32, more_returns:u32, returns:[u32;16], reply:[u8;4096] }`, 4192 bytes. `more_returns` is 0/1. Full mode zeros unused bytes; prefix mode copies the 96-byte header and `reply_len` bytes, leaving the reply tail untouched. Both modes require full-size output storage. Ignore the entire output on EFAULT; no records are consumed on a failed copy. Successful copies acknowledge returned slots before they can be reused. Drain while `more_returns` even when POP returns zero.
 * Shared IRQ record: four `AtomicU64` pending words at offset zero in a 64-byte-aligned record. Bit n means line n; image dispatch swaps the words to zero with acquire ordering. Host publication and rearm share the queue's IRQ-safe lock.
 
 Event bits are COMPLETION_AVAILABLE=1, CAPACITY_AVAILABLE=2, BUFFER_RETURNED=4. A successful completion has `error=0`; framework errors are Cancelled=1, BackendDropped=2, Transfer=3, with zero reply length. Errnos: ENOENT=2, EIO=5, EAGAIN=11, ENOMEM=12, EFAULT=14, EBUSY=16, ENODEV=19, EINVAL=22, ENOSPC=28, EOVERFLOW=75, EOPNOTSUPP=95, ESHUTDOWN=108. EAGAIN denotes transient queue/gate/slot capacity, EINVAL permanent malformed input or digest mismatch, ENOSPC queue/attachment quotas, ENOMEM setup allocation failure. Unknown operations return EINVAL after queue lookup.

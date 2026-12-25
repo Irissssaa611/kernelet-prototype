@@ -797,4 +797,5 @@ typedio-vsock-bench-archive: $(GEN_INIT_CPIO)
 	$(GEN_INIT_CPIO) $(TYPEDIO_VSOCK_FIXTURES)/bench.list > $(TYPEDIO_VSOCK_FIXTURES)/bench.cpio
 
 typedio-vsock-bench: typedio-vsock-bench-archive
-	+python3 test/integration/bench-typedio-vsock.py --make '$(MAKE)' --build '$(BUILD)' --cpus '$(SMP)'
+	+python3 test/integration/bench-typedio-vsock.py --make '$(MAKE)' --build '$(BUILD)' --cpus '$(SMP)' \
+	  $(if $(filter-out none,$(BENCHMARK)),--benchmark)

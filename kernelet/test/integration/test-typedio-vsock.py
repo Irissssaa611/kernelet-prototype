@@ -38,7 +38,9 @@ def main():
         guest = (run / "serial.log").read_text(errors="replace")
         host = (run / "host-console.log").read_text(errors="replace")
         combined = guest + host
-        for required in ("PASS guest ALL", "PASS host ALL", "PASS guest 16 concurrent connections",
+        for required in ("PASS guest ALL", "PASS host ALL",
+                         "PASS guest edge-triggered short read/write/accept",
+                         "PASS host edge-triggered short read/write/accept", "PASS guest 16 concurrent connections",
                          "PASS guest partial user fault", "PASS guest host peer disappearance",
                          "PASS host open connection teardown", "PASS launcher KLET_KILL with open connection", "PASS guest connection refused"):
             if not present(f"TYPEDIO-VSOCK: {required}", combined):

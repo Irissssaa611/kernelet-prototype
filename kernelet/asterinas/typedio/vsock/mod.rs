@@ -4,7 +4,10 @@ mod connected;
 mod transport;
 
 use alloc::collections::VecDeque;
-use core::time::Duration;
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use connected::Connected;
 pub(crate) use transport::init;
@@ -41,6 +44,8 @@ struct Core {
     // Never acquire this mutex from pipe IRQ callbacks. Clone Connected before
     // doing I/O, leaving send and receive independently serialized.
     state: Mutex<State>,
+    // Sticky across connection establishment; short I/O renews poll demand only.
+    polled: AtomicBool,
     pollee: Pollee,
     driver: Arc<Driver>,
 }
@@ -67,6 +72,7 @@ impl Core {
                 phase: Phase::Idle,
                 error: None,
             }),
+            polled: AtomicBool::new(false),
             pollee: Pollee::new(),
             driver,
         })
@@ -165,6 +171,9 @@ impl VsockStreamSocket {
 }
 impl Pollable for VsockStreamSocket {
     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {
+        if poller.is_some() {
+            self.core.polled.store(true, Ordering::Relaxed);
+        }
         self.core
             .pollee
             .poll_with(mask, poller, || self.core.events())
@@ -329,7 +338,7 @@ impl Socket for VsockStreamSocket {
             self.is_nonblocking() || flags.contains(SendFlags::MSG_DONTWAIT),
             self.timeouts.send_timeout(),
             reader.sum_lens(),
-            || c.send(reader),
+            || c.send(reader, &self.core.polled),
         )
     }
 
@@ -345,7 +354,7 @@ impl Socket for VsockStreamSocket {
             self.is_nonblocking() || flags.contains(RecvFlags::MSG_DONTWAIT),
             self.timeouts.recv_timeout(),
             1,
-            || c.recv(writer, peek),
+            || c.recv(writer, peek, &self.core.polled),
         )?;
         Ok((
             RecvOutput::new_for_stream(n),

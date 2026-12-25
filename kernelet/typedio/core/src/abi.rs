@@ -20,11 +20,15 @@ pub const GET_CONFIG: u64 = 1; // attachment, bytes*, exact length, 0
 pub const OPEN_QUEUE: u64 = 2; // attachment, QueueOptions*, 0, 0
 pub const CLOSE_QUEUE: u64 = 3; // queue, 0, 0, 0; remains drainable until RETIRE_QUEUE
 pub const SUBMIT: u64 = 4; // queue, bytes*, exact length, tag
-pub const POP: u64 = 5; // queue, PopOut*, 0, 0; returns 0 or 1
+pub const POP: u64 = 5; // queue, PopOut*, mode (0=full, 1=prefix), 0; returns 0 or 1
 pub const CANCEL: u64 = 6; // queue, request sequence, 0, 0; use POP to drain returns
 pub const BIND_IRQ: u64 = 7; // source (=queue), line (0..255 or UNBOUND), 0, 0
 pub const TAKE_EVENTS: u64 = 8; // source, 0, 0, 0; returns and clears bits
-pub const REARM: u64 = 9; // source, 0, 0, 0; 1=armed, 0=drain again
+pub const REARM: u64 = 9; // source, mode (0=check, 1=acknowledge queue causes), 0, 0
+// REARM returns 1=armed, 0=drain again. Queue mode 1 clears all latched causes
+// and checks completion/return records atomically with publication. The caller
+// must retry blocked submissions; capacity causes are consumed in either result.
+// Endpoint REARM only accepts mode 0.
 pub const PIPE_RESERVE: u64 = 10;
 pub const PIPE_COMMIT: u64 = 11;
 pub const PIPE_SET_INTEREST: u64 = 12;
@@ -103,7 +107,11 @@ pub struct IrqLines {
 }
 /// `error` is zero for a reply, or RequestError's positive discriminant.
 /// `reply_len` is zero on error. `returns[..return_count]` are slot indices.
-/// `more_returns` is 0/1. Unused bytes are zero. Even POP=0 may return slots.
+/// `more_returns` is 0/1. Even POP=0 may return slots.
+/// In full mode all unused bytes are zero. Prefix mode copies only the header
+/// through `returns` and `reply_len` reply bytes; unused return entries are zero
+/// and the reply tail is untouched. Output must have room for a full PopOut.
+/// Both modes consume nothing on copy failure; ignore all output on error.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PopOut {

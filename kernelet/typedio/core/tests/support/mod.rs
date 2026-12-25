@@ -4,7 +4,7 @@
 use std::{
     ffi::c_void,
     sync::{
-        Arc, Mutex,
+        Arc, Barrier, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -45,8 +45,16 @@ pub struct MockHost {
     mapped: AtomicBool,
     fail_copy: AtomicBool,
     notifications: AtomicUsize,
+    copy_pause: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
 }
 impl MockHost {
+    /// Pauses the next input copy, after a submission has reserved its record.
+    pub fn pause_next_copy(&self) -> (Arc<Barrier>, Arc<Barrier>) {
+        let entered = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        *self.copy_pause.lock().unwrap() = Some((entered.clone(), resume.clone()));
+        (entered, resume)
+    }
     pub fn notification_count(&self) -> usize {
         self.notifications.load(Ordering::Relaxed)
     }
@@ -62,6 +70,7 @@ impl MockHost {
             mapped: AtomicBool::new(true),
             fail_copy: AtomicBool::new(false),
             notifications: AtomicUsize::new(0),
+            copy_pause: Mutex::new(None),
         }
     }
 }
@@ -122,7 +131,17 @@ unsafe extern "C" fn tio_c_page_copy(
     }
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn tio_c_copy_from(_: usize, dst: *mut u8, src: u64, len: usize) -> i32 {
+unsafe extern "C" fn tio_c_copy_from(handle: usize, dst: *mut u8, src: u64, len: usize) -> i32 {
+    // SAFETY: Test keeps MockHost alive through all services and detach.
+    let pause = unsafe { &*(handle as *const MockHost) }
+        .copy_pause
+        .lock()
+        .unwrap()
+        .take();
+    if let Some((entered, resume)) = pause {
+        entered.wait();
+        resume.wait();
+    }
     if src == 0 {
         return -EFAULT;
     }

@@ -41,6 +41,17 @@ kernelet, the maximum supported grant.
 The remaining memory is available to Linux and the endovisor.
 Each Kernelet result records both the grant and the outer VM settings.
 
+The disk workloads (`fio/ext2_*`, `sqlite/ext2_benchmarks`, `lmbench/ext2_*` and
+the others whose init script mounts `/ext2`) use a 2 GiB ext2 volume.
+The Kernelet runner formats it as the comparators' runner does, gives it to
+the outer Linux kernel as the same VirtIO disk (`/dev/vda`) that the standalone
+VMs get, and attaches that device to the kernelet as a
+[TypedIO Block](../../book/src/typedio/block.md) device.
+The comparators reach the disk through their own VirtIO block drivers.
+The `fio/ext2_*_no_iommu` workloads differ only in removing the standalone
+VM's IOMMU, which a kernelet does not have, so the Kernelet runner skips them.
+Each sample starts from a freshly formatted volume, which is deleted afterwards.
+
 Run the three-system comparison from the repository root on a quiet x86-64 KVM
 host in the project development container. The collection tool needs Python
 3.11 or later, PyYAML, the project build dependencies, and the native benchmark

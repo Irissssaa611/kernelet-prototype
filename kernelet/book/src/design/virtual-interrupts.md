@@ -4,7 +4,7 @@ The kernelet's scheduler needs interrupts, and Linux leaves it none; this chapte
 
 ## Bits in a record
 
-A virtual interrupt is a bit in the `pending` word of a [virtual CPU's record](tasks-and-virtual-cpus.md#the-virtual-cpu-record). The endovisor sets it from interrupt context or from another processor. The kernelet's handler for it runs as kernelet code on that virtual CPU's carrier, never in Linux's interrupt context, soon after. The endovisor raises the bits below. The LINES bit is reserved for devices.
+A virtual interrupt is a bit in the `pending` word of a [virtual CPU's record](tasks-and-virtual-cpus.md#the-virtual-cpu-record). The endovisor sets it from interrupt context or from another processor. The kernelet's handler for it runs as kernelet code on that virtual CPU's carrier, never in Linux's interrupt context, soon after. The endovisor raises the bits below.
 
 | bit | meaning | set by |
 |---|---|---|
@@ -12,10 +12,13 @@ A virtual interrupt is a bit in the `pending` word of a [virtual CPU's record](t
 | KICK | another virtual CPU wants this one to look at its run queue | the `vcpu_kick` service |
 | CONSOLE | input is available for the serial TTY on vCPU 0 | the sandbox descriptor when a host process queues console bytes |
 | BALLOON | vCPU 0 should [return free pages](the-kernelet-abi.md#resizing-the-grant) | the endovisor's Linux shrinker |
+| LINES | at least one device line of the sandbox is pending | the TypedIO host framework, when a queue or pipe has something to report |
 
 TICK and KICK stand in for hardware interrupts the kernel proper already handles. The kernel proper's *timer callbacks*, functions it registers with OSTD to run on every timer interrupt, run from TICK as they would from a hardware timer interrupt. One of them, registered by OSTD when the kernel proper calls `enable_preemption_on_cpu`, calls the injected run queue's `update_current(Tick)` and sets *need-preempt*, a bit in OSTD's preemption word meaning *switch tasks at the next chance*, if the run queue asks for it. KICK makes the virtual CPU ask its scheduler whether something more urgent has become runnable.
 
 Linux initiates memory reclaim through BALLOON. The endovisor asks vOSTD on vCPU 0 to select free pages and return them to Linux.
+
+LINES carries device interrupts. One bit cannot name a device, so the sandbox also has a record of four 64-bit words, one bit for each of 256 *device lines*, whose address is in the boot arguments. The host sets a line’s bit in that record and then raises LINES on the vCPU that last armed the line’s source. vOSTD’s handler takes the words and runs the callbacks registered on each pending line, as OSTD’s `IrqLine` does for a hardware line. [TypedIO interrupts](../typedio/interrupts.md) describes who owns a line and when the host raises it. Unlike KICK, LINES does not set need-preempt: a callback that wakes a task goes through the scheduler, which sets the bit itself if the woken task should run. Setting it for every device interrupt would make a vCPU whose only runnable task was interrupted switch to its idle task, and the idle task sleeps until the next tick.
 
 Several watch ticks can arrive while a vCPU has virtual interrupts masked. The endovisor increments `user_ticks` when the watch interrupts guest userspace and `kernel_ticks` for other samples on the carrier. vOSTD drains the two counters when it takes TICK. Asterinas charges each batch to the corresponding CPU clock. An idle wake without a watch sample checks pending deadlines and charges zero CPU time. The first-level handler also wakes the vCPU's softirq daemon when callbacks are pending. The daemon runs those callbacks with virtual interrupts unmasked.
 
@@ -144,7 +147,7 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
             // Each batch runs the timer callbacks in its interrupted mode.
             let deliver = |samples, mode| crate::irq::enter(|| {
                 crate::timer::call_timer_callback_functions(samples);
-                crate::irq::finish_tick();
+                crate::irq::run_bottom_half();
             }, mode);
             if user != 0 { deliver(user, PrivilegeLevel::User); }
             if kernel != 0 { deliver(kernel, PrivilegeLevel::Kernel); }
@@ -152,7 +155,10 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
         }
         if pending & VIRQ_BALLOON != 0 { crate::irq::enter(crate::mm::frame::allocator::inflate, interrupted); }
         if pending & VIRQ_CONSOLE != 0 { crate::irq::enter(crate::console::notify_input, interrupted); }
-        if pending & (VIRQ_KICK | VIRQ_LINES) != 0 { cpu_local::set_need_preempt(); }
+        if pending & VIRQ_LINES != 0 {
+            crate::irq::enter(|| { crate::irq::dispatch_lines(); crate::irq::run_bottom_half(); }, interrupted);
+        }
+        if pending & VIRQ_KICK != 0 { cpu_local::set_need_preempt(); }
         end_dispatch(rec);
     }
 }

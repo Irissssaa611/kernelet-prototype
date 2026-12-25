@@ -117,19 +117,39 @@ static void test_direct(void)
 	puts("TYPEDIO-BLOCK: PASS O_DIRECT aligned transfers");
 }
 
-static void test_concurrent(void)
+static void test_concurrent(bool direct)
 {
-	pid_t children[4];
+	pid_t children[8];
+	unsigned int workers = direct ? 8 : 4;
+	int start[2];
+
+	if (direct) {
+		int fd = open("/dev/vda", O_RDWR | O_DIRECT);
+
+		if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP))
+			return;
+		check(fd >= 0, "open concurrent direct disk");
+		check(close(fd) == 0, "close concurrent direct disk");
+	}
+	check(pipe(start) == 0, "create I/O start gate");
 
 	fflush(NULL);
-	for (unsigned int i = 0; i < 4; i++) {
+	for (unsigned int i = 0; i < workers; i++) {
 		children[i] = fork();
 		check(children[i] >= 0, "fork I/O worker");
 		if (children[i] == 0) {
 			child_process = true;
-			int fd = open("/dev/vda", O_RDWR);
+			int fd = open("/dev/vda",
+				      O_RDWR | (direct ? O_DIRECT : 0));
+			char token;
 
 			check(fd >= 0, "worker open disk");
+			check(close(start[1]) == 0,
+			      "worker close start writer");
+			check(read(start[0], &token, 1) == 1,
+			      "wait I/O start gate");
+			check(close(start[0]) == 0,
+			      "worker close start reader");
 			for (unsigned int j = 0; j < 32; j++)
 				round_trip(fd,
 					   (4 + i * 2) * 1024 * 1024 +
@@ -139,7 +159,11 @@ static void test_concurrent(void)
 			_exit(0);
 		}
 	}
-	for (unsigned int i = 0; i < 4; i++) {
+	check(close(start[0]) == 0, "close start reader");
+	check(write(start[1], "start!!!", workers) == workers,
+	      "release I/O workers");
+	check(close(start[1]) == 0, "close start writer");
+	for (unsigned int i = 0; i < workers; i++) {
 		int status;
 
 		check(waitpid(children[i], &status, 0) == children[i],
@@ -148,7 +172,10 @@ static void test_concurrent(void)
 			fail("I/O worker %u pid=%d status=%#x", i, children[i],
 			     status);
 	}
-	puts("TYPEDIO-BLOCK: PASS concurrent I/O from four processes");
+	if (direct)
+		puts("TYPEDIO-BLOCK: PASS concurrent direct writers and flushes from eight processes");
+	else
+		puts("TYPEDIO-BLOCK: PASS concurrent I/O from four processes");
 }
 
 static void test_bounds(int fd, uint64_t bytes)
@@ -250,7 +277,8 @@ int main(int argc, char **argv)
 	} else {
 		test_patterns(fd);
 		test_direct();
-		test_concurrent();
+		test_concurrent(false);
+		test_concurrent(true);
 		test_bounds(fd, bytes);
 		test_filesystem(fd);
 	}

@@ -14,7 +14,7 @@ use device_id::{DeviceId, MinorId};
 use ostd::{
     irq::IrqLine,
     sync::{LocalIrqDisabled, SpinLock, WaitQueue},
-    task::Task,
+    task::{Task, atomic_mode::in_atomic_mode},
 };
 use typed_io::{Access, KletBuf, Queue, QueueOptions, TransferError};
 use typed_io_protocols::block::{
@@ -33,13 +33,14 @@ struct Signal {
 impl Signal {
     fn new() -> Self {
         Self {
-            pending: AtomicBool::new(true),
+            pending: AtomicBool::new(false),
             wait: WaitQueue::new(),
         }
     }
     fn notify(&self) {
-        self.pending.store(true, Ordering::Release);
-        self.wait.wake_one();
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            self.wait.wake_one();
+        }
     }
 }
 struct Disk {
@@ -48,8 +49,22 @@ struct Disk {
     id: DeviceId,
     _major: Arc<MajorIdOwner>,
     partitions: PartitionManager,
-    staged: SpinLock<VecDeque<SubmittedBio>, LocalIrqDisabled>,
+    queue: Queue<BlockProtocol>,
+    state: SpinLock<Submission, LocalIrqDisabled>,
+    draining: SpinLock<(), LocalIrqDisabled>,
+    irq_pending: AtomicBool,
+    continuation: IrqLine,
     signal: Arc<Signal>,
+}
+
+struct Submission {
+    staged: VecDeque<SubmittedBio>,
+    pending: [Option<SubmittedBio>; DEPTH],
+    // Reserves the head across preparation and the sleepable host call. This
+    // is not a held spinlock: contenders append to staged instead of waiting.
+    submitting: bool,
+    // Detects capacity returned while the head is outside the state lock.
+    capacity_changed: bool,
 }
 impl fmt::Debug for Disk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -62,14 +77,32 @@ impl fmt::Debug for Disk {
 impl BlockDevice for Disk {
     fn enqueue(&self, bio: SubmittedBio) -> Result<(), BioEnqueueError> {
         self.validate(&bio)?;
-        let mut staged = self.staged.lock();
-        // This insertion is the ordering point for all successful enqueues.
-        // Like the request queue of other Asterinas block devices, the stage
-        // is unbounded: submitters treat a refused BIO as an error, not as
-        // back-pressure, and every staged BIO already owns its memory.
-        staged.push_back(bio);
-        drop(staged);
-        self.signal.notify();
+        // BIO submission is asynchronous and may occur under a caller's IRQ or
+        // preemption guard (including page-cache callers). SUBMIT may sleep in
+        // Linux even though it never waits for I/O. Test before our own lock.
+        let can_submit = !in_atomic_mode();
+        let mut state = self.state.lock();
+        let tag = state.pending.iter().position(Option::is_none);
+        if can_submit
+            && !state.submitting
+            && state.staged.is_empty()
+            && let Some(tag) = tag
+        {
+            // Reserving the head or appending below is the enqueue ordering point.
+            state.submitting = true;
+            state.capacity_changed = false;
+            drop(state);
+            self.submit(bio, tag);
+        } else {
+            // Like other block drivers, staging is unbounded: callers treat a
+            // refused BIO as an error, not as backpressure.
+            state.staged.push_back(bio);
+            let wake = !state.submitting;
+            drop(state);
+            if wake {
+                self.signal.notify();
+            }
+        }
         Ok(())
     }
     fn metadata(&self) -> BlockDeviceMeta {
@@ -177,12 +210,6 @@ pub(super) fn init() {
         };
         let signal = Arc::new(Signal::new());
         let mut line = IrqLine::alloc().expect("TypedIO block IRQ allocation failed");
-        let irq_signal = signal.clone();
-        line.on_active(move |_| irq_signal.notify());
-        queue
-            .bind_irq(&line)
-            .expect("TypedIO block IRQ bind failed");
-        let staged = VecDeque::new();
         let disk = Arc::new(Disk {
             config: BlockConfig {
                 capacity_sectors: config.capacity_sectors,
@@ -199,9 +226,29 @@ pub(super) fn init() {
             ),
             _major: major.clone(),
             partitions: PartitionManager::new(),
-            staged: SpinLock::new(staged),
+            queue,
+            state: SpinLock::new(Submission {
+                staged: VecDeque::new(),
+                pending: [const { None }; DEPTH],
+                submitting: false,
+                capacity_changed: false,
+            }),
+            draining: SpinLock::new(()),
+            irq_pending: AtomicBool::new(false),
+            continuation: line.clone(),
             signal,
         });
+        let weak = Arc::downgrade(&disk);
+        line.on_active(move |_| {
+            if let Some(disk) = weak.upgrade() {
+                disk.handle_irq();
+            }
+        });
+        disk.queue
+            .bind_irq(&line)
+            .expect("TypedIO block IRQ bind failed");
+        // Binding starts suppressed, including if the queue already has work.
+        line.raise();
         ostd::info!(
             "TypedIO block {}: sectors={} logical={} read_only={}",
             disk.name,
@@ -210,7 +257,16 @@ pub(super) fn init() {
             config.read_only
         );
         aster_block::register(disk.clone()).expect("TypedIO block registration failed");
-        ThreadOptions::new(move || run(disk, queue, line)).spawn();
+        let worker_disk = disk.clone();
+        ThreadOptions::new(move || run(worker_disk, line)).spawn();
+        if ostd::boot::boot_info()
+            .kernel_cmdline
+            .contains("typedio-block")
+            && !config.read_only
+            && config.flush_supported
+        {
+            super::selftest::run_frontend(disk.as_ref());
+        }
     }
 }
 
@@ -225,7 +281,7 @@ fn buffers<A: Access>(
             .retained_range(slice.offset().clone())
             .map_err(|_| TransferError::Invalid)?;
         buffers
-            .push(KletBuf::from_segment(&frames, range)?)
+            .push(KletBuf::from_owned_segment(frames, range)?)
             .map_err(|_| TransferError::Invalid)?;
     }
     Ok(buffers)
@@ -275,23 +331,73 @@ fn complete(bio: SubmittedBio, mut status: BioStatus) {
     bio.complete(status);
 }
 
-fn run(disk: Arc<Disk>, queue: Queue<BlockProtocol>, _line: IrqLine) {
-    let mut pending: [Option<SubmittedBio>; DEPTH] = [const { None }; DEPTH];
-    let mut retry = None;
-    loop {
-        disk.signal.wait.wait_until(|| {
-            disk.signal
-                .pending
-                .swap(false, Ordering::AcqRel)
-                .then_some(())
-        });
-        queue.take_events();
-        let mut budget = WORK_BUDGET;
-        while budget != 0 {
-            let Some(done) = queue.try_pop_completion() else {
+impl Disk {
+    // The caller owns the submission reservation, but holds no spinlock.
+    // Returns false on temporary pressure; the rejected head is restored first.
+    fn submit(&self, bio: SubmittedBio, tag: usize) -> bool {
+        let prepared = if bio.type_() == BioType::Flush && !self.config.flush_supported {
+            Err(BioStatus::NotSupported)
+        } else {
+            request(&bio).map_err(|_| BioStatus::IoError)
+        };
+        let mut retry = None;
+        match prepared {
+            Err(status) => complete(bio, status),
+            Ok(message) => {
+                // Publish before entering the host: an IRQ can consume this BIO
+                // on another vCPU, or before try_submit returns on this vCPU.
+                self.state.lock().pending[tag] = Some(bio);
+                if let Err(error) = self
+                    .queue
+                    .try_submit(message, typed_io::RequestTag(tag as u64))
+                {
+                    let bio = self.state.lock().pending[tag].take().unwrap();
+                    if error.error == TransferError::WouldBlock {
+                        retry = Some(bio);
+                    } else {
+                        ostd::error!("TypedIO block submission failed: {:?}", error.error);
+                        complete(bio, BioStatus::IoError);
+                    }
+                }
+            }
+        }
+        let submitted = retry.is_none();
+        let mut state = self.state.lock();
+        if let Some(bio) = retry {
+            state.staged.push_front(bio);
+        }
+        state.submitting = false;
+        // A completion can free capacity before a failed submit restores the
+        // head. Its IRQ then saw no staged work; the capacity flag closes that
+        // lost-wakeup window. Otherwise the next capacity IRQ retries the head.
+        let wake = !state.staged.is_empty() && (submitted || state.capacity_changed);
+        drop(state);
+        if wake {
+            self.signal.notify();
+        }
+        submitted
+    }
+
+    fn handle_irq(&self) {
+        // A line can be dispatched concurrently on different vCPUs. The owner
+        // may already have rearmed when a contender arrives. Publish before
+        // trying the lock so the owner cannot miss that contender at unlock.
+        self.irq_pending.store(true, Ordering::Release);
+        let Some(draining) = self.draining.try_lock() else {
+            return;
+        };
+        self.irq_pending.store(false, Ordering::Release);
+        // Publication already suppresses host delivery. A stale callback may
+        // race an armed source, but the reservation above preserves its prompt.
+        // Acknowledge causes with the final rearm instead of a separate service.
+        for _ in 0..WORK_BUDGET {
+            let Some(done) = self.queue.try_pop_completion() else {
                 break;
             };
-            let bio = pending
+            let bio = self
+                .state
+                .lock()
+                .pending
                 .get_mut(done.tag.0 as usize)
                 .and_then(Option::take)
                 .expect("TypedIO completion has no pending BIO");
@@ -304,47 +410,54 @@ fn run(disk: Arc<Disk>, queue: Queue<BlockProtocol>, _line: IrqLine) {
                 },
                 Err(_) => BioStatus::IoError,
             };
+            // Queue and pending locks are released. DMA sync only checks ranges;
+            // complete links the preallocated BIO node into the block softirq.
             complete(bio, status);
-            budget -= 1;
         }
-        while budget != 0 {
-            let Some(tag) = pending.iter().position(Option::is_none) else {
+        // Clear coalesced causes and check both completions and returns in one
+        // host transaction. None from POP does not mean all returns were drained.
+        let armed = self.queue.take_events_and_rearm();
+        let mut state = self.state.lock();
+        state.capacity_changed = true;
+        let wake = !state.staged.is_empty() && !state.submitting;
+        drop(state);
+        drop(draining);
+        if self.irq_pending.swap(false, Ordering::AcqRel) || !armed {
+            self.continuation.raise();
+        }
+        if wake {
+            self.signal.notify();
+        }
+    }
+}
+
+fn run(disk: Arc<Disk>, _line: IrqLine) {
+    loop {
+        disk.signal.wait.wait_until(|| {
+            disk.signal
+                .pending
+                .swap(false, Ordering::AcqRel)
+                .then_some(())
+        });
+        for _ in 0..WORK_BUDGET {
+            let mut state = disk.state.lock();
+            if state.submitting || state.staged.is_empty() {
+                break;
+            }
+            let Some(tag) = state.pending.iter().position(Option::is_none) else {
                 break;
             };
-            let Some(bio) = retry.take().or_else(|| disk.staged.lock().pop_front()) else {
+            let bio = state.staged.pop_front().unwrap();
+            state.submitting = true;
+            state.capacity_changed = false;
+            drop(state);
+            if !disk.submit(bio, tag) {
                 break;
-            };
-            if bio.type_() == BioType::Flush && !disk.config.flush_supported {
-                complete(bio, BioStatus::NotSupported);
-                budget -= 1;
-                continue;
             }
-            let message = match request(&bio) {
-                Ok(request) => request,
-                Err(error) => {
-                    ostd::error!("TypedIO block preparation failed: {:?}", error);
-                    complete(bio, BioStatus::IoError);
-                    budget -= 1;
-                    continue;
-                }
-            };
-            pending[tag] = Some(bio);
-            match queue.try_submit(message, typed_io::RequestTag(tag as u64)) {
-                Ok(_) => (),
-                Err(error) if error.error == TransferError::WouldBlock => {
-                    retry = pending[tag].take();
-                    // Keep this head BIO ahead of every later staged BIO, including flushes.
-                    break;
-                }
-                Err(error) => {
-                    ostd::error!("TypedIO block submission failed: {:?}", error.error);
-                    complete(pending[tag].take().unwrap(), BioStatus::IoError);
-                }
-            }
-            budget -= 1;
         }
-        if budget == 0 || !queue.rearm_irq() {
-            disk.signal.notify();
+        // Successful submissions with remaining staged work set the signal.
+        // A full queue sleeps until its IRQ frees capacity; no polling worker.
+        if disk.signal.pending.load(Ordering::Acquire) {
             Task::yield_now();
         }
     }

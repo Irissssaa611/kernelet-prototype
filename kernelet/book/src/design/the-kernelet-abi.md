@@ -53,6 +53,7 @@ pub struct BootArgs {
     pub grant_max_bytes: u64,    // bytes reserved at grant_base
     pub balloon_shared: u64,     // address of this instance's shared record
     pub pte_pfn_mask: u64,       // PFN bits in a page-table entry
+    pub typedio_irq_lines: u64,  // address of the pending device lines
 }
 
 /// The host functions the kernelet may call. Its only way out.
@@ -80,6 +81,7 @@ pub struct Services {
         unsafe extern "C" fn(addr: *mut u8, len: usize, op: UserAccessOp) -> AccessResult,
     pub(crate) mem_assign: unsafe extern "C" fn(*const MemoryRange, usize) -> i64,
     pub(crate) mem_reclaim: unsafe extern "C" fn() -> i64,
+    pub(crate) typed_io: unsafe extern "C" fn(op: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64,
 }
 
 /// The kernelet functions the host may call.

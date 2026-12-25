@@ -14,12 +14,17 @@ def main():
     parser.add_argument("--make", default="make")
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--cpus", type=int, default=1)
+    parser.add_argument("--benchmark", action="store_true",
+                        help="use the benchmark Linux configuration and an LTO image, as the comparators do")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     build = args.build.resolve()
     run = build / "typedio-vsock" / f"bench-cpu{args.cpus}"
+    # The host peer gets a processor of its own, as the peer of a VirtIO guest has.
     subprocess.run([args.make, "-C", str(root), "asterinas", f"SMP={args.cpus}",
-                    "AUTO_TEST=none", "BENCHMARK=none", "ASTER_COMMAND=typedio-vsock-bench",
+                    f"ASTER_HOST_CPUS={args.cpus + 1}", "AUTO_TEST=none",
+                    f"BENCHMARK={'vsock/stream' if args.benchmark else 'none'}",
+                    "ASTER_COMMAND=typedio-vsock-bench",
                     f"ASTER_INITRAMFS={build / 'typedio-vsock/bench.cpio'}",
                     f"ASTER_HOST_TEST={build / 'vsock-tools/typedio-vsock-bench-host'}",
                     f"ASTER_HOST_BENCH={build / 'vsock-tools/klet-vsock-bench'}",
