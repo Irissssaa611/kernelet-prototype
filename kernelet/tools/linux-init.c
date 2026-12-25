@@ -309,8 +309,21 @@ static void unload_modules(void)
 	int i;
 
 	for (i = loaded_count - 1; i >= 0; i--) {
+		int tries, rc;
+
 		outf("INIT: unloading %s\n", loaded[i]);
-		if (delete_module(loaded[i], 0) != 0)
+		/*
+		 * A module may drop its last references from deferred work
+		 * that is still pending when its last user exits. Linux then
+		 * refuses the unload with EAGAIN. Retry for up to two seconds.
+		 */
+		for (tries = 0;; tries++) {
+			rc = delete_module(loaded[i], 0);
+			if (rc == 0 || errno != EAGAIN || tries == 200)
+				break;
+			usleep(10 * 1000);
+		}
+		if (rc != 0)
 			outf("INIT: delete_module %s failed: %s (errno %d)\n",
 			     loaded[i], strerror(errno), errno);
 		else
