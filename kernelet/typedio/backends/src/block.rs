@@ -1,40 +1,48 @@
 // SPDX-License-Identifier: MPL-2.0
+
 //! File-backed block policy and an IRQ-safe, allocation-free flush sequencer.
+
 use alloc::{collections::VecDeque, sync::Arc};
 
 use typed_io::{
     Access, KletBuf, RequestError, abi,
     host::{
         AcceptedRequest, Attachment, Backend, Caller, Completer, SpinLock,
-        block_target::{BlockTarget, Completion, PreparedIo, TargetStatus},
+        block_target::{
+            AccessMode, BlockTarget, Completion, PreparedIo, StartContext, TargetStatus,
+        },
     },
 };
-use typed_io_protocols::block::*;
-
-pub const DEVICE_BLOCK: u32 = 1;
+use typed_io_protocols::block::{
+    self as protocol, BlockConfig, BlockProtocol, BlockReply, BlockRequest, BlockStatus, Sector,
+};
 
 pub struct BlockBackend {
     target: BlockTarget,
     config: BlockConfig,
     shared: Arc<Shared>,
 }
+
 struct Shared {
     state: SpinLock<Sequence<PreparedIo>>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IoKind {
     Read,
     Write,
     Flush,
 }
-/// The only queue admits at most MAX_DEPTH requests. Reserving that many entries
-/// at attach makes insertion and all callback continuations allocation-free.
+
+/// A flush-barrier sequencer for one queue's block requests.
+/// Reserving `abi::MAX_DEPTH` entries at attach makes insertion and callbacks allocation-free.
 struct Sequence<T> {
-    writes: usize,
+    nr_inflight_writes: usize,
     flushing: bool,
     detached: bool,
-    waiting: VecDeque<(Kind, T)>,
+    waiting: VecDeque<(IoKind, T)>,
 }
+
 impl<T> Sequence<T> {
     fn new() -> Result<Self, i32> {
         let mut waiting = VecDeque::new();
@@ -42,25 +50,28 @@ impl<T> Sequence<T> {
             .try_reserve_exact(abi::MAX_DEPTH as usize)
             .map_err(|_| abi::ENOMEM)?;
         Ok(Self {
-            writes: 0,
+            nr_inflight_writes: 0,
             flushing: false,
             detached: false,
             waiting,
         })
     }
-    fn ready(&self, kind: Kind) -> bool {
-        !self.flushing && (kind != Kind::Flush || self.writes == 0)
+
+    fn ready(&self, kind: IoKind) -> bool {
+        !self.flushing && (kind != IoKind::Flush || self.nr_inflight_writes == 0)
     }
-    fn started(&mut self, kind: Kind) {
+
+    fn mark_started(&mut self, kind: IoKind) {
         match kind {
-            Kind::Write => self.writes += 1,
-            Kind::Flush => self.flushing = true,
-            Kind::Read => (),
+            IoKind::Write => self.nr_inflight_writes += 1,
+            IoKind::Flush => self.flushing = true,
+            IoKind::Read => (),
         }
     }
-    fn admit(&mut self, kind: Kind, io: T) -> Option<T> {
+
+    fn admit(&mut self, kind: IoKind, io: T) -> Option<T> {
         if self.waiting.is_empty() && self.ready(kind) {
-            self.started(kind);
+            self.mark_started(kind);
             Some(io)
         } else {
             // Outstanding requests, including the one being admitted, are
@@ -70,51 +81,62 @@ impl<T> Sequence<T> {
             None
         }
     }
-    fn ended(&mut self, kind: Kind) {
+
+    fn mark_ended(&mut self, kind: IoKind) {
         match kind {
-            Kind::Write => self.writes -= 1,
-            Kind::Flush => self.flushing = false,
-            Kind::Read => (),
+            IoKind::Write => self.nr_inflight_writes -= 1,
+            IoKind::Flush => self.flushing = false,
+            IoKind::Read => (),
         }
     }
+
     fn next(&mut self) -> Option<T> {
         let &(kind, _) = self.waiting.front()?;
         if !self.ready(kind) {
             return None;
         }
         let (_, io) = self.waiting.pop_front()?;
-        self.started(kind);
+        self.mark_started(kind);
         Some(io)
     }
 }
+
 impl BlockBackend {
     pub fn attachment(id: u32, flags: u32, fd: u64) -> Result<Attachment, i32> {
-        if flags & !1 != 0 {
+        if flags & !abi::DEVICE_READONLY != 0 {
             return Err(abi::EINVAL);
         }
-        let target =
-            BlockTarget::open(i32::try_from(fd).map_err(|_| abi::EINVAL)?, flags & 1 != 0)?;
+        let target = BlockTarget::open_with_access(
+            i32::try_from(fd).map_err(|_| abi::EINVAL)?,
+            if flags & abi::DEVICE_READONLY != 0 {
+                AccessMode::ReadOnly
+            } else {
+                AccessMode::ReadWrite
+            },
+        )?;
         let config = Self::config(&target);
         let backend = Self {
-            config: Self::config(&target),
+            config,
             target,
             shared: Arc::try_new(Shared {
-                state: SpinLock::new(Sequence::new()?).map_err(|error| error.errno())?,
+                state: SpinLock::new(Sequence::new()?)?,
             })
             .map_err(|_| abi::ENOMEM)?,
         };
-        Attachment::new::<BlockProtocol, _>(id, backend, config, 1)
+        Attachment::new::<BlockProtocol, _>(id, backend, config, abi::BLOCK_QUEUES)
     }
+
     fn config(target: &BlockTarget) -> BlockConfig {
         BlockConfig {
-            capacity_sectors: target.capacity_bytes() / SECTOR_SIZE as u64,
+            capacity_sectors: target.capacity_bytes() / protocol::SECTOR_SIZE as u64,
             logical_block_size: target.logical_block_size(),
-            max_segments: MAX_SEGMENTS as u32,
-            max_request_bytes: MAX_REQUEST_BYTES,
+            max_segments: protocol::MAX_SEGMENTS as u32,
+            max_request_bytes: protocol::MAX_REQUEST_BYTES,
             read_only: target.read_only(),
             flush_supported: target.flush_supported(),
         }
     }
+
     fn range<A: Access>(
         config: &BlockConfig,
         sector: Sector,
@@ -122,27 +144,31 @@ impl BlockBackend {
     ) -> Result<u64, BlockStatus> {
         validate_range(config, sector, buffers.iter().map(KletBuf::len))
     }
-    fn validate(config: &BlockConfig, request: &BlockRequest) -> Result<(Kind, u64), BlockStatus> {
+
+    fn validate(
+        config: &BlockConfig,
+        request: &BlockRequest,
+    ) -> Result<(IoKind, u64), BlockStatus> {
         match request {
             BlockRequest::Read { sector, buffers } => {
-                Ok((Kind::Read, Self::range(config, *sector, buffers)?))
+                Ok((IoKind::Read, Self::range(config, *sector, buffers)?))
             }
             BlockRequest::Write { sector, buffers } => {
                 if config.read_only {
                     return Err(BlockStatus::ReadOnly);
                 }
-                Ok((Kind::Write, Self::range(config, *sector, buffers)?))
+                Ok((IoKind::Write, Self::range(config, *sector, buffers)?))
             }
             BlockRequest::Flush => {
                 if !config.flush_supported {
                     return Err(BlockStatus::Unsupported);
                 }
-                Ok((Kind::Flush, 0))
+                Ok((IoKind::Flush, 0))
             }
         }
     }
 }
-fn validate_range(
+pub(super) fn validate_range(
     config: &BlockConfig,
     sector: Sector,
     lengths: impl ExactSizeIterator<Item = usize>,
@@ -152,12 +178,9 @@ fn validate_range(
     }
     let offset = sector
         .0
-        .checked_mul(SECTOR_SIZE as u64)
+        .checked_mul(protocol::SECTOR_SIZE as u64)
         .ok_or(BlockStatus::OutOfRange)?;
-    let alignment = config.logical_block_size as u64;
-    if !offset.is_multiple_of(alignment) {
-        return Err(BlockStatus::Invalid);
-    }
+    let alignment = protocol::SECTOR_SIZE as u64;
     let mut bytes = 0u64;
     for len in lengths {
         if len == 0 || !(len as u64).is_multiple_of(alignment) {
@@ -171,11 +194,12 @@ fn validate_range(
         return Err(BlockStatus::Invalid);
     }
     let end = offset.checked_add(bytes).ok_or(BlockStatus::OutOfRange)?;
-    if end / SECTOR_SIZE as u64 > config.capacity_sectors || end > i64::MAX as u64 {
+    if end / protocol::SECTOR_SIZE as u64 > config.capacity_sectors || end > i64::MAX as u64 {
         return Err(BlockStatus::OutOfRange);
     }
     Ok(offset)
 }
+
 impl Backend<BlockProtocol> for BlockBackend {
     fn handle(&self, request: AcceptedRequest<BlockProtocol>) {
         if request.is_cancelled() || self.shared.state.lock().detached {
@@ -213,9 +237,10 @@ impl Backend<BlockProtocol> for BlockBackend {
         };
         let start = self.shared.state.lock().admit(kind, io);
         if let Some(io) = start {
-            io.start(false);
+            io.start_in(StartContext::Process);
         }
     }
+
     fn detached(&self, _: Caller) {
         // The framework has cancelled all queues. Already submitted Linux I/O
         // keeps its leases; queued work observes cancellation before accessing
@@ -223,15 +248,18 @@ impl Backend<BlockProtocol> for BlockBackend {
         self.shared.state.lock().detached = true;
     }
 }
+
 struct BlockCompletion {
     shared: Arc<Shared>,
-    kind: Kind,
+    kind: IoKind,
     completer: Completer<BlockProtocol>,
 }
+
 impl Completion for BlockCompletion {
     fn is_cancelled(&self) -> bool {
         self.completer.is_cancelled()
     }
+
     fn complete(self, status: TargetStatus) {
         let Self {
             shared,
@@ -243,22 +271,23 @@ impl Completion for BlockCompletion {
         // poison subsequent flushes (each write has its own status).
         let budget = {
             let mut state = shared.state.lock();
-            state.ended(kind);
+            state.mark_ended(kind);
             state.waiting.len()
         };
         completer.finish(BlockReply {
             status: block_status(status),
         });
         // Bound IRQ work even if another CPU keeps accepting requests. Every
-        // started operation supplies another completion to drain newer entries.
+        // mark_started operation supplies another completion to drain newer entries.
         for _ in 0..budget {
             let next = shared.state.lock().next();
             let Some(io) = next else { break };
             // Completion can be an IRQ: the work record was reserved at handle.
-            io.start(true);
+            io.start_in(StartContext::Interrupt);
         }
     }
 }
+
 fn block_status(status: TargetStatus) -> BlockStatus {
     match status {
         TargetStatus::Success => BlockStatus::Success,
@@ -276,40 +305,42 @@ mod tests {
     #[test]
     fn flush_waits_for_all_writes_and_holds_later_work() {
         let mut sequence = Sequence::new().unwrap();
-        assert_eq!(sequence.admit(Kind::Write, 1), Some(1));
-        assert_eq!(sequence.admit(Kind::Write, 2), Some(2));
-        assert_eq!(sequence.admit(Kind::Flush, 3), None);
-        assert_eq!(sequence.admit(Kind::Write, 4), None);
-        assert_eq!(sequence.admit(Kind::Flush, 5), None);
-        sequence.ended(Kind::Write);
+        assert_eq!(sequence.admit(IoKind::Write, 1), Some(1));
+        assert_eq!(sequence.admit(IoKind::Write, 2), Some(2));
+        assert_eq!(sequence.admit(IoKind::Flush, 3), None);
+        assert_eq!(sequence.admit(IoKind::Write, 4), None);
+        assert_eq!(sequence.admit(IoKind::Flush, 5), None);
+        sequence.mark_ended(IoKind::Write);
         assert_eq!(sequence.next(), None);
-        sequence.ended(Kind::Write);
+        sequence.mark_ended(IoKind::Write);
         assert_eq!(sequence.next(), Some(3));
         assert_eq!(sequence.next(), None);
-        sequence.ended(Kind::Flush); // Failure/cancellation ends a barrier too.
+        sequence.mark_ended(IoKind::Flush); // Failure/cancellation ends a barrier too.
         assert_eq!(sequence.next(), Some(4));
         assert_eq!(sequence.next(), None);
-        sequence.ended(Kind::Write);
+        sequence.mark_ended(IoKind::Write);
         assert_eq!(sequence.next(), Some(5));
-        sequence.ended(Kind::Flush);
+        sequence.mark_ended(IoKind::Flush);
         assert_eq!(sequence.next(), None);
     }
+
     #[test]
     fn reads_do_not_delay_a_flush_and_pending_storage_is_bounded() {
         let mut sequence = Sequence::new().unwrap();
-        assert_eq!(sequence.admit(Kind::Read, 1), Some(1));
-        assert_eq!(sequence.admit(Kind::Flush, 2), Some(2));
+        assert_eq!(sequence.admit(IoKind::Read, 1), Some(1));
+        assert_eq!(sequence.admit(IoKind::Flush, 2), Some(2));
         for id in 0..abi::MAX_DEPTH - 2 {
-            assert_eq!(sequence.admit(Kind::Read, id + 3), None);
+            assert_eq!(sequence.admit(IoKind::Read, id + 3), None);
         }
-        sequence.ended(Kind::Flush);
+        sequence.mark_ended(IoKind::Flush);
         for id in 0..abi::MAX_DEPTH - 2 {
             assert_eq!(sequence.next(), Some(id + 3));
-            sequence.ended(Kind::Read);
+            sequence.mark_ended(IoKind::Read);
         }
-        sequence.ended(Kind::Read);
+        sequence.mark_ended(IoKind::Read);
         assert_eq!(sequence.next(), None);
     }
+
     #[test]
     fn checked_ranges_empty_alignment_limits_and_overflow() {
         let config = BlockConfig {
@@ -327,9 +358,12 @@ mod tests {
         assert_eq!(check(120, &[4096]), Ok(61440));
         assert_eq!(check(128, &[4096]), Err(BlockStatus::OutOfRange));
         assert_eq!(check(u64::MAX, &[4096]), Err(BlockStatus::OutOfRange));
-        for lengths in [&[][..], &[0], &[512], &[4096, 4096, 4096], &[12288]] {
+        for lengths in [&[][..], &[0], &[511], &[4096, 4096, 4096], &[12288]] {
             assert_eq!(check(0, lengths), Err(BlockStatus::Invalid));
         }
-        assert_eq!(check(1, &[4096]), Err(BlockStatus::Invalid));
+        assert_eq!(check(1, &[4096]), Ok(512));
+        // Partition scans must work even when a file prefers 4 KiB direct I/O.
+        assert_eq!(check(0, &[512]), Ok(0));
+        assert_eq!(check(1, &[512]), Ok(512));
     }
 }

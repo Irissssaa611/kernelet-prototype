@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
+
 //! Module entry points and allocator; C owns one Arc count for each instance.
+
 #![no_std]
-#![feature(allocator_ext)]
+#![feature(alloc_error_handler, allocator_ext)]
 extern crate alloc;
 mod vsock;
 use alloc::sync::Arc;
-use core::cell::UnsafeCell;
+use core::{cell::UnsafeCell, mem::ManuallyDrop};
 
 use typed_io::{
     abi,
@@ -16,9 +18,18 @@ use typed_io::{
 static ALLOCATOR: host::KernelAllocator = host::KernelAllocator;
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    // SAFETY: The shim unconditionally panics the host; unwinding is disabled.
-    unsafe { host::sys::tio_c_panic() }
+    host::panic()
 }
+
+fn errno_result<T>(result: Result<T, i32>, value_fn: impl FnOnce(T) -> i64) -> i64 {
+    result.map_or_else(|error| -i64::from(error), value_fn)
+}
+
+#[alloc_error_handler]
+fn allocation_error(_: core::alloc::Layout) -> ! {
+    host::panic()
+}
+
 struct Global(UnsafeCell<Option<Registry>>);
 // SAFETY: Initialized at module init, immutable until module exit after all users end.
 unsafe impl Sync for Global {}
@@ -29,30 +40,34 @@ static REGISTRY: Global = Global(UnsafeCell::new(None));
 pub unsafe extern "C" fn tio_init() -> i32 {
     let result = (|| {
         let mut registry = Registry::new()?;
-        registry.register(4, vsock::factory)?;
+        registry.register(abi::DEVICE_VSOCK, vsock::factory)?;
         registry.register(
-            typed_io_backends::block::DEVICE_BLOCK,
+            abi::DEVICE_BLOCK,
             typed_io_backends::block::BlockBackend::attachment,
         )?;
         registry.register(
-            typed_io_backends::ramdisk::DEVICE_RAMDISK,
+            abi::DEVICE_RAMDISK,
             typed_io_backends::ramdisk::RamDisk::attachment,
         )?;
-        vsock::init()?;
+        // SAFETY: Module initialization precedes every router user.
+        unsafe { vsock::init()? };
         // SAFETY: Called once during module init, before publication.
         unsafe { *REGISTRY.0.get() = Some(registry) };
         Ok::<_, i32>(())
     })();
     result.map_or_else(|e| -e, |()| 0)
 }
+
 /// # Safety
 /// Called only during module exit, after all registry users have ended.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tio_exit() {
     // SAFETY: Module exit runs only after all external references and workers end.
     unsafe { *REGISTRY.0.get() = None };
-    vsock::exit();
+    // SAFETY: C has stopped all carriers, socket users and workers.
+    unsafe { vsock::exit() };
 }
+
 /// # Safety
 /// inst stays valid until tio_detach returns, after all service calls have stopped.
 #[unsafe(no_mangle)]
@@ -62,25 +77,31 @@ pub unsafe extern "C" fn tio_instance_new(inst: usize) -> usize {
         .map(|v| Arc::into_raw(v) as usize)
         .unwrap_or(0)
 }
-unsafe fn borrow_instance(handle: usize) -> Arc<Instance> {
-    let ptr = handle as *const Instance;
-    // SAFETY: The C-owned Arc count remains live for the duration of each call.
-    unsafe {
-        Arc::increment_strong_count(ptr);
-        Arc::from_raw(ptr)
-    }
+
+/// Borrows the strong count retained by C without changing its reference count.
+/// # Safety
+/// `handle` must be a live result of `tio_instance_new`; C's strong count must
+/// remain retained until the returned borrow is no longer used. Never extract
+/// or drop the inner Arc, and never race this borrow with `tio_detach`.
+unsafe fn borrow_instance(handle: usize) -> ManuallyDrop<Arc<Instance>> {
+    // SAFETY: The caller retains C's count; ManuallyDrop prevents releasing it.
+    ManuallyDrop::new(unsafe { Arc::from_raw(handle as *const Instance) })
 }
+
 /// # Safety
 /// handle is a live instance, serialized against detach by C lifecycle rules.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tio_attach(handle: usize, kind: u32, flags: u32, argument: u64) -> i64 {
     // SAFETY: Module initialization precedes attachments; C retains handle.
     let (registry, instance) = unsafe { ((&*REGISTRY.0.get()).as_ref(), borrow_instance(handle)) };
-    registry
-        .ok_or(abi::ENODEV)
-        .and_then(|r| r.attach(&instance, kind, flags, argument))
-        .map_or_else(|e| -(e as i64), |id| id as i64)
+    errno_result(
+        registry
+            .ok_or(abi::ENODEV)
+            .and_then(|r| r.attach(&instance, kind, flags, argument)),
+        i64::from,
+    )
 }
+
 /// # Safety
 /// Called exactly once after carriers stop; consumes C's instance reference.
 #[unsafe(no_mangle)]
@@ -89,6 +110,7 @@ pub unsafe extern "C" fn tio_detach(handle: usize) {
     let instance = unsafe { Arc::from_raw(handle as *const Instance) };
     instance.detach();
 }
+
 /// # Safety
 /// handle is live and C teardown cannot run concurrently with a service.
 #[unsafe(no_mangle)]

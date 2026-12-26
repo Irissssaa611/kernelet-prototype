@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Transport regression probes enabled only by the dedicated block fixture command.
-use alloc::{sync::Arc, vec, vec::Vec};
+
+//! Transport regression probes enabled by the typedio.selftest kernel flag.
+
+const SELFTEST_TIMEOUT_NS: u64 = 5_000_000_000;
+
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use aster_block::{
@@ -30,6 +34,7 @@ fn options(depth: u32, slots: u32) -> QueueOptions {
         max_buffer_pages: 1,
     }
 }
+
 fn read(dma: &DmaStream<FromAndToDevice>) -> BlockRequest {
     BlockRequest::Read {
         sector: Sector(0),
@@ -39,23 +44,42 @@ fn read(dma: &DmaStream<FromAndToDevice>) -> BlockRequest {
             .unwrap(),
     }
 }
+
 fn finish(
     queue: &Queue<BlockProtocol>,
 ) -> typed_io::Completion<typed_io_protocols::block::BlockReply> {
+    finish_with_events(queue).0
+}
+
+/// Waits for one completion and returns it with every event taken meanwhile.
+///
+/// A backend that completes asynchronously can return a buffer before it
+/// publishes the completion, so the capacity event can precede the completion.
+fn finish_with_events(
+    queue: &Queue<BlockProtocol>,
+) -> (
+    typed_io::Completion<typed_io_protocols::block::BlockReply>,
+    typed_io::image::QueueEvents,
+) {
     let start = ostd::time::now_ns();
+    let mut events = typed_io::image::QueueEvents::empty();
     loop {
-        queue.take_events();
+        events |= queue.take_events();
         if let Some(done) = queue.try_pop_completion() {
-            return done;
+            events |= queue.take_events();
+            return (done, events);
         }
         assert!(
-            ostd::time::now_ns() - start < 5_000_000_000,
+            ostd::time::now_ns() - start < SELFTEST_TIMEOUT_NS,
             "TYPEDIO-BLOCK: FAIL transport completion timeout"
         );
         Task::yield_now();
     }
 }
-fn reopen(device: &Device<BlockProtocol>, options: QueueOptions) -> Queue<BlockProtocol> {
+pub(super) fn reopen(
+    device: &Device<BlockProtocol>,
+    options: QueueOptions,
+) -> Queue<BlockProtocol> {
     let start = ostd::time::now_ns();
     loop {
         match device.open_queue(options) {
@@ -67,7 +91,7 @@ fn reopen(device: &Device<BlockProtocol>, options: QueueOptions) -> Queue<BlockP
                     error
                 );
                 assert!(
-                    ostd::time::now_ns() - start < 5_000_000_000,
+                    ostd::time::now_ns() - start < SELFTEST_TIMEOUT_NS,
                     "TYPEDIO-BLOCK: FAIL closed queue not retired: {:?}",
                     error
                 );
@@ -80,6 +104,12 @@ fn reopen(device: &Device<BlockProtocol>, options: QueueOptions) -> Queue<BlockP
 // Keep the test's large locals out of the caller's frame.
 #[inline(never)]
 pub(super) fn run(device: &Device<BlockProtocol>) {
+    let (dma, tail) = probe_dma_and_irq_lines();
+    probe_admission(device, &dma, &tail);
+    probe_slot_limits_and_retirement(device, dma, tail);
+}
+
+fn probe_dma_and_irq_lines() -> (DmaStream<FromAndToDevice>, DmaStream<FromAndToDevice>) {
     let dma = DmaStream::<FromAndToDevice>::alloc(2, false).unwrap();
     assert_eq!(
         dma.daddr(),
@@ -147,6 +177,14 @@ pub(super) fn run(device: &Device<BlockProtocol>) {
     drop(IrqLine::alloc_specific(num).unwrap());
     ostd::console_println!("TYPEDIO-BLOCK: PASS DMA ranges directions retention and IRQ lifetime");
 
+    (dma, tail)
+}
+
+fn probe_admission(
+    device: &Device<BlockProtocol>,
+    dma: &DmaStream<FromAndToDevice>,
+    tail: &DmaStream<FromAndToDevice>,
+) {
     let queue = device.open_queue(options(2, 2)).unwrap();
     queue.try_submit(read(&dma), RequestTag(1)).unwrap();
     let rejected = queue
@@ -207,8 +245,61 @@ pub(super) fn run(device: &Device<BlockProtocol>) {
     ostd::console_println!(
         "TYPEDIO-BLOCK: PASS rejection rollback credits cancellation and completion retention"
     );
+    // A sector in the middle of a page remains valid on a 4 KiB target.
+    // Exercise the actual transport, not merely capability construction.
+    let subpage = || {
+        [KletBuf::<Writable>::new(dma, 512..1024).unwrap()]
+            .try_into()
+            .unwrap()
+    };
+    queue
+        .try_submit(
+            BlockRequest::Read {
+                sector: Sector(1),
+                buffers: subpage(),
+            },
+            RequestTag(9),
+        )
+        .unwrap();
+    assert_eq!(finish(&queue).result.unwrap().status, BlockStatus::Success);
+    if !device.config().read_only {
+        dma.segment().write_bytes(512, &[0xa5; 512]).unwrap();
+        queue
+            .try_submit(
+                BlockRequest::Write {
+                    sector: Sector(1),
+                    buffers: [KletBuf::<typed_io::Readable>::new(dma, 512..1024).unwrap()]
+                        .try_into()
+                        .unwrap(),
+                },
+                RequestTag(10),
+            )
+            .unwrap();
+        assert_eq!(finish(&queue).result.unwrap().status, BlockStatus::Success);
+        dma.segment().write_bytes(512, &[0; 512]).unwrap();
+        queue
+            .try_submit(
+                BlockRequest::Read {
+                    sector: Sector(1),
+                    buffers: subpage(),
+                },
+                RequestTag(11),
+            )
+            .unwrap();
+        assert_eq!(finish(&queue).result.unwrap().status, BlockStatus::Success);
+        let mut bytes = [0; 512];
+        dma.segment().read_bytes(512, &mut bytes).unwrap();
+        assert_eq!(bytes, [0xa5; 512]);
+    }
+    ostd::console_println!("TYPEDIO-BLOCK: PASS 512-byte subpage I/O");
     drop(queue);
+}
 
+fn probe_slot_limits_and_retirement(
+    device: &Device<BlockProtocol>,
+    dma: DmaStream<FromAndToDevice>,
+    tail: DmaStream<FromAndToDevice>,
+) {
     let queue = reopen(device, options(2, 1));
     let too_many = BlockRequest::Read {
         sector: Sector(0),
@@ -243,6 +334,7 @@ pub(super) fn run(device: &Device<BlockProtocol>) {
     );
     drop(oversized);
     queue.try_submit(read(&dma), RequestTag(60)).unwrap();
+    queue.take_events();
     let full = queue
         .try_submit(read(&tail), RequestTag(61))
         .expect_err("occupied slot reused");
@@ -252,7 +344,18 @@ pub(super) fn run(device: &Device<BlockProtocol>) {
         "TYPEDIO-BLOCK: FAIL slot backpressure"
     );
     drop(full);
-    assert!(finish(&queue).result.is_ok());
+    assert!(
+        !queue
+            .take_events()
+            .contains(typed_io::image::QueueEvents::CAPACITY_AVAILABLE),
+        "TYPEDIO-BLOCK: FAIL failed admission published capacity"
+    );
+    let (done, events) = finish_with_events(&queue);
+    assert!(done.result.is_ok());
+    assert!(
+        events.contains(typed_io::image::QueueEvents::CAPACITY_AVAILABLE),
+        "TYPEDIO-BLOCK: FAIL returned slot did not publish capacity"
+    );
     // Borrowed DMA owners disappear before acceptance; only the capability and
     // then the queue slot retain these frames. Close without draining any records.
     let message = read(&dma);
@@ -279,7 +382,8 @@ pub(super) fn run(device: &Device<BlockProtocol>) {
 // Keep the test's large locals out of the caller's frame.
 #[inline(never)]
 pub(super) fn run_frontend(disk: &dyn BlockDevice) {
-    const COUNT: usize = 192;
+    // Exceed both service budgets and the former 256-entry staging limit.
+    const COUNT: usize = 256 + super::block::DEPTH + super::block::WORK_BUDGET;
     let mut writes = Vec::with_capacity(COUNT);
     for index in 0..COUNT {
         let segment = BioSegment::alloc(1, BioDirection::ToDevice);
@@ -335,11 +439,62 @@ pub(super) fn run_frontend(disk: &dyn BlockDevice) {
     );
 }
 
-// Keep the test's large locals out of the caller's frame.
-#[inline(never)]
-pub(super) fn open_after_tests(
-    device: &Device<BlockProtocol>,
-    options: QueueOptions,
-) -> Queue<BlockProtocol> {
-    reopen(device, options)
+/// Exceeds the per-request byte and segment limits, then verifies the data
+/// after an immediately submitted flush (or after completion without flush).
+pub(super) fn run_split_frontend(disk: &dyn BlockDevice, flush: bool) {
+    for (segments, pages) in [(1, 257), (33, 1)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let on_complete = calls.clone();
+        let mut buffers = Vec::with_capacity(segments);
+        for index in 0..segments {
+            let segment = BioSegment::alloc(pages, BioDirection::ToDevice);
+            for page in 0..pages {
+                segment
+                    .write_bytes(page * PAGE_SIZE, &[(index + page) as u8; PAGE_SIZE])
+                    .unwrap();
+            }
+            buffers.push(segment);
+        }
+        let mut batch = IoBatch::with_capacity(1);
+        Bio::new(
+            BioType::Write,
+            Sid::from_offset(0),
+            buffers,
+            Some(Box::new(move |status| {
+                assert_eq!(status, BioStatus::Complete);
+                on_complete.fetch_add(1, Ordering::Relaxed);
+            })),
+        )
+        .submit(disk, &mut batch)
+        .unwrap();
+        if flush {
+            assert_eq!(
+                Bio::new(BioType::Flush, Sid::from_offset(0), vec![], None)
+                    .submit_and_wait(disk)
+                    .unwrap(),
+                BioStatus::Complete
+            );
+        }
+        batch.wait_all().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let buffers: Vec<_> = (0..segments)
+            .map(|_| BioSegment::alloc(pages, BioDirection::FromDevice))
+            .collect();
+        assert_eq!(
+            Bio::new(BioType::Read, Sid::from_offset(0), buffers.clone(), None)
+                .submit_and_wait(disk)
+                .unwrap(),
+            BioStatus::Complete
+        );
+        for (index, segment) in buffers.iter().enumerate() {
+            for page in 0..pages {
+                let mut bytes = [0; PAGE_SIZE];
+                segment.read_bytes(page * PAGE_SIZE, &mut bytes).unwrap();
+                assert_eq!(bytes, [(index + page) as u8; PAGE_SIZE]);
+            }
+        }
+    }
+    ostd::console_println!(
+        "TYPEDIO-BLOCK: PASS split BIO byte and segment limits with single completion"
+    );
 }

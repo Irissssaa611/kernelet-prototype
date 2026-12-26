@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+
 //! Audited leaf messages and bounded inline containers.
+
 use alloc::vec::Vec;
 use core::{
     mem::{align_of, size_of},
@@ -10,7 +12,7 @@ use crate::{DecodeCx, EncodeCx, abi};
 
 pub type TypeDigest = u64;
 pub type ProtocolId = u64;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransferError {
     Invalid,
     WouldBlock,
@@ -18,6 +20,7 @@ pub enum TransferError {
     Unsupported,
     Fault,
 }
+
 impl TransferError {
     pub fn errno(self) -> i32 {
         match self {
@@ -29,9 +32,10 @@ impl TransferError {
         }
     }
 }
+
 pub type BufferError = TransferError;
 #[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestError {
     Cancelled = 1,
     BackendDropped = 2,
@@ -51,43 +55,54 @@ pub unsafe trait Message: Sized + 'static {
     fn encode(&self, cx: &mut EncodeCx<'_>) -> Result<Self::Wire, TransferError>;
     fn decode(wire: &Self::Wire, cx: &mut DecodeCx<'_>) -> Result<Self, TransferError>;
 }
+
 pub trait Protocol: 'static {
     type Config: Message;
     type Request: Message;
     type Reply: Message;
     const ID: ProtocolId;
 }
+
+/// The 64-bit FNV-1a prime.
+pub const FNV_PRIME: u64 = 0x0100_0000_01b3;
 pub const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+/// Extends a 64-bit FNV-1a digest with bytes.
 pub const fn digest_bytes(mut h: u64, s: &[u8]) -> u64 {
     let mut i = 0;
     while i < s.len() {
-        h = (h ^ s[i] as u64).wrapping_mul(0x100000001b3);
+        h = (h ^ s[i] as u64).wrapping_mul(FNV_PRIME);
         i += 1;
     }
     h
 }
+
 pub const fn digest_word(h: u64, word: u64) -> u64 {
     digest_bytes(h, &word.to_le_bytes())
 }
+
 pub const fn digest_str(h: u64, s: &[u8]) -> u64 {
     digest_bytes(digest_word(h, s.len() as u64), s)
 }
+
 pub const fn digest_layout<W>(h: u64) -> u64 {
     digest_word(
         digest_word(h, size_of::<W>() as u64),
         align_of::<W>() as u64,
     )
 }
+
 /// Initializes a wire without exposing uninitialized padding.
 pub fn zero_wire<M: Message>() -> M::Wire {
     // SAFETY: Message requires every Wire bit pattern to be valid, with no padding.
     unsafe { core::mem::zeroed() }
 }
-/// Copies a private, fully initialized wire to bytes.
+
+/// Borrows a byte view of a private, fully initialized wire.
 pub fn wire_bytes<M: Message>(wire: &M::Wire) -> &[u8] {
     // SAFETY: Message requires every byte initialized and no padding.
     unsafe { core::slice::from_raw_parts((wire as *const M::Wire).cast(), size_of::<M::Wire>()) }
 }
+
 /// Reads only a private snapshot, never concurrently mutable shared storage.
 pub fn wire_from_bytes<M: Message>(bytes: &[u8]) -> Result<M::Wire, TransferError> {
     if bytes.len() != size_of::<M::Wire>() {
@@ -115,6 +130,7 @@ unsafe impl Message for bool {
     fn encode(&self, _: &mut EncodeCx<'_>) -> Result<Self::Wire, TransferError> {
         Ok([*self as u8])
     }
+
     fn decode(w: &Self::Wire, _: &mut DecodeCx<'_>) -> Result<Self, TransferError> {
         match w[0] {
             0 => Ok(false),
@@ -123,6 +139,7 @@ unsafe impl Message for bool {
         }
     }
 }
+
 // SAFETY: Empty wire has no invalid values or resources.
 unsafe impl Message for () {
     type Wire = [u8; 0];
@@ -130,10 +147,12 @@ unsafe impl Message for () {
     fn encode(&self, _: &mut EncodeCx<'_>) -> Result<Self::Wire, TransferError> {
         Ok([])
     }
+
     fn decode(_: &Self::Wire, _: &mut DecodeCx<'_>) -> Result<Self, TransferError> {
         Ok(())
     }
 }
+
 // SAFETY: Array layout is contiguous and its elements meet the wire contract.
 unsafe impl<T: Message, const N: usize> Message for [T; N] {
     type Wire = [T::Wire; N];
@@ -144,16 +163,19 @@ unsafe impl<T: Message, const N: usize> Message for [T; N] {
     fn encode(&self, cx: &mut EncodeCx<'_>) -> Result<Self::Wire, TransferError> {
         core::array::try_from_fn(|i| self[i].encode(cx))
     }
+
     fn decode(w: &Self::Wire, cx: &mut DecodeCx<'_>) -> Result<Self, TransferError> {
         core::array::try_from_fn(|i| T::decode(&w[i], cx))
     }
 }
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct OptionWire<W: Copy> {
     pub present: [u8; 1],
     pub value: W,
 }
+
 // SAFETY: All fields have alignment one; only the validated active payload is decoded.
 unsafe impl<T: Message> Message for Option<T> {
     type Wire = OptionWire<T::Wire>;
@@ -171,6 +193,7 @@ unsafe impl<T: Message> Message for Option<T> {
             },
         })
     }
+
     fn decode(w: &Self::Wire, cx: &mut DecodeCx<'_>) -> Result<Self, TransferError> {
         match w.present[0] {
             0 => Ok(None),
@@ -179,11 +202,13 @@ unsafe impl<T: Message> Message for Option<T> {
         }
     }
 }
+
 /// An inline bounded vector. Construction and decoding never allocate.
 pub struct BoundedVec<T, const N: usize> {
     len: usize,
     values: [core::mem::MaybeUninit<T>; N],
 }
+
 impl<T, const N: usize> Default for BoundedVec<T, N> {
     fn default() -> Self {
         Self {
@@ -192,6 +217,7 @@ impl<T, const N: usize> Default for BoundedVec<T, N> {
         }
     }
 }
+
 impl<T, const N: usize> BoundedVec<T, N> {
     pub fn push(&mut self, value: T) -> Result<(), T> {
         if self.len == N {
@@ -202,6 +228,7 @@ impl<T, const N: usize> BoundedVec<T, N> {
         Ok(())
     }
 }
+
 impl<T, const N: usize> Deref for BoundedVec<T, N> {
     type Target = [T];
     fn deref(&self) -> &[T] {
@@ -209,18 +236,21 @@ impl<T, const N: usize> Deref for BoundedVec<T, N> {
         unsafe { core::slice::from_raw_parts(self.values.as_ptr().cast(), self.len) }
     }
 }
+
 impl<T, const N: usize> DerefMut for BoundedVec<T, N> {
     fn deref_mut(&mut self) -> &mut [T] {
         // SAFETY: Exactly the prefix len is initialized, and exclusively borrowed.
         unsafe { core::slice::from_raw_parts_mut(self.values.as_mut_ptr().cast(), self.len) }
     }
 }
+
 impl<T, const N: usize> Drop for BoundedVec<T, N> {
     fn drop(&mut self) {
         // SAFETY: The prefix is initialized, and each element is dropped once.
         unsafe { core::ptr::drop_in_place(&mut **self) }
     }
 }
+
 impl<T, const N: usize, const M: usize> TryFrom<[T; M]> for BoundedVec<T, N> {
     type Error = TransferError;
     fn try_from(values: [T; M]) -> Result<Self, Self::Error> {
@@ -234,6 +264,7 @@ impl<T, const N: usize, const M: usize> TryFrom<[T; M]> for BoundedVec<T, N> {
         Ok(out)
     }
 }
+
 impl<T, const N: usize> TryFrom<Vec<T>> for BoundedVec<T, N> {
     type Error = TransferError;
     fn try_from(values: Vec<T>) -> Result<Self, Self::Error> {
@@ -247,12 +278,14 @@ impl<T, const N: usize> TryFrom<Vec<T>> for BoundedVec<T, N> {
         Ok(out)
     }
 }
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BoundedWire<W: Copy, const N: usize> {
     pub len: [u8; 4],
     pub values: [W; N],
 }
+
 // SAFETY: No padding; checked lengths and recursive conversion retain/drop all resources.
 unsafe impl<T: Message, const N: usize> Message for BoundedVec<T, N> {
     type Wire = BoundedWire<T::Wire, N>;
@@ -271,6 +304,7 @@ unsafe impl<T: Message, const N: usize> Message for BoundedVec<T, N> {
         }
         Ok(w)
     }
+
     fn decode(w: &Self::Wire, cx: &mut DecodeCx<'_>) -> Result<Self, TransferError> {
         let len = u32::from_le_bytes(w.len) as usize;
         if len > N {

@@ -307,8 +307,8 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
                 crate::irq::enter(
                     || {
                         crate::timer::call_timer_callback_functions(samples);
-                        crate::irq::run_bottom_half();
-                        crate::irq::cleanup_transport();
+                        crate::irq::run_bottom_half(crate::irq::TIMER_VECTOR);
+                        crate::typed_io::run_cleanup();
                     },
                     privilege,
                 );
@@ -338,7 +338,7 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
                     // block request does. Run the bottom half now, as OSTD
                     // does after every hardware interrupt, so that the work
                     // does not wait for the next tick.
-                    crate::irq::run_bottom_half();
+                    crate::irq::run_bottom_half(crate::irq::DEVICE_LINE_VECTOR);
                 },
                 interrupted,
             );

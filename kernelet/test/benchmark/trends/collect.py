@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from contextlib import nullcontext
 
 
 import machine
@@ -146,7 +147,6 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
         settings.update(NATIVE["benchmark_settings"](name, cpus))
         serial = log.with_name("serial.log")
         serial.unlink(missing_ok=True)
-        cmd = NATIVE["benchmark_command"](name, cpus, scratch, serial)
     elif system == "gvisor":
         if os.getenv("RUNSC_PROBE_OUTCOME") == "failure":
             return {"status": "failed", "settings": settings,
@@ -163,9 +163,10 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
             env["BENCHMARK_LINUX_KERNEL"] = str(NATIVE["linux_baseline"](ROOT))
         cmd = ["bash", BENCH / "bench_linux_and_aster.sh", name, "x86-64", system]
     try:
-        with log.open("wb") as transcript:
+        with (NATIVE["benchmark_invocation"](name, cpus, scratch, serial)
+              if system == "kernelet" else nullcontext(cmd)) as command, log.open("wb") as transcript:
             mask = ",".join(map(str, host_cpus))
-            rc = subprocess.run(["taskset", "-c", mask, "timeout", "-k", "15", "1800", *cmd], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+            rc = subprocess.run(["taskset", "-c", mask, "timeout", "-k", "15", "1800", *command], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                 stdout=transcript, stderr=subprocess.STDOUT).returncode
         if rc:
             if rc in (124, 137):

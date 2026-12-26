@@ -32,7 +32,9 @@ cfg_select! {
     }
     _ => {
         #[path = "../../../../../../kernelet/asterinas/typedio/vsock/mod.rs"]
-        mod stream;
-        pub(crate) use stream::{VsockStreamSocket, init};
+        mod typedio;
+        // Control-queue opening may sleep, so the integration starts this
+        // transport in the first kernel thread through crate::typedio::init.
+        pub(crate) use typedio::{VsockStreamSocket, init};
     }
 }

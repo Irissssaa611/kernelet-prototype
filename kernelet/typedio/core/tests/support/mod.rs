@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Host state-machine tests with process-local shims; no Linux module is loaded.
-#![allow(dead_code, unused_imports)]
+
+//! Process-local C shims shared by native host, pipe and Vsock tests.
+
 use std::{
     ffi::c_void,
     sync::{
@@ -9,55 +10,81 @@ use std::{
     },
 };
 
-use typed_io::{abi::*, host::*, *};
+use typed_io::abi::{EFAULT, EINVAL};
+
+std::thread_local! {
+    static SPIN_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn assert_unlocked() {
+    SPIN_DEPTH.with(|depth| assert_eq!(depth.get(), 0, "guest copy or callback under IRQ lock"));
+}
 
 struct MockLock(AtomicBool);
 #[unsafe(no_mangle)]
-extern "C" fn tio_c_lock_new(_: bool) -> *mut c_void {
+extern "C" fn tio_c_lock_new(_: bool, _: u32) -> *mut c_void {
     Box::into_raw(Box::new(MockLock(AtomicBool::new(false)))).cast()
 }
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn tio_c_lock_free(p: *mut c_void) {
     // SAFETY: Matches the unique allocation above, after all guards have ended.
     drop(unsafe { Box::from_raw(p.cast::<MockLock>()) });
 }
+
 #[unsafe(no_mangle)]
-unsafe extern "C" fn tio_c_lock(p: *mut c_void, _: bool) -> usize {
+unsafe extern "C" fn tio_c_lock(p: *mut c_void, sleeping: bool) -> usize {
     // SAFETY: Framework retains the lock during acquisition and release.
     let lock = unsafe { &*p.cast::<MockLock>() };
     while lock.0.swap(true, Ordering::Acquire) {
         std::thread::yield_now();
     }
+    if !sleeping {
+        SPIN_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    }
     0
 }
+
 #[unsafe(no_mangle)]
-unsafe extern "C" fn tio_c_unlock(p: *mut c_void, _: bool, _: usize) {
+unsafe extern "C" fn tio_c_unlock(p: *mut c_void, sleeping: bool, _: usize) {
+    if !sleeping {
+        SPIN_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
     // SAFETY: Matches the guard's acquisition on this live lock.
     unsafe { &*p.cast::<MockLock>() }
         .0
         .store(false, Ordering::Release);
 }
-struct Page {
-    bytes: Mutex<[u8; 4096]>,
+
+pub struct Page {
+    pub bytes: Mutex<[u8; 4096]>,
 }
+
 pub struct MockHost {
-    pages: Vec<Arc<Page>>,
+    pub pages: Vec<Arc<Page>>,
     mapped: AtomicBool,
-    fail_copy: AtomicBool,
-    notifications: AtomicUsize,
+    pub fail_copy: AtomicBool,
+    pub notifications: AtomicUsize,
     copy_pause: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
 }
+
 impl MockHost {
     /// Pauses the next input copy, after a submission has reserved its record.
+    // Each test binary compiles these shared helpers independently.
+    #[allow(dead_code)]
     pub fn pause_next_copy(&self) -> (Arc<Barrier>, Arc<Barrier>) {
         let entered = Arc::new(Barrier::new(2));
         let resume = Arc::new(Barrier::new(2));
         *self.copy_pause.lock().unwrap() = Some((entered.clone(), resume.clone()));
         (entered, resume)
     }
+    // Each test binary compiles these shared helpers independently.
+    #[allow(dead_code)]
     pub fn notification_count(&self) -> usize {
         self.notifications.load(Ordering::Relaxed)
     }
+    // Each test binary compiles these shared helpers independently.
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self {
             pages: (0..2)
@@ -74,6 +101,7 @@ impl MockHost {
         }
     }
 }
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn tio_c_grant_pin(
     handle: usize,
@@ -104,6 +132,7 @@ unsafe extern "C" fn tio_c_grant_pin(
     }
     nr as i32
 }
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn tio_c_unpin(pages: *const usize, nr: usize) {
     for i in 0..nr {
@@ -111,6 +140,7 @@ unsafe extern "C" fn tio_c_unpin(pages: *const usize, nr: usize) {
         drop(unsafe { Arc::from_raw(pages.add(i).read() as *const Page) });
     }
 }
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn tio_c_page_copy(
     page: usize,
@@ -130,8 +160,10 @@ unsafe extern "C" fn tio_c_page_copy(
         }
     }
 }
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn tio_c_copy_from(handle: usize, dst: *mut u8, src: u64, len: usize) -> i32 {
+    assert_unlocked();
     // SAFETY: Test keeps MockHost alive through all services and detach.
     let pause = unsafe { &*(handle as *const MockHost) }
         .copy_pause
@@ -149,8 +181,10 @@ unsafe extern "C" fn tio_c_copy_from(handle: usize, dst: *mut u8, src: u64, len:
     unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst, len) };
     0
 }
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn tio_c_copy_to(handle: usize, dst: u64, src: *const u8, len: usize) -> i32 {
+    assert_unlocked();
     // SAFETY: Test keeps the host alive until detach.
     if dst == 0
         || unsafe { &*(handle as *const MockHost) }
@@ -163,6 +197,7 @@ unsafe extern "C" fn tio_c_copy_to(handle: usize, dst: u64, src: *const u8, len:
     unsafe { std::ptr::copy_nonoverlapping(src, dst as *mut u8, len) };
     0
 }
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn tio_c_notify(handle: usize, _: u32, _: u32) {
     // SAFETY: Instance route lock excludes detach, which ends this borrow's lifetime.
@@ -173,6 +208,7 @@ unsafe extern "C" fn tio_c_notify(handle: usize, _: u32, _: u32) {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn tio_c_pipe_user_copy(host: u64, user: u64, len: usize, write: bool) -> usize {
+    assert_unlocked();
     if user == 0 {
         return 0;
     }

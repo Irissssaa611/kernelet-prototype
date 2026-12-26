@@ -8,7 +8,7 @@ An interrupt tells a driver to inspect a source; it does not identify a waiting 
 
 </div>
 
-Device delivery does not itself request preemption. In `vostd/src/vcpu.rs`, `VIRQ_LINES` dispatches device callbacks; only `VIRQ_KICK`, the rescheduling interrupt, sets the explicit need-preempt flag on that path. A callback that wakes a task goes through the scheduler, which requests preemption when needed. The first implementation also set the flag after every device interrupt. With one runnable task, Asterinas could switch to idle and sleep until the next 1 ms tick. Removing that request raised Vsock round trips from about 2,900 to 102,000 per second before further tuning; see [Performance results](performance-results.md).
+Device delivery does not itself request preemption. In `vostd/src/vcpu.rs`, `VIRQ_LINES` dispatches device callbacks; only `VIRQ_KICK`, the rescheduling interrupt, sets the explicit need-preempt flag on that path. A callback that wakes a task goes through the injected scheduler, which requests preemption when its policy calls for it, as in OSTD. A scheduler that never requests preemption on a wake-up, such as the FIFO scheduler, leaves the woken task waiting for the next scheduling point; that is the scheduler’s policy on OSTD as well. Device bottom halves use synthetic vector `0x21`; timer ticks use `0x20`, keeping device delivery out of timer accounting. See [Lessons from TypedIO](performance-and-validation.md#lessons-from-typedio) for the development history.
 
 ## Binding a queue to an IRQ line
 
@@ -18,7 +18,7 @@ The frontend allocates a line, registers callbacks, and binds its source with `B
 
 When an armed source publishes an eligible event, the host latches the cause, sets the shared line bit, and raises `KLET_VIRQ_LINES`. The source suppresses further IRQ delivery until rearmed. The C routing lock retains the selected carrier through the raise operation and excludes carrier removal. Source causes remain pending while delivery or virtual interrupts are masked.
 
-On `VIRQ_LINES`, vOSTD enters IRQ context and claims pending bits. `irq/line.rs` clears each claimed bit with an atomic operation while holding the line allocator lock, and captures a strong reference to its current owner. It processes at most eight captured line owners per stack batch. Capturing ownership with the bit prevents line-number reuse during dispatch; a publication after the clear survives for a later dispatch. An empty record avoids the allocator lock and still invokes transport cleanup.
+On `VIRQ_LINES`, vOSTD enters IRQ context and claims pending bits. `vostd/src/irq/line.rs` clears each claimed bit with an atomic operation while holding the line allocator lock, and captures a strong reference to its current owner. It processes at most eight captured line owners per stack batch. Capturing ownership with the bit prevents line-number reuse during dispatch; a publication after the clear survives for a later dispatch. An empty record avoids the allocator lock and still invokes transport cleanup.
 
 Several sources may share a line, so each callback inspects its own source. Another vCPU can claim an instance-wide bit first; callbacks cannot depend on strict affinity to the preferred target. vOSTD supplies `TrapFrame::default()` to callbacks. This is a synthetic context for a virtual device interrupt, not a captured register set, and callbacks must not interpret it as one.
 
@@ -36,7 +36,7 @@ impl<P: Protocol> Queue<P> {
     pub fn bind_irq(&self, line: &IrqLine) -> Result<(), TransportError>;
     pub fn take_events(&self) -> QueueEvents;
     pub fn rearm_irq(&self) -> bool;
-    pub fn take_events_and_rearm(&self) -> bool;
+    pub fn acknowledge_and_rearm(&self) -> bool;
 }
 ```
 
@@ -50,15 +50,13 @@ Queue publication and rearming use the same host lock. Taking events clears caus
 
 `POP` returns zero or one completion and at most 16 buffer-return records. The image releases returned frame references outside its queue-state lock. A call returning no completion can still release buffers and leave more returns pending. Rearm checks the remaining records, so a frontend must not equate an empty completion result with an idle queue.
 
-`Queue::take_events_and_rearm` uses queue `REARM` mode 1 to acknowledge coalesced causes and check completion/return records in one transaction. It also clears image-local causes and checks saved completions. Callers must retry blocked submissions because this operation consumes capacity causes even when records remain. Pipe callbacks instead use endpoint `TAKE_EVENTS` mode 1, which takes events and rearms without changing outstanding byte-threshold demand. The distinction matters: queue records need draining; pipe payload stays for the application to read.
+`Queue::acknowledge_and_rearm` uses queue `REARM` mode 1 to acknowledge coalesced causes and check completion/return records in one transaction. It also clears image-local causes and checks saved completions. Callers must retry blocked submissions because this operation consumes capacity causes even when records remain. Pipe callbacks instead use endpoint `TAKE_EVENTS` mode 1, which takes events and rearms without changing outstanding byte-threshold demand. The distinction matters: queue records need draining; pipe payload stays for the application to read.
 
 The block driver serializes its IRQ drain across vCPUs, completes at most 64 BIOs per callback, then acknowledges and rearms. A BIO is Asterinas’s block request; completion in IRQ context links its preallocated completion node into the block softirq. If rearm reports more work, the driver raises a local continuation on the same line. Staged submissions run on a kernel thread because `SUBMIT` may sleep in Linux. The callback wakes that thread after capacity returns; it never submits a new request from IRQ context.
 
 Vsock uses a kernel thread for its two control queues. Each pass drains bounded batches, posts replacement receives, and retries queued controls before rearming. Established connections use a different path: a pipe IRQ takes and rearms both endpoint event sets and notifies the connection’s `Pollee`, Asterinas’s readiness and waiter-registration object. No data-path worker or application-memory copy is needed in that callback.
 
-Closing an image queue calls `CLOSE_QUEUE`, rebinds it to its reserved cleanup line, and releases the frontend binding. The image registry retains the queue and occupied slots. `register_transport_cleanup` connects a bounded closed-queue pass to both device IRQ dispatch and timer ticks without making vOSTD depend on TypedIO. Each pass processes at most one completion/return batch per closed queue, across at most 64 registry entries. A busy queue lock is skipped for that pass.
-
-After draining, cleanup attempts `RETIRE_QUEUE`. The host returns `EBUSY` while requests, leases, or unread records remain. Timer ticks provide continuation even if the cleanup route cannot rearm because records are already pending. Successful retirement removes the image registry entry and releases its cleanup line. Cleanup discards endpoint-bearing replies through a nonallocating decode path that closes their roles, so it does not depend on a surviving frontend callback.
+Closed queues drain through a bounded cleanup pass on IRQs and timer ticks; [Lifetime and resource bounds](lifetime-and-resource-bounds.md#retaining-and-retiring-requests) defines its ownership, limits, and retirement protocol.
 
 **Current limitation.** The dispatch budget bounds each callback or cleanup pass, not the total time spent serving a continuously busy line. A block continuation can be delivered again promptly. Fairness and latency under sustained multi-source load remain a [validation question](open-questions.md#irq-context-and-route-retirement).
 
@@ -75,3 +73,5 @@ Unbinding uses `BIND_IRQ` with `UNBOUND`, whose value is `u64::MAX`. Endpoint re
 Bindings retain an `IrqLine` clone until host publication to that route stops. Dropping a registration takes the line’s callback write lock and synchronizes with dispatch holding the read lock. A callback must not remove callbacks on its own line: that would wait for itself. The last line owner clears any pending bit under the allocator lock before releasing the number. Dispatch’s captured strong owners prevent a claimed old bit from invoking a replacement line’s callbacks.
 
 An already delivered interrupt can still produce an empty callback after rebinding. Frontends tolerate this by inspecting their source rather than treating an IRQ as a completion count. Callbacks hold weak driver references, and pipe callbacks hold `PipeObserver` handles, which can query readiness and request notifications but cannot reserve bytes or keep a role open. Both keep callback lifetime separate from driver ownership. Worker state must likewise remain alive until the worker stops using it; unbinding alone does not stop a scheduled worker.
+
+The pending-word and line counts come from `typedio/core/src/abi.rs`: its exporter generates C macros and vOSTD build-time Rust constants without introducing a dependency cycle. The image checks their equality at compile time.

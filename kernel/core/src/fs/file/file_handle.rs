@@ -15,7 +15,7 @@ use crate::{
     net::socket::Socket,
     prelude::*,
     process::{Process, signal::Pollable},
-    util::ioctl::RawIoctl,
+    util::{VmReaderArray, VmWriterArray, ioctl::RawIoctl},
     vm::{
         page_cache::{Readahead, VmoHandle},
         vmar::{FileMmapRequest, MapHandle},
@@ -62,6 +62,40 @@ pub(crate) trait FileLike: Pollable + Send + Sync + Any {
             return Err(errno!(EBADF, "the file is not opened for writing"));
         }
         Err(errno!(EINVAL, "write is not supported for this file type"))
+    }
+
+    /// Reads across an I/O vector, preserving a successful prefix on error.
+    /// Implementations may override this to provide whole-vector atomicity.
+    fn read_vectored(&self, array: &mut VmWriterArray<'_>) -> Result<usize> {
+        let mut total = 0;
+        for writer in array.writers_mut() {
+            match self.read(writer) {
+                Ok(bytes) => total += bytes,
+                Err(_) if total != 0 => break,
+                Err(error) => return Err(error),
+            }
+            if writer.has_avail() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Writes across an I/O vector, preserving a successful prefix on error.
+    /// Implementations may override this to provide whole-vector atomicity.
+    fn write_vectored(&self, array: &mut VmReaderArray<'_>) -> Result<usize> {
+        let mut total = 0;
+        for reader in array.readers_mut() {
+            match self.write(reader) {
+                Ok(bytes) => total += bytes,
+                Err(_) if total != 0 => break,
+                Err(error) => return Err(error),
+            }
+            if reader.has_remain() {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     /// Read at the given file offset.

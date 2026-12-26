@@ -75,5 +75,5 @@
 - [Alternatives and related work](typedio/alternatives-and-related-work.md)
 - [Performance hypotheses and validation](typedio/performance-and-validation.md)
 - [Performance results](typedio/performance-results.md)
-- [Implementation status](typedio/implementation-plan.md)
+- [Implementation status](typedio/implementation-status.md)
 - [Open questions](typedio/open-questions.md)

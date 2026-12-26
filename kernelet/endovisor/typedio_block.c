@@ -7,25 +7,31 @@
 #include <linux/memcontrol.h>
 #include <linux/refcount.h>
 #include <linux/sizes.h>
+#include <linux/stat.h>
 #include <linux/uio.h>
 #include "kernelet.h"
-#include "typedio.h"
+#include "typedio_ffi.h"
 
 struct tio_block_target {
+	u32 dio_mem_align;
+	u32 dio_offset_align;
 	struct file *file;
 	const struct cred *cred;
 };
+
 struct tio_block_info {
 	u64 capacity;
 	u32 logical_block_size;
 	u32 flush_supported;
 };
+
 // States of tio_block_request.inline_state.
 enum {
 	TIO_BLOCK_SUBMITTING, // read_iter or write_iter has not returned yet
 	TIO_BLOCK_RETURNED, // it returned; the callback owns the request
 	TIO_BLOCK_RETRY, // the callback asked the submitter to queue a retry
 };
+
 struct tio_block_request {
 	struct work_struct work;
 	struct kiocb iocb;
@@ -43,6 +49,8 @@ struct tio_block_request {
 	// The inline attempt's hand-off between its submitter and its callback.
 	atomic_t inline_state;
 	bool nowait;
+	bool direct;
+	u32 dio_mem_align;
 	bool write_started;
 	struct bio_vec bvec[];
 };
@@ -53,54 +61,68 @@ void *tio_c_block_open(int fd, bool read_only, struct tio_block_info *info,
 	struct tio_block_target *target;
 	struct file *file = fget(fd);
 	struct inode *inode;
-	u32 alignment;
+	u32 alignment, dio_mem_align = 0, dio_offset_align = 0;
 	u64 capacity;
 
-	*error = EBADF;
-	if (!file)
+	if (!file) {
+		*error = -EBADF;
 		return NULL;
+	}
 	inode = file_inode(file);
-	*error = EINVAL;
-	if (!S_ISREG(inode->i_mode) && !S_ISBLK(inode->i_mode))
+	if (!S_ISREG(inode->i_mode) && !S_ISBLK(inode->i_mode)) {
+		*error = -EINVAL;
 		goto fail;
-	*error = EACCES;
+	}
 	if (!(file->f_mode & FMODE_READ) || !file->f_op->read_iter ||
 	    (!read_only &&
-	     (!(file->f_mode & FMODE_WRITE) || !file->f_op->write_iter)))
+	     (!(file->f_mode & FMODE_WRITE) || !file->f_op->write_iter))) {
+		*error = -EACCES;
 		goto fail;
+	}
 	// Positional writes must never acquire append semantics from the holder.
-	*error = EINVAL;
-	if (!read_only && (file->f_flags & O_APPEND))
+	if (!read_only && (file->f_flags & O_APPEND)) {
+		*error = -EINVAL;
 		goto fail;
+	}
 	if (S_ISBLK(inode->i_mode)) {
 		struct block_device *bdev = file_bdev(file);
 
 		capacity = bdev_nr_bytes(bdev);
 		alignment = bdev_logical_block_size(bdev);
-		// The single advertised alignment also covers DMA buffer offsets.
-		if (bdev_dma_alignment(bdev) >= PAGE_SIZE)
+		dio_offset_align = alignment;
+		dio_mem_align = max(alignment, bdev_dma_alignment(bdev) + 1);
+		if (!read_only && bdev_read_only(bdev)) {
+			*error = -EROFS;
 			goto fail;
-		alignment = max(alignment, bdev_dma_alignment(bdev) + 1);
-		*error = EROFS;
-		if (!read_only && bdev_read_only(bdev))
-			goto fail;
+		}
 	} else {
+		struct kstat stat;
+
 		capacity = i_size_read(inode);
-		// Conservatively expose filesystem-block alignment for regular files.
-		// This covers direct-I/O offsets, lengths and page-vector offsets.
-		alignment = max_t(u32, 512, i_blocksize(inode));
+		alignment = max_t(u32, SECTOR_SIZE, i_blocksize(inode));
+		// Unknown DIO constraints mean buffered I/O, never a guessed alignment.
+		if (!vfs_getattr(&file->f_path, &stat, STATX_DIOALIGN,
+				 AT_STATX_SYNC_AS_STAT) &&
+		    (stat.result_mask & STATX_DIOALIGN)) {
+			dio_mem_align = stat.dio_mem_align;
+			dio_offset_align = stat.dio_offset_align;
+		}
 	}
-	*error = EINVAL;
-	if (!is_power_of_2(alignment) || alignment < 512 ||
-	    alignment > PAGE_SIZE || capacity > LLONG_MAX)
+	if (!is_power_of_2(alignment) || alignment < SECTOR_SIZE ||
+	    capacity > LLONG_MAX) {
+		*error = -EINVAL;
 		goto fail;
+	}
 	target = tio_c_alloc(sizeof(*target), __alignof__(*target));
-	*error = ENOMEM;
-	if (!target)
+	if (!target) {
+		*error = -ENOMEM;
 		goto fail;
+	}
+	target->dio_mem_align = dio_mem_align;
+	target->dio_offset_align = dio_offset_align;
 	target->file = file;
 	target->cred = get_current_cred();
-	info->capacity = round_down(capacity, alignment);
+	info->capacity = round_down(capacity, SECTOR_SIZE);
 	info->logical_block_size = alignment;
 	info->flush_supported = file->f_op->fsync != NULL;
 	return target;
@@ -108,6 +130,7 @@ fail:
 	fput(file);
 	return NULL;
 }
+
 void tio_c_block_close(void *opaque)
 {
 	struct tio_block_target *target = opaque;
@@ -128,6 +151,13 @@ static void tio_block_put(struct tio_block_request *request)
 		css_put(&request->memcg->css);
 	tio_c_free(request);
 }
+
+static void tio_block_finish(struct tio_block_request *request, long result)
+{
+	request->done(request->data, result);
+	tio_block_put(request);
+}
+
 static void tio_block_complete(struct kiocb *iocb, long result)
 {
 	struct tio_block_request *request =
@@ -149,24 +179,41 @@ static void tio_block_complete(struct kiocb *iocb, long result)
 		return;
 	}
 	// Rust releases all leases before publishing the protocol completion.
-	request->done(request->data, result);
-	tio_block_put(request);
+	tio_block_finish(request, result);
 }
+
+// Returns false only when the nonblocking attempt must move to its worker.
+static bool tio_block_start_write(struct tio_block_request *request,
+				  bool nowait)
+{
+	struct file *file = request->iocb.ki_filp;
+
+	if (!S_ISREG(file_inode(file)->i_mode))
+		return true;
+	if (nowait) {
+		if (!sb_start_write_trylock(file_inode(file)->i_sb))
+			return false;
+		__sb_writers_release(file_inode(file)->i_sb, SB_FREEZE_WRITE);
+	} else {
+		kiocb_start_write(&request->iocb);
+	}
+	request->write_started = true;
+	return true;
+}
+
 static void tio_block_issue(struct tio_block_request *request, bool nowait)
 {
 	struct file *file = request->iocb.ki_filp;
-	bool write = request->operation == 1;
+	bool write = request->operation == TIO_BLOCK_WRITE;
 	long result;
 
 	if (request->cancelled(request->data)) {
-		request->done(request->data, -ECANCELED);
-		tio_block_put(request);
+		tio_block_finish(request, -ECANCELED);
 		return;
 	}
-	if (request->operation == 2) {
+	if (request->operation == TIO_BLOCK_FLUSH) {
 		result = vfs_fsync(file, 0);
-		request->done(request->data, result);
-		tio_block_put(request);
+		tio_block_finish(request, result);
 		return;
 	}
 	init_sync_kiocb(&request->iocb, file);
@@ -174,11 +221,14 @@ static void tio_block_issue(struct tio_block_request *request, bool nowait)
 	request->iocb.ki_pos = request->offset;
 	// f_flags can change after attach. Use positional semantics, no polling,
 	// and only the direct-I/O mode selected for this submission attempt.
-	request->iocb.ki_flags &= ~(IOCB_APPEND | IOCB_HIPRI | IOCB_NOWAIT);
+	request->iocb.ki_flags &=
+		~(IOCB_APPEND | IOCB_HIPRI | IOCB_NOWAIT | IOCB_DIRECT);
 	if (write)
 		request->iocb.ki_flags |= IOCB_WRITE;
+	if (request->direct)
+		request->iocb.ki_flags |= IOCB_DIRECT;
 	if (nowait)
-		request->iocb.ki_flags |= IOCB_NOWAIT | IOCB_DIRECT;
+		request->iocb.ki_flags |= IOCB_NOWAIT;
 	iov_iter_bvec(&request->iter, write ? ITER_SOURCE : ITER_DEST,
 		      request->bvec, request->vectors, request->bytes);
 	request->write_started = false;
@@ -187,21 +237,11 @@ static void tio_block_issue(struct tio_block_request *request, bool nowait)
 	result = rw_verify_area(write ? WRITE : READ, file,
 				&request->iocb.ki_pos, request->bytes);
 	if (result) {
-		request->done(request->data, result);
-		tio_block_put(request);
+		tio_block_finish(request, result);
 		return;
 	}
-	if (write && S_ISREG(file_inode(file)->i_mode)) {
-		if (nowait) {
-			if (!sb_start_write_trylock(file_inode(file)->i_sb))
-				goto defer;
-			__sb_writers_release(file_inode(file)->i_sb,
-					     SB_FREEZE_WRITE);
-		} else {
-			kiocb_start_write(&request->iocb);
-		}
-		request->write_started = true;
-	}
+	if (write && !tio_block_start_write(request, nowait))
+		goto defer;
 	// A callback may run before read_iter/write_iter returns. The submitter's
 	// reference keeps the kiocb, iterator and vectors alive across that race.
 	refcount_inc(&request->refs);
@@ -234,6 +274,7 @@ static void tio_block_issue(struct tio_block_request *request, bool nowait)
 defer:
 	tio_c_queue_work(&request->work);
 }
+
 // Worker I/O uses the holder's attach-time credentials, including filesystem
 // privilege-bit handling and LSM permission checks. Keep a separate reference
 // until the execution scope ends: completion may already have freed request.
@@ -246,6 +287,7 @@ static void tio_block_run(struct tio_block_request *request, bool nowait)
 	revert_creds(previous);
 	put_cred(cred);
 }
+
 static void tio_block_work(struct work_struct *work)
 {
 	struct tio_block_request *request =
@@ -262,6 +304,7 @@ static void tio_block_work(struct work_struct *work)
 	if (memcg)
 		css_put(&memcg->css);
 }
+
 void *tio_c_block_prepare(void *opaque, u32 operation, u64 offset, size_t bytes,
 			  size_t vectors, void (*done)(void *, s64),
 			  bool (*cancelled)(void *), void *data)
@@ -270,8 +313,8 @@ void *tio_c_block_prepare(void *opaque, u32 operation, u64 offset, size_t bytes,
 	struct tio_block_request *request;
 
 	// Rust bounds these values independently before reaching the adapter.
-	if (operation > 2 || vectors > 8192 || bytes > SZ_1M ||
-	    offset > LLONG_MAX - bytes)
+	if (operation > TIO_BLOCK_FLUSH || vectors > TIO_BLOCK_MAX_IO_VECTORS ||
+	    bytes > TIO_BLOCK_MAX_REQUEST_BYTES || offset > LLONG_MAX - bytes)
 		return NULL;
 	request = tio_c_alloc(struct_size(request, bvec, vectors),
 			      __alignof__(*request));
@@ -294,16 +337,27 @@ void *tio_c_block_prepare(void *opaque, u32 operation, u64 offset, size_t bytes,
 	request->bytes = bytes;
 	request->vectors = vectors;
 	request->operation = operation;
+	request->dio_mem_align = target->dio_mem_align;
+	request->direct = target->dio_mem_align && target->dio_offset_align &&
+			  !(offset % target->dio_offset_align) &&
+			  !(bytes % target->dio_offset_align);
 	request->write_started = false;
 	return request;
 }
+
 void tio_c_block_vector(void *opaque, size_t index, struct page *page,
 			u32 offset, u32 len)
 {
 	struct tio_block_request *request = opaque;
 
 	bvec_set_page(&request->bvec[index], page, len, offset);
+	// Physical page bases are PAGE_SIZE aligned; larger constraints use workers.
+	if (request->direct &&
+	    (request->dio_mem_align > PAGE_SIZE ||
+	     offset % request->dio_mem_align || len % request->dio_mem_align))
+		request->direct = false;
 }
+
 // A request beyond the device's byte limit must be split by the block layer,
 // which refuses to do so for `NOWAIT` I/O.
 // Do not compare the page-vector count to `queue_max_segments()`: adjacent pages
@@ -320,48 +374,40 @@ static bool tio_block_needs_split(struct file *file,
 	queue = bdev_get_queue(file_bdev(file));
 	return request->bytes > (u64)queue_max_sectors(queue) << SECTOR_SHIFT;
 }
+
 void tio_c_block_start(void *opaque, bool deferred)
 {
 	struct tio_block_request *request = opaque;
 	struct file *file = request->iocb.ki_filp;
 
+	request->direct = request->direct &&
+			  (READ_ONCE(file->f_flags) & O_DIRECT) &&
+			  (file->f_mode & FMODE_CAN_ODIRECT);
 	// NOWAIT prevents a carrier from waiting for cache writeback or DIO.
 	// Unsupported or temporarily blocking direct I/O retries on reserved work.
-	if (deferred || request->operation == 2 ||
-	    !(file->f_flags & O_DIRECT) || !(file->f_mode & FMODE_NOWAIT) ||
-	    !(file->f_mode & FMODE_CAN_ODIRECT) ||
+	if (deferred || request->operation == TIO_BLOCK_FLUSH ||
+	    !request->direct || !(file->f_mode & FMODE_NOWAIT) ||
 	    tio_block_needs_split(file, request)) {
 		tio_c_queue_work(&request->work);
 		return;
 	}
 	tio_block_run(request, true);
 }
+
 void tio_c_block_cancel(void *opaque)
 {
 	struct tio_block_request *request = opaque;
 
-	request->done(request->data, -ECANCELED);
-	tio_block_put(request);
+	tio_block_finish(request, -ECANCELED);
 }
 
 long klet_typedio_block_attach(struct klet_inst *inst,
 			       const struct klet_device *dev)
 {
-	struct cgroup_subsys_state *css;
-	struct mem_cgroup *previous;
 	long result;
 
-	if (dev->fd < 0 || dev->value || dev->flags & ~KLET_DEVICE_READONLY)
+	if (dev->fd < 0 || dev->reserved || dev->flags & ~KLET_DEVICE_READONLY)
 		return -EINVAL;
-	css = cgroup_get_e_css(inst->cgrp, &memory_cgrp_subsys);
-	previous = set_active_memcg(mem_cgroup_from_css(css));
-	if (!inst->typedio)
-		inst->typedio = tio_instance_new((unsigned long)inst);
-	// The factory's BlockTarget takes its own fget reference in this task.
-	result = inst->typedio ? tio_attach(inst->typedio, dev->type,
-					    dev->flags, dev->fd) :
-				 -ENOMEM;
-	set_active_memcg(previous);
-	css_put(css);
+	result = klet_typedio_attach_kind(inst, dev->type, dev->flags, dev->fd);
 	return result;
 }

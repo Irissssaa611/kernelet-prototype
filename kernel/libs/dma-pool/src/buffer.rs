@@ -27,8 +27,8 @@ pub enum DmaBuffer<D: DmaDirection> {
 impl<D: DmaDirection> DmaBuffer<D> {
     /// Retains the frames covering an exact byte range for host I/O.
     ///
-    /// The returned range is relative to the returned segment. The caller must
-    /// also retain this buffer until I/O ends to prevent pool suballocation reuse.
+    /// The returned range is relative to the returned segment.
+    /// The caller must also retain this buffer until I/O ends to prevent pool suballocation reuse.
     #[cfg(feature = "kernelet")]
     pub fn retained_range(
         &self,
@@ -38,6 +38,7 @@ impl<D: DmaDirection> DmaBuffer<D> {
         if range.start >= range.end || range.end > self.size() {
             return Err(ostd::Error::InvalidArgs);
         }
+        // Keep the pooled storage handle alive while borrowing its memory object.
         let pooled;
         let (segment, offset) = match self {
             Self::Direct(stream) => (stream.segment(), 0),
@@ -53,12 +54,10 @@ impl<D: DmaDirection> DmaBuffer<D> {
         let end = offset
             .checked_add(range.end)
             .ok_or(ostd::Error::InvalidArgs)?;
-        let page_start = start / PAGE_SIZE * PAGE_SIZE;
+        let page_start = start - start % PAGE_SIZE;
         let page_end = end
-            .checked_add(PAGE_SIZE - 1)
-            .ok_or(ostd::Error::InvalidArgs)?
-            / PAGE_SIZE
-            * PAGE_SIZE;
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(ostd::Error::InvalidArgs)?;
         if page_end > segment.size() {
             return Err(ostd::Error::InvalidArgs);
         }

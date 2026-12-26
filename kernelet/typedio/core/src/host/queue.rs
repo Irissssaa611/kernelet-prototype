@@ -1,25 +1,62 @@
 // SPDX-License-Identifier: MPL-2.0
+
 //! Preallocated request credits, completion/return rings, and IRQ handshake.
+
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     marker::PhantomData,
-    mem::size_of,
     sync::atomic::{AtomicBool, Ordering},
 };
 
 use super::{
-    SpinLock,
+    Mutex, SpinLock,
     buffer::{Slot, SlotState},
     registry::{Attachment, Caller, Instance},
+    sync::LockClass,
 };
 use crate::{Message, Protocol, RequestError, TransferError, abi::*, wire_bytes, wire_from_bytes};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum PopMode {
+    Full,
+    Prefix,
+}
+
+impl TryFrom<u64> for PopMode {
+    type Error = i32;
+    fn try_from(mode: u64) -> Result<Self, i32> {
+        match mode {
+            POP_FULL => Ok(Self::Full),
+            POP_PREFIX => Ok(Self::Prefix),
+            _ => Err(EINVAL),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum RearmMode {
+    Check,
+    Acknowledge,
+}
+
+impl TryFrom<u64> for RearmMode {
+    type Error = i32;
+    fn try_from(mode: u64) -> Result<Self, i32> {
+        match mode {
+            REARM_CHECK => Ok(Self::Check),
+            REARM_ACKNOWLEDGE => Ok(Self::Acknowledge),
+            _ => Err(EINVAL),
+        }
+    }
+}
 
 pub struct EncodeCx<'a> {
     destination: Option<&'a Arc<Instance>>,
     endpoints: [u64; MAX_REPLY_ENDPOINTS],
     count: usize,
 }
+
 impl Default for EncodeCx<'_> {
     fn default() -> Self {
         Self {
@@ -29,11 +66,12 @@ impl Default for EncodeCx<'_> {
         }
     }
 }
+
 impl EncodeCx<'_> {
-    pub fn rollback(&mut self) {
+    fn rollback(&mut self) {
         if let Some(instance) = self.destination {
             for id in &self.endpoints[..self.count] {
-                instance.remove_endpoint(*id, true);
+                instance.remove_endpoint(*id, super::registry::Removal::Rollback);
             }
         }
         self.count = 0;
@@ -54,15 +92,18 @@ impl EncodeCx<'_> {
         self.count += 1;
         Ok(id)
     }
+
     fn commit(&mut self) {
         self.count = 0;
     }
 }
+
 impl Drop for EncodeCx<'_> {
     fn drop(&mut self) {
         self.rollback();
     }
 }
+
 /// Constructed only by transport admission, never by a backend.
 pub struct DecodeCx<'a> {
     pub(super) queue: &'a Arc<Queue>,
@@ -84,7 +125,9 @@ pub(super) struct State {
     pub closed: bool,
     pub next: u64,
     pub records: Vec<Record>,
+    free_records: Vec<usize>,
     pub slots: Vec<SlotState>,
+    pub provisional: Vec<usize>,
     pub completions: VecDeque<usize>,
     pub returns: VecDeque<u32>,
     pub events: u32,
@@ -93,10 +136,10 @@ pub(super) struct State {
     pub vcpu: u32,
     pub blocked: bool,
     pub dispatch_blocked: bool,
-    pub pop: Box<PopOut>,
 }
+
 impl State {
-    pub fn publish(&mut self, queue: &Queue, events: u32) {
+    pub(super) fn publish(&mut self, queue: &Queue, events: u32) {
         self.events |= events;
         if self.armed {
             self.armed = false;
@@ -105,7 +148,7 @@ impl State {
             }
         }
     }
-    pub fn capacity(&mut self, queue: &Queue) {
+    pub(super) fn notify_capacity_available(&mut self, queue: &Queue) {
         if self.blocked {
             self.blocked = false;
             self.publish(queue, CAPACITY_AVAILABLE);
@@ -118,24 +161,24 @@ pub(super) struct Queue {
     pub caller: Caller,
     pub state: SpinLock<State>,
     pub slots: Vec<Slot>,
-    pub max_pages: u32,
     // A submission gate preserves inline handler order. Contenders get EAGAIN;
     // it is never waited upon and no Linux lock is held while calling a backend.
     submitting: AtomicBool,
     snapshot: UnsafeCell<Vec<u8>>,
+    // Serializes POP and CLOSE without disabling interrupts during guest copies.
+    pop: Mutex<Box<PopOut>>,
 }
-// SAFETY: State is locked; snapshot is accessed only while owning the submission gate.
+
+// SAFETY: Lease::queue is an owned strong count releasable on any CPU; no
+// thread-affine guard or other thread-local value is stored in a queue.
 unsafe impl Send for Queue {}
-// SAFETY: Slot bytes use opaque C copies and slot lifetimes are independently retained.
+// SAFETY: snapshot is exclusive under the submission gate. Slot::lease is
+// mutated under state while Free or by its unique KletBuf during Drop; otherwise
+// only that KletBuf reads it. POP storage is protected by its sleeping mutex.
 unsafe impl Sync for Queue {}
 
-pub(super) fn reserve_vec<T>(n: usize) -> Result<Vec<T>, i32> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| ENOMEM)?;
-    Ok(v)
-}
 impl Queue {
-    pub fn new(
+    pub(super) fn new(
         instance: Arc<Instance>,
         attachment: Arc<Attachment>,
         options: QueueOptions,
@@ -152,14 +195,16 @@ impl Queue {
         }
         let depth = options.depth as usize;
         let nr_slots = options.buffer_slots as usize;
-        let mut records: Vec<Record> = reserve_vec(depth)?;
+        let mut records: Vec<Record> = super::try_vec_with_capacity(depth)?;
         // SAFETY: All-zero is a valid, unoccupied Record. The reserved allocation
         // has depth entries; initializing in place avoids a 4 KiB kernel stack copy.
         unsafe {
             core::ptr::write_bytes(records.as_mut_ptr(), 0, depth);
             records.set_len(depth);
         }
-        let mut snapshot = reserve_vec(MAX_WIRE_SIZE)?;
+        let mut free_records = super::try_vec_with_capacity(depth)?;
+        free_records.extend((0..depth).rev());
+        let mut snapshot = super::try_vec_with_capacity(MAX_WIRE_SIZE)?;
         snapshot.resize(MAX_WIRE_SIZE, 0);
         let mut pop = Box::<PopOut>::try_new_uninit().map_err(|_| ENOMEM)?;
         // SAFETY: PopOut contains only integers/byte arrays, all valid when zeroed.
@@ -167,16 +212,14 @@ impl Queue {
             pop.as_mut_ptr().write_bytes(0, 1);
             pop.assume_init()
         };
-        let mut slots = reserve_vec(nr_slots)?;
-        let mut states = reserve_vec(nr_slots)?;
+        let mut slots = super::try_vec_with_capacity(nr_slots)?;
+        let mut states = super::try_vec_with_capacity(nr_slots)?;
         for i in 0..nr_slots {
             slots.push(Slot::new(i as u32, options.max_buffer_pages)?);
             states.push(SlotState::Free);
         }
-        let mut completions = VecDeque::new();
-        completions.try_reserve_exact(depth).map_err(|_| ENOMEM)?;
-        let mut returns = VecDeque::new();
-        returns.try_reserve_exact(nr_slots).map_err(|_| ENOMEM)?;
+        let completions = super::try_deque_with_capacity(depth)?;
+        let returns = super::try_deque_with_capacity(nr_slots)?;
         let caller = Caller {
             instance: instance.id(),
             attachment: attachment.id,
@@ -186,29 +229,32 @@ impl Queue {
             attachment,
             caller,
             slots,
-            max_pages: options.max_buffer_pages,
             submitting: AtomicBool::new(false),
             snapshot: UnsafeCell::new(snapshot),
-            state: SpinLock::new(State {
-                closed: false,
-                next: 1,
-                records,
-                slots: states,
-                completions,
-                returns,
-                events: 0,
-                armed: false,
-                line: None,
-                vcpu: 0,
-                blocked: false,
-                dispatch_blocked: false,
-                pop,
-            })
-            .map_err(TransferError::errno)?,
+            pop: Mutex::new_with_class(pop, LockClass::Pop)?,
+            state: SpinLock::new_with_class(
+                State {
+                    closed: false,
+                    next: 1,
+                    records,
+                    free_records,
+                    slots: states,
+                    provisional: super::try_vec_with_capacity(nr_slots)?,
+                    completions,
+                    returns,
+                    events: 0,
+                    armed: false,
+                    line: None,
+                    vcpu: 0,
+                    blocked: false,
+                    dispatch_blocked: false,
+                },
+                LockClass::Queue,
+            )?,
         })
         .map_err(|_| ENOMEM)
     }
-    pub fn submit(self: &Arc<Self>, ptr: u64, len: u64, tag: u64) -> Result<i64, i32> {
+    pub(super) fn submit(self: &Arc<Self>, ptr: u64, len: u64, tag: u64) -> Result<i64, i32> {
         if len != self.attachment.request_len as u64 {
             return Err(EINVAL);
         }
@@ -249,7 +295,7 @@ impl Queue {
             if state.records.iter().any(|r| r.occupied && r.tag == tag) {
                 return Err(EINVAL);
             }
-            let Some(index) = state.records.iter().position(|r| !r.occupied) else {
+            let Some(index) = state.free_records.pop() else {
                 state.blocked = true;
                 return Err(EAGAIN);
             };
@@ -275,6 +321,8 @@ impl Queue {
         if let Err(error) = result {
             let mut state = self.state.lock();
             state.records[index].occupied = false;
+            state.free_records.push(index);
+            state.provisional.clear();
             if error == EAGAIN {
                 state.blocked = true;
             }
@@ -282,21 +330,21 @@ impl Queue {
         }
         Ok(sequence as i64)
     }
+
     /// Makes all provisional leases visible atomically before invoking the backend.
-    pub fn accept(&self) -> Result<(), i32> {
+    pub(super) fn accept(&self) -> Result<(), i32> {
         let mut state = self.state.lock();
         if state.closed {
             return Err(ESHUTDOWN);
         }
-        for slot in &mut state.slots {
-            if *slot == SlotState::Provisional {
-                *slot = SlotState::Leased;
-            }
+        while let Some(index) = state.provisional.pop() {
+            debug_assert!(state.slots[index] == SlotState::Provisional);
+            state.slots[index] = SlotState::Leased;
         }
         state.next += 1;
         Ok(())
     }
-    pub fn finish<P: Protocol>(&self, index: usize, reply: Result<P::Reply, RequestError>) {
+    pub(super) fn finish<P: Protocol>(&self, index: usize, reply: Result<P::Reply, RequestError>) {
         let mut cx = EncodeCx {
             destination: Some(&self.instance),
             ..EncodeCx::default()
@@ -336,46 +384,59 @@ impl Queue {
         drop(cx);
         drop(reply);
     }
-    pub fn close(&self) {
-        let mut state = self.state.lock();
-        state.closed = true;
-        for r in &mut state.records {
-            if r.occupied {
-                r.cancelled = true;
-                // Unread endpoint-bearing completions still belong to the queue.
-                // POP transfers ownership only after its successful output copy.
-                if r.endpoint_count != 0 {
-                    for id in &r.endpoints[..r.endpoint_count] {
-                        self.instance.remove_endpoint(*id, false);
-                    }
-                    r.endpoint_count = 0;
-                    r.error = RequestError::Cancelled as u32;
-                    r.len = 0;
+    pub(super) fn close(&self) {
+        let pop_guard = self.pop.lock();
+        let count = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            state.records.len()
+        };
+        for index in 0..count {
+            let (endpoints, count) = {
+                let mut state = self.state.lock();
+                let record = &mut state.records[index];
+                if !record.occupied {
+                    continue;
                 }
+                record.cancelled = true;
+                let count = core::mem::take(&mut record.endpoint_count);
+                if count != 0 {
+                    record.error = RequestError::Cancelled as u32;
+                    record.len = 0;
+                }
+                (record.endpoints, count)
+            };
+            for id in &endpoints[..count] {
+                self.instance
+                    .remove_endpoint(*id, super::registry::Removal::Close);
             }
         }
-        drop(state);
+        drop(pop_guard);
         self.attachment.cancelled();
     }
-    pub fn retired(&self) -> bool {
+    pub(super) fn is_retirable(&self) -> bool {
         let s = self.state.lock();
         s.closed
             && !s.records.iter().any(|r| r.occupied)
             && s.slots.iter().all(|s| *s == SlotState::Free)
     }
-    pub fn pop(&self, ptr: u64, prefix: bool) -> Result<i64, i32> {
-        let mut s = self.state.lock();
+    pub(super) fn pop(&self, ptr: u64, mode: PopMode) -> Result<i64, i32> {
+        let mut pop = self.pop.lock();
+        let s = self.state.lock();
         // Prefix callers never observe the unused reply tail. Keep the header
         // initialized without clearing 4 KiB for each eight-byte block reply.
-        s.pop.request = 0;
-        s.pop.tag = 0;
-        s.pop.error = 0;
-        s.pop.reply_len = 0;
-        s.pop.returns.fill(0);
+        // SAFETY: Integer-only PopOut has no padding; zero is valid for every
+        // header field. The reply tail stays untouched for prefix callers.
+        unsafe {
+            core::ptr::write_bytes(
+                (&mut **pop as *mut PopOut).cast::<u8>(),
+                0,
+                core::mem::offset_of!(PopOut, reply),
+            );
+        }
         let completion = s.completions.front().copied();
         if let Some(index) = completion {
-            let State { records, pop, .. } = &mut *s;
-            let r = &records[index];
+            let r = &s.records[index];
             pop.request = r.sequence;
             pop.tag = r.tag;
             pop.error = r.error;
@@ -384,20 +445,22 @@ impl Queue {
         }
         let n = s.returns.len().min(RETURN_BATCH);
         for i in 0..n {
-            s.pop.returns[i] = s.returns[i];
+            pop.returns[i] = s.returns[i];
         }
-        s.pop.return_count = n as u32;
-        s.pop.more_returns = (s.returns.len() > n) as u32;
+        pop.return_count = n as u32;
+        pop.more_returns = (s.returns.len() > n) as u32;
+        drop(s);
         // No record is consumed on a failed/partial copy. The caller must ignore
         // PopOut on EFAULT. Concurrent drains serialize with this bounded copy.
-        if prefix {
-            let len = core::mem::offset_of!(PopOut, reply) + s.pop.reply_len as usize;
-            self.instance.copy_to_record_prefix(ptr, &*s.pop, len)?;
+        if mode == PopMode::Prefix {
+            let len = core::mem::offset_of!(PopOut, reply) + pop.reply_len as usize;
+            self.instance.copy_to_record_prefix(ptr, &**pop, len)?;
         } else {
-            let len = s.pop.reply_len as usize;
-            s.pop.reply[len..].fill(0);
-            self.instance.copy_to_record(ptr, &*s.pop)?;
+            let len = pop.reply_len as usize;
+            pop.reply[len..].fill(0);
+            self.instance.copy_to_record(ptr, &**pop)?;
         }
+        let mut s = self.state.lock();
         for _ in 0..n {
             let slot = s.returns.pop_front().unwrap();
             s.slots[slot as usize] = SlotState::Free;
@@ -408,14 +471,15 @@ impl Queue {
             self.instance
                 .publish_endpoints(&r.endpoints[..r.endpoint_count]);
             s.records[index].occupied = false;
+            s.free_records.push(index);
             s.records[index].endpoint_count = 0;
         }
         if n != 0 || completion.is_some() {
-            s.capacity(self);
+            s.notify_capacity_available(self);
         }
         Ok(completion.is_some() as i64)
     }
-    pub fn cancel(&self, sequence: u64) -> Result<i64, i32> {
+    pub(super) fn cancel(&self, sequence: u64) -> Result<(), i32> {
         let mut s = self.state.lock();
         let r = s
             .records
@@ -425,36 +489,30 @@ impl Queue {
         r.cancelled = true;
         drop(s);
         self.attachment.cancelled();
-        Ok(0)
+        Ok(())
     }
-    pub fn bind(&self, line: u64, vcpu: u32) -> Result<i64, i32> {
-        if line != UNBOUND && line >= 256 {
-            return Err(EINVAL);
-        }
+    pub(super) fn bind(&self, line: u64, vcpu: u32) -> Result<(), i32> {
+        let line = super::parse_line(line)?;
         let mut s = self.state.lock();
         s.armed = false;
         s.vcpu = vcpu;
-        s.line = if line == UNBOUND {
-            None
-        } else {
-            Some(line as u32)
-        };
-        Ok(0)
+        s.line = line;
+        Ok(())
     }
-    pub fn take_events(&self) -> i64 {
+    pub(super) fn take_events(&self) -> u32 {
         let mut s = self.state.lock();
         s.armed = false;
-        core::mem::take(&mut s.events) as i64
+        core::mem::take(&mut s.events)
     }
-    pub fn rearm(&self, vcpu: u32, acknowledge: bool) -> i64 {
+    pub(super) fn rearm(&self, vcpu: u32, mode: RearmMode) -> bool {
         let mut s = self.state.lock();
         s.vcpu = vcpu;
-        if acknowledge {
+        if mode == RearmMode::Acknowledge {
             s.events = 0;
         }
         s.armed =
             s.events == 0 && s.completions.is_empty() && s.returns.is_empty() && s.line.is_some();
-        s.armed as i64
+        s.armed
     }
 }
 
@@ -463,6 +521,7 @@ pub struct AcceptedRequest<P: Protocol> {
     message: P::Request,
     completer: Completer<P>,
 }
+
 impl<P: Protocol> AcceptedRequest<P> {
     pub(super) fn new(message: P::Request, queue: Arc<Queue>, index: usize) -> Self {
         Self {
@@ -475,29 +534,36 @@ impl<P: Protocol> AcceptedRequest<P> {
             },
         }
     }
+
     pub fn caller(&self) -> Caller {
         self.completer.caller()
     }
+
     pub fn message(&self) -> &P::Request {
         &self.message
     }
+
     pub fn is_cancelled(&self) -> bool {
         self.completer.is_cancelled()
     }
+
     pub fn into_parts(self) -> (P::Request, Completer<P>) {
         (self.message, self.completer)
     }
+
     pub fn finish(self, reply: P::Reply) {
         let (message, completer) = self.into_parts();
         drop(message);
         completer.finish(reply);
     }
+
     pub fn finish_error(self, error: RequestError) {
         let (message, completer) = self.into_parts();
         drop(message);
         completer.finish_error(error);
     }
 }
+
 /// A unique completion credit. Finishing and dropping are bounded and IRQ-safe.
 pub struct Completer<P: Protocol> {
     queue: Arc<Queue>,
@@ -505,22 +571,27 @@ pub struct Completer<P: Protocol> {
     finished: bool,
     protocol: PhantomData<fn() -> P>,
 }
+
 impl<P: Protocol> Completer<P> {
     pub fn caller(&self) -> Caller {
         self.queue.caller
     }
+
     pub fn is_cancelled(&self) -> bool {
         self.queue.state.lock().records[self.index].cancelled
     }
+
     pub fn finish(mut self, reply: P::Reply) {
         self.queue.finish::<P>(self.index, Ok(reply));
         self.finished = true;
     }
+
     pub fn finish_error(mut self, error: RequestError) {
         self.queue.finish::<P>(self.index, Err(error));
         self.finished = true;
     }
 }
+
 impl<P: Protocol> Drop for Completer<P> {
     fn drop(&mut self) {
         if !self.finished {
@@ -531,9 +602,6 @@ impl<P: Protocol> Drop for Completer<P> {
 }
 
 pub(super) fn decode<P: Protocol>(queue: &Arc<Queue>, bytes: &[u8]) -> Result<P::Request, i32> {
-    if size_of::<<P::Reply as Message>::Wire>() > MAX_WIRE_SIZE {
-        return Err(EINVAL);
-    }
     let w = wire_from_bytes::<P::Request>(bytes).map_err(TransferError::errno)?;
     P::Request::decode(&w, &mut DecodeCx { queue }).map_err(TransferError::errno)
 }

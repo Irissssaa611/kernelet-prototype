@@ -1,7 +1,6 @@
 # Kernelet
 
-[![Test](https://github.com/TongmingLAIC/kernelet/actions/workflows/test_kernelet.yml/badge.svg?branch=main)](https://github.com/TongmingLAIC/kernelet/actions/workflows/test_kernelet.yml)
-[![Benchmark](https://github.com/TongmingLAIC/kernelet/actions/workflows/kernelet-benchmark-trends.yml/badge.svg?branch=main)](https://tongminglaic.github.io/kernelet/benchmarks/)
+[![Test](https://github.com/TongmingLAIC/kernelet/actions/workflows/test_kernelet.yml/badge.svg?branch=main)](https://github.com/TongmingLAIC/kernelet/actions/workflows/test_kernelet.yml) [![Benchmark](https://github.com/TongmingLAIC/kernelet/actions/workflows/kernelet-benchmark-trends.yml/badge.svg?branch=main)](https://tongminglaic.github.io/kernelet/benchmarks/)
 
 Kernelet runs kernels written in safe Rust inside Linux. A kernel uses the Rust APIs in [vOSTD](/kernelet/vostd/README.md). The [endovisor](/kernelet/endovisor/README.md) loads the kernel image, and a [host program](/kernelet/endovisor/userspace/README.md) creates and runs each sandbox.
 
@@ -23,9 +22,7 @@ docker run --rm -it --device /dev/kvm --network none \
 
 At the guest shell prompt, try `ls /` or `cat /proc/version`. Ctrl-C interrupts the foreground job. Type `exit` to shut down the sandbox and return to your terminal.
 
-Use `make test` for Asterinas and runkl integration. The [early proof of concept](/kernelet/poc/README.md) has its own teaching kernels, functional suite and measurements.
-Asterinas requires KVM to expose an invariant TSC with synchronized counters across CPUs, including when the build host is itself a VM.
-The image includes the Rust toolchain, Cargo dependencies, QEMU, guest build tools, and Linux 6.16 sources. Build artifacts and serial logs appear in the mounted checkout under `kernelet/.build/`.
+Use `make test` for Asterinas and runkl integration. The [early proof of concept](/kernelet/poc/README.md) has its own teaching kernels, functional suite and measurements. Asterinas requires KVM to expose an invariant TSC with synchronized counters across CPUs, including when the build host is itself a VM. The image includes the Rust toolchain, Cargo dependencies, QEMU, guest build tools, and Linux 6.16 sources. Build artifacts and serial logs appear in the mounted checkout under `kernelet/.build/`.
 
 Tests pull the development image pinned by digest in `kernelet/DOCKER_IMAGE` and run against the mounted checkout. To change the environment, open a dedicated image PR and apply the `release-kernelet-image` label before merging it into `main`. The [release workflow](/.github/workflows/kernelet-image.yml) builds that merged revision and publishes it as `asterinas/kernelet:git-<merge SHA>`. After publication, copy the image reference from the workflow summary into `kernelet/DOCKER_IMAGE` in a follow-up PR. Its tests will pull the new digest. The top-level `DOCKER_IMAGE_VERSION` selects the upstream Asterinas base for the build.
 
@@ -43,20 +40,9 @@ make -C kernelet asterinas BENCHMARK=lmbench/process_exec_lat
 
 `ASTER_MEMORY_INITIAL_MIB` defaults to `ASTER_MEMORY_MIB`, the maximum. Choose an initial size between 1 MiB and the maximum. The endovisor rounds both sizes up to multiples of 2 MiB, so an initial size of 3 MiB and a maximum of 4 MiB both give 4 MiB. After rounding, the initial grant must hold the slot array (1/64 of the maximum) and at least one data page.
 
-Attach a TypedIO disk before boot with `ASTER_RAMDISK_MIB=64` for a volatile RAM disk,
-or `ASTER_BLOCK=/dev/vda` for a Linux block device (a regular file is also accepted).
-The path is resolved inside the outer Linux guest. `ASTER_BLOCK_RO=1` makes either
-attachment read-only. When both are specified, the file/device is attached first.
-Asterinas exposes the disks as `/dev/vda`, `/dev/vdb`, and so on; ext2 and exfat are
-available. `ASTER_VSOCK_CID=3` requests a Vsock attachment when its backend is present.
-To give the outer Linux guest a disk, use for example
-`QEMU_EXTRA='-drive file=/absolute/path/disk.img,if=virtio,format=raw'`.
-The Linux configuration includes virtio-blk and the init harness mounts devtmpfs.
+Attach a [TypedIO](typedio/README.md) disk before boot with `ASTER_RAMDISK_MIB=64` for a volatile RAM disk, or `ASTER_BLOCK=/dev/vda` for a Linux block device (a regular file is also accepted). The path is resolved inside the outer Linux guest. `ASTER_BLOCK_RO=1` makes either attachment read-only. When both are specified, the file/device is attached first. Asterinas exposes the disks as `/dev/vda`, `/dev/vdb`, and so on; ext2 and exfat are available. `ASTER_VSOCK_CID=3` attaches a TypedIO Vsock context with that CID. To give the outer Linux guest a disk, use for example `QEMU_EXTRA='-drive file=/absolute/path/disk.img,if=virtio,format=raw'`. The Linux configuration includes virtio-blk and the init harness mounts devtmpfs.
 
-`make -C kernelet typedio-block-test` runs destructive disk checks and an ext2
-unmount/remount check with one and two image vCPUs. It uses fresh RAM disks by default;
-`ASTER_BLOCK=/dev/vda` selects a disposable QEMU disk instead. The test overwrites
-that disk. See [the integration test instructions](test/integration/README.md).
+`make -C kernelet typedio-block-test` runs destructive disk checks and an ext2 unmount/remount check with one and two image vCPUs. It covers fresh RAM disks, regular files, and VirtIO block devices, writable and read-only on one and two vCPUs; `ASTER_BLOCK=/dev/vda` selects a disposable QEMU disk instead. The test overwrites that disk. See [the integration test instructions](test/integration/README.md).
 
 Linux can reclaim free pages even below the initial size. Run `make -C kernelet/poc mem-balloon` in the development container to check growth, host reclaim and regrowth.
 
@@ -80,8 +66,7 @@ From the repository root, `make -C kernelet asterinas` builds and opens the inte
 
 Run these commands from `kernelet/` on an x86-64 Linux host with QEMU and access to `/dev/kvm`. The first build needs network access and at least 6 GiB free on the filesystem containing `.build/`.
 
-Install rustup, GCC with static libc and pthread support, GNU Make, binutils, flex, bison, bc, Perl, libelf headers, Python 3, curl, Git, `sha256sum`, tar, xz, gzip, and `qemu-system-x86_64`. Rustup selects the toolchain in the repository root’s `rust-toolchain.toml`.
-The one- and two-vCPU fixture (`make asterinas-test`) uses a static x86-64 BusyBox with job-control-enabled `ash` and the host's `script` utility to check it. Set `ASTER_BUSYBOX=/path/to/busybox` to select the fixture binary. The fixture prefers `musl-gcc` for its static test programs.
+Install rustup, GCC with static libc and pthread support, GNU Make, binutils, flex, bison, bc, Perl, libelf headers, Python 3, curl, Git, `sha256sum`, tar, xz, gzip, and `qemu-system-x86_64`. Rustup selects the toolchain in the repository root’s `rust-toolchain.toml`. The one- and two-vCPU fixture (`make asterinas-test`) uses a static x86-64 BusyBox with job-control-enabled `ash` and the host’s `script` utility to check it. Set `ASTER_BUSYBOX=/path/to/busybox` to select the fixture binary. The fixture prefers `musl-gcc` for its static test programs.
 
 ```sh
 make test     # Run the Asterinas and runkl integration suites

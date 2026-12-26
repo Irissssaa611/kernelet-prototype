@@ -1,5 +1,6 @@
 [package]
-name = "typed_io_hostlib"
+workspace = ".."
+name = "typed-io-hostlib"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,7 +14,6 @@ test = false
 doctest = false
 
 [dependencies]
-typed_io = { workspace = true, features = ["host"] }
-typed_io_backends.workspace = true
-
-typed_io_protocols = { workspace = true, features = ["host"] }
+typed-io = { workspace = true, features = ["host"] }
+typed-io-backends.workspace = true
+typed-io-protocols = { workspace = true, features = ["host"] }

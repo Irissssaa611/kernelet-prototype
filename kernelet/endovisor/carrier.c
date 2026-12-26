@@ -565,7 +565,7 @@ void klet_carrier_die(struct klet_carrier *c)
  */
 struct klet_kstack {
 	struct list_head link;
-	struct rb_node address;
+	struct rb_node address_node;
 	void *base;
 	size_t size;
 	bool busy;
@@ -582,7 +582,7 @@ bool klet_kstack_contains(struct klet_inst *inst, u64 ptr, size_t len)
 	node = inst->kstack_by_address.rb_node;
 	while (node) {
 		struct klet_kstack *stack =
-			rb_entry(node, struct klet_kstack, address);
+			rb_entry(node, struct klet_kstack, address_node);
 		u64 base = (unsigned long)stack->base;
 
 		if (ptr < base)
@@ -599,7 +599,8 @@ bool klet_kstack_contains(struct klet_inst *inst, u64 ptr, size_t len)
 }
 
 // Maintain a bounded lookup for metadata copies from arbitrary guest task stacks.
-static void klet_kstack_index(struct klet_inst *inst, struct klet_kstack *stack)
+static void klet_kstack_insert_by_address(struct klet_inst *inst,
+					  struct klet_kstack *stack)
 {
 	struct rb_node **link = &inst->kstack_by_address.rb_node,
 		       *parent = NULL;
@@ -607,14 +608,14 @@ static void klet_kstack_index(struct klet_inst *inst, struct klet_kstack *stack)
 	lockdep_assert_held(&inst->lock);
 	while (*link) {
 		struct klet_kstack *other =
-			rb_entry(*link, struct klet_kstack, address);
+			rb_entry(*link, struct klet_kstack, address_node);
 
 		parent = *link;
 		link = stack->base < other->base ? &parent->rb_left :
 						   &parent->rb_right;
 	}
-	rb_link_node(&stack->address, parent, link);
-	rb_insert_color(&stack->address, &inst->kstack_by_address);
+	rb_link_node(&stack->address_node, parent, link);
+	rb_insert_color(&stack->address_node, &inst->kstack_by_address);
 }
 
 static u64 klet_kstack_alloc(struct klet_inst *inst, size_t size)
@@ -664,7 +665,7 @@ static u64 klet_kstack_alloc(struct klet_inst *inst, size_t size)
 	k->busy = true;
 	spin_lock(&inst->lock);
 	list_add_tail(&k->link, &inst->kstack_all);
-	klet_kstack_index(inst, k);
+	klet_kstack_insert_by_address(inst, k);
 	spin_unlock(&inst->lock);
 	return (u64)(unsigned long)base;
 }
@@ -2064,11 +2065,9 @@ void klet_svc_body(struct klet_svc_args *args)
 	klet_svc_epilogue(c);
 }
 
-/*
- * The stub proper, on the kernelet stack: find the carrier, pack the arguments,
- * and run the service body on the Linux stack. klet_svc_enter4 handles
- * services with a fourth argument.
- */
+// Finds the carrier, packs arguments, and runs the service on the Linux stack.
+// `klet_svc_enter5` accepts five service arguments (`KLET_SVC_TYPED_IO` uses all five).
+// `klet_svc_enter4` and `klet_svc_enter` pass zero for unused arguments.
 static u64 klet_svc_enter5(u64 op, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
 {
 	struct klet_carrier *c = klet_current_carrier();

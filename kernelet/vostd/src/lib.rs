@@ -54,6 +54,7 @@ pub mod sync;
 pub mod task;
 pub mod time;
 pub mod timer;
+pub mod typed_io;
 pub mod user;
 pub mod util;
 pub(crate) mod utils;
@@ -171,6 +172,3 @@ pub(crate) unsafe extern "C" fn vcpu_entry(id: u64) {
     boot::smp::run_ap_entry();
     task::scheduler::vcpu_idle_loop()
 }
-
-/// Raw transport boundary used by the trusted TypedIO image library.
-pub mod typed_io;

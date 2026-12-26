@@ -100,9 +100,11 @@ type BottomHalf = fn(DisabledLocalIrqGuard, u8) -> DisabledLocalIrqGuard;
 static BOTTOM_HALF: spin::Once<BottomHalf> = spin::Once::new();
 
 // The guest software interrupt dispatcher uses the x86 timer vector for ticks.
-const TIMER_VECTOR: u8 = 0x20;
+pub(crate) const TIMER_VECTOR: u8 = 0x20;
+// A distinct synthetic vector accounts for device-line delivery.
+pub(crate) const DEVICE_LINE_VECTOR: u8 = 0x21;
 
-/// Installs the instance-wide timer bottom half for every vCPU.
+/// Installs the instance-wide interrupt bottom half for every vCPU.
 /// The first registration supplies the handler for the lifetime of the instance.
 pub fn register_bottom_half_handler_l1(handler_fn: BottomHalf) {
     BOTTOM_HALF.call_once(|| handler_fn);
@@ -113,12 +115,12 @@ pub fn register_bottom_half_handler_l1(handler_fn: BottomHalf) {
 pub fn register_bottom_half_handler_l2(_handler_fn: fn(u8)) {}
 
 /// Runs the first-level bottom half, which wakes the softirq daemon if work is pending.
-pub(crate) fn run_bottom_half() {
+pub(crate) fn run_bottom_half(irq_num: u8) {
     if let Some(handler_fn) = BOTTOM_HALF.get() {
-        drop(handler_fn(disable_local(), TIMER_VECTOR));
+        drop(handler_fn(disable_local(), irq_num));
     }
 }
 
 mod line;
-pub use line::{IrqCallbackFunction, IrqLine, register_transport_cleanup};
-pub(crate) use line::{cleanup as cleanup_transport, dispatch as dispatch_lines, init_lines};
+pub use line::{IRQ_LINES, IrqCallbackFunction, IrqLine};
+pub(crate) use line::{dispatch as dispatch_lines, init_lines};

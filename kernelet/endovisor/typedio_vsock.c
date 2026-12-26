@@ -14,39 +14,48 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include "kernelet.h"
-#include "typedio.h"
+#include "typedio_ffi.h"
 #include "uapi/klet_vsock.h"
 
 // Maximum adaptive retry window, in microseconds; zero disables spinning.
-static unsigned int vsock_spin_us = 20;
+static unsigned int vsock_spin_us = TIO_VSOCK_SPIN_DEFAULT_US;
 module_param(vsock_spin_us, uint, 0644);
 MODULE_PARM_DESC(vsock_spin_us,
-		 "Vsock spin limit in us (0 disables, capped at 50)");
+		 "Vsock spin limit in us (0 disables, capped at " __stringify(
+			 TIO_VSOCK_SPIN_MAX_US) ")");
 
 struct tio_vsock_wait {
 	wait_queue_head_t queue;
 	atomic64_t sequence;
 	refcount_t refs;
 };
-struct vsock_file {
+
+struct klet_vsock_file {
 	u64 socket;
+	// Published once; file release consumes the retained Rust Arc.
+	struct tio_vsock_connected *connection;
 	struct tio_vsock_wait *wait;
-	atomic_t spin_us[2];
+	atomic_t spin_us
+		[2]; // Adaptive window in microseconds, indexed by write direction.
 };
+
 void tio_c_vsock_wait_get(struct tio_vsock_wait *wait)
 {
 	refcount_inc(&wait->refs);
 }
+
 void tio_c_vsock_wait_put(struct tio_vsock_wait *wait)
 {
 	if (refcount_dec_and_test(&wait->refs))
 		kfree(wait);
 }
+
 void tio_c_vsock_wake(struct tio_vsock_wait *wait)
 {
 	atomic64_inc(&wait->sequence);
 	wake_up_interruptible(&wait->queue);
 }
+
 size_t tio_c_pipe_user_copy(u64 host, u64 user, size_t len, bool write)
 {
 	if (write)
@@ -56,9 +65,10 @@ size_t tio_c_pipe_user_copy(u64 host, u64 user, size_t len, bool write)
 	return len - copy_to_user((void __user *)(unsigned long)user,
 				  (void *)(unsigned long)host, len);
 }
-static struct vsock_file *vsock_alloc(void)
+
+static struct klet_vsock_file *klet_vsock_alloc(void)
 {
-	struct vsock_file *v = kzalloc(sizeof(*v), GFP_KERNEL_ACCOUNT);
+	struct klet_vsock_file *v = kzalloc(sizeof(*v), GFP_KERNEL_ACCOUNT);
 
 	if (!v)
 		return NULL;
@@ -67,133 +77,206 @@ static struct vsock_file *vsock_alloc(void)
 		kfree(v);
 		return NULL;
 	}
-	atomic_set(&v->spin_us[0], 4);
-	atomic_set(&v->spin_us[1], 4);
+	atomic_set(&v->spin_us[0], TIO_VSOCK_SPIN_INITIAL_US);
+	atomic_set(&v->spin_us[1], TIO_VSOCK_SPIN_INITIAL_US);
 	init_waitqueue_head(&v->wait->queue);
 	atomic64_set(&v->wait->sequence, 0);
 	refcount_set(&v->wait->refs, 1);
 	return v;
 }
-static void vsock_free(struct vsock_file *v)
+
+// Retains a connection once, with no router lookup on established I/O.
+// Concurrent first users may acquire references, but only one is published.
+// File references exclude release until every borrowing operation has ended.
+static s64 klet_vsock_connection(struct klet_vsock_file *v,
+				 struct tio_vsock_connected **out)
+{
+	struct tio_vsock_connected *connection =
+		smp_load_acquire(&v->connection);
+	struct tio_vsock_connected *previous;
+	s64 result;
+
+	if (connection) {
+		*out = connection;
+		return 0;
+	}
+	result = tio_vsock_connection(v->socket, &connection);
+	if (result)
+		return result;
+	previous = cmpxchg(&v->connection, NULL, connection);
+	if (previous) {
+		tio_vsock_connection_put(connection);
+		connection = previous;
+	}
+	*out = connection;
+	return 0;
+}
+
+static void klet_vsock_free(struct klet_vsock_file *v)
 {
 	if (v->socket)
 		tio_vsock_close(v->socket);
+	if (v->connection)
+		tio_vsock_connection_put(v->connection);
 	tio_c_vsock_wait_put(v->wait);
 	kfree(v);
 }
-static int vsock_wait(struct file *file, u64 sequence)
+
+static int klet_vsock_wait(struct file *file, u64 sequence)
 {
-	struct vsock_file *v = file->private_data;
+	struct klet_vsock_file *v = file->private_data;
 
 	if (file->f_flags & O_NONBLOCK)
 		return -EAGAIN;
 	return wait_event_interruptible(
 		v->wait->queue, atomic64_read(&v->wait->sequence) != sequence);
 }
-static int vsock_open(struct inode *inode, struct file *file)
+
+static int klet_vsock_open(struct inode *inode, struct file *file)
 {
-	struct vsock_file *v = vsock_alloc();
+	struct klet_vsock_file *v;
 	s64 id;
+
+	if (READ_ONCE(THIS_MODULE->state) != MODULE_STATE_LIVE)
+		return -ENODEV;
+	v = klet_vsock_alloc();
 
 	if (!v)
 		return -ENOMEM;
 	id = tio_vsock_open((unsigned long)v->wait);
 	if (id < 0) {
-		vsock_free(v);
+		klet_vsock_free(v);
 		return id;
 	}
 	v->socket = id;
 	file->private_data = v;
 	return stream_open(inode, file);
 }
-static int vsock_release(struct inode *inode, struct file *file)
+
+static int klet_vsock_release(struct inode *inode, struct file *file)
 {
-	vsock_free(file->private_data);
+	klet_vsock_free(file->private_data);
 	return 0;
 }
-static ssize_t vsock_transfer(struct file *file, char __user *buf, size_t len,
-			      bool write)
+
+static bool klet_vsock_would_block(s64 result)
 {
-	struct vsock_file *v = file->private_data;
+	return result == -EAGAIN || result == -EBUSY;
+}
+
+static s64 klet_vsock_try_io(struct klet_vsock_file *vsock, char __user *buf,
+			     size_t len, enum tio_vsock_direction direction)
+{
+	return tio_vsock_io(vsock->connection, (unsigned long)buf,
+			    min_t(size_t, len, MAX_RW_COUNT), direction);
+}
+
+static s64 klet_vsock_spin(struct klet_vsock_file *vsock, char __user *buf,
+			   size_t len, enum tio_vsock_direction direction,
+			   u32 window, u32 limit)
+{
+	u64 deadline = ktime_get_ns() + window * NSEC_PER_USEC;
+	s64 result = -EAGAIN;
+
+	while (ktime_get_ns() < deadline && !need_resched() &&
+	       !signal_pending(current)) {
+		cpu_relax();
+		result = klet_vsock_try_io(vsock, buf, len, direction);
+		if (!klet_vsock_would_block(result)) {
+			atomic_set(&vsock->spin_us[direction],
+				   min(window + TIO_VSOCK_SPIN_STEP_US, limit));
+			return result;
+		}
+	}
+	atomic_set(&vsock->spin_us[direction], window / 2);
+	return result;
+}
+
+static ssize_t klet_vsock_transfer(struct file *file, char __user *buf,
+				   size_t len,
+				   enum tio_vsock_direction direction)
+{
+	struct klet_vsock_file *v = file->private_data;
+	struct tio_vsock_connected *connection;
 	s64 result;
-	u64 sequence, start, deadline;
+	u64 sequence, start;
 	u32 limit, window;
 	bool blocking = !(file->f_flags & O_NONBLOCK);
 
 	if (!len)
 		return 0;
+	result = klet_vsock_connection(v, &connection);
+	if (result)
+		return result;
 	for (;;) {
-		result = tio_vsock_io(v->socket, (unsigned long)buf,
-				      min_t(size_t, len, MAX_RW_COUNT), write);
-		if (result != -EAGAIN && result != -EBUSY)
+		result = klet_vsock_try_io(v, buf, len, direction);
+		if (!klet_vsock_would_block(result))
 			break;
-		limit = min(READ_ONCE(vsock_spin_us), 50U);
-		window = min_t(u32, atomic_read(&v->spin_us[write]), limit);
+		limit = min(READ_ONCE(vsock_spin_us),
+			    (unsigned int)TIO_VSOCK_SPIN_MAX_US);
+		window = min_t(u32, atomic_read(&v->spin_us[direction]), limit);
 		if (blocking && window && preemptible() && !need_resched() &&
 		    !signal_pending(current)) {
-			deadline = ktime_get_ns() + window * NSEC_PER_USEC;
-			while (ktime_get_ns() < deadline && !need_resched() &&
-			       !signal_pending(current)) {
-				cpu_relax();
-				result = tio_vsock_io(
-					v->socket, (unsigned long)buf,
-					min_t(size_t, len, MAX_RW_COUNT),
-					write);
-				if (result != -EAGAIN && result != -EBUSY) {
-					atomic_set(&v->spin_us[write],
-						   min(window + 2, limit));
-					goto done;
-				}
-			}
-			atomic_set(&v->spin_us[write], window / 2);
+			result = klet_vsock_spin(v, buf, len, direction, window,
+						 limit);
+			if (!klet_vsock_would_block(result))
+				break;
 		}
 		// Request samples readiness under the publication lock. A peer that
 		// made progress since the failed copy increments this sequence now.
 		// Nonblocking failures also request the next edge for epoll users.
 		sequence = atomic64_read(&v->wait->sequence);
-		result = tio_vsock_request(v->socket, len, write);
+		result = tio_vsock_request(connection, len, direction);
 		if (result)
 			break;
 		start = ktime_get_ns();
-		result = vsock_wait(file, sequence);
+		result = klet_vsock_wait(file, sequence);
 		if (result)
 			break;
 		if (ktime_get_ns() - start < limit * NSEC_PER_USEC)
-			atomic_set(&v->spin_us[write],
+			atomic_set(&v->spin_us[direction],
 				   min_t(u32,
-					 atomic_read(&v->spin_us[write]) + 2,
+					 atomic_read(&v->spin_us[direction]) +
+						 TIO_VSOCK_SPIN_STEP_US,
 					 limit));
 	}
-done:
-	if (result == -EPIPE && write)
+	if (result == -EPIPE && direction == TIO_VSOCK_WRITE)
 		send_sig(SIGPIPE, current, 0);
 	return result;
 }
-static ssize_t vsock_read(struct file *file, char __user *buf, size_t len,
-			  loff_t *offset)
+
+static ssize_t klet_vsock_read(struct file *file, char __user *buf, size_t len,
+			       loff_t *offset)
 {
-	return vsock_transfer(file, buf, len, false);
+	return klet_vsock_transfer(file, buf, len, TIO_VSOCK_READ);
 }
-static ssize_t vsock_write(struct file *file, const char __user *buf,
-			   size_t len, loff_t *offset)
+
+static ssize_t klet_vsock_write(struct file *file, const char __user *buf,
+				size_t len, loff_t *offset)
 {
-	return vsock_transfer(file, (char __user *)buf, len, true);
+	return klet_vsock_transfer(file, (char __user *)buf, len,
+				   TIO_VSOCK_WRITE);
 }
-static __poll_t vsock_poll(struct file *file, poll_table *table)
+
+static __poll_t klet_vsock_poll(struct file *file, poll_table *table)
 {
-	struct vsock_file *v = file->private_data;
+	struct klet_vsock_file *v = file->private_data;
+	struct tio_vsock_connected *connection;
 
 	// Register before the Rust poll requests readiness, which can wake immediately.
 	// Rust also remembers this poll for short-I/O and accept one-shot requests.
 	poll_wait(file, &v->wait->queue, table);
+	if (!klet_vsock_connection(v, &connection))
+		return tio_vsock_connected_poll(connection);
 	return tio_vsock_poll(v->socket);
 }
-static const struct file_operations vsock_fops;
-static long vsock_accept(struct file *file, void __user *arg)
+
+static const struct file_operations klet_vsock_fops;
+static long klet_vsock_accept(struct file *file, void __user *arg)
 {
-	struct vsock_file *listener = file->private_data;
+	struct klet_vsock_file *listener = file->private_data;
 	struct klet_vsock_accept a;
-	struct vsock_file *v;
+	struct klet_vsock_file *v;
 	struct file *accepted;
 	u64 sequence;
 	s64 id;
@@ -206,7 +289,7 @@ static long vsock_accept(struct file *file, void __user *arg)
 	fd = get_unused_fd_flags(a.flags & O_CLOEXEC);
 	if (fd < 0)
 		return fd;
-	v = vsock_alloc();
+	v = klet_vsock_alloc();
 	if (!v) {
 		error = -ENOMEM;
 		goto put_fd;
@@ -217,7 +300,7 @@ static long vsock_accept(struct file *file, void __user *arg)
 				      &a.peer.cid, &a.peer.port);
 		if (id != -EAGAIN)
 			break;
-		error = vsock_wait(file, sequence);
+		error = klet_vsock_wait(file, sequence);
 		if (error)
 			goto free_v;
 	}
@@ -226,17 +309,20 @@ static long vsock_accept(struct file *file, void __user *arg)
 		goto free_v;
 	}
 	v->socket = id;
-	accepted = anon_inode_getfile("klet-vsock", &vsock_fops, v,
+	error = klet_vsock_connection(v, &v->connection);
+	if (error)
+		goto free_v;
+	accepted = anon_inode_getfile("klet-vsock", &klet_vsock_fops, v,
 				      O_RDWR | (a.flags & O_NONBLOCK));
 	if (IS_ERR(accepted)) {
 		error = PTR_ERR(accepted);
-		tio_vsock_abort(v->socket);
+		tio_vsock_abort(v->connection);
 		goto free_v;
 	}
 	stream_open(file_inode(accepted), accepted);
 	a.fd = fd;
 	if (copy_to_user(arg, &a, sizeof(a))) {
-		tio_vsock_abort(v->socket);
+		tio_vsock_abort(v->connection);
 		fput(accepted);
 		error = -EFAULT;
 		goto put_fd;
@@ -244,18 +330,47 @@ static long vsock_accept(struct file *file, void __user *arg)
 	fd_install(fd, accepted);
 	return 0;
 free_v:
-	vsock_free(v);
+	klet_vsock_free(v);
 put_fd:
 	put_unused_fd(fd);
 	return error;
 }
-static long vsock_ioctl(struct file *file, unsigned int cmd, unsigned long raw)
+
+static long klet_vsock_connect(struct file *file, void __user *arg)
 {
-	struct vsock_file *v = file->private_data;
+	struct klet_vsock_file *vsock = file->private_data;
+	struct klet_vsock_addr address;
+	struct tio_vsock_connected *connection;
+	u64 sequence;
+	s64 result;
+
+	if (copy_from_user(&address, arg, sizeof(address)))
+		return -EFAULT;
+	result = tio_vsock_connect(vsock->socket, address.cid, address.port);
+	if (!result)
+		return klet_vsock_connection(vsock, &connection);
+	if (result != -EINPROGRESS && result != -EALREADY)
+		return result;
+	for (;;) {
+		sequence = atomic64_read(&vsock->wait->sequence);
+		result = tio_vsock_status(vsock->socket);
+		if (!result)
+			return klet_vsock_connection(vsock, &connection);
+		if (result != -EINPROGRESS || (file->f_flags & O_NONBLOCK))
+			return result;
+		result = klet_vsock_wait(file, sequence);
+		if (result)
+			return result;
+	}
+}
+
+static long klet_vsock_ioctl(struct file *file, unsigned int cmd,
+			     unsigned long raw)
+{
+	struct klet_vsock_file *v = file->private_data;
 	void __user *arg = (void __user *)raw;
 	struct klet_vsock_addr address;
 	u32 value;
-	u64 sequence;
 	s64 result;
 
 	switch (cmd) {
@@ -270,30 +385,15 @@ static long vsock_ioctl(struct file *file, unsigned int cmd, unsigned long raw)
 			return tio_vsock_listen(v->socket, value);
 		return tio_vsock_shutdown(v->socket, value);
 	case KLET_VSOCK_ACCEPT:
-		return vsock_accept(file, arg);
+		return klet_vsock_accept(file, arg);
 	case KLET_VSOCK_CONNECT:
-		if (copy_from_user(&address, arg, sizeof(address)))
-			return -EFAULT;
-		result =
-			tio_vsock_connect(v->socket, address.cid, address.port);
-		if (result == -EALREADY)
-			result = tio_vsock_status(v->socket);
-		while (result == -EINPROGRESS &&
-		       !(file->f_flags & O_NONBLOCK)) {
-			sequence = atomic64_read(&v->wait->sequence);
-			result = tio_vsock_status(v->socket);
-			if (result != -EINPROGRESS)
-				break;
-			result = vsock_wait(file, sequence);
-			if (result)
-				break;
-			result = -EINPROGRESS;
-		}
-		return result;
+		return klet_vsock_connect(file, arg);
 	case KLET_VSOCK_GETNAME:
 	case KLET_VSOCK_GETPEERNAME:
 		result = tio_vsock_name(v->socket,
-					cmd == KLET_VSOCK_GETPEERNAME,
+					cmd == KLET_VSOCK_GETPEERNAME ?
+						TIO_VSOCK_PEER :
+						TIO_VSOCK_LOCAL,
 					&address.cid, &address.port);
 		if (result)
 			return result;
@@ -303,48 +403,49 @@ static long vsock_ioctl(struct file *file, unsigned int cmd, unsigned long raw)
 		return -ENOTTY;
 	}
 }
-static const struct file_operations vsock_fops = {
+
+static const struct file_operations klet_vsock_fops = {
 	.owner = THIS_MODULE,
-	.open = vsock_open,
-	.release = vsock_release,
-	.read = vsock_read,
-	.write = vsock_write,
-	.poll = vsock_poll,
-	.unlocked_ioctl = vsock_ioctl,
-	.compat_ioctl = vsock_ioctl,
+	.open = klet_vsock_open,
+	.release = klet_vsock_release,
+	.read = klet_vsock_read,
+	.write = klet_vsock_write,
+	.poll = klet_vsock_poll,
+	.unlocked_ioctl = klet_vsock_ioctl,
+	.compat_ioctl = klet_vsock_ioctl,
 };
-static struct miscdevice vsock_device = {
+
+static struct miscdevice klet_vsock_device = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "klet-vsock",
-	.fops = &vsock_fops,
+	.fops = &klet_vsock_fops,
 	.mode = 0600,
 };
+
 int klet_typedio_vsock_init(void)
 {
-	return misc_register(&vsock_device);
+	return misc_register(&klet_vsock_device);
 }
+
 void klet_typedio_vsock_exit(void)
 {
-	misc_deregister(&vsock_device);
+	misc_deregister(&klet_vsock_device);
 }
+
 long klet_typedio_vsock_attach(struct klet_inst *inst,
 			       const struct klet_device *dev)
 {
-	struct cgroup_subsys_state *css;
-	struct mem_cgroup *previous;
 	long result;
 
-	if (dev->fd != -1 || dev->flags || dev->value < 3 ||
-	    dev->value == U32_MAX)
+	if (dev->fd != -1 || dev->flags ||
+	    dev->vsock_cid < KLET_VSOCK_CID_MIN_GUEST ||
+	    dev->vsock_cid == KLET_VSOCK_CID_ANY)
 		return -EINVAL;
-	css = cgroup_get_e_css(inst->cgrp, &memory_cgrp_subsys);
-	previous = set_active_memcg(mem_cgroup_from_css(css));
-	if (!inst->typedio)
-		inst->typedio = tio_instance_new((unsigned long)inst);
-	result = inst->typedio ?
-			 tio_attach(inst->typedio, dev->type, 0, dev->value) :
-			 -ENOMEM;
-	set_active_memcg(previous);
-	css_put(css);
+	if (inst->typedio_vsock_attached)
+		return -EBUSY;
+	result = klet_typedio_attach_kind(inst, dev->type, dev->flags,
+					  dev->vsock_cid);
+	if (result >= 0)
+		inst->typedio_vsock_attached = true;
 	return result;
 }

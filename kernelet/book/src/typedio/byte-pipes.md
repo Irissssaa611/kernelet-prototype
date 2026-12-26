@@ -8,7 +8,9 @@ One interrupt-safe spinlock protects each pipe’s positions, reservations, clos
 
 The image owns a checked endpoint ID. Endpoint IDs have bit 62 set, are never reused within an instance, and occupy at most 1024 live registry slots. The host checks the full ID and owning instance on every operation. Reply transfer registers endpoints provisionally; they become usable only after a successful `POP`. The image cannot send endpoints back in requests. An active or forgotten reservation prevents transfer.
 
-All pipe operations use the single `typed_io(op, a0, a1, a2, a3)` host service. `typedio/core/src/abi.rs` fixes the operation numbers, layouts, limits, and errors. `PIPE_RESERVE` returns a `PipeReservation` containing an address, length, and monotonically allocated token. The trusted image half constructs a bounded VM view of that retained host range. `PIPE_COMMIT` authenticates the token and finalizes a prefix; reservation drop uses `PIPE_CANCEL`. No closure crosses the ABI.
+All pipe operations use the single `typed_io(op, a0, a1, a2, a3)` host service. `typedio/core/src/abi.rs` fixes the operation numbers, layouts, limits, and errors. `PIPE_RESERVE` returns a `PipeReservation` containing an address, length, and monotonically allocated token. The trusted image half constructs a bounded VM view of that retained host range. `PIPE_COMMIT` matches the reservation token and finalizes a prefix; reservation drop uses `PIPE_CANCEL`. No closure crosses the ABI.
+
+Reservation tokens are per-pipe sequence numbers used to reject stale finalization; they are not secrets. Authority comes from the instance’s endpoint table, and the host bounds commits by the recorded reservation length.
 
 *Simplified from `typedio/core/src/image/endpoint.rs`.*
 
@@ -37,7 +39,7 @@ impl ConsumerReservation<'_> {
 
 The reservation borrows its endpoint mutably. The host also checks exclusivity, because safe code can forget a reservation. Forgetting one keeps the role busy and the allocation retained. It does not let another owner reuse the claimed range. Copy methods advance a local progress cursor; image callbacks measure actual VM-cursor movement rather than trusting the closure’s returned count. Safe commit rejects a count beyond that progress, and the host independently rejects a count beyond the reserved length.
 
-## Vectored I/O
+## Copying to and from application memory
 
 Asterinas’s `MultiRead` and `MultiWrite` traits describe application-memory ranges. Their kernelet-only `read_pipe` and `write_pipe` methods select the appropriate transfer path without making the TypedIO core depend on kernel-local traits.
 
@@ -66,7 +68,7 @@ impl ConsumerReservation<'_> {
 
 The callback cannot retain its view beyond the borrow. Guest vectored reads return an already copied prefix despite commit failure, as the combined user-memory path does. Zero-length socket I/O returns zero without reserving. Peeking copies a consumer prefix but commits zero; it stops at the contiguous boundary. Reserving again after a zero commit starts at the same unread byte, so peeking cannot use the normal wraparound loop.
 
-Host endpoints call the pipe directly. Their reservation methods `produce_from_user` and `consume_to_user` use Linux user-copy helpers and report partial progress. A host notifier wakes Linux wait queues without guest IRQ dispatch. The pipe calls the notifier under its IRQ-saving spinlock, so the notifier must wake its target without sleeping, allocating, or calling back into the pipe.
+Host endpoints call the pipe directly. Their reservation methods `produce_from_user` and `consume_to_user` use Linux user-copy helpers and report partial progress. A host notifier wakes Linux wait queues without guest IRQ dispatch. Publication captures a retained notifier under the pipe lock and calls it after unlocking. At most one callback per role is collected in fixed storage, with no allocation or extra lock. Notifiers must remain bounded and non-sleeping because publication may run in interrupt context; they must not reenter a direction or router mutex still held by their caller.
 
 **Current limitation.** Host reads and the image’s kernel-memory fallback propagate commit failure even after copying bytes, unlike guest user-memory reads. `PIPE_COPY` also commits before copying its result record back; a fault writing that record does not undo the transfer. Safe image wrappers use live call-local records, but the raw service does not provide retryable output-copy failure. These differences are recorded under [Pipe finalization and readiness](open-questions.md#pipe-finalization-and-readiness).
 
@@ -106,10 +108,12 @@ After a dead instance’s carriers stop, the host revokes its endpoint records a
 *Unchanged from `typedio/core/src/abi.rs`.*
 
 ```rust
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PipeReadiness {
     /// Free bytes for producer, published bytes for consumer (zero after reset).
     pub bytes: u64,
-    /// Bit 0: peer closed; bit 1: reset; bit 2: local role closed.
+    /// The `READY_PEER_CLOSED`, `READY_RESET` and `READY_LOCAL_CLOSED` bits.
     pub flags: u32,
     /// Fixed ring capacity in bytes (4 KiB through 16 MiB).
     pub capacity: u32,
@@ -124,7 +128,7 @@ pub struct PipeReadiness {
 
 </div>
 
-Ordinary notifications are demand-driven. After an unsuccessful attempt, a caller requests one event with `PIPE_SET_INTEREST(endpoint, mask, threshold, 0)`. The mask contains only that role’s ordinary cause, and the byte threshold is from 1 through capacity. A reader requests one byte. A blocked writer requests the smaller of its remaining write size and half the pipe capacity, with a minimum of one byte. Waiting for a useful amount of space avoids waking a large writer merely to send a few bytes. A caller may also request an event after an attempt that made only partial progress; [Vsock](vsock.md#data-path-and-waiting-policy) does so for sockets that have been polled, because an application that polls in edge-triggered mode expects an event after a short read or write.
+Ordinary notifications are demand-driven. After an unsuccessful attempt, a caller requests one event with `PIPE_REQUEST(endpoint, mask, threshold, 0)`. The mask contains only that role’s ordinary cause, and the byte threshold is from 1 through capacity. A reader requests one byte. A blocked writer requests the smaller of its remaining write size and half the pipe capacity, with a minimum of one byte. Waiting for a useful amount of space avoids waking a large writer merely to send a few bytes. A caller may also request an event after an attempt that made only partial progress; [Vsock](vsock.md#data-path-and-waiting-policy) does so for sockets that have been polled, because an application that polls in edge-triggered mode expects an event after a short read or write.
 
 Registration, readiness sampling, and arming delivery happen under the publication lock. If unreserved data or space already meets the threshold, registration immediately publishes the event and consumes the request. Otherwise a later commit or reservation release satisfies it. Concurrent requests coalesce at the minimum threshold, so one waiter cannot postpone another. A zero mask and threshold cancel demand without erasing latched events. Close and reset retire ordinary demand and publish terminal causes unconditionally; a later request samples terminal state again.
 

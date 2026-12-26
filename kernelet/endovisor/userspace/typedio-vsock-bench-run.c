@@ -8,6 +8,7 @@
 #include <sys/reboot.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "vsock-bench-matrix.h"
 
 static void check(int ok, const char *what)
 {
@@ -26,8 +27,6 @@ static void wait_ok(pid_t child)
 }
 int main(int argc, char **argv)
 {
-	static const char *sizes[] = { "4096", "16384", "65536", "262144",
-				       "1048576" };
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		puts("Usage: typedio-vsock-bench-run (paired guest/host matrix; 8 GiB per direction/size plus 200000 round trips)");
 		return 0;
@@ -35,27 +34,21 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IONBF, 0);
 	alarm(600);
 #ifdef TEST_HOST
-	pid_t children[11];
+	pid_t children[VSOCK_CASE_COUNT];
 #endif
-	for (int i = 0; i < 11; i++) {
-		char port[16];
-		snprintf(port, sizeof(port), "%d", 9000 + i);
-		const char *size = i == 10 ? "64" : sizes[i % 5];
-		const char *bytes = i == 10 ? "12800000" : "8589934592";
+	for (size_t i = 0; i < VSOCK_CASE_COUNT; i++) {
+		const struct vsock_case *c = &vsock_cases[i];
+		const char *port = c->port, *size = c->size, *bytes = c->bytes;
 		pid_t child = fork();
 		check(child >= 0, "fork peer");
 		if (!child) {
 #ifdef TEST_HOST
-			const char *mode = i == 10 ? "echo" :
-					   i < 5   ? "sink" :
-						     "source";
+			const char *mode = c->host;
 			execl("/klet-vsock-bench", "klet-vsock-bench", mode,
 			      "listen", port, "--size", size, "--bytes", bytes,
 			      "--fast", NULL);
 #else
-			const char *mode = i == 10 ? "roundtrip" :
-					   i < 5   ? "source" :
-						     "sink";
+			const char *mode = c->guest;
 			execl("/vsock_bench", "vsock_bench", mode, "connect",
 			      "2", port, "--size", size, "--bytes", bytes,
 			      "--fast", NULL);
@@ -78,14 +71,15 @@ int main(int argc, char **argv)
 		check(0, "exec launcher");
 	}
 	wait_ok(guest);
-	for (int i = 0; i < 11; i++)
+	for (size_t i = 0; i < VSOCK_CASE_COUNT; i++)
 		wait_ok(children[i]);
 	puts("TYPEDIO-VSOCK-BENCH: PASS host ALL");
 #else
 	puts("TYPEDIO-VSOCK-BENCH: PASS guest ALL");
 	puts("KLET-WORKLOAD-EXIT 0");
 	fflush(NULL);
-	reboot(RB_POWER_OFF);
+	if (getpid() == 1)
+		reboot(RB_POWER_OFF);
 #endif
 	return 0;
 }

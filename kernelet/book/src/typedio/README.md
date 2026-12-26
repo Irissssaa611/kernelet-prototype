@@ -28,7 +28,7 @@ The chapters are meant to be read in order:
 | [Alternatives and related work](alternatives-and-related-work.md) | Designs considered and not taken |
 | [Performance hypotheses and validation](performance-and-validation.md) | What the measurements established and what remains to validate |
 | [Performance results](performance-results.md) | Measurements of the implemented devices |
-| [Implementation status](implementation-plan.md) and [Open questions](open-questions.md) | Implementation milestones and remaining questions |
+| [Implementation status](implementation-status.md) and [Open questions](open-questions.md) | Implementation milestones and remaining questions |
 
 ## Why VirtIO is a poor fit
 
@@ -50,7 +50,7 @@ Second, the host calls a backend inline on the submitting carrier, the Linux tas
 
 **Device generality.** Common discovery, configuration, transfer, and notification mechanisms support device-specific protocols without adopting VirtIO’s device types. Each **device protocol** defines its operations, message formats, and execution/completion rules in Rust. Block and Vsock are implemented; network and filesystem devices are not.
 
-**Memory safety.** Frontends, protocols, and backend policy use safe Rust. The trusted computing base (TCB), the code relied on for memory safety, includes the TypedIO core halves, derive macro, vOSTD, endovisor adapters, and Linux. Independent frame and page references retain buffers without relying on guest destructors. Fixed queue limits bound accepted work; they do not bound every frontend allocation or provide forced reclamation. The [shared-byte access audit](open-questions.md#cross-kernel-byte-access) remains incomplete.
+**Memory safety.** Frontends, protocols, and backend policy use safe Rust. The trusted computing base (TCB), the code relied on for memory safety, includes the TypedIO core halves, derive macro, `typed_io_hostlib` entry points and allocator, vOSTD, endovisor adapters, and Linux. Independent frame and page references retain buffers without relying on guest destructors. Fixed queue limits bound accepted work; they do not bound every frontend allocation or provide forced reclamation. The [shared-byte access audit](open-questions.md#cross-kernel-byte-access) remains incomplete.
 
 **High performance.** Inline dispatch avoids a mandatory worker handoff for eligible requests. Linux file I/O uses retained page vectors; potentially blocking paths run on workers. Vsock shares host-owned pipe storage, with no backend forwarding copy. Notification and waiting policies follow measurements rather than assuming that fewer payload copies alone determine performance.
 

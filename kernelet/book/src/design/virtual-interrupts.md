@@ -276,3 +276,5 @@ flowchart TB
 **Recap.** The watch timer raises TICK and `vcpu_kick` raises KICK. The endovisor can redirect guest kernel code to an upcall when virtual interrupts are enabled and the stack has room. The upcall runs the handlers and resumes the interrupted task. A request to switch tasks waits for a guest scheduling point, including the next entry into user mode. Linux schedules the carrier independently.
 
 </div>
+
+TypedIO device bottom halves use synthetic vector `0x21`, distinct from timer vector `0x20`. A device delivery alone does not request preemption. When its callback makes a task runnable, the wake-up goes through the injected scheduler, which decides whether to request preemption, exactly as in OSTD.

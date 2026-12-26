@@ -19,6 +19,7 @@
 #include <unistd.h>
 #ifdef TEST_HOST
 #include "klet_vsock.h"
+#include "../../tools/asterinas/launch-asterinas.h"
 #define SIDE "host"
 static int kill_ready[2];
 #else
@@ -29,6 +30,14 @@ static const size_t sizes[] = {
 	1, 4096, 16384, 65536, 262144, 1048576, 4194304
 };
 static unsigned char buffer[65536];
+#include <typedio_abi_generated.h>
+#define GUEST_CID TIO_VSOCK_FIRST_GUEST_CID
+enum request_mode {
+	MODE_ECHO,
+	MODE_CLOSE_IN_FLIGHT,
+	MODE_CLOSE,
+	MODE_HOLD_FOR_KILL
+};
 struct request {
 	uint64_t len;
 	uint32_t mode;
@@ -137,7 +146,8 @@ static int client(uint32_t cid, uint32_t port, int nonblock)
 	struct sockaddr_vm name;
 	socklen_t len = sizeof(name);
 	check(!getsockname(fd, (struct sockaddr *)&name, &len) &&
-		      name.svm_cid == 3 && name.svm_port != VMADDR_PORT_ANY,
+		      name.svm_cid == GUEST_CID &&
+		      name.svm_port != VMADDR_PORT_ANY,
 	      "getsockname auto port");
 	len = sizeof(name);
 	check(!getpeername(fd, (struct sockaddr *)&name, &len) &&
@@ -219,11 +229,11 @@ static void serve_one(int fd)
 	read_all(fd, &req, sizeof(req));
 	check(req.len <= 8 * 1024 * 1024 && req.reserved == 0,
 	      "request bounds");
-	if (req.mode == 2) {
+	if (req.mode == MODE_CLOSE) {
 		close(fd);
 		return;
 	}
-	if (req.mode == 3) {
+	if (req.mode == MODE_HOLD_FOR_KILL) {
 #ifdef TEST_HOST
 		check(write(kill_ready[1], "K", 1) == 1,
 		      "signal open-flow kill readiness");
@@ -238,7 +248,7 @@ static void serve_one(int fd)
 	receive_pattern(fd, req.len);
 	check(read_some(fd, buffer, 1) == 0, "half-close EOF");
 	send_pattern(fd, req.len);
-	if (req.mode != 1)
+	if (req.mode != MODE_CLOSE_IN_FLIGHT)
 		shut(fd);
 	close(fd);
 }
@@ -287,6 +297,12 @@ static void edge_io(int fd, int peer)
 	      "edge read registration");
 	check(write(peer, "a", 1) == 1, "edge first publication");
 	edge_event(ep, EPOLLIN);
+#ifndef TEST_HOST
+	check(recv(fd, small, sizeof(small), MSG_PEEK) == 1 && small[0] == 'a',
+	      "edge short peek");
+	check(epoll_wait(ep, &event, 1, 20) == 0,
+	      "edge peek must not re-notify queued data");
+#endif
 	check(read(fd, small, sizeof(small)) == 1 && small[0] == 'a',
 	      "edge short read without EAGAIN");
 	check(epoll_wait(ep, &event, 1, 0) == 0,
@@ -314,13 +330,33 @@ static void edge_io(int fd, int peer)
 	read_all(peer, large, n - 1);
 	free(large);
 	close(ep);
+#ifndef TEST_HOST
+	// Race receive-side shutdown against a blocking empty receive's demand.
+	// A shared file description makes shutdown visible to the blocked reader.
+	int gate[2];
+	check(!pipe(gate) && !fcntl(fd, F_SETFL, 0), "shutdown race setup");
+	pid_t child = fork();
+	check(child >= 0, "shutdown race fork");
+	if (!child) {
+		close(gate[1]);
+		read_all(gate[0], small, 1);
+		check(!shutdown(fd, SHUT_RD), "racing read shutdown");
+		close(gate[0]);
+		exit(0);
+	}
+	close(gate[0]);
+	check(write(gate[1], "x", 1) == 1, "shutdown race release");
+	close(gate[1]);
+	check(read(fd, small, 1) == 0, "read shutdown wakes receive with EOF");
+	reap(child);
+#endif
 }
 static void edge_polling(void)
 {
 #ifdef TEST_HOST
-	uint32_t cid = 2;
+	uint32_t cid = VMADDR_CID_HOST;
 #else
-	uint32_t cid = 3;
+	uint32_t cid = GUEST_CID;
 #endif
 	int l = listener(8100);
 	int ep = epoll_create1(EPOLL_CLOEXEC);
@@ -347,21 +383,18 @@ static void edge_polling(void)
 	}
 	close(ep);
 	close(l);
+#ifndef TEST_HOST
+	puts("TYPEDIO-VSOCK: PASS guest short edge peek and read-shutdown race");
+#endif
 	printf("TYPEDIO-VSOCK: PASS %s edge-triggered short read/write/accept\n",
 	       SIDE);
 }
-static void roundtrip(size_t size, int nonblock, unsigned mode)
+#ifndef TEST_HOST
+static void check_empty_receive(int fd, size_t size)
 {
-#ifdef TEST_HOST
-	int fd = client(3, 8001, 0);
-	(void)nonblock;
-#else
-	int fd = client(2, 8000, nonblock);
 	errno = 0;
 	check(recv(fd, buffer, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN,
 	      "MSG_DONTWAIT empty receive");
-#endif
-#ifndef TEST_HOST
 	if (size == 1) {
 		struct timeval timeout = { .tv_usec = 20000 };
 		check(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
@@ -375,6 +408,43 @@ static void roundtrip(size_t size, int nonblock, unsigned mode)
 		      "clear receive timeout");
 		puts("TYPEDIO-VSOCK: PASS guest receive timeout");
 	}
+}
+static void check_peek_receive(int fd, size_t size)
+{
+	int ep = epoll_create1(EPOLL_CLOEXEC);
+	struct epoll_event event = { .events = EPOLLIN | EPOLLRDHUP,
+				     .data.fd = fd };
+	check(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event),
+	      "epoll registration");
+	check(epoll_wait(ep, &event, 1, 30000) == 1, "epoll receive wakeup");
+	close(ep);
+	ready(fd, POLLIN);
+	check(recv(fd, buffer, 1, MSG_PEEK) == 1 && buffer[0] == 0,
+	      "MSG_PEEK retains first byte");
+	struct iovec peek_iov[2] = { { buffer, 1 },
+				     { buffer + 1, size > 1 ? 1 : 0 } };
+	struct msghdr peek_msg = { .msg_iov = peek_iov, .msg_iovlen = 2 };
+	ssize_t peeked = recvmsg(fd, &peek_msg, MSG_PEEK);
+	check(peeked >= 1 && buffer[0] == 0 && (peeked == 1 || buffer[1] == 1),
+	      "recvmsg vectored peek");
+}
+static void check_terminal(int fd)
+{
+	struct pollfd terminal = { .fd = fd,
+				   .events = POLLIN | POLLRDHUP | POLLOUT };
+	check(poll(&terminal, 1, 0) == 1 && (terminal.revents & POLLRDHUP) &&
+		      (terminal.revents & POLLHUP),
+	      "poll half-close/full-close flags");
+}
+#endif
+static void roundtrip(size_t size, int nonblock, unsigned mode)
+{
+#ifdef TEST_HOST
+	int fd = client(GUEST_CID, 8001, 0);
+	(void)nonblock;
+#else
+	int fd = client(VMADDR_CID_HOST, 8000, nonblock);
+	check_empty_receive(fd, size);
 #endif
 	struct request req = { .len = size, .mode = mode };
 #ifndef TEST_HOST
@@ -389,33 +459,12 @@ static void roundtrip(size_t size, int nonblock, unsigned mode)
 	send_pattern(fd, size);
 	shut(fd);
 #ifndef TEST_HOST
-	int ep = epoll_create1(EPOLL_CLOEXEC);
-	struct epoll_event event = { .events = EPOLLIN | EPOLLRDHUP,
-				     .data.fd = fd };
-	check(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event),
-	      "epoll registration");
-	check(epoll_wait(ep, &event, 1, 30000) == 1, "epoll receive wakeup");
-	close(ep);
-	ready(fd, POLLIN);
-	check(recv(fd, buffer, 1, MSG_PEEK) == 1 && buffer[0] == 0,
-	      "MSG_PEEK retains first byte");
-#endif
-#ifndef TEST_HOST
-	struct iovec peek_iov[2] = { { buffer, 1 },
-				     { buffer + 1, size > 1 ? 1 : 0 } };
-	struct msghdr peek_msg = { .msg_iov = peek_iov, .msg_iovlen = 2 };
-	ssize_t peeked = recvmsg(fd, &peek_msg, MSG_PEEK);
-	check(peeked >= 1 && buffer[0] == 0 && (peeked == 1 || buffer[1] == 1),
-	      "recvmsg vectored peek");
+	check_peek_receive(fd, size);
 #endif
 	receive_pattern(fd, size);
 	check(read_some(fd, buffer, 1) == 0, "response EOF after drain");
 #ifndef TEST_HOST
-	struct pollfd terminal = { .fd = fd,
-				   .events = POLLIN | POLLRDHUP | POLLOUT };
-	check(poll(&terminal, 1, 0) == 1 && (terminal.revents & POLLRDHUP) &&
-		      (terminal.revents & POLLHUP),
-	      "poll half-close/full-close flags");
+	check_terminal(fd);
 #endif
 
 	close(fd);
@@ -425,7 +474,7 @@ static void roundtrip(size_t size, int nonblock, unsigned mode)
 #ifndef TEST_HOST
 static void faults(void)
 {
-	int fd = client(2, 8000, 0);
+	int fd = client(VMADDR_CID_HOST, 8000, 0);
 	struct request req = { .len = 4096 };
 	write_all(fd, &req, sizeof(req));
 	unsigned char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
@@ -441,7 +490,7 @@ static void faults(void)
 	close(fd);
 	munmap(p, 8192);
 	puts("TYPEDIO-VSOCK: PASS guest partial send fault");
-	fd = client(2, 8000, 0);
+	fd = client(VMADDR_CID_HOST, 8000, 0);
 	req.len = 8192;
 	struct iovec hdr[2] = { { &req, 8 }, { (char *)&req + 8, 8 } };
 	check(writev(fd, hdr, 2) == sizeof(req), "writev header");
@@ -492,7 +541,7 @@ int main(int argc, char **argv)
 	pid_t guest = fork();
 	check(guest >= 0, "fork launcher");
 	if (!guest) {
-		execl("/vsock-launch", "vsock-launch", "--vsock-kill-test",
+		execl("/vsock-launch", "vsock-launch", "--kill-on-sigusr1",
 		      NULL);
 		check(0, "exec launcher");
 	}
@@ -502,23 +551,28 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 600; i++) {
 		probe = open_socket(0);
 		check(probe >= 0, "probe open");
-		if (!connect_socket(probe, 3, 8001))
+		if (!connect_socket(probe, GUEST_CID, 8001))
 			break;
 		close(probe);
 		probe = -1;
 		usleep(100000);
 	}
 	check(probe >= 0, "guest listener ready");
-	struct request probe_req = { .mode = 2 };
+	struct request probe_req = { .mode = MODE_CLOSE };
 	write_all(probe, &probe_req, sizeof(probe_req));
 	close(probe);
 	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
-		roundtrip(sizes[i], 0, i == 6);
+		roundtrip(sizes[i], 0,
+			  i == 6 ? MODE_CLOSE_IN_FLIGHT : MODE_ECHO);
 	char marker;
 	read_all(kill_ready[0], &marker, 1);
 	check(marker == 'K' && !kill(guest, SIGUSR1),
 	      "kill kernelet with open flow");
-	reap(guest);
+	int status;
+	check(waitpid(guest, &status, 0) == guest && WIFEXITED(status) &&
+		      WEXITSTATUS(status) == ASTER_EXIT_REQUESTED_KILL,
+	      "requested launcher termination");
+	puts("TYPEDIO-VSOCK: PASS launcher KLET_KILL with open connection");
 	reap(service);
 	close(kill_ready[0]);
 	close(kill_ready[1]);
@@ -535,7 +589,7 @@ int main(int argc, char **argv)
 	socklen_t automatic_len = sizeof(automatic_name);
 	check(!getsockname(automatic, (struct sockaddr *)&automatic_name,
 			   &automatic_len) &&
-		      automatic_name.svm_cid == 3 &&
+		      automatic_name.svm_cid == GUEST_CID &&
 		      automatic_name.svm_port >= 49152 &&
 		      automatic_name.svm_port != VMADDR_PORT_ANY,
 	      "automatic bound name");
@@ -551,12 +605,14 @@ int main(int argc, char **argv)
 	close(l);
 	int refused = open_socket(0);
 	check(refused >= 0, "refused open");
-	check(connect_socket(refused, 2, 8999) == -1 && errno == ECONNREFUSED,
+	check(connect_socket(refused, VMADDR_CID_HOST, 8999) == -1 &&
+		      errno == ECONNREFUSED,
 	      "connection refused");
 	close(refused);
 	refused = open_socket(1);
 	check(refused >= 0, "nonblocking refused open");
-	check(connect_socket(refused, 2, 8999) == -1 && errno == EINPROGRESS,
+	check(connect_socket(refused, VMADDR_CID_HOST, 8999) == -1 &&
+		      errno == EINPROGRESS,
 	      "nonblocking refused starts asynchronously");
 	ready(refused, POLLOUT);
 	int error = 0;
@@ -570,13 +626,14 @@ int main(int argc, char **argv)
 	close(refused);
 	puts("TYPEDIO-VSOCK: PASS guest connection refused");
 	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
-		roundtrip(sizes[i], i % 2, i == 6);
+		roundtrip(sizes[i], i % 2,
+			  i == 6 ? MODE_CLOSE_IN_FLIGHT : MODE_ECHO);
 	pid_t children[16];
 	for (int i = 0; i < 16; i++) {
 		children[i] = fork();
 		check(children[i] >= 0, "fork concurrent client");
 		if (!children[i]) {
-			roundtrip(262144 + i, 1, 0);
+			roundtrip(262144 + i, 1, MODE_ECHO);
 			return 0;
 		}
 	}
@@ -584,8 +641,8 @@ int main(int argc, char **argv)
 		reap(children[i]);
 	puts("TYPEDIO-VSOCK: PASS guest 16 concurrent connections");
 	faults();
-	int gone = client(2, 8000, 0);
-	struct request req = { .mode = 2 };
+	int gone = client(VMADDR_CID_HOST, 8000, 0);
+	struct request req = { .mode = MODE_CLOSE };
 	write_all(gone, &req, sizeof(req));
 	check(read_some(gone, buffer, 1) == 0, "host process disappears EOF");
 	check(write(gone, buffer, 1) == -1 && errno == EPIPE,
@@ -593,8 +650,8 @@ int main(int argc, char **argv)
 	close(gone);
 	puts("TYPEDIO-VSOCK: PASS guest host peer disappearance");
 	reap(service);
-	int held = client(2, 8000, 0);
-	req.mode = 3;
+	int held = client(VMADDR_CID_HOST, 8000, 0);
+	req.mode = MODE_HOLD_FOR_KILL;
 	// Log before the data-path rendezvous lets the host kill the sandbox.
 	puts("TYPEDIO-VSOCK: PASS guest ALL (ready for KLET_KILL with connection open)");
 	puts("KLET-WORKLOAD-EXIT 0");

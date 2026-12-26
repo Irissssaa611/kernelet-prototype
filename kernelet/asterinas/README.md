@@ -7,3 +7,5 @@ With the `kernelet` Cargo feature enabled, the Asterinas kernel and the [Kernele
 The other modules handle guest wall-clock calibration, initramfs unpacking and devpts mount permissions. The guest agent uses the devices implemented in `agent_channels.rs` to exchange data with the host and query whether a workload has executed its program.
 
 For build and boot commands, see the [Kernelet README](../README.md#running-directly-on-the-host).
+
+The [TypedIO frontends](typedio/README.md) supply Block devices beginning at `/dev/vda` and `AF_VSOCK` stream sockets for kernelet builds.

@@ -4,7 +4,7 @@
 
 use std::{env, fs, path::PathBuf};
 
-fn main() {
+pub(crate) fn main() {
     let version = include_str!("endovisor.h")
         .lines()
         .find_map(|line| line.strip_prefix("#define KLET_VERSION "))

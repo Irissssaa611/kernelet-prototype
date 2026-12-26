@@ -45,6 +45,7 @@ static uint32_t number(const char *s)
 int main(int argc, char **argv)
 {
 	int fd, result, status;
+	pid_t waited;
 	pid_t child;
 #ifdef KLET_CONNECT
 	const char *usage = "Usage: klet-vsock-connect CID PORT\n";
@@ -82,14 +83,20 @@ int main(int argc, char **argv)
 		goto fail;
 	if (!child) {
 		result = copy(STDIN_FILENO, fd);
-		klet_vsock_shutdown(fd, SHUT_WR);
+		if (klet_vsock_shutdown(fd, SHUT_WR))
+			result = -1;
 		close(fd);
 		_exit(result ? 1 : 0);
 	}
 	result = copy(fd, STDOUT_FILENO);
 	close(fd);
-	kill(child, SIGTERM);
-	waitpid(child, &status, 0);
+	if (result)
+		kill(child, SIGTERM);
+	do {
+		waited = waitpid(child, &status, 0);
+	} while (waited < 0 && errno == EINTR);
+	if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status))
+		result = -1;
 	return result ? 1 : 0;
 fail:
 	perror("klet-vsock");

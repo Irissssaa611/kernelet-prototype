@@ -12,6 +12,9 @@ create-missing = false
 # links to it as README.html; with it off, the page and every link to it are README.html.
 use-default-preprocessors = false
 
+[output.html.redirect]
+"/typedio/implementation-plan.html" = "typedio/implementation-status.html"
+
 [output.html]
 site-url = "/kernelet/"
 additional-css = ["assets/book.css"]

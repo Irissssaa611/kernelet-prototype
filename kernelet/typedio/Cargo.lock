@@ -296,24 +296,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
-name = "typed_io"
+name = "typed-io"
 version = "0.1.0"
 dependencies = [
  "bitflags",
- "typed_io_derive",
+ "typed-io-derive",
  "vostd",
 ]
 
 [[package]]
-name = "typed_io_backends"
+name = "typed-io-backends"
 version = "0.1.0"
 dependencies = [
- "typed_io",
- "typed_io_protocols",
+ "typed-io",
+ "typed-io-protocols",
 ]
 
 [[package]]
-name = "typed_io_derive"
+name = "typed-io-derive"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",
@@ -322,19 +322,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "typed_io_hostlib"
+name = "typed-io-hostlib"
 version = "0.1.0"
 dependencies = [
- "typed_io",
- "typed_io_backends",
- "typed_io_protocols",
+ "typed-io",
+ "typed-io-backends",
+ "typed-io-protocols",
 ]
 
 [[package]]
-name = "typed_io_protocols"
+name = "typed-io-protocols"
 version = "0.1.0"
 dependencies = [
- "typed_io",
+ "typed-io",
 ]
 
 [[package]]

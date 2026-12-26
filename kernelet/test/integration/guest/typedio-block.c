@@ -119,15 +119,19 @@ static void test_direct(void)
 
 static void test_concurrent(bool direct)
 {
-	pid_t children[8];
-	unsigned int workers = direct ? 8 : 4;
+	enum { MAX_WORKERS = 8, BUFFERED_WORKERS = 4 };
+	pid_t children[MAX_WORKERS];
+	static const char tokens[MAX_WORKERS];
+	unsigned int workers = direct ? MAX_WORKERS : BUFFERED_WORKERS;
 	int start[2];
 
 	if (direct) {
 		int fd = open("/dev/vda", O_RDWR | O_DIRECT);
 
-		if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP))
+		if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+			puts("TYPEDIO-BLOCK: SKIP concurrent O_DIRECT unsupported");
 			return;
+		}
 		check(fd >= 0, "open concurrent direct disk");
 		check(close(fd) == 0, "close concurrent direct disk");
 	}
@@ -160,7 +164,7 @@ static void test_concurrent(bool direct)
 		}
 	}
 	check(close(start[0]) == 0, "close start reader");
-	check(write(start[1], "start!!!", workers) == workers,
+	check(write(start[1], tokens, workers) == workers,
 	      "release I/O workers");
 	check(close(start[1]) == 0, "close start writer");
 	for (unsigned int i = 0; i < workers; i++) {

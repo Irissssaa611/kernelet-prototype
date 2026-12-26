@@ -61,8 +61,11 @@ int klet_vsock_shutdown(int fd, int how)
 
 	return ioctl(fd, KLET_VSOCK_SHUTDOWN, &value);
 }
-int klet_vsock_name(int fd, int peer, struct klet_vsock_addr *address)
+int klet_vsock_getname(int fd, struct klet_vsock_addr *address)
 {
-	return ioctl(fd, peer ? KLET_VSOCK_GETPEERNAME : KLET_VSOCK_GETNAME,
-		     address);
+	return ioctl(fd, KLET_VSOCK_GETNAME, address);
+}
+int klet_vsock_getpeername(int fd, struct klet_vsock_addr *address)
+{
+	return ioctl(fd, KLET_VSOCK_GETPEERNAME, address);
 }

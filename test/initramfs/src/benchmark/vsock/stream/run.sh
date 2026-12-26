@@ -5,12 +5,11 @@ if [ "${1:-}" = "--help" ]; then
     exit 0
 fi
 set -eu
-port=9000
-for mode in source sink; do
-    for size in 4096 16384 65536 262144 1048576; do
-        /benchmark/bin/vsock_bench "$mode" connect 2 "$port" --size "$size" --bytes 8589934592 --fast
-        port=$((port + 1))
-    done
-done
-/benchmark/bin/vsock_bench roundtrip connect 2 9010 --size 64 --bytes 12800000 --fast
+matrix=$(/benchmark/bin/vsock_bench --matrix)
+[ -n "$matrix" ]
+while read -r mode host size bytes port; do
+    /benchmark/bin/vsock_bench "$mode" connect 2 "$port" --size "$size" --bytes "$bytes" --fast
+done <<EOF
+$matrix
+EOF
 echo 'VIRTIO-VSOCK-BENCH: PASS guest ALL'

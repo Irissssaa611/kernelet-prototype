@@ -1,6 +1,6 @@
 [package]
 workspace = ".."
-name = "typed_io_protocols"
+name = "typed-io-protocols"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,8 @@ workspace = true
 
 [features]
 default = []
-host = ["typed_io/host"]
-image = ["typed_io/image"]
+host = ["typed-io/host"]
+image = ["typed-io/image"]
 
 [dependencies]
-typed_io.workspace = true
+typed-io.workspace = true

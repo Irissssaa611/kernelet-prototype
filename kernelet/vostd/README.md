@@ -2,34 +2,15 @@
 
 vOSTD provides the OSTD API for kernels running as kernelets on Linux. Asterinas depends on the `vostd` package and registers the OSDK frame and heap allocators in [`aster-core`](../../kernel/core/src/vm/mod.rs). The teaching kernels use [`poc-ostd`](../poc/kernels/ostd/README.md) as `ostd`. It reexports vOSTD and registers the same allocators, so the [100-line kernel](../poc/kernels/hello/README.md) builds unchanged.
 
-vOSTD implements a subset of Asterinas's OSTD API. The shared frame and heap code provides the same allocation and ownership interfaces on both platforms. The `ostd::klet` module exposes kernelet-specific services and test hooks. The grant counters `total_frames`, `frames_in_use` and `peak_frames_in_use` in `ostd::mm::frame::allocator` are also vOSTD extensions.
+vOSTD implements a subset of Asterinas’s OSTD API. The shared frame and heap code provides the same allocation and ownership interfaces on both platforms. The `ostd::klet` module exposes kernelet-specific services and test hooks. The grant counters `total_frames`, `frames_in_use` and `peak_frames_in_use` in `ostd::mm::frame::allocator` are also vOSTD extensions.
 
-The image ABI (`src/abi.rs`) defines the service table, host entry points
-into the kernelet, boot arguments and shared records for virtual CPUs and
-address spaces. vOSTD calls the endovisor through the service table and
-never calls a Linux symbol directly.
+The image ABI (`src/abi.rs`) defines the service table, host entry points into the kernelet, boot arguments and shared records for virtual CPUs and address spaces. vOSTD calls the endovisor through the service table and never calls a Linux symbol directly.
 
-Linux supplies the page tables and flushes translations. vOSTD edits the
-leaf entries directly. It reuses OSTD's `VmReader` and `VmWriter` and calls
-the endovisor's `user_access` service for faultable user accesses.
-The task layer, scheduler interface, context switch and synchronization
-primitives also come from OSTD.
-The book explains vOSTD in [The kernelet ABI](../book/src/design/the-kernelet-abi.md),
-[Tasks and virtual CPUs](../book/src/design/tasks-and-virtual-cpus.md),
-[Virtual interrupts](../book/src/design/virtual-interrupts.md),
-[Sharing a processor politely](../book/src/design/sharing-a-processor-politely.md),
-and [What vOSTD adds on top](../book/src/design/what-vostd-adds-on-top.md).
+Linux supplies the page tables and flushes translations. vOSTD edits the leaf entries directly. It reuses OSTD’s `VmReader` and `VmWriter` and calls the endovisor’s `user_access` service for faultable user accesses. The task layer, scheduler interface, context switch and synchronization primitives also come from OSTD. The book explains vOSTD in [The kernelet ABI](../book/src/design/the-kernelet-abi.md), [Tasks and virtual CPUs](../book/src/design/tasks-and-virtual-cpus.md), [Virtual interrupts](../book/src/design/virtual-interrupts.md), [Sharing a processor politely](../book/src/design/sharing-a-processor-politely.md), and [What vOSTD adds on top](../book/src/design/what-vostd-adds-on-top.md).
 
 ## How it is built
 
-Never on its own: the top-level `make image` builds it together with one
-kernel proper (`KLET_KERNEL=hello`, the default) for `x86_64-unknown-none`,
-with `-Zbuild-std`, a static relocation model, the kernel code model and no
-red zone, and pre-links the result into the image, `.build/<kernel>.image`, a
-file of its own, which the holder registers as a kind and the endovisor loads
-and relocates. The endovisor publishes the task stack size and the bounds
-of each vCPU's bootstrap stack in the vCPU record. After the first task
-switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
+Never on its own: the top-level `make image` builds it together with one kernel proper (`KLET_KERNEL=hello`, the default) for `x86_64-unknown-none`, with `-Zbuild-std`, a static relocation model, the kernel code model and no red zone, and pre-links the result into the image, `.build/<kernel>.image`, a file of its own, which the holder registers as a kind and the endovisor loads and relocates. The endovisor publishes the task stack size and the bounds of each vCPU’s bootstrap stack in the vCPU record. After the first task switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 
 ## Files
 
@@ -40,6 +21,9 @@ switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 | `src/abi.rs` | the image ABI: `BootArgs`, `Services`, `EntryTable`, `VcpuRec`, `SpaceRec`, `MemStats`, `kernelet_entry_table` | [Kernelet ABI] |
 | `src/vcpu.rs` | finding the vCPU record without a call (`vrec`), the upcall stub `klet_virq_entry` and `klet_virq_body`, idle, kick, `vcpu_on_spin`; `publish_stack_limit`, which tells the endovisor the bound of the current kernelet stack | [Two stacks], [Tasks and virtual CPUs], [Virtual interrupts], [Processor sharing] |
 | `src/klet.rs` | test counters and the hook that makes `vm_alloc_page_tables` sleep | [vOSTD memory management], [Measurements] |
+| `src/typed_io.rs` | Raw TypedIO service and user-copy fault resolution | [TypedIO](../book/src/typedio/README.md) |
+| `src/irq/line.rs` | Virtual device-line ownership, callbacks, and transport cleanup | [TypedIO interrupts](../book/src/typedio/interrupts.md) |
+| `src/mm/dma.rs` | DMA-compatible storage over retained untyped frames | [Kernelet buffers](../book/src/typedio/kernelet-buffers.md) |
 | `src/console.rs` | `println!`, line-buffered onto the `log_write` service | [Kernelet ABI] |
 | `src/panic.rs`, `src/panic_dispatch.rs` | OSTD's shared panic API and the dispatcher to the kernel's handler; abort stops the sandbox | [Stopping a kernelet] |
 | `src/power.rs` | `poweroff`: the `stop` service | [Stopping a kernelet] |
@@ -90,3 +74,7 @@ switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 [Tenant memory]: ../book/src/design/tenant-memory-on-linux-page-tables.md
 [vOSTD memory management]: ../book/src/design/what-vostd-adds-on-top.md
 [Measurements]: ../book/src/design/what-it-costs.md
+
+TypedIO extensions include `ostd::typed_io`, the raw service and copy-fault boundary, and `ostd::typed_io::register_cleanup`, which connects transport cleanup to device IRQs and timer ticks.
+
+`build.rs` imports `KLET_VERSION` and generates IRQ/service constants from the TypedIO ABI source without a crate dependency on TypedIO.

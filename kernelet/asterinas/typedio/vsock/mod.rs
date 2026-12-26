@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+
 //! AF_VSOCK stream sockets over TypedIO control queues and host byte pipes.
+
 mod connected;
 mod transport;
 
@@ -9,7 +11,7 @@ use core::{
     time::Duration,
 };
 
-use connected::Connected;
+use connected::{Connected, Direction};
 pub(crate) use transport::init;
 use transport::{Binding, Driver};
 use typed_io_protocols::vsock::*;
@@ -27,7 +29,10 @@ use crate::{
                 GetSocketLevelOption, SetSocketLevelOption, SocketOptionSet, SocketTimeouts,
             },
         },
-        vsock::VsockSocketAddr,
+        vsock::{
+            VsockSocketAddr,
+            addr::{EPHEMERAL_PORT_START, VMADDR_CID_ANY, VMADDR_PORT_ANY},
+        },
     },
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
@@ -40,20 +45,23 @@ pub(crate) struct VsockStreamSocket {
     timeouts: SocketTimeouts,
     common: FileCommon,
 }
+
 struct Core {
     // Never acquire this mutex from pipe IRQ callbacks. Clone Connected before
     // doing I/O, leaving send and receive independently serialized.
     state: Mutex<State>,
     // Sticky across connection establishment; short I/O renews poll demand only.
-    polled: AtomicBool,
+    polled: Arc<AtomicBool>,
     pollee: Pollee,
     driver: Arc<Driver>,
 }
+
 struct State {
     binding: Option<Arc<Binding>>,
     phase: Phase,
     error: Option<Errno>,
 }
+
 enum Phase {
     Idle,
     Connecting,
@@ -64,6 +72,7 @@ enum Phase {
     },
     Failed,
 }
+
 impl Core {
     fn new(driver: Arc<Driver>) -> Arc<Self> {
         Arc::new(Self {
@@ -72,18 +81,20 @@ impl Core {
                 phase: Phase::Idle,
                 error: None,
             }),
-            polled: AtomicBool::new(false),
+            polled: Arc::new(AtomicBool::new(false)),
             pollee: Pollee::new(),
             driver,
         })
     }
+
     fn connected(&self) -> Result<Arc<Connected>> {
         let state = self.state.lock();
         match &state.phase {
-            Phase::Connected(c) => Ok(c.clone()),
+            Phase::Connected(connection) => Ok(connection.clone()),
             _ => Err(errno!(ENOTCONN, "the vsock socket is not connected")),
         }
     }
+
     fn fail(&self, error: Errno) {
         let mut state = self.state.lock();
         if matches!(state.phase, Phase::Connecting) {
@@ -94,6 +105,7 @@ impl Core {
         self.pollee
             .notify(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
     }
+
     fn events(&self) -> IoEvents {
         let state = self.state.lock();
         let mut events = if state.error.is_some() {
@@ -105,7 +117,7 @@ impl Core {
             Phase::Idle => events |= IoEvents::OUT | IoEvents::HUP,
             Phase::Connecting => (),
             Phase::Failed => events |= IoEvents::OUT | IoEvents::HUP,
-            Phase::Connected(c) => events |= c.events(),
+            Phase::Connected(connection) => events |= connection.events(),
             Phase::Listening { pending, .. } => {
                 if pending
                     .iter()
@@ -118,29 +130,36 @@ impl Core {
         events
     }
 }
+
 impl Drop for Core {
     fn drop(&mut self) {
-        self.driver.signal.notify();
+        // Let the control worker reap attempts whose socket has gone away.
+        self.driver.wake_worker();
     }
 }
+
 impl VsockStreamSocket {
     pub(crate) fn new(nonblocking: bool) -> Result<Arc<Self>> {
         let driver = transport::driver()
             .ok_or_else(|| errno!(EAFNOSUPPORT, "no TypedIO vsock attachment"))?;
         Ok(Self::from_core(Core::new(driver.clone()), nonblocking))
     }
+
     fn from_core(core: Arc<Core>, nonblocking: bool) -> Arc<Self> {
+        let options = SocketOptionSet::new_vsock_stream(core.driver.pipe_capacity());
         Arc::new(Self {
             core,
-            options: Mutex::new(SocketOptionSet::new_unix_stream()),
+            options: Mutex::new(options),
             timeouts: SocketTimeouts::new(),
             common: new_socket_common(nonblocking),
         })
     }
+
     fn bind_locked(&self, state: &mut State, port: u32) -> Result<()> {
         state.binding = Some(self.core.driver.bind(port)?);
         Ok(())
     }
+
     fn check_connect(&self) -> Result<()> {
         let mut state = self.core.state.lock();
         match state.phase {
@@ -153,15 +172,16 @@ impl VsockStreamSocket {
             }
         }
     }
+
     fn try_accept(&self, nonblocking: bool) -> Result<(Arc<dyn FileLike>, SocketAddr)> {
         let mut state = self.core.state.lock();
         let Phase::Listening { pending, .. } = &mut state.phase else {
             return Err(errno!(EINVAL, "the vsock socket is not listening"));
         };
-        pending.retain(|c| !matches!(c.state.lock().phase, Phase::Failed));
+        pending.retain(|connection| !matches!(connection.state.lock().phase, Phase::Failed));
         let index = pending
             .iter()
-            .position(|c| matches!(c.state.lock().phase, Phase::Connected(_)))
+            .position(|connection| matches!(connection.state.lock().phase, Phase::Connected(_)))
             .ok_or_else(|| errno!(EAGAIN, "no vsock connection ready to accept"))?;
         let core = pending.remove(index).unwrap();
         let peer = core.connected()?.peer;
@@ -169,6 +189,7 @@ impl VsockStreamSocket {
         Ok((Self::from_core(core, nonblocking), peer.into()))
     }
 }
+
 impl Pollable for VsockStreamSocket {
     fn poll(&self, mask: IoEvents, poller: Option<&mut PollHandle>) -> IoEvents {
         if poller.is_some() {
@@ -179,15 +200,17 @@ impl Pollable for VsockStreamSocket {
             .poll_with(mask, poller, || self.core.events())
     }
 }
+
 impl SocketPrivate for VsockStreamSocket {
     fn is_nonblocking(&self) -> bool {
         self.common.is_nonblocking()
     }
 }
+
 impl Socket for VsockStreamSocket {
     fn bind(&self, address: SocketAddr) -> Result<()> {
         let address = VsockSocketAddr::try_from(address)?;
-        if address.cid != u32::MAX && address.cid != self.core.driver.cid() {
+        if address.cid != VMADDR_CID_ANY && address.cid != self.core.driver.cid() {
             return Err(errno!(EADDRNOTAVAIL, "vsock CID is not local"));
         }
         if address.port != 0
@@ -201,6 +224,7 @@ impl Socket for VsockStreamSocket {
         }
         self.bind_locked(&mut state, address.port)
     }
+
     fn listen(&self, backlog: usize) -> Result<()> {
         let mut state = self.core.state.lock();
         let backlog = backlog.clamp(1, self.core.driver.max_flows());
@@ -215,7 +239,7 @@ impl Socket for VsockStreamSocket {
             _ => return Err(errno!(EINVAL, "the vsock socket is connected")),
         }
         if state.binding.is_none() {
-            self.bind_locked(&mut state, u32::MAX)?;
+            self.bind_locked(&mut state, VMADDR_PORT_ANY)?;
         }
         self.core
             .driver
@@ -227,9 +251,10 @@ impl Socket for VsockStreamSocket {
         self.core.pollee.invalidate();
         Ok(())
     }
+
     fn connect(&self, address: SocketAddr) -> Result<()> {
         let peer = VsockSocketAddr::try_from(address)?;
-        if peer.port == 0 || peer.port == u32::MAX || peer.cid == u32::MAX {
+        if peer.port == 0 || peer.port == VMADDR_PORT_ANY || peer.cid == VMADDR_CID_ANY {
             return Err(errno!(EINVAL, "invalid vsock peer address"));
         }
         {
@@ -247,7 +272,7 @@ impl Socket for VsockStreamSocket {
                 }
             }
             if state.binding.is_none() {
-                self.bind_locked(&mut state, u32::MAX)?;
+                self.bind_locked(&mut state, VMADDR_PORT_ANY)?;
             }
             let local = Address {
                 cid: ContextId(self.core.driver.cid()),
@@ -270,7 +295,7 @@ impl Socket for VsockStreamSocket {
         if self.is_nonblocking() {
             return Err(errno!(EINPROGRESS, "vsock connection started"));
         }
-        // The control worker also expires nonblocking attempts after 30 seconds.
+        // The control worker also expires nonblocking attempts after CONNECT_TIMEOUT.
         self.wait_events(IoEvents::OUT, self.timeouts.send_timeout().as_ref(), || {
             self.check_connect()
         })
@@ -282,14 +307,17 @@ impl Socket for VsockStreamSocket {
             }
         })
     }
+
     fn accept(&self, nonblocking: bool) -> Result<(Arc<dyn FileLike>, SocketAddr)> {
         self.block_on(IoEvents::IN, self.timeouts.recv_timeout(), || {
             self.try_accept(nonblocking)
         })
     }
+
     fn shutdown(&self, cmd: SockShutdownCmd) -> Result<()> {
         self.core.connected()?.shutdown(cmd)
     }
+
     fn addr(&self) -> Result<SocketAddr> {
         let state = self.core.state.lock();
         Ok(VsockSocketAddr {
@@ -298,15 +326,17 @@ impl Socket for VsockStreamSocket {
         }
         .into())
     }
+
     fn peer_addr(&self) -> Result<SocketAddr> {
         Ok(self.core.connected()?.peer.into())
     }
+
     fn get_option(&self, option: &mut dyn SocketOption) -> Result<()> {
         sock_option_mut!(match option {
             error @ SocketError => {
                 let mut state = self.core.state.lock();
                 let code = state.error.take().or_else(|| match &state.phase {
-                    Phase::Connected(c) => c.take_error(),
+                    Phase::Connected(connection) => connection.take_error(),
                     _ => None,
                 });
                 error.set(code.map(Error::new));
@@ -317,9 +347,11 @@ impl Socket for VsockStreamSocket {
         });
         self.options.lock().get_option(option, self)
     }
+
     fn set_option(&self, option: &dyn SocketOption) -> Result<()> {
         self.options.lock().set_option(option, self).map(|_| ())
     }
+
     fn sendmsg(
         &self,
         reader: &mut dyn MultiRead,
@@ -332,13 +364,14 @@ impl Socket for VsockStreamSocket {
         if !header.control_messages.is_empty() {
             return Err(errno!(EOPNOTSUPP, "vsock ancillary data is unsupported"));
         }
-        let c = self.core.connected()?;
-        c.wait_io(
-            true,
+        let connection = self.core.connected()?;
+        connection.wait_io(
+            Direction::Send {
+                remaining_bytes: reader.sum_lens(),
+            },
             self.is_nonblocking() || flags.contains(SendFlags::MSG_DONTWAIT),
             self.timeouts.send_timeout(),
-            reader.sum_lens(),
-            || c.send(reader, &self.core.polled),
+            || connection.send(reader),
         )
     }
 
@@ -347,38 +380,43 @@ impl Socket for VsockStreamSocket {
         writer: &mut dyn MultiWrite,
         flags: RecvFlags,
     ) -> Result<(RecvOutput, MessageHeader)> {
-        let c = self.core.connected()?;
+        let connection = self.core.connected()?;
         let peek = flags.contains(RecvFlags::MSG_PEEK);
-        let n = c.wait_io(
-            false,
+        let n = connection.wait_io(
+            Direction::Receive,
             self.is_nonblocking() || flags.contains(RecvFlags::MSG_DONTWAIT),
             self.timeouts.recv_timeout(),
-            1,
-            || c.recv(writer, peek, &self.core.polled),
+            || connection.recv(writer, peek),
         )?;
         Ok((
             RecvOutput::new_for_stream(n),
             MessageHeader::new(None, Vec::new()),
         ))
     }
+
     fn common(&self) -> &FileCommon {
         &self.common
     }
 }
+
 impl GetSocketLevelOption for VsockStreamSocket {
     fn socket_type(&self) -> SockType {
         SockType::SOCK_STREAM
     }
+
     fn socket_protocol(&self) -> Option<i32> {
         Some(0)
     }
+
     fn is_listening(&self) -> bool {
         matches!(self.core.state.lock().phase, Phase::Listening { .. })
     }
+
     fn socket_timeouts(&self) -> Option<&SocketTimeouts> {
         Some(&self.timeouts)
     }
 }
+
 impl SetSocketLevelOption for VsockStreamSocket {
     fn socket_timeouts(&self) -> Option<&SocketTimeouts> {
         Some(&self.timeouts)

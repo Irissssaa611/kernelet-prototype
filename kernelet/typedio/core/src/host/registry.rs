@@ -1,23 +1,59 @@
 // SPDX-License-Identifier: MPL-2.0
+
 //! Instance-scoped attachments, factory registration and service dispatch.
+
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     mem::size_of,
+    num::NonZeroUsize,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use super::{
     Mutex, SpinLock,
     queue::{self, AcceptedRequest, EncodeCx, Queue},
+    sync::LockClass,
     sys,
 };
 use crate::{Message, Protocol, TransferError, abi::*, wire_bytes};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+mod records {
+    use super::*;
+
+    /// # Safety
+    /// Implementors contain only initialized integer bytes, with no padding.
+    pub(in crate::host) unsafe trait AbiRecord: Copy + Sealed {}
+    pub trait Sealed {}
+    const _: () = assert!(size_of::<DeviceInfo>() == 40);
+    impl Sealed for DeviceInfo {}
+    // SAFETY: Integer-only C layout; asserted size equals the sum of field sizes.
+    unsafe impl AbiRecord for DeviceInfo {}
+    const _: () = assert!(size_of::<PopOut>() == MAX_METADATA_COPY);
+    impl Sealed for PopOut {}
+    // SAFETY: Integer-only C layout; asserted size equals the sum of field sizes.
+    unsafe impl AbiRecord for PopOut {}
+    const _: () = assert!(size_of::<PipeReservation>() == 24);
+    impl Sealed for PipeReservation {}
+    // SAFETY: Integer-only C layout; asserted size equals the sum of field sizes.
+    unsafe impl AbiRecord for PipeReservation {}
+    const _: () = assert!(size_of::<PipeReadiness>() == 16);
+    impl Sealed for PipeReadiness {}
+    // SAFETY: Integer-only C layout; asserted size equals the sum of field sizes.
+    unsafe impl AbiRecord for PipeReadiness {}
+    const _: () = assert!(size_of::<PipeCopy>() == 40);
+    impl Sealed for PipeCopy {}
+    // SAFETY: Integer-only C layout; asserted size equals the sum of field sizes.
+    unsafe impl AbiRecord for PipeCopy {}
+}
+
+use records::AbiRecord;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Caller {
     pub instance: u64,
     pub attachment: u32,
 }
+
 /// Handler runs inline in accepted order. It may start I/O, but must never wait
 /// for I/O or frontend progress. Use defer for blocking work. Destructors must be
 /// non-sleeping: the final reference can be released in interrupt context.
@@ -33,30 +69,36 @@ pub trait Backend<P: Protocol>: Send + Sync + 'static {
     fn cancelled(&self) {}
     fn detached(&self, _caller: Caller) {}
 }
+
 trait Dispatch: Send + Sync {
     fn dispatch(&self, queue: &Arc<Queue>, index: usize, bytes: &[u8]) -> Result<(), i32>;
     fn cancelled(&self);
     fn detached(&self, caller: Caller);
 }
+
 struct Typed<P: Protocol, B: Backend<P>> {
     backend: B,
     protocol: core::marker::PhantomData<fn() -> P>,
 }
+
 impl<P: Protocol, B: Backend<P>> Dispatch for Typed<P, B> {
-    fn dispatch(&self, q: &Arc<Queue>, index: usize, bytes: &[u8]) -> Result<(), i32> {
-        let message = queue::decode::<P>(q, bytes)?;
-        q.accept()?;
+    fn dispatch(&self, queue: &Arc<Queue>, index: usize, bytes: &[u8]) -> Result<(), i32> {
+        let message = queue::decode::<P>(queue, bytes)?;
+        queue.accept()?;
         self.backend
-            .handle(AcceptedRequest::new(message, Arc::clone(q), index));
+            .handle(AcceptedRequest::new(message, Arc::clone(queue), index));
         Ok(())
     }
+
     fn cancelled(&self) {
         self.backend.cancelled();
     }
+
     fn detached(&self, caller: Caller) {
         self.backend.detached(caller);
     }
 }
+
 pub struct Attachment {
     pub(super) id: u32,
     protocol: u64,
@@ -66,6 +108,7 @@ pub struct Attachment {
     queue_limit: usize,
     backend: Box<dyn Dispatch>,
 }
+
 impl Attachment {
     pub fn new<P: Protocol, B: Backend<P>>(
         id: u32,
@@ -84,7 +127,7 @@ impl Attachment {
         let wire = config
             .encode(&mut EncodeCx::default())
             .map_err(TransferError::errno)?;
-        let mut bytes = queue::reserve_vec(size_of::<<P::Config as Message>::Wire>())?;
+        let mut bytes = super::try_vec_with_capacity(size_of::<<P::Config as Message>::Wire>())?;
         bytes.extend_from_slice(wire_bytes::<P::Config>(&wire));
         Ok(Self {
             id,
@@ -107,31 +150,40 @@ impl Attachment {
     pub(super) fn cancelled(&self) {
         self.backend.cancelled();
     }
-    pub(super) fn dispatch(&self, q: &Arc<Queue>, i: usize, bytes: &[u8]) -> Result<(), i32> {
-        self.backend.dispatch(q, i, bytes)
+    pub(super) fn dispatch(&self, queue: &Arc<Queue>, i: usize, bytes: &[u8]) -> Result<(), i32> {
+        self.backend.dispatch(queue, i, bytes)
     }
 }
+
 /// Factory parameters are validated host UAPI data, never wire message pointers.
 pub type Factory = fn(attachment: u32, flags: u32, argument: u64) -> Result<Attachment, i32>;
-pub struct Registry {
-    factories: Vec<(u32, Factory)>,
+struct FactoryEntry {
+    kind: u32,
+    factory_fn: Factory,
 }
+
+pub struct Registry {
+    factories: Vec<FactoryEntry>,
+}
+
 impl Registry {
     pub fn new() -> Result<Self, i32> {
         Ok(Self {
-            factories: queue::reserve_vec(MAX_ATTACHMENTS)?,
+            factories: super::try_vec_with_capacity(MAX_ATTACHMENTS)?,
         })
     }
-    pub fn register(&mut self, kind: u32, factory: Factory) -> Result<(), i32> {
-        if self.factories.iter().any(|(k, _)| *k == kind) {
+
+    pub fn register(&mut self, kind: u32, factory_fn: Factory) -> Result<(), i32> {
+        if self.factories.iter().any(|entry| entry.kind == kind) {
             return Err(EINVAL);
         }
         if self.factories.len() == MAX_ATTACHMENTS {
             return Err(ENOSPC);
         }
-        self.factories.push((kind, factory));
+        self.factories.push(FactoryEntry { kind, factory_fn });
         Ok(())
     }
+
     pub fn attach(
         &self,
         instance: &Arc<Instance>,
@@ -139,36 +191,54 @@ impl Registry {
         flags: u32,
         argument: u64,
     ) -> Result<u32, i32> {
-        let factory = self
+        let factory_fn = self
             .factories
             .iter()
-            .find(|(k, _)| *k == kind)
+            .find(|entry| entry.kind == kind)
             .ok_or(EOPNOTSUPP)?
-            .1;
+            .factory_fn;
         let _setup = instance.setup.lock();
         let id = {
-            let s = instance.state.lock();
-            if s.detached {
+            let state = instance.state.lock();
+            if state.detached {
                 return Err(ESHUTDOWN);
             }
-            if s.attachments.len() == MAX_ATTACHMENTS {
+            if state.attachments.len() == MAX_ATTACHMENTS {
                 return Err(ENOSPC);
             }
-            s.attachments.len() as u32
+            state.attachments.len() as u32
         };
-        let attachment = Arc::try_new(factory(id, flags, argument)?).map_err(|_| ENOMEM)?;
+        let attachment = Arc::try_new(factory_fn(id, flags, argument)?).map_err(|_| ENOMEM)?;
         instance.state.lock().attachments.push(attachment);
         Ok(id)
     }
 }
+
 struct InstanceState {
     detached: bool,
     next_queue: u64,
     next_endpoint: u64,
     attachments: Vec<Arc<Attachment>>,
-    queues: Vec<(u64, Arc<Queue>)>,
+    queues: Vec<QueueEntry>,
 }
-type EndpointSlot = SpinLock<Option<(u64, Arc<super::pipe::Endpoint>, bool)>>;
+
+struct QueueEntry {
+    id: u64,
+    queue: Arc<Queue>,
+}
+
+struct EndpointEntry {
+    id: u64,
+    endpoint: Arc<super::pipe::Endpoint>,
+    is_published: bool,
+}
+
+type EndpointSlot = SpinLock<Option<EndpointEntry>>;
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Removal {
+    Close,
+    Rollback,
+}
 
 pub struct Instance {
     id: u64,
@@ -176,73 +246,91 @@ pub struct Instance {
     // need no shared routing lock to keep the C instance alive.
     service_handle: AtomicUsize,
     endpoints: Vec<EndpointSlot>,
-    // Lock order: queue state -> route -> C inst lock. Detach clears route before
-    // closing queues, and never calls backend code while holding any of these.
-    route: SpinLock<usize>,
+    // Lock hierarchy (an arrow permits nesting): setup/pop mutex -> queue state
+    // -> instance state -> endpoint slot -> pipe state -> route -> C grant/IRQ locks.
+    // Queue and instance state need not nest today. C inst->lock is NEVER acquired
+    // beneath any IRQ-disabling lock: guest copies run after dropping all of them.
+    // Allocation, backend callbacks, and host pipe notifiers run outside those
+    // spinlocks. Pipe notifiers remain bounded, allocation-free and non-sleeping;
+    // they must not reenter direction/router mutexes held by their caller.
+    // Detach clears route, drops setup/state, then closes queues and calls back.
+    route: SpinLock<Option<NonZeroUsize>>,
     setup: Mutex<()>,
     state: SpinLock<InstanceState>,
 }
+
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 impl Instance {
+    pub fn service(self: &Arc<Self>, vcpu: u32, op: u64, args: [u64; 4]) -> i64 {
+        self.service_result(vcpu, op, args)
+            .unwrap_or_else(|endpoint| -(endpoint as i64))
+    }
+
     /// # Safety
-    /// handle is a live klet_inst until detach returns; services stop before detach.
+    /// `handle` is a live `klet_inst` until detach returns. Before calling detach,
+    /// every carrier must stop: no service or access to a `PIPE_RESERVE` range may
+    /// remain in progress, and none may start afterwards.
     pub unsafe fn new(handle: usize) -> Result<Arc<Self>, i32> {
         let id = NEXT_INSTANCE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| EOVERFLOW)?;
-        let mut endpoints = queue::reserve_vec(MAX_ENDPOINTS)?;
+        let mut endpoints = super::try_vec_with_capacity(MAX_ENDPOINTS)?;
         for _ in 0..MAX_ENDPOINTS {
-            endpoints.push(SpinLock::new(None).map_err(TransferError::errno)?);
+            endpoints.push(SpinLock::new_with_class(None, LockClass::Endpoint)?);
         }
         Arc::try_new(Self {
             id,
             service_handle: AtomicUsize::new(handle),
             endpoints,
-            route: SpinLock::new(handle).map_err(TransferError::errno)?,
-            setup: Mutex::new(()).map_err(TransferError::errno)?,
-            state: SpinLock::new(InstanceState {
-                detached: false,
-                next_queue: 1,
-                next_endpoint: PIPE_SOURCE,
-                attachments: queue::reserve_vec(MAX_ATTACHMENTS)?,
-                queues: queue::reserve_vec(MAX_QUEUES)?,
-            })
-            .map_err(TransferError::errno)?,
+            route: SpinLock::new_with_class(NonZeroUsize::new(handle), LockClass::Route)?,
+            setup: Mutex::new_with_class((), LockClass::Setup)?,
+            state: SpinLock::new_with_class(
+                InstanceState {
+                    detached: false,
+                    next_queue: 1,
+                    next_endpoint: PIPE_SOURCE,
+                    attachments: super::try_vec_with_capacity(MAX_ATTACHMENTS)?,
+                    queues: super::try_vec_with_capacity(MAX_QUEUES)?,
+                },
+                LockClass::Instance,
+            )?,
         })
         .map_err(|_| ENOMEM)
     }
+
     pub fn id(&self) -> u64 {
         self.id
     }
+
     pub fn detach(&self) {
         let _setup = self.setup.lock();
-        *self.route.lock() = 0; // Synchronizes with every notification and pin.
+        *self.route.lock() = None; // Synchronizes with every notification and pin.
         self.service_handle.store(0, Ordering::Release);
         let (queues, attachments) = {
-            let mut s = self.state.lock();
-            if s.detached {
+            let mut state = self.state.lock();
+            if state.detached {
                 return;
             }
-            s.detached = true;
+            state.detached = true;
             (
-                core::mem::take(&mut s.queues),
-                core::mem::take(&mut s.attachments),
+                core::mem::take(&mut state.queues),
+                core::mem::take(&mut state.attachments),
             )
         };
         drop(_setup);
         for slot in &self.endpoints {
             let removed = slot.lock().take();
-            if let Some((_, endpoint, _)) = removed {
-                endpoint.revoke();
+            if let Some(entry) = removed {
+                entry.endpoint.revoke();
             }
         }
-        for (_, q) in &queues {
-            q.close();
+        for entry in &queues {
+            entry.queue.close();
         }
-        for a in &attachments {
-            a.backend.detached(Caller {
+        for args in &attachments {
+            args.backend.detached(Caller {
                 instance: self.id,
-                attachment: a.id,
+                attachment: args.id,
             });
         }
         // Break registry->queue->instance cycles; leases and completers survive.
@@ -251,35 +339,36 @@ impl Instance {
     }
     pub(super) fn notify(&self, vcpu: u32, line: u32) {
         let route = self.route.lock();
-        if *route != 0 {
-            // SAFETY: route serializes detach and keeps the live C record accessible.
-            unsafe { sys::tio_c_notify(*route, vcpu, line) }
+        if let Some(route) = *route {
+            // SAFETY: The route guard excludes detach during the bounded IRQ-safe call.
+            unsafe { sys::tio_c_notify(route.get(), vcpu, line) }
         }
     }
     pub(super) fn pin(
         &self,
         paddr: u64,
         len: u64,
-        max: u32,
         pages: &mut [usize],
     ) -> Result<usize, TransferError> {
+        let max = u32::try_from(pages.len()).map_err(|_| TransferError::Invalid)?;
         let route = self.route.lock();
-        if *route == 0 {
-            return Err(TransferError::Invalid);
-        }
+        let handle = route.ok_or(TransferError::Invalid)?;
         // SAFETY: output has max entries; the C shim bounds, validates, locks and pins.
-        let nr = unsafe { sys::tio_c_grant_pin(*route, paddr, len, max, pages.as_mut_ptr()) };
+        let nr = unsafe { sys::tio_c_grant_pin(handle.get(), paddr, len, max, pages.as_mut_ptr()) };
         if nr < 0 {
             Err(TransferError::Invalid)
         } else {
             Ok(nr as usize)
         }
     }
+
+    fn service_handle(&self) -> Result<usize, i32> {
+        NonZeroUsize::new(self.service_handle.load(Ordering::Acquire))
+            .map(NonZeroUsize::get)
+            .ok_or(ESHUTDOWN)
+    }
     pub(super) fn copy_from(&self, bytes: &mut [u8], ptr: u64) -> Result<(), i32> {
-        let route = self.service_handle.load(Ordering::Acquire);
-        if route == 0 {
-            return Err(ESHUTDOWN);
-        }
+        let route = self.service_handle()?;
         // SAFETY: The constructor requires services to stop before detach; this
         // synchronous caller retains the C instance. C checks ownership and faults.
         if unsafe { sys::tio_c_copy_from(route, bytes.as_mut_ptr(), ptr, bytes.len()) } == 0 {
@@ -288,11 +377,9 @@ impl Instance {
             Err(EFAULT)
         }
     }
+
     fn copy_to(&self, ptr: u64, bytes: &[u8]) -> Result<(), i32> {
-        let route = self.service_handle.load(Ordering::Acquire);
-        if route == 0 {
-            return Err(ESHUTDOWN);
-        }
+        let route = self.service_handle()?;
         // SAFETY: Services stop before detach by the constructor contract. C checks
         // destination ownership before a bounded nofault copy.
         if unsafe { sys::tio_c_copy_to(route, ptr, bytes.as_ptr(), bytes.len()) } == 0 {
@@ -301,41 +388,51 @@ impl Instance {
             Err(EFAULT)
         }
     }
-    pub(super) fn copy_to_record<T: Copy>(&self, ptr: u64, record: &T) -> Result<(), i32> {
+    pub(super) fn copy_to_record<T: AbiRecord>(&self, ptr: u64, record: &T) -> Result<(), i32> {
         self.copy_to_record_prefix(ptr, record, size_of::<T>())
     }
-    pub(super) fn copy_to_record_prefix<T: Copy>(
+    pub(super) fn copy_to_record_prefix<T: AbiRecord>(
         &self,
         ptr: u64,
         record: &T,
         len: usize,
     ) -> Result<(), i32> {
         assert!(len <= size_of::<T>());
-        // SAFETY: Only fully initialized, padding-free ABI records are used here.
+        // SAFETY: AbiRecord is sealed to integer-only, padding-free records audited above.
         let bytes =
             unsafe { core::slice::from_raw_parts((record as *const T).cast(), size_of::<T>()) };
         self.copy_to(ptr, &bytes[..len])
+    }
+
+    fn endpoint_slot(&self, id: u64) -> &EndpointSlot {
+        &self.endpoints[id as usize % MAX_ENDPOINTS]
     }
     pub(super) fn register_endpoint(
         self: &Arc<Self>,
         endpoint: Arc<super::pipe::Endpoint>,
     ) -> Result<u64, TransferError> {
-        let mut s = self.state.lock();
-        if s.detached {
+        // Declared before guards so a displaced host notifier drops after them.
+        let mut _notifier = None;
+        let mut state = self.state.lock();
+        if state.detached {
             return Err(TransferError::Invalid);
         }
         // Registration is cold and serialized. The low bits select a slot;
         // the entire monotonic ID is checked so a stale handle cannot reach reuse.
         for _ in 0..MAX_ENDPOINTS {
-            if s.next_endpoint >= i64::MAX as u64 {
+            if state.next_endpoint >= i64::MAX as u64 {
                 break;
             }
-            let id = s.next_endpoint;
-            s.next_endpoint += 1;
-            let mut slot = self.endpoints[id as usize % MAX_ENDPOINTS].lock();
+            let id = state.next_endpoint;
+            state.next_endpoint += 1;
+            let mut slot = self.endpoint_slot(id).lock();
             if slot.is_none() {
-                endpoint.transfer(self)?;
-                *slot = Some((id, endpoint, false));
+                _notifier = endpoint.transfer(self)?;
+                *slot = Some(EndpointEntry {
+                    id,
+                    endpoint,
+                    is_published: false,
+                });
                 return Ok(id);
             }
         }
@@ -343,225 +440,248 @@ impl Instance {
     }
     pub(super) fn publish_endpoints(&self, ids: &[u64]) {
         for id in ids {
-            let mut slot = self.endpoints[*id as usize % MAX_ENDPOINTS].lock();
-            if let Some(entry) = slot.as_mut().filter(|e| e.0 == *id) {
-                entry.2 = true;
+            let mut slot = self.endpoint_slot(*id).lock();
+            if let Some(entry) = slot.as_mut().filter(|endpoint| endpoint.id == *id) {
+                entry.is_published = true;
             }
         }
     }
-    pub(super) fn remove_endpoint(&self, id: u64, rollback: bool) {
+    pub(super) fn remove_endpoint(&self, id: u64, removal: Removal) {
         let removed = {
-            let mut slot = self.endpoints[id as usize % MAX_ENDPOINTS].lock();
-            if slot.as_ref().is_some_and(|e| e.0 == id) {
+            let mut slot = self.endpoint_slot(id).lock();
+            if slot.as_ref().is_some_and(|endpoint| endpoint.id == id) {
                 slot.take()
             } else {
                 None
             }
         };
-        if let Some((_, e, published)) = removed {
-            if !published {
-                e.abort_delivery();
+        if let Some(entry) = removed {
+            if !entry.is_published {
+                entry.endpoint.abort_delivery();
             }
-            if rollback {
-                e.rollback_transfer();
+            if removal == Removal::Rollback {
+                entry.endpoint.rollback_transfer();
             }
         }
     }
-    fn pipe_service(&self, vcpu: u32, op: u64, a: [u64; 4]) -> Result<i64, i32> {
-        if a[3] != 0 {
+
+    fn pipe_service(&self, vcpu: u32, op: u64, args: [u64; 4]) -> Result<i64, i32> {
+        if args[3] != 0 {
             return Err(EINVAL);
         }
-        let e = {
-            let slot = self.endpoints[a[0] as usize % MAX_ENDPOINTS].lock();
+        let endpoint = {
+            let slot = self.endpoint_slot(args[0]).lock();
             slot.as_ref()
-                .filter(|(id, _, published)| *id == a[0] && *published)
+                .filter(|entry| entry.id == args[0] && entry.is_published)
                 .ok_or(ENOENT)?
-                .1
+                .endpoint
                 .clone()
         };
-        if !matches!(op, PIPE_RESERVE | PIPE_COMMIT | PIPE_SET_INTEREST) && a[2] != 0 {
+        if !matches!(op, PIPE_RESERVE | PIPE_COMMIT | PIPE_REQUEST) && args[2] != 0 {
             return Err(EINVAL);
         }
         match op {
             PIPE_COPY => {
                 let mut bytes = [0u8; size_of::<PipeCopy>()];
-                self.copy_from(&mut bytes, a[1])?;
+                self.copy_from(&mut bytes, args[1])?;
                 // SAFETY: PipeCopy contains only initialized integer fields.
                 let mut out =
                     unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<PipeCopy>()) };
-                e.copy_tenant(&mut out)?;
-                self.copy_to_record(a[1], &out)?;
+                endpoint.copy_tenant(&mut out)?;
+                self.copy_to_record(args[1], &out)?;
                 Ok(0)
             }
             PIPE_RESERVE => {
-                let reservation = e.reserve(usize::try_from(a[1]).map_err(|_| EINVAL)?)?;
+                let reservation =
+                    endpoint.reserve(usize::try_from(args[1]).map_err(|_| EINVAL)?)?;
                 let out = reservation.unwrap_or_default();
-                if let Err(error) = self.copy_to_record(a[2], &out) {
+                if let Err(error) = self.copy_to_record(args[2], &out) {
                     if reservation.is_some() {
-                        let _ = e.finish(out.token, 0, true);
+                        let _ = endpoint.cancel(out.token);
                     }
                     return Err(error);
                 }
                 Ok(i64::from(reservation.is_some()))
             }
             PIPE_COMMIT => {
-                e.finish(a[1], usize::try_from(a[2]).map_err(|_| EINVAL)?, false)?;
+                endpoint.commit(args[1], usize::try_from(args[2]).map_err(|_| EINVAL)?)?;
                 Ok(0)
             }
             PIPE_CANCEL => {
-                e.finish(a[1], 0, true)?;
+                endpoint.cancel(args[1])?;
                 Ok(0)
             }
-            PIPE_SET_INTEREST => {
-                e.set_interest(
-                    u32::try_from(a[1]).map_err(|_| EINVAL)?,
-                    usize::try_from(a[2]).map_err(|_| EINVAL)?,
+            PIPE_REQUEST => {
+                endpoint.request(
+                    u32::try_from(args[1]).map_err(|_| EINVAL)?,
+                    usize::try_from(args[2]).map_err(|_| EINVAL)?,
                     vcpu,
                 )?;
                 Ok(0)
             }
             PIPE_READINESS => {
-                self.copy_to_record(a[1], &e.readiness())?;
+                self.copy_to_record(args[1], &endpoint.readiness())?;
                 Ok(0)
             }
-            PIPE_CLOSE if a[1] == 0 => {
-                e.close_idle()?;
-                self.remove_endpoint(a[0], false);
+            PIPE_CLOSE if args[1] == 0 => {
+                endpoint.close_idle()?;
+                self.remove_endpoint(args[0], Removal::Close);
                 Ok(0)
             }
-            BIND_IRQ => e.bind(a[1], vcpu),
-            TAKE_EVENTS if a[1] == 0 => Ok(e.take_events() as i64),
-            TAKE_EVENTS if a[1] == 1 => Ok(e.take_events_rearm(vcpu) as i64),
-            REARM if a[1] == 0 => Ok(i64::from(e.rearm(vcpu))),
+            BIND_IRQ => endpoint.bind(args[1], vcpu).map(|()| 0),
+            TAKE_EVENTS if args[1] == TAKE_EVENTS_DISARM => Ok(endpoint.take_events() as i64),
+            TAKE_EVENTS if args[1] == TAKE_EVENTS_REARM => {
+                Ok(endpoint.take_events_rearm(vcpu) as i64)
+            }
+            REARM if args[1] == REARM_CHECK => Ok(i64::from(endpoint.rearm(vcpu))),
             _ => Err(EINVAL),
         }
     }
-    pub fn service(self: &Arc<Self>, vcpu: u32, op: u64, a: [u64; 4]) -> i64 {
-        self.service_result(vcpu, op, a)
-            .unwrap_or_else(|e| -(e as i64))
-    }
-    fn service_result(self: &Arc<Self>, vcpu: u32, op: u64, a: [u64; 4]) -> Result<i64, i32> {
+
+    fn service_result(self: &Arc<Self>, vcpu: u32, op: u64, args: [u64; 4]) -> Result<i64, i32> {
         match op {
-            DISCOVER => {
-                if a[3] != 0 {
-                    return Err(EINVAL);
-                }
-                let s = self.state.lock();
-                let attachment = s
-                    .attachments
+            DISCOVER => self.discover(args),
+            GET_CONFIG => self.get_config(args),
+            OPEN_QUEUE => self.open_queue(args),
+            PIPE_RESERVE | PIPE_COMMIT | PIPE_CANCEL | PIPE_REQUEST | PIPE_CLOSE
+            | PIPE_READINESS | PIPE_COPY => self.pipe_service(vcpu, op, args),
+            BIND_IRQ | TAKE_EVENTS | REARM if args[0] & PIPE_SOURCE != 0 => {
+                self.pipe_service(vcpu, op, args)
+            }
+            _ => self.queue_service(vcpu, op, args),
+        }
+    }
+
+    fn discover(self: &Arc<Self>, args: [u64; 4]) -> Result<i64, i32> {
+        if args[3] != 0 {
+            return Err(EINVAL);
+        }
+        let state = self.state.lock();
+        let attachment = state
+            .attachments
+            .iter()
+            .filter(|v| v.protocol == args[0])
+            .nth(usize::try_from(args[1]).map_err(|_| EINVAL)?)
+            .ok_or(ENOENT)?;
+        let info = DeviceInfo {
+            attachment: attachment.id,
+            abi_version: VERSION,
+            digests: attachment.digests,
+            config_len: attachment.config.len() as u32,
+            reserved: 0,
+        };
+        drop(state);
+        self.copy_to_record(args[2], &info)?;
+        Ok(0)
+    }
+
+    fn get_config(self: &Arc<Self>, args: [u64; 4]) -> Result<i64, i32> {
+        if args[3] != 0 {
+            return Err(EINVAL);
+        }
+        let state = self.state.lock();
+        let attachment = state
+            .attachments
+            .iter()
+            .find(|v| v.id as u64 == args[0])
+            .ok_or(ENOENT)?;
+        if args[2] != attachment.config.len() as u64 {
+            return Err(EINVAL);
+        }
+        let attachment = Arc::clone(attachment);
+        drop(state);
+        self.copy_to(args[1], &attachment.config)?;
+        Ok(0)
+    }
+
+    fn open_queue(self: &Arc<Self>, args: [u64; 4]) -> Result<i64, i32> {
+        if args[2] != 0 || args[3] != 0 {
+            return Err(EINVAL);
+        }
+        let _setup = self.setup.lock();
+        let mut bytes = [0u8; size_of::<QueueOptions>()];
+        self.copy_from(&mut bytes, args[1])?;
+        // SAFETY: QueueOptions consists only of initialized integer fields.
+        let options = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<QueueOptions>()) };
+        let (attachment, id) = {
+            let state = self.state.lock();
+            if state.detached {
+                return Err(ESHUTDOWN);
+            }
+            let attachment = state
+                .attachments
+                .iter()
+                .find(|v| v.id as u64 == args[0])
+                .ok_or(ENOENT)?;
+            if state.queues.len() == MAX_QUEUES
+                || state
+                    .queues
                     .iter()
-                    .filter(|v| v.protocol == a[0])
-                    .nth(usize::try_from(a[1]).map_err(|_| EINVAL)?)
-                    .ok_or(ENOENT)?;
-                let info = DeviceInfo {
-                    attachment: attachment.id,
-                    abi_version: VERSION,
-                    digests: attachment.digests,
-                    config_len: attachment.config.len() as u32,
-                    reserved: 0,
-                };
-                self.copy_to_record(a[2], &info)?;
+                    .filter(|entry| entry.queue.caller.attachment == attachment.id)
+                    .count()
+                    >= attachment.queue_limit
+            {
+                return Err(ENOSPC);
+            }
+            if state.next_queue >= PIPE_SOURCE {
+                return Err(EOVERFLOW);
+            }
+            (Arc::clone(attachment), state.next_queue)
+        };
+        let queue = Queue::new(Arc::clone(self), attachment, options)?;
+        let mut state = self.state.lock();
+        state.queues.push(QueueEntry { id, queue });
+        state.next_queue += 1;
+        Ok(id as i64)
+    }
+
+    fn queue_service(self: &Arc<Self>, vcpu: u32, op: u64, args: [u64; 4]) -> Result<i64, i32> {
+        let queue = {
+            let state = self.state.lock();
+            Arc::clone(
+                &state
+                    .queues
+                    .iter()
+                    .find(|entry| entry.id == args[0])
+                    .ok_or(ENOENT)?
+                    .queue,
+            )
+        };
+        let uses_a2 = matches!(op, SUBMIT | POP);
+        let uses_a3 = op == SUBMIT;
+        if (!uses_a2 && args[2] != 0) || (!uses_a3 && args[3] != 0) {
+            return Err(EINVAL);
+        }
+        match op {
+            SUBMIT => queue.submit(args[1], args[2], args[3]),
+            POP => queue.pop(args[1], queue::PopMode::try_from(args[2])?),
+            CANCEL => queue.cancel(args[1]).map(|()| 0),
+            BIND_IRQ => queue.bind(args[1], vcpu).map(|()| 0),
+            CLOSE_QUEUE if args[1] == 0 => {
+                queue.close();
                 Ok(0)
             }
-            GET_CONFIG => {
-                if a[3] != 0 {
-                    return Err(EINVAL);
+            TAKE_EVENTS if args[1] == TAKE_EVENTS_DISARM => Ok(i64::from(queue.take_events())),
+            REARM => Ok(i64::from(
+                queue.rearm(vcpu, queue::RearmMode::try_from(args[1])?),
+            )),
+            RETIRE_QUEUE if args[1] == 0 => {
+                if !queue.is_retirable() {
+                    return Err(EBUSY);
                 }
-                let s = self.state.lock();
-                let attachment = s
-                    .attachments
-                    .iter()
-                    .find(|v| v.id as u64 == a[0])
-                    .ok_or(ENOENT)?;
-                if a[2] != attachment.config.len() as u64 {
-                    return Err(EINVAL);
-                }
-                self.copy_to(a[1], &attachment.config)?;
-                Ok(0)
-            }
-            OPEN_QUEUE => {
-                if a[2] != 0 || a[3] != 0 {
-                    return Err(EINVAL);
-                }
-                let _setup = self.setup.lock();
-                let mut bytes = [0u8; size_of::<QueueOptions>()];
-                self.copy_from(&mut bytes, a[1])?;
-                // SAFETY: QueueOptions consists only of initialized integer fields.
-                let options =
-                    unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<QueueOptions>()) };
-                let (attachment, id) = {
-                    let s = self.state.lock();
-                    if s.detached {
-                        return Err(ESHUTDOWN);
-                    }
-                    let attachment = s
-                        .attachments
+                let removed = {
+                    let mut state = self.state.lock();
+                    let i = state
+                        .queues
                         .iter()
-                        .find(|v| v.id as u64 == a[0])
+                        .position(|entry| entry.id == args[0])
                         .ok_or(ENOENT)?;
-                    if s.queues.len() == MAX_QUEUES
-                        || s.queues
-                            .iter()
-                            .filter(|(_, q)| q.caller.attachment == attachment.id)
-                            .count()
-                            >= attachment.queue_limit
-                    {
-                        return Err(ENOSPC);
-                    }
-                    if s.next_queue >= PIPE_SOURCE {
-                        return Err(EOVERFLOW);
-                    }
-                    (Arc::clone(attachment), s.next_queue)
+                    state.queues.swap_remove(i)
                 };
-                let q = Queue::new(Arc::clone(self), attachment, options)?;
-                let mut s = self.state.lock();
-                s.queues.push((id, q));
-                s.next_queue += 1;
-                Ok(id as i64)
+                drop(removed);
+                Ok(0)
             }
-            PIPE_RESERVE | PIPE_COMMIT | PIPE_CANCEL | PIPE_SET_INTEREST | PIPE_CLOSE
-            | PIPE_READINESS | PIPE_COPY => self.pipe_service(vcpu, op, a),
-            BIND_IRQ | TAKE_EVENTS | REARM if a[0] & PIPE_SOURCE != 0 => {
-                self.pipe_service(vcpu, op, a)
-            }
-            _ => {
-                let q = {
-                    let s = self.state.lock();
-                    Arc::clone(&s.queues.iter().find(|(id, _)| *id == a[0]).ok_or(ENOENT)?.1)
-                };
-                if op != SUBMIT && ((op != POP && a[2] != 0) || a[3] != 0) {
-                    return Err(EINVAL);
-                }
-                match op {
-                    SUBMIT => q.submit(a[1], a[2], a[3]),
-                    POP if a[2] <= 1 => q.pop(a[1], a[2] == 1),
-                    CANCEL => q.cancel(a[1]),
-                    BIND_IRQ => q.bind(a[1], vcpu),
-                    CLOSE_QUEUE if a[1] == 0 => {
-                        q.close();
-                        Ok(0)
-                    }
-                    TAKE_EVENTS if a[1] == 0 => Ok(q.take_events()),
-                    REARM if a[1] <= 1 => Ok(q.rearm(vcpu, a[1] == 1)),
-                    RETIRE_QUEUE if a[1] == 0 => {
-                        if !q.retired() {
-                            return Err(EBUSY);
-                        }
-                        let removed = {
-                            let mut s = self.state.lock();
-                            let i = s
-                                .queues
-                                .iter()
-                                .position(|(id, _)| *id == a[0])
-                                .ok_or(ENOENT)?;
-                            s.queues.swap_remove(i)
-                        };
-                        drop(removed);
-                        Ok(0)
-                    }
-                    _ => Err(EINVAL),
-                }
-            }
+            _ => Err(EINVAL),
         }
     }
 }

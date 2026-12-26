@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Two control queues, bounded admission, and attachment-wide attempt sequencing.
+
+//! The TypedIO vsock control driver.
+//! Driver manages handshakes and control messages for VsockStreamSocket.
+
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,16 +20,20 @@ use crate::{
     },
 };
 
+/// Receive and transmit request credits per control queue.
 const DEPTH: usize = 32;
+/// Bounded control backlog, including replies and resets for admitted flows.
 const COMMAND_LIMIT: usize = 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+// Match the native vsock transport and Linux default connection timeout.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 static DRIVER: Once<Arc<Driver>> = Once::new();
 
-pub(super) struct Signal {
+pub(super) struct WorkerWakeup {
     pending: AtomicBool,
     wait: WaitQueue,
 }
-impl Signal {
+
+impl WorkerWakeup {
     pub(super) fn notify(&self) {
         self.pending.store(true, Ordering::Release);
         self.wait.wake_one();
@@ -35,12 +42,14 @@ impl Signal {
 pub(super) struct Binding {
     pub(super) port: u32,
 }
+
 struct Attempt {
     message: VsockControlMessage,
     socket: Weak<Core>,
     listener: Option<Weak<Core>>,
     deadline: Duration,
 }
+
 struct Registry {
     ports: BTreeMap<u32, Weak<Binding>>,
     listeners: BTreeMap<u32, Weak<Core>>,
@@ -52,7 +61,7 @@ struct Registry {
 pub(super) struct Driver {
     config: VsockConfig,
     registry: Mutex<Registry>,
-    pub(super) signal: Arc<Signal>,
+    signal: Arc<WorkerWakeup>,
 }
 pub(super) fn driver() -> Option<&'static Arc<Driver>> {
     DRIVER.get()
@@ -67,11 +76,25 @@ pub(crate) fn init() {
     };
     let config = *device.config();
     assert!(
-        config.cid >= 3
-            && config.attempt_epoch != 0
-            && config.max_flows <= 128
-            && config.max_control_queues >= 2
-            && config.max_control_queue_depth >= DEPTH as u32
+        config.cid >= typed_io::abi::VSOCK_FIRST_GUEST_CID
+            && config.cid != typed_io::abi::VSOCK_CID_ANY,
+        "TypedIO vsock: invalid guest CID"
+    );
+    assert!(
+        config.attempt_epoch != 0,
+        "TypedIO vsock: zero attempt epoch"
+    );
+    assert!(
+        config.max_flows > 0 && config.max_flows <= typed_io::abi::VSOCK_DEFAULT_MAX_FLOWS,
+        "TypedIO vsock: too many flows"
+    );
+    assert!(
+        config.max_control_queues == VSOCK_CONTROL_QUEUES,
+        "TypedIO vsock: two control queues required"
+    );
+    assert!(
+        config.max_control_queue_depth >= DEPTH as u32,
+        "TypedIO vsock: insufficient control depth"
     );
     let options = QueueOptions {
         depth: DEPTH as u32,
@@ -91,10 +114,10 @@ pub(crate) fn init() {
             listeners: BTreeMap::new(),
             attempts: Vec::with_capacity(config.max_flows as usize),
             commands: VecDeque::with_capacity(COMMAND_LIMIT),
-            next_port: 49152,
+            next_port: EPHEMERAL_PORT_START,
             next_attempt: 1,
         }),
-        signal: Arc::new(Signal {
+        signal: Arc::new(WorkerWakeup {
             pending: AtomicBool::new(true),
             wait: WaitQueue::new(),
         }),
@@ -113,7 +136,15 @@ pub(crate) fn init() {
     );
     ThreadOptions::new(move || run(driver, rx, tx, line)).spawn();
 }
+
 impl Driver {
+    pub(super) fn wake_worker(&self) {
+        self.signal.notify();
+    }
+    pub(super) fn pipe_capacity(&self) -> u32 {
+        self.config.pipe_capacity
+    }
+
     pub(super) fn cid(&self) -> u32 {
         self.config.cid
     }
@@ -121,27 +152,33 @@ impl Driver {
         self.config.max_flows as usize
     }
     pub(super) fn bind(&self, requested: u32) -> Result<Arc<Binding>> {
-        let mut r = self.registry.lock();
-        r.ports.retain(|_, p| p.strong_count() != 0);
-        if r.ports.len() >= self.max_flows() {
+        let mut registry = self.registry.lock();
+        registry
+            .ports
+            .retain(|_, binding| binding.strong_count() != 0);
+        if registry.ports.len() >= self.max_flows() {
             return Err(errno!(ENOBUFS, "too many vsock bindings"));
         }
-        let port = if requested == u32::MAX || requested == 0 {
+        let port = if requested == VMADDR_PORT_ANY || requested == 0 {
             loop {
-                let p = r.next_port;
-                r.next_port = if p == u32::MAX - 1 { 49152 } else { p + 1 };
-                if !r.ports.contains_key(&p) {
-                    break p;
+                let port = registry.next_port;
+                registry.next_port = if port == VMADDR_PORT_ANY - 1 {
+                    EPHEMERAL_PORT_START
+                } else {
+                    port + 1
+                };
+                if !registry.ports.contains_key(&port) {
+                    break port;
                 }
             }
         } else {
             requested
         };
-        if r.ports.contains_key(&port) {
+        if registry.ports.contains_key(&port) {
             return Err(errno!(EADDRINUSE, "vsock port is in use"));
         }
         let binding = Arc::new(Binding { port });
-        r.ports.insert(port, Arc::downgrade(&binding));
+        registry.ports.insert(port, Arc::downgrade(&binding));
         Ok(binding)
     }
     pub(super) fn listen(&self, port: u32, socket: &Arc<Core>) {
@@ -151,12 +188,12 @@ impl Driver {
             .insert(port, Arc::downgrade(socket));
     }
     pub(super) fn connect(&self, socket: &Arc<Core>, flow: Flow) -> Result<()> {
-        let mut r = self.registry.lock();
-        if r.attempts.len() >= self.max_flows() || r.commands.len() == COMMAND_LIMIT {
+        let mut registry = self.registry.lock();
+        if registry.attempts.len() >= self.max_flows() || registry.commands.len() == COMMAND_LIMIT {
             return Err(errno!(ENOBUFS, "vsock connection admission exhausted"));
         }
-        let sequence = r.next_attempt;
-        r.next_attempt = sequence
+        let sequence = registry.next_attempt;
+        registry.next_attempt = sequence
             .checked_add(1)
             .ok_or_else(|| errno!(EOVERFLOW, "vsock attempt space exhausted"))?;
         let message = VsockControlMessage {
@@ -164,7 +201,7 @@ impl Driver {
             attempt: AttemptId(((self.config.attempt_epoch as u64) << 32) | sequence as u64),
             kind: VsockControlKind::ConnectOffer,
         };
-        r.attempts.push(Attempt {
+        registry.attempts.push(Attempt {
             message,
             socket: Arc::downgrade(socket),
             listener: None,
@@ -172,154 +209,140 @@ impl Driver {
         });
         // Allocate the sequence and queue its offer under the same lock: the host
         // requires strictly increasing offers even with concurrent connect calls.
-        r.commands.push_back(message);
-        drop(r);
+        registry.commands.push_back(message);
+        drop(registry);
         self.signal.notify();
         Ok(())
     }
-    pub(super) fn command(&self, m: VsockControlMessage) {
-        let mut r = self.registry.lock();
+    pub(super) fn queue_control(&self, message: VsockControlMessage) {
+        let mut registry = self.registry.lock();
         // Only bounded control processing generates these commands. External
         // callers can enqueue at most one offer per admitted attempt.
         assert!(
-            r.commands.len() < COMMAND_LIMIT,
+            registry.commands.len() < COMMAND_LIMIT,
             "TypedIO vsock control backlog overflow"
         );
-        r.commands.push_back(m);
-        drop(r);
+        registry.commands.push_back(message);
+        drop(registry);
         self.signal.notify();
     }
+
     fn finish_attempt(&self, flow: Flow, attempt: AttemptId) -> Option<Attempt> {
-        let mut r = self.registry.lock();
-        let index = r
-            .attempts
-            .iter()
-            .position(|a| a.message.flow == flow.reverse() && a.message.attempt == attempt)?;
-        Some(r.attempts.swap_remove(index))
+        let mut registry = self.registry.lock();
+        let index = registry.attempts.iter().position(|pending_attempt| {
+            pending_attempt.message.flow == flow.reverse()
+                && pending_attempt.message.attempt == attempt
+        })?;
+        Some(registry.attempts.swap_remove(index))
     }
-    fn failed(&self, flow: Flow, attempt: AttemptId, error: Errno) {
-        if let Some(a) = self.finish_attempt(flow, attempt) {
-            if let Some(socket) = a.socket.upgrade() {
+
+    fn fail_attempt(&self, flow: Flow, attempt: AttemptId, error: Errno) {
+        if let Some(pending_attempt) = self.finish_attempt(flow, attempt) {
+            if let Some(socket) = pending_attempt.socket.upgrade() {
                 socket.fail(error);
             }
-            if let Some(parent) = a.listener.and_then(|p| p.upgrade()) {
+            if let Some(parent) = pending_attempt.listener.and_then(|parent| parent.upgrade()) {
                 parent.pollee.notify(IoEvents::IN);
             }
         }
     }
-    fn event(self: &Arc<Self>, event: VsockEvent) {
+
+    fn handle_event(self: &Arc<Self>, event: VsockEvent) {
         match event {
-            VsockEvent::Control(m) if m.kind == VsockControlKind::ConnectOffer => self.offer(m),
+            VsockEvent::Control(message) if message.kind == VsockControlKind::ConnectOffer => {
+                self.handle_offer(message)
+            }
             VsockEvent::Established {
                 flow,
                 attempt,
                 tx,
                 rx,
-            } => {
-                let a = self.finish_attempt(flow, attempt);
-                let socket = a.as_ref().and_then(|a| a.socket.upgrade());
-                if let Some(socket) = socket {
-                    let peer = VsockSocketAddr {
-                        cid: flow.source.cid.0,
-                        port: flow.source.port.0,
-                    };
-                    match Connected::new(
-                        tx,
-                        rx,
-                        socket.pollee.clone(),
-                        peer,
-                        self.clone(),
-                        VsockControlMessage {
-                            flow: flow.reverse(),
-                            attempt,
-                            kind: VsockControlKind::Shutdown(ShutdownDirection::Both),
-                        },
-                    ) {
-                        Ok(c) => {
-                            let mut state = socket.state.lock();
-                            if matches!(state.phase, Phase::Connecting) {
-                                state.phase = Phase::Connected(c);
-                            }
-                            drop(state);
-                            socket.pollee.notify(IoEvents::OUT);
-                        }
-                        Err(_) => {
-                            socket.fail(Errno::ENOBUFS);
-                            self.command(VsockControlMessage {
-                                flow: flow.reverse(),
-                                attempt,
-                                kind: VsockControlKind::Reset,
-                            });
-                        }
-                    }
-                    if let Some(parent) = a.and_then(|a| a.listener).and_then(|p| p.upgrade()) {
-                        parent.pollee.notify(IoEvents::IN);
-                    }
-                } else {
-                    // Dropping undeliverable roles closes both directions. Reset
-                    // also retires a stale pending route and informs the peer.
-                    drop((tx, rx));
-                    self.command(VsockControlMessage {
-                        flow: flow.reverse(),
-                        attempt,
-                        kind: VsockControlKind::Reset,
-                    });
-                }
-            }
+            } => self.on_established(flow, attempt, tx, rx),
             VsockEvent::Failed {
                 flow,
                 attempt,
                 error,
-            } => self.failed(flow, attempt, errno(error)),
+            } => self.fail_attempt(flow, attempt, errno(error)),
             _ => (),
         }
     }
-    fn offer(self: &Arc<Self>, m: VsockControlMessage) {
+
+    fn reset(&self, flow: Flow, attempt: AttemptId) {
+        self.queue_control(VsockControlMessage {
+            flow: flow.reverse(),
+            attempt,
+            kind: VsockControlKind::Reset,
+        });
+    }
+
+    fn on_established(
+        self: &Arc<Self>,
+        flow: Flow,
+        attempt: AttemptId,
+        tx: typed_io::Producer,
+        rx: typed_io::Consumer,
+    ) {
+        let pending_attempt = self.finish_attempt(flow, attempt);
+        let socket = pending_attempt
+            .as_ref()
+            .and_then(|pending_attempt| pending_attempt.socket.upgrade());
+        let Some(socket) = socket else {
+            // Closing undeliverable roles also releases the peer route.
+            drop((tx, rx));
+            self.reset(flow, attempt);
+            return;
+        };
+        let peer = VsockSocketAddr {
+            cid: flow.source.cid.0,
+            port: flow.source.port.0,
+        };
+        match Connected::new(
+            tx,
+            rx,
+            socket.pollee.clone(),
+            socket.polled.clone(),
+            peer,
+            self.clone(),
+            VsockControlMessage {
+                flow: flow.reverse(),
+                attempt,
+                kind: VsockControlKind::Shutdown(ShutdownDirection::Both),
+            },
+        ) {
+            Ok(connection) => {
+                let mut state = socket.state.lock();
+                if matches!(state.phase, Phase::Connecting) {
+                    state.phase = Phase::Connected(connection);
+                }
+                drop(state);
+                socket.pollee.notify(IoEvents::OUT);
+            }
+            Err(_) => {
+                socket.fail(Errno::ENOBUFS);
+                self.reset(flow, attempt);
+            }
+        }
+        if let Some(parent) = pending_attempt
+            .and_then(|pending_attempt| pending_attempt.listener)
+            .and_then(|parent| parent.upgrade())
+        {
+            parent.pollee.notify(IoEvents::IN);
+        }
+    }
+
+    fn handle_offer(self: &Arc<Self>, message: VsockControlMessage) {
         let listener = self
             .registry
             .lock()
             .listeners
-            .get(&m.flow.destination.port.0)
+            .get(&message.flow.destination.port.0)
             .and_then(Weak::upgrade);
         let accepted = listener
             .as_ref()
-            .and_then(|listener| {
-                let mut state = listener.state.lock();
-                let binding = state.binding.clone();
-                let Phase::Listening { backlog, pending } = &mut state.phase else {
-                    return None;
-                };
-                pending.retain(|s| !matches!(s.state.lock().phase, Phase::Failed));
-                if pending.len() >= *backlog {
-                    return None;
-                }
-                let child = Core::new(self.clone());
-                {
-                    let mut child_state = child.state.lock();
-                    child_state.binding = binding;
-                    child_state.phase = Phase::Connecting;
-                }
-                let mut r = self.registry.lock();
-                if r.attempts.len() >= self.max_flows() {
-                    return None;
-                }
-                r.attempts.push(Attempt {
-                    message: VsockControlMessage {
-                        flow: m.flow.reverse(),
-                        attempt: m.attempt,
-                        kind: VsockControlKind::ConnectAccept,
-                    },
-                    socket: Arc::downgrade(&child),
-                    listener: Some(Arc::downgrade(listener)),
-                    deadline: MonotonicClock::get().read_time() + CONNECT_TIMEOUT,
-                });
-                pending.push_back(child);
-                Some(())
-            })
-            .is_some();
-        self.command(VsockControlMessage {
-            flow: m.flow.reverse(),
-            attempt: m.attempt,
+            .is_some_and(|listener| self.admit(listener, &message));
+        self.queue_control(VsockControlMessage {
+            flow: message.flow.reverse(),
+            attempt: message.attempt,
             kind: if accepted {
                 VsockControlKind::ConnectAccept
             } else {
@@ -327,34 +350,70 @@ impl Driver {
             },
         });
     }
+
+    fn admit(self: &Arc<Self>, listener: &Arc<Core>, message: &VsockControlMessage) -> bool {
+        let mut state = listener.state.lock();
+        let binding = state.binding.clone();
+        let Phase::Listening { backlog, pending } = &mut state.phase else {
+            return false;
+        };
+        pending.retain(|socket| !matches!(socket.state.lock().phase, Phase::Failed));
+        if pending.len() >= *backlog {
+            return false;
+        }
+        let child = Core::new(self.clone());
+        {
+            let mut child_state = child.state.lock();
+            child_state.binding = binding;
+            child_state.phase = Phase::Connecting;
+        }
+        let mut registry = self.registry.lock();
+        if registry.attempts.len() >= self.max_flows() {
+            return false;
+        }
+        registry.attempts.push(Attempt {
+            message: VsockControlMessage {
+                flow: message.flow.reverse(),
+                attempt: message.attempt,
+                kind: VsockControlKind::ConnectAccept,
+            },
+            socket: Arc::downgrade(&child),
+            listener: Some(Arc::downgrade(listener)),
+            deadline: MonotonicClock::get().read_time() + CONNECT_TIMEOUT,
+        });
+        pending.push_back(child);
+        true
+    }
+
     fn expire(&self) {
         let now = MonotonicClock::get().read_time();
         loop {
             let expired = {
-                let mut r = self.registry.lock();
-                r.listeners.retain(|_, s| s.strong_count() != 0);
-                let Some(i) = r
-                    .attempts
-                    .iter()
-                    .position(|a| a.deadline <= now || a.socket.strong_count() == 0)
-                else {
+                let mut registry = self.registry.lock();
+                registry
+                    .listeners
+                    .retain(|_, socket| socket.strong_count() != 0);
+                let Some(i) = registry.attempts.iter().position(|pending_attempt| {
+                    pending_attempt.deadline <= now || pending_attempt.socket.strong_count() == 0
+                }) else {
                     break;
                 };
-                r.attempts.swap_remove(i)
+                registry.attempts.swap_remove(i)
             };
-            if let Some(s) = expired.socket.upgrade() {
-                s.fail(Errno::ETIMEDOUT);
+            if let Some(socket) = expired.socket.upgrade() {
+                socket.fail(Errno::ETIMEDOUT);
             }
-            if let Some(p) = expired.listener.and_then(|p| p.upgrade()) {
-                p.pollee.notify(IoEvents::IN);
+            if let Some(parent) = expired.listener.and_then(|parent| parent.upgrade()) {
+                parent.pollee.notify(IoEvents::IN);
             }
-            self.command(VsockControlMessage {
+            self.queue_control(VsockControlMessage {
                 kind: VsockControlKind::Reset,
                 ..expired.message
             });
         }
     }
 }
+
 fn errno(error: VsockError) -> Errno {
     match error {
         VsockError::Refused | VsockError::BacklogFull => Errno::ECONNREFUSED,
@@ -365,6 +424,7 @@ fn errno(error: VsockError) -> Errno {
         VsockError::Invalid => Errno::EINVAL,
     }
 }
+
 fn run(driver: Arc<Driver>, rx: Queue<VsockProtocol>, tx: Queue<VsockProtocol>, _irq: IrqLine) {
     let signal = driver.signal.clone();
     let timer =
@@ -379,13 +439,14 @@ fn run(driver: Arc<Driver>, rx: Queue<VsockProtocol>, tx: Queue<VsockProtocol>, 
                 .swap(false, Ordering::AcqRel)
                 .then_some(())
         });
+        // Acknowledge causes before draining both control queues.
         rx.take_events();
         tx.take_events();
         for _ in 0..DEPTH {
             let Some(done) = tx.try_pop_completion() else {
                 break;
             };
-            let m = sends[done.tag.0 as usize]
+            let message = sends[done.tag.0 as usize]
                 .take()
                 .expect("untracked vsock control reply");
             let error = match done.result {
@@ -394,25 +455,27 @@ fn run(driver: Arc<Driver>, rx: Queue<VsockProtocol>, tx: Queue<VsockProtocol>, 
                 _ => Some(Errno::EIO),
             };
             if let Some(error) = error {
-                driver.failed(m.flow.reverse(), m.attempt, error);
+                driver.fail_attempt(message.flow.reverse(), message.attempt, error);
             }
         }
+        // Deliver incoming connection events.
         for _ in 0..DEPTH {
             let Some(done) = rx.try_pop_completion() else {
                 break;
             };
             receives[done.tag.0 as usize] = false;
             match done.result {
-                Ok(VsockReply::Event(e)) => driver.event(e),
-                other => {
-                    let _ = other;
-                    ostd::error!(
-                        "TypedIO vsock receive-event completion failed; expiring pending connections"
-                    );
+                Ok(VsockReply::Event(e)) => driver.handle_event(e),
+                Err(error) => {
+                    ostd::error!("TypedIO vsock receive-event completion failed: {:?}", error)
                 }
+                Ok(_) => ostd::error!("TypedIO vsock receive-event returned an unexpected reply"),
             }
         }
+        // Retire timed-out or abandoned handshakes.
         driver.expire();
+
+        // Maintain the receive credits independently of queued commands.
         for (tag, posted) in receives.iter_mut().enumerate() {
             if *posted {
                 continue;
@@ -423,20 +486,21 @@ fn run(driver: Arc<Driver>, rx: Queue<VsockProtocol>, tx: Queue<VsockProtocol>, 
                 Err(e) => panic!("vsock receive submission failed: {:?}", e.error),
             }
         }
+        // Submit control commands in their accepted order.
         for (tag, pending) in sends.iter_mut().enumerate() {
             if pending.is_some() {
                 continue;
             }
-            let Some(m) = driver.registry.lock().commands.pop_front() else {
+            let Some(message) = driver.registry.lock().commands.pop_front() else {
                 break;
             };
-            match tx.try_submit(VsockRequest::SendControl(m), RequestTag(tag as u64)) {
-                Ok(_) => *pending = Some(m),
+            match tx.try_submit(VsockRequest::SendControl(message), RequestTag(tag as u64)) {
+                Ok(_) => *pending = Some(message),
                 Err(e) if e.error == TransferError::WouldBlock => {
-                    driver.registry.lock().commands.push_front(m);
+                    driver.registry.lock().commands.push_front(message);
                     break;
                 }
-                Err(_) => driver.failed(m.flow.reverse(), m.attempt, Errno::EIO),
+                Err(_) => driver.fail_attempt(message.flow.reverse(), message.attempt, Errno::EIO),
             }
         }
         // Arm only the earliest pending handshake. Established traffic and idle
@@ -446,7 +510,7 @@ fn run(driver: Arc<Driver>, rx: Queue<VsockProtocol>, tx: Queue<VsockProtocol>, 
             .lock()
             .attempts
             .iter()
-            .map(|a| a.deadline)
+            .map(|pending_attempt| pending_attempt.deadline)
             .min();
         let mut timer_guard = timer.lock();
         if let Some(deadline) = deadline {

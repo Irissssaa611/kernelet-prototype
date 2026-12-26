@@ -502,7 +502,14 @@ static long klet_dev_ioctl(struct file *file, unsigned int cmd,
 	}
 }
 
+// Reject access until every fallible module-initialization step has succeeded.
+static int klet_dev_open(struct inode *inode, struct file *file)
+{
+	return READ_ONCE(THIS_MODULE->state) == MODULE_STATE_LIVE ? 0 : -ENODEV;
+}
+
 static const struct file_operations klet_dev_fops = {
+	.open = klet_dev_open,
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = klet_dev_ioctl,
 	.llseek = noop_llseek,
@@ -575,6 +582,11 @@ static int __init klet_init(void)
 	klet_sched_init();
 	register_binfmt(&klet_format);
 	err = misc_register(&klet_misc);
+	if (!err) {
+		err = klet_typedio_vsock_init();
+		if (err)
+			misc_deregister(&klet_misc);
+	}
 	if (err) {
 		unregister_binfmt(&klet_format);
 		klet_sched_exit();
@@ -597,6 +609,7 @@ static void __exit klet_exit(void)
 	struct klet_totals *t = &klet_totals;
 	int i;
 
+	klet_typedio_vsock_exit();
 	klet_typedio_exit();
 	misc_deregister(&klet_misc);
 	unregister_binfmt(&klet_format);

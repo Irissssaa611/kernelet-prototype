@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+
 #[path = "../../core/tests/support/mod.rs"]
 mod support;
 use std::sync::{
@@ -17,18 +18,50 @@ use typed_io_protocols::vsock::*;
 struct Wake(AtomicUsize);
 impl Notifier for Wake {
     fn notify(&self) {
+        support::assert_unlocked();
         self.0.fetch_add(1, Ordering::Relaxed);
     }
 }
+
 fn wake() -> Arc<dyn Notifier> {
     Arc::new(Wake(AtomicUsize::new(0)))
 }
+
 fn address(cid: u32, port: u32) -> Address {
     Address {
         cid: ContextId(cid),
         port: Port(port),
     }
 }
+
+// The generated records are deliberately accessed only here: native host
+// decoding cannot materialize guest endpoint handles into host Producer/Consumer.
+fn config_epoch(config: &<VsockConfig as Message>::Wire) -> u64 {
+    u64::from(u32::from_le_bytes(config.v0_f5)) << 32
+}
+
+fn established_endpoints(reply: &<VsockReply as Message>::Wire) -> (u64, u64) {
+    assert_eq!(u32::from_le_bytes(reply.tag), 1, "expected Event reply");
+    assert_eq!(
+        u32::from_le_bytes(reply.v1_f0.tag),
+        1,
+        "expected Established event"
+    );
+    (
+        u64::from_le_bytes(reply.v1_f0.v1_f2),
+        u64::from_le_bytes(reply.v1_f0.v1_f3),
+    )
+}
+
+fn assert_control_event(reply: &<VsockReply as Message>::Wire) {
+    assert_eq!(u32::from_le_bytes(reply.tag), 1, "expected Event reply");
+    assert_eq!(
+        u32::from_le_bytes(reply.v1_f0.tag),
+        0,
+        "expected Control event"
+    );
+}
+
 #[test]
 fn host_stream_backlog_nonblock_half_close_and_poll() {
     let r = Router::new().unwrap();
@@ -37,12 +70,15 @@ fn host_stream_backlog_nonblock_half_close_and_poll() {
     r.listen(server, 1).unwrap();
     assert!(matches!(r.accept(server, wake()), Err(EAGAIN)));
     let client = r.open(wake()).unwrap();
-    r.connect(client, address(2, 8000)).unwrap();
+    r.connect(client, address(HOST_CID, 8000)).unwrap();
     let refused = r.open(wake()).unwrap();
-    assert_eq!(r.connect(refused, address(2, 8000)), Err(111));
+    assert_eq!(
+        r.connect(refused, address(HOST_CID, 8000)),
+        Err(ECONNREFUSED)
+    );
     r.close(refused);
     let (peer, name) = r.accept(server, wake()).unwrap();
-    assert_eq!(name.cid.0, 2);
+    assert_eq!(name.cid.0, HOST_CID);
     let tx = r.connected(client).unwrap();
     let rx = r.connected(peer).unwrap();
     let bytes = vec![0x52u8; 65536];
@@ -57,24 +93,25 @@ fn host_stream_backlog_nonblock_half_close_and_poll() {
         }
     }
     assert_eq!(filled, DEFAULT_PIPE_CAPACITY);
-    assert_eq!(tx.poll() & 4, 0);
+    assert_eq!(tx.poll() & POLLOUT, 0);
     for _ in 0..filled / bytes.len() {
         assert_eq!(rx.read(out.as_mut_ptr() as u64, out.len()), Ok(out.len()));
         assert!(out == bytes, "stream bytes differ");
     }
-    assert_ne!(tx.poll() & 4, 0);
+    assert_ne!(tx.poll() & POLLOUT, 0);
     assert_eq!(tx.write(bytes.as_ptr() as u64, 3), Ok(3));
     r.shutdown(client, ShutdownDirection::Send).unwrap();
     assert_eq!(tx.write(bytes.as_ptr() as u64, 1), Err(EPIPE));
     assert_eq!(rx.read(out.as_mut_ptr() as u64, 10), Ok(3));
     assert_eq!(rx.read(out.as_mut_ptr() as u64, 10), Ok(0));
-    assert_ne!(rx.poll() & 0x2000, 0);
+    assert_ne!(rx.poll() & POLLRDHUP, 0);
     r.close(client);
     assert_eq!(rx.write(bytes.as_ptr() as u64, 1), Err(EPIPE));
     r.close(peer);
     r.close(server);
     eprintln!("PASS vsock host backlog/nonblock/throughput/half-close/poll");
 }
+
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static ROUTER: std::sync::Mutex<Option<Arc<Router>>> = std::sync::Mutex::new(None);
 fn factory(id: u32, _: u32, cid: u64) -> Result<typed_io::host::Attachment, i32> {
@@ -85,6 +122,7 @@ fn factory(id: u32, _: u32, cid: u64) -> Result<typed_io::host::Attachment, i32>
         .unwrap()
         .attachment(id, VsockConfig::new(cid as u32))
 }
+
 fn open_queue(i: &Arc<Instance>) -> u64 {
     let o = QueueOptions {
         depth: 16,
@@ -101,6 +139,7 @@ fn open_queue(i: &Arc<Instance>) -> u64 {
     assert!(q > 0, "open: {q}");
     q as u64
 }
+
 fn submit(i: &Arc<Instance>, q: u64, r: VsockRequest, tag: u64) {
     let w = r.encode(&mut EncodeCx::default()).unwrap();
     let bytes = wire_bytes::<VsockRequest>(&w);
@@ -111,12 +150,14 @@ fn submit(i: &Arc<Instance>, q: u64, r: VsockRequest, tag: u64) {
     );
     assert!(result > 0, "submit: {result}");
 }
+
 fn pop(i: &Arc<Instance>, q: u64) -> PopOut {
     let mut out = PopOut::default();
     assert_eq!(i.service(0, POP, [q, &mut out as *mut _ as u64, 0, 0]), 1);
     assert_eq!(out.error, 0);
     out
 }
+
 #[test]
 fn image_handshake_transfer_service_and_detach_reset() {
     let _test = TEST_LOCK.lock().unwrap();
@@ -126,9 +167,12 @@ fn image_handshake_transfer_service_and_detach_reset() {
     // SAFETY: MockHost lives through detach and every test service.
     let instance = unsafe { Instance::new(&*mock as *const _ as usize) }.unwrap();
     let mut registry = Registry::new().unwrap();
-    registry.register(4, factory).unwrap();
-    registry.attach(&instance, 4, 0, 3).unwrap();
-    assert!(matches!(router.attachment(9, VsockConfig::new(3)), Err(98)));
+    registry.register(DEVICE_VSOCK, factory).unwrap();
+    registry.attach(&instance, DEVICE_VSOCK, 0, 3).unwrap();
+    assert!(matches!(
+        router.attachment(9, VsockConfig::new(3)),
+        Err(EADDRINUSE)
+    ));
     let mut config_bytes = [0u8; core::mem::size_of::<<VsockConfig as Message>::Wire>()];
     assert_eq!(
         instance.service(
@@ -144,7 +188,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
         0
     );
     let config = wire_from_bytes::<VsockConfig>(&config_bytes).unwrap();
-    let epoch = (u32::from_le_bytes(config.v0_f5) as u64) << 32;
+    let epoch = config_epoch(&config);
     let listener = router.open(wake()).unwrap();
     router.bind(listener, 8000).unwrap();
     router.listen(listener, 2).unwrap();
@@ -153,7 +197,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
     submit(&instance, receive, VsockRequest::ReceiveEvent, 1);
     let flow = Flow {
         source: address(3, 5000),
-        destination: address(2, 8000),
+        destination: address(HOST_CID, 8000),
     };
     submit(
         &instance,
@@ -169,10 +213,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
     assert_eq!(u32::from_le_bytes(sent.reply[..4].try_into().unwrap()), 0);
     let event = pop(&instance, receive);
     let w = wire_from_bytes::<VsockReply>(&event.reply[..event.reply_len as usize]).unwrap();
-    // Derived enum wire fields are stable, public plain data. Established tx/rx
-    // are the last two eight-byte fields in the nested event variant.
-    let tx = u64::from_le_bytes(w.v1_f0.v1_f2);
-    let rx = u64::from_le_bytes(w.v1_f0.v1_f3);
+    let (tx, rx) = established_endpoints(&w);
     assert_ne!(tx & PIPE_SOURCE, 0);
     assert_ne!(rx & PIPE_SOURCE, 0);
     let (peer, _) = router.accept(listener, wake()).unwrap();
@@ -202,7 +243,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
     let mut copied = PipeCopy {
         address: b"fast".as_ptr() as u64,
         len: 4,
-        flags: 1,
+        flags: PIPE_COPY_PRODUCE,
         ..Default::default()
     };
     assert_eq!(
@@ -219,7 +260,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
     let mut copied = PipeCopy {
         address: out.as_mut_ptr() as u64,
         len: 4,
-        flags: 2,
+        flags: PIPE_COPY_PEEK,
         ..Default::default()
     };
     assert_eq!(
@@ -242,7 +283,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
     let mut copied = PipeCopy {
         address: 0,
         len: 4,
-        flags: 1,
+        flags: PIPE_COPY_PRODUCE,
         ..Default::default()
     };
     assert_eq!(
@@ -269,7 +310,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
     let mock_b = Box::new(support::MockHost::new());
     // SAFETY: This mock outlives the second instance and its service calls.
     let instance_b = unsafe { Instance::new(&*mock_b as *const _ as usize) }.unwrap();
-    registry.attach(&instance_b, 4, 0, 4).unwrap();
+    registry.attach(&instance_b, DEVICE_VSOCK, 0, 4).unwrap();
     let send_b = open_queue(&instance_b);
     let receive_b = open_queue(&instance_b);
     let cross = Flow {
@@ -290,7 +331,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
     pop(&instance, send);
     let offer = pop(&instance_b, receive_b);
     let offer = wire_from_bytes::<VsockReply>(&offer.reply[..offer.reply_len as usize]).unwrap();
-    assert_eq!(u32::from_le_bytes(offer.v1_f0.tag), 0);
+    assert_control_event(&offer);
     submit(
         &instance_b,
         send_b,
@@ -308,8 +349,8 @@ fn image_handshake_transfer_service_and_detach_reset() {
     let b = pop(&instance_b, receive_b);
     let a = wire_from_bytes::<VsockReply>(&a.reply[..a.reply_len as usize]).unwrap();
     let b = wire_from_bytes::<VsockReply>(&b.reply[..b.reply_len as usize]).unwrap();
-    let a_tx = u64::from_le_bytes(a.v1_f0.v1_f2);
-    let b_rx = u64::from_le_bytes(b.v1_f0.v1_f3);
+    let a_tx = established_endpoints(&a).0;
+    let b_rx = established_endpoints(&b).1;
     let mut claim = PipeReservation::default();
     assert_eq!(
         instance.service(0, PIPE_RESERVE, [a_tx, 3, &mut claim as *mut _ as u64, 0]),
@@ -345,13 +386,13 @@ fn image_handshake_transfer_service_and_detach_reset() {
         ),
         0
     );
-    assert_ne!(readiness.flags & 2, 0);
+    assert_ne!(readiness.flags & READY_RESET, 0);
     eprintln!("PASS vsock kernelet-to-kernelet handshake/data/detach");
     submit(&instance, receive, VsockRequest::ReceiveEvent, 5);
     pop(&instance, receive); // Failed event from detaching CID 4.
     let abandoned = Flow {
         source: address(3, 5002),
-        destination: address(2, 8000),
+        destination: address(HOST_CID, 8000),
     };
     submit(
         &instance,
@@ -365,11 +406,12 @@ fn image_handshake_transfer_service_and_detach_reset() {
     );
     pop(&instance, send);
     submit(&instance, receive, VsockRequest::ReceiveEvent, 7);
+    let unpublished_endpoint = PIPE_SOURCE + 4;
     assert_eq!(
         instance.service(
             0,
             PIPE_READINESS,
-            [PIPE_SOURCE + 4, &mut readiness as *mut _ as u64, 0, 0]
+            [unpublished_endpoint, &mut readiness as *mut _ as u64, 0, 0]
         ),
         -(ENOENT as i64)
     );
@@ -384,7 +426,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
         instance.service(
             0,
             PIPE_READINESS,
-            [PIPE_SOURCE + 4, &mut readiness as *mut _ as u64, 0, 0]
+            [unpublished_endpoint, &mut readiness as *mut _ as u64, 0, 0]
         ),
         -(ENOENT as i64)
     );
@@ -393,7 +435,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
     let mut copied = PipeCopy {
         address: b"last".as_ptr() as u64,
         len: 4,
-        flags: 1,
+        flags: PIPE_COPY_PRODUCE,
         ..Default::default()
     };
     assert_eq!(
@@ -403,11 +445,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
     assert_eq!(copied.bytes, 4);
     assert_eq!(instance.service(0, BIND_IRQ, [tx, 42, 0, 0]), 0);
     assert_eq!(
-        instance.service(
-            0,
-            PIPE_SET_INTEREST,
-            [tx, PIPE_SPACE_AVAILABLE as u64, 1, 0]
-        ),
+        instance.service(0, PIPE_REQUEST, [tx, PIPE_SPACE_AVAILABLE as u64, 1, 0]),
         0
     );
     assert!(instance.service(0, TAKE_EVENTS, [tx, 0, 0, 0]) >= 0);
@@ -420,7 +458,7 @@ fn image_handshake_transfer_service_and_detach_reset() {
     eprintln!("PASS pipe retirement clears IRQ route before peer drains buffered data");
     instance.detach();
     assert_eq!(host.read(out.as_mut_ptr() as u64, 4), Err(ECONNRESET));
-    assert_ne!(host.poll() & 8, 0);
+    assert_ne!(host.poll() & POLLERR, 0);
     router.close(peer);
     router.close(listener);
     *ROUTER.lock().unwrap() = None;
@@ -437,7 +475,7 @@ fn host_notifications_are_demand_driven_in_both_directions() {
     r.bind(listener, 9000).unwrap();
     r.listen(listener, 4).unwrap();
     let a_id = r.open(a_wake.clone()).unwrap();
-    r.connect(a_id, address(2, 9000)).unwrap();
+    r.connect(a_id, address(HOST_CID, 9000)).unwrap();
     assert_eq!(listener_wake.0.load(Ordering::Relaxed), 0);
     assert_eq!(a_wake.0.load(Ordering::Relaxed), 0);
     let (b_id, _) = r.accept(listener, b_wake.clone()).unwrap();
@@ -453,7 +491,7 @@ fn host_notifications_are_demand_driven_in_both_directions() {
     assert_eq!(a_wake.0.load(Ordering::Relaxed), 0);
     assert_eq!(b_wake.0.load(Ordering::Relaxed), 0);
     // A poller and blocked reader share demand, without duplicating publication.
-    assert_eq!(b.poll() & 1, 0);
+    assert_eq!(b.poll() & POLLIN, 0);
     b.request(1, false).unwrap();
     assert_eq!(a.write(b"data".as_ptr() as u64, 4), Ok(4));
     assert_eq!(b_wake.0.load(Ordering::Relaxed), 1);
@@ -465,7 +503,7 @@ fn host_notifications_are_demand_driven_in_both_directions() {
     b.request(1, false).unwrap();
     assert_eq!(b_wake.0.load(Ordering::Relaxed), 2);
     assert_eq!(b.read(out.as_mut_ptr() as u64, 4), Ok(4));
-    assert_eq!(b.poll() & 1, 0); // Level poll installs the next request.
+    assert_eq!(b.poll() & POLLIN, 0); // Level poll installs the next request.
     a.request(1, false).unwrap();
     std::thread::scope(|scope| {
         scope.spawn(|| assert_eq!(a.write(b"abcd".as_ptr() as u64, 4), Ok(4)));
@@ -488,7 +526,7 @@ fn host_writer_threshold_and_listener_poll_are_one_shot() {
     r.listen(listener, 4).unwrap();
     assert_eq!(r.poll(listener), 0);
     let a_id = r.open(writer_wake.clone()).unwrap();
-    r.connect(a_id, address(2, 9001)).unwrap();
+    r.connect(a_id, address(HOST_CID, 9001)).unwrap();
     assert_eq!(listener_wake.0.load(Ordering::Relaxed), 1);
     let (b_id, _) = r.accept(listener, wake()).unwrap();
     let a = r.connected(a_id).unwrap();
@@ -509,12 +547,12 @@ fn host_writer_threshold_and_listener_poll_are_one_shot() {
     assert_eq!(writer_wake.0.load(Ordering::Relaxed), 2);
     // A successful accept on a polled listener requests the next connection edge.
     let c_id = r.open(wake()).unwrap();
-    r.connect(c_id, address(2, 9001)).unwrap();
+    r.connect(c_id, address(HOST_CID, 9001)).unwrap();
     assert_eq!(listener_wake.0.load(Ordering::Relaxed), 2);
     let (d_id, _) = r.accept(listener, wake()).unwrap();
     assert!(matches!(r.accept(listener, wake()), Err(EAGAIN)));
     let e_id = r.open(wake()).unwrap();
-    r.connect(e_id, address(2, 9001)).unwrap();
+    r.connect(e_id, address(HOST_CID, 9001)).unwrap();
     assert_eq!(listener_wake.0.load(Ordering::Relaxed), 3);
     let (f_id, _) = r.accept(listener, wake()).unwrap();
     for id in [a_id, b_id, c_id, d_id, e_id, f_id, listener] {
@@ -536,7 +574,7 @@ fn check_image_notifications(
         (PIPE_DATA_AVAILABLE, u64::MAX),
     ] {
         assert_eq!(
-            instance.service(0, PIPE_SET_INTEREST, [rx, mask as u64, threshold, 0]),
+            instance.service(0, PIPE_REQUEST, [rx, mask as u64, threshold, 0]),
             -(EINVAL as i64)
         );
     }
@@ -544,7 +582,7 @@ fn check_image_notifications(
     assert_eq!(host.write(b"a".as_ptr() as u64, 1), Ok(1));
     assert_eq!(mock.notification_count(), baseline);
     assert_eq!(
-        instance.service(0, PIPE_SET_INTEREST, [rx, PIPE_DATA_AVAILABLE as u64, 2, 0]),
+        instance.service(0, PIPE_REQUEST, [rx, PIPE_DATA_AVAILABLE as u64, 2, 0]),
         0
     );
     assert_eq!(mock.notification_count(), baseline);
@@ -575,7 +613,7 @@ fn check_image_notifications(
             scope.spawn(|| {
                 barrier.wait();
                 assert_eq!(
-                    instance.service(0, PIPE_SET_INTEREST, [rx, PIPE_DATA_AVAILABLE as u64, 1, 0]),
+                    instance.service(0, PIPE_REQUEST, [rx, PIPE_DATA_AVAILABLE as u64, 1, 0]),
                     0
                 );
             });
@@ -620,12 +658,12 @@ fn short_io_requests_only_after_poll_and_listener_accept_rearms() {
     // Register while already readable: accept must request the next edge too.
     let client_wake = Arc::new(Wake(AtomicUsize::new(0)));
     let client = r.open(client_wake.clone()).unwrap();
-    r.connect(client, address(2, 8000)).unwrap();
-    assert_eq!(r.poll(listener), 0x41);
+    r.connect(client, address(HOST_CID, 8000)).unwrap();
+    assert_eq!(r.poll(listener), (POLLIN | POLLRDNORM));
     let (peer, _) = r.accept(listener, wake()).unwrap();
     let next = r.open(wake()).unwrap();
     let before = listener_wake.0.load(Ordering::Relaxed);
-    r.connect(next, address(2, 8000)).unwrap();
+    r.connect(next, address(HOST_CID, 8000)).unwrap();
     assert_eq!(listener_wake.0.load(Ordering::Relaxed), before + 1);
     let (next_peer, _) = r.accept(listener, wake()).unwrap();
     r.close(next);
@@ -654,7 +692,7 @@ fn short_io_requests_only_after_poll_and_listener_accept_rearms() {
 
     // Poll while readable, consume a short read, then publish new data.
     p.write(bytes.as_ptr() as u64, 1).unwrap();
-    assert_eq!(r.poll(client), 0x145);
+    assert_eq!(r.poll(client), (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM));
     assert_eq!(c.read(out.as_mut_ptr() as u64, 2), Ok(1));
     let before = client_wake.0.load(Ordering::Relaxed);
     p.write(bytes.as_ptr() as u64, 1).unwrap();
@@ -715,7 +753,7 @@ fn poll_reports_all_shutdown_combinations_and_reset() {
         r.bind(listener, 8000).unwrap();
         r.listen(listener, 1).unwrap();
         let client = r.open(wake()).unwrap();
-        r.connect(client, address(2, 8000)).unwrap();
+        r.connect(client, address(HOST_CID, 8000)).unwrap();
         let (peer, _) = r.accept(listener, wake()).unwrap();
         let c = r.connected(client).unwrap();
         // Full TX makes OUT depend solely on terminal state.
@@ -733,15 +771,23 @@ fn poll_reports_all_shutdown_combinations_and_reset() {
         }
         let tx_closed = bits & 3 != 0;
         let rx_closed = bits & 12 != 0;
-        let expected = if tx_closed { 0x104 } else { 0 }
-            | if rx_closed { 0x2041 } else { 0 }
-            | if tx_closed && rx_closed { 0x10 } else { 0 };
+        let expected = if tx_closed { POLLOUT | POLLWRNORM } else { 0 }
+            | if rx_closed {
+                POLLIN | POLLRDNORM | POLLRDHUP
+            } else {
+                0
+            }
+            | if tx_closed && rx_closed { POLLHUP } else { 0 };
         assert_eq!(c.poll(), expected, "shutdown bits {bits}");
         if tx_closed {
             assert_eq!(c.write(bytes.as_ptr() as u64, 1), Err(EPIPE));
         }
         c.reset();
-        assert_eq!(c.poll() & 0x15d, 0x15d, "reset reports IN/OUT/ERR/HUP");
+        assert_eq!(
+            c.poll() & (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM | POLLERR | POLLHUP),
+            (POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM | POLLERR | POLLHUP),
+            "reset reports IN/OUT/ERR/HUP"
+        );
         r.close(client);
         r.close(peer);
         r.close(listener);
@@ -757,8 +803,8 @@ fn cancelled_receives_complete_without_control_traffic_and_release_queue_quota()
     // SAFETY: The mock outlives all services and detach.
     let instance = unsafe { Instance::new(&*mock as *const _ as usize) }.unwrap();
     let mut registry = Registry::new().unwrap();
-    registry.register(4, factory).unwrap();
-    registry.attach(&instance, 4, 0, 3).unwrap();
+    registry.register(DEVICE_VSOCK, factory).unwrap();
+    registry.attach(&instance, DEVICE_VSOCK, 0, 3).unwrap();
     let other = open_queue(&instance);
     submit(&instance, other, VsockRequest::ReceiveEvent, 1);
     for _ in 0..4 {
@@ -823,4 +869,86 @@ fn cancelled_receives_complete_without_control_traffic_and_release_queue_quota()
         assert_eq!(instance.service(0, RETIRE_QUEUE, [q, 0, 0, 0]), 0);
     }
     instance.detach();
+}
+
+#[test]
+fn guest_host_flows_do_not_share_the_hosts_loopback_quota() {
+    let router = Router::new().unwrap();
+    let first = router.attachment(0, VsockConfig::new(3)).unwrap();
+    let second = router.attachment(1, VsockConfig::new(4)).unwrap();
+    // Saturate one attachment, then admit another guest and host loopback.
+    // Guest/host flows must not consume the host's own flow quota.
+    let mut clients = Vec::new();
+    for (cid, count) in [(3, DEFAULT_MAX_FLOWS), (4, 32)] {
+        for _ in 0..count {
+            let client = router.open(wake()).unwrap();
+            assert_eq!(router.connect(client, address(cid, 8000)), Err(EINPROGRESS));
+            clients.push(client);
+        }
+    }
+    let excess = router.open(wake()).unwrap();
+    assert_eq!(router.connect(excess, address(3, 8000)), Err(ENOSPC));
+    router.close(excess);
+    let listener = router.open(wake()).unwrap();
+    router.bind(listener, 8000).unwrap();
+    router.listen(listener, 1).unwrap();
+    let client = router.open(wake()).unwrap();
+    router.connect(client, address(HOST_CID, 8000)).unwrap();
+    let (peer, _) = router.accept(listener, wake()).unwrap();
+    for socket in clients.into_iter().chain([listener, client, peer]) {
+        router.close(socket);
+    }
+    drop((first, second));
+}
+
+#[test]
+fn empty_accept_does_not_allocate_socket_ids() {
+    let router = Router::new().unwrap();
+    let listener = router.open(wake()).unwrap();
+    router.bind(listener, 8000).unwrap();
+    router.listen(listener, 1).unwrap();
+    for _ in 0..1000 {
+        assert!(matches!(router.accept(listener, wake()), Err(EAGAIN)));
+    }
+    let client = router.open(wake()).unwrap();
+    assert_eq!(client, listener + 1);
+    router.close(client);
+    router.close(listener);
+}
+
+#[test]
+fn peer_observing_eof_cannot_write_during_full_shutdown() {
+    // Guard the receive-before-send close order while shutdown is still running.
+    // Reusing a listener keeps each iteration focused on a fresh pair of pipes.
+    let router = Router::new().unwrap();
+    let listener = router.open(wake()).unwrap();
+    router.bind(listener, 8000).unwrap();
+    router.listen(listener, 1).unwrap();
+    for _ in 0..512 {
+        let client = router.open(wake()).unwrap();
+        router.connect(client, address(HOST_CID, 8000)).unwrap();
+        let (peer_id, _) = router.accept(listener, wake()).unwrap();
+        let peer = router.connected(peer_id).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let closing = scope.spawn(|| {
+                start.wait();
+                router.shutdown(client, ShutdownDirection::Both).unwrap();
+            });
+            start.wait();
+            let mut byte = 0u8;
+            loop {
+                match peer.read(&mut byte as *mut _ as u64, 1) {
+                    Ok(0) => break,
+                    Err(EAGAIN) => std::thread::yield_now(),
+                    result => panic!("unexpected read during shutdown: {result:?}"),
+                }
+            }
+            assert_eq!(peer.write(&byte as *const _ as u64, 1), Err(EPIPE));
+            closing.join().unwrap();
+        });
+        router.close(client);
+        router.close(peer_id);
+    }
+    router.close(listener);
 }

@@ -31,7 +31,7 @@ pub(super) struct PortTable {
 }
 
 impl PortTable {
-    const EPHEMERAL_PORT_START: u32 = 49152;
+    const EPHEMERAL_PORT_START: u32 = super::super::addr::EPHEMERAL_PORT_START;
 
     pub(super) fn new() -> Self {
         Self {

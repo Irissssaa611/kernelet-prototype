@@ -12,9 +12,11 @@ All numbers come from one machine and are medians of three runs unless a table s
 | Memory | 31 GiB |
 | Bare-metal kernel | Linux 6.8, with KVM |
 | Virtual machine monitor | QEMU 8.2.2 |
-| Virtual CPU model | `Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku` on `q35,kernel-irqchip=split` |
+| Requested virtual CPU models | TypedIO and all Block VMs: `Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku`; VirtIO Vsock VMs: `Icelake-Server,+x2apic,+vmx`; machine: `q35,kernel-irqchip=split` |
 | Linux in the virtual machines | 6.16, built from the configuration of the Asterinas benchmark image |
 | Asterinas builds | `release-lto` profile for the kernelet and for the standalone kernel |
+
+These are requested QEMU CPU models, not a record of effective guest feature flags. KVM cannot expose unsupported Ice Lake features on this Kaby Lake host; QEMU filters unavailable features. Effective guest flags were not retained with these results, so the same model string on newer hardware need not produce the same feature set.
 
 Three systems are measured.
 
@@ -22,20 +24,20 @@ Three systems are measured.
 - **Standalone Asterinas.** A virtual machine runs Asterinas on OSTD. Its devices are VirtIO devices whose backends are QEMU and the bare-metal kernel.
 - **Linux.** A virtual machine runs Linux 6.16 with the same VirtIO devices. Asterinas’s VirtIO drivers are not tuned, so this system shows what a mature VirtIO driver achieves on the same devices.
 
-The three systems therefore run under one level of hardware virtualization. A kernelet’s device backend is one function call away, in the Linux kernel of the same virtual machine. A standalone kernel’s device backend is outside its virtual machine, so reaching it costs a virtual machine exit or an interrupt injection.
+The three systems therefore run under one level of hardware virtualization. A kernelet’s device backend is one function call away, in the Linux kernel of the same virtual machine. For Vsock the kernelet’s entire device path stays inside that virtual machine. For Block the endovisor drives the virtual machine’s own VirtIO disk, so the kernelet also pays the exits and interrupt injections needed to reach QEMU, plus the extra Linux layer.
 
 ## TypedIO Vsock
 
 ### Method
 
-One program, `vsock_bench`, runs in the guest on all three systems. It is a static Linux program that uses `AF_VSOCK` stream sockets and blocking `read` and `write` calls. Its peer runs on the host side of the device.
+All three guests build the same benchmark source (now `endovisor/userspace/vsock-bench.c`), which uses `AF_VSOCK` stream sockets and blocking `read` and `write`. The kernelet fixture and Linux guest use a static binary; standalone Asterinas uses the dynamically linked Nix build driven by `../test/initramfs/src/benchmark/vsock/stream/run.sh`. Each peer runs on the host side of its device.
 
 | | Kernelet | Standalone Asterinas and Linux |
 |---|---|---|
 | Guest device | TypedIO Vsock | VirtIO Vsock, driven by Asterinas’s driver or by Linux’s |
 | Device backend | The endovisor’s Vsock backend | `vhost-vsock` in the bare-metal kernel |
 | Host peer | `klet-vsock-bench` on `/dev/klet-vsock`, in the virtual machine’s Linux | `vsock-host-bench` on `AF_VSOCK`, on the bare-metal Linux |
-| Processors | The kernelet’s vCPUs, plus one for the host peer | The guest’s vCPUs; the peer and the `vhost` thread run on other cores |
+| Processors | The kernelet’s vCPUs, plus one additional VM vCPU for the host peer | The guest’s vCPUs; the peer and the `vhost` thread run on bare-metal Linux |
 
 The stream cases move 8 GiB in one direction in messages of one size, from 4 KiB to 1 MiB. Both sides allocate and touch their buffers before the clock starts and do not generate or check a pattern, so the figures measure the transport. The round-trip case sends a 64-byte message and waits for its 64-byte echo, 200,000 times, on one connection.
 
@@ -91,15 +93,15 @@ One of the three host-to-guest runs at 256 KiB with spinning measured 14,094 MiB
 
 **Bulk throughput is 2 to 8 times that of VirtIO Vsock on Linux.** A TypedIO stream costs each side one copy between its buffer and the pipe and, while both sides keep up, no notification. A VirtIO stream costs a copy into a packet buffer, a queue notification that leaves the virtual machine, the `vhost` thread’s copy into the host socket, and an interrupt injected for each batch of used buffers. Linux’s driver is mature, and it still peaks at about 5 GiB/s from guest to host and 3.3 GiB/s from host to guest, where TypedIO reaches 21 to 22 GiB/s at its best message sizes. The smallest ratio, 2.1 times, is for 1 MiB messages from guest to host, where the pipe’s capacity limits TypedIO.
 
-**Asterinas’s VirtIO Vsock driver is much the weaker baseline from guest to host.** In that direction it stays near 1 GiB/s at every message size, a fifth of what Linux’s driver reaches with large messages, so TypedIO’s ratio to it is 9 to 24 times. From host to guest, Asterinas’s driver is the faster of the two at 64 KiB and above and the slower at 4 and 16 KiB. In 64-byte round trips Asterinas’s driver is also slightly ahead of Linux’s. The ratios to Linux are therefore the ones to quote for TypedIO against VirtIO; the ratios to Asterinas say what an Asterinas guest gains by running as a kernelet today.
+**Asterinas’s VirtIO Vsock driver is much the weaker baseline from guest to host.** In that direction it stays near 1 GiB/s for messages of 16 KiB and larger, but reaches only 702 MiB/s with one vCPU and 472 MiB/s with two at 4 KiB. Its large-message rate is about a fifth of Linux’s, so TypedIO’s ratio to it is 9 to 24 times. From host to guest, Asterinas’s driver is the faster of the two at 64 KiB and above and the slower at 4 and 16 KiB. In 64-byte round trips Asterinas’s driver is also ahead of Linux’s by 15% with one vCPU and 26% with two. The ratios to Linux are therefore the ones to quote for TypedIO against VirtIO; the ratios to Asterinas say what an Asterinas guest gains by running as a kernelet today.
 
-**Throughput peaks at 64 to 256 KiB.** Below that, the cost of a system call per message limits both sides. At 1 MiB a message is as large as the pipe, whose default capacity is 1 MiB, so the writer fills the pipe and the reader empties it in turn and their copies no longer overlap.
+**TypedIO throughput peaks at 64 to 256 KiB.** Below that, the cost of a system call per message limits both sides. At 1 MiB a message is as large as the pipe, whose default capacity is 1 MiB, so the writer fills the pipe and the reader empties it in turn and their copies no longer overlap.
 
 **Spinning decides request-response latency and nothing else.** With spinning, a 64-byte round trip takes about 1.4 microseconds, and without it about 13. In a request-response exchange each side blocks once per message, so each message costs a notification, a virtual interrupt, and a wake-up unless the waiting side is still polling when the message arrives. Bulk transfers rarely block, so spinning changes them by less than the run-to-run variation. Without spinning, TypedIO still completes 1.3 times as many round trips as VirtIO on Asterinas and 1.5 times as many as VirtIO on Linux.
 
-**The spinning result needs a spare processor.** The host peer had a processor of its own in these runs. When the two sides share one processor, the side that waits cannot be answered while it spins, so spinning cannot help; that configuration was not measured.
+**The spinning result needs a spare processor.** The TypedIO VM had an extra vCPU, but no threads were pinned. On this 4-core, 8-thread machine, peers and vCPU threads could migrate or share a physical core; dedicated placement was not established. When the two sides share one processor, the side that waits cannot be answered while it spins, so spinning cannot help; that configuration was not measured.
 
-**A second vCPU changes little.** One connection keeps one guest task and one host task busy, so the second vCPU has nothing to run. The experiment says nothing about many connections; [every host socket operation takes one global lock](open-questions.md#notifications-spinning-and-scalability), and that has not been measured.
+**A second vCPU changes little.** One connection keeps one guest task and one host task busy, so the second vCPU has nothing to run. The experiment says nothing about many connections; the [router locking scheme](vsock.md#data-path-and-waiting-policy) still needs a multi-connection scaling measurement.
 
 **What the comparison does not isolate.** The kernelet differs from the two VirtIO guests in more than the device: its peer runs inside the virtual machine and uses a character device, while the peer of a VirtIO guest runs on bare metal and uses a socket. The figures compare the two complete paths that an application would use, and they do not attribute the difference to any single mechanism.
 
@@ -120,7 +122,7 @@ The three systems run the same programs on the same disk: a 2 GiB file on the ba
 
 On the kernelet, the launcher opens the virtual machine’s VirtIO disk with `O_DIRECT` and attaches it as a [TypedIO Block](block.md) device. A request therefore goes through one more layer than on the other two systems, and that layer is Linux’s. The kernelet does not skip any part of the path to QEMU.
 
-Standalone Asterinas enables its IOMMU by default, which adds a mapping cost to every DMA buffer. The `fio` workloads were also run with the IOMMU disabled. Neither the kernelet nor the Linux virtual machine has such a setting. All three virtual machines use the CPU model in the environment table.
+The Block benchmark runner selects `SCHEME=iommu` by default for standalone Asterinas, adding a virtual IOMMU and DMA mapping cost. The `fio` workloads were also run without that device. The kernelet and Linux VMs had no virtual IOMMU; the Vsock runs also used none. All three Block VMs requested the Block CPU model in the environment table.
 
 The workloads come from the Asterinas benchmark suite.
 
@@ -177,7 +179,7 @@ SQLite reports a time for each phase of its test. Five of them show where the ke
 
 ### Reading the Block results
 
-**Workloads that reach the device on every operation are faster on the kernelet than on standalone Asterinas.** Direct reads are 1.24 times as fast and direct writes 1.58 times as fast as with the standalone kernel’s default configuration. With the standalone IOMMU disabled, the advantage shrinks to 1.05 and 1.11 times. The file copy, which the standalone kernel ran only with its IOMMU, is 1.26 times as fast.
+**Workloads that reach the device on every operation are faster on the kernelet than on standalone Asterinas.** Direct reads are 1.24 times as fast and direct writes 1.58 times as fast as with the standalone benchmark’s IOMMU configuration. With the standalone IOMMU disabled, the advantage shrinks to 1.05 and 1.11 times. The file copy, which the standalone kernel ran only with its IOMMU, is 1.26 times as fast.
 
 **That advantage is not a shorter path.** The kernelet’s requests cross TypedIO and then the same kind of VirtIO device that the standalone kernel drives itself. The kernelet is ahead because TypedIO, Linux’s block layer, and Linux’s VirtIO driver together cost less per megabyte than Asterinas’s VirtIO block driver and its DMA mappings do. The measurements do not divide that difference among the layers. What they do establish is that handing a request to Linux through TypedIO costs less than the gain from using Linux’s driver. On direct reads the kernelet reaches 88% of the throughput of Linux’s own ext2, so TypedIO, the Asterinas file system, and the kernelet itself together cost at most 12% on this workload.
 
@@ -193,32 +195,26 @@ One change to the request path can be dated. The first frontend passed every BIO
 
 ## Reproducing the measurements
 
-All commands run from the repository root in the project’s development container, on an x86-64 host with KVM. `test/benchmark/README.md` describes the benchmark configuration and the checkout that the comparison needs.
+All commands run from `kernelet/` in the project’s development container, on an x86-64 host with KVM. The [benchmark README](../../../test/benchmark/README.md) describes the benchmark configuration and the checkout that the comparison needs.
 
 The Vsock figures come from these commands; `SMP` selects the number of guest vCPUs.
 
 ```bash
 # TypedIO Vsock, with and without spinning.
-make -C kernelet typedio-vsock-bench SMP=1 BENCHMARK=vsock/stream
+make typedio-vsock-bench SMP=1 BENCHMARK=vsock/stream
+cp .build/typedio-vsock/bench-cpu1/results.csv .build/typedio-spin-cpu1.csv
 ASTER_VSOCK_SPIN=0 ASTER_HOST_VSOCK_SPIN_US=0 \
-    make -C kernelet typedio-vsock-bench SMP=1 BENCHMARK=vsock/stream
+    make typedio-vsock-bench SMP=1 BENCHMARK=vsock/stream
+cp .build/typedio-vsock/bench-cpu1/results.csv .build/typedio-no-spin-cpu1.csv
 # VirtIO Vsock on standalone Asterinas, then on Linux.
-SMP=1 kernelet/endovisor/userspace/bench-virtio-vsock.sh
-GUEST=linux SMP=1 kernelet/endovisor/userspace/bench-virtio-vsock.sh
+SMP=1 endovisor/userspace/bench-virtio-vsock.sh
+GUEST=linux SMP=1 endovisor/userspace/bench-virtio-vsock.sh
 ```
 
-The first command writes its results to `kernelet/.build/typedio-vsock/bench-cpu1/results.csv`. The script prints the guest’s result lines and the host peers’ result lines. With `GUEST=linux` it boots the Linux built by `make -C kernelet benchmark-linux-baseline`, loads that kernel’s VirtIO Vsock modules, and runs the same guest program.
+Each TypedIO run overwrites `.build/typedio-vsock/bench-cpu1/results.csv`; the copies above preserve both configurations. The script prints the guest’s result lines and the host peers’ result lines. With `GUEST=linux` it boots the Linux built by `make benchmark-linux-baseline`, loads that kernel’s VirtIO Vsock modules, and runs the same guest program.
 
-The disk figures come from the two runners that the three-system comparison uses. The first runs a workload on the kernelet, and the second runs it on standalone Asterinas and on Linux.
-
-```bash
-python3 kernelet/test/benchmark/run-asterinas-benchmarks.py /path/to/results \
-    fio/ext2_seq_read_bw_direct
-BENCHMARK_QEMU_CPU='Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku' \
-BENCHMARK_LINUX_KERNEL=kernelet/.build/benchmark-linux-6.16/arch/x86/boot/bzImage \
-    bash test/initramfs/src/benchmark/bench_linux_and_aster.sh fio/ext2_seq_read_bw_direct
-```
+Follow the [benchmark README](../../../test/benchmark/README.md#comparing-asterinas-kernelets-standalone-asterinas-and-linux) for the disk comparison’s checkout, environment, and collector commands. It defines both runner invocations and their required arguments.
 
 Each `_no_iommu` variant of a `fio` workload runs standalone Asterinas without its IOMMU. The `lat_fs` rates in the table are the third and fourth fields of the line that `lat_fs` prints for a file size; the suite’s own result for those two workloads is the second field, the number of files.
 
-`make -C kernelet benchmark-linux-host benchmark-linux-baseline` builds the two Linux kernels first. Running `kernelet/test/benchmark/measure-asterinas-comparison.py` instead collects three passes of every eligible workload, including these.
+`make benchmark-linux-host benchmark-linux-baseline` builds the two Linux kernels first. The collector command in that README collects three passes of every eligible workload, including these.

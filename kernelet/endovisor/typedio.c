@@ -11,7 +11,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include "kernelet.h"
-#include "typedio.h"
+#include "typedio_ffi.h"
 
 // Every dynamic Rust allocation retains module text until its deferred free.
 // Module-init registry storage is the sole exception and is freed at module exit.
@@ -19,6 +19,7 @@ struct tio_alloc {
 	struct work_struct work;
 	bool held;
 };
+
 static bool initializing;
 static struct workqueue_struct *typedio_wq;
 // Queues work reserved by trusted adapters before entering completion context.
@@ -80,22 +81,43 @@ struct tio_lock {
 		struct mutex mutex;
 	};
 };
-void *tio_c_lock_new(bool sleeping)
+
+// The role indices match `host::sync::LockClass`; mutex and spin classes differ.
+static struct lock_class_key tio_lock_keys[8][2];
+static const char *const tio_lock_names[] = {
+	"typedio backend",  "typedio setup",	"typedio pop",	"typedio queue",
+	"typedio instance", "typedio endpoint", "typedio pipe", "typedio route",
+};
+
+struct tio_lock *tio_c_lock_new(bool sleeping, u32 class)
 {
 	struct tio_lock *lock = tio_c_alloc(sizeof(*lock), __alignof__(*lock));
 
 	if (!lock)
 		return NULL;
-	if (sleeping)
+	if (WARN_ON_ONCE(class >= ARRAY_SIZE(tio_lock_names))) {
+		tio_c_free(lock);
+		return NULL;
+	}
+	if (sleeping) {
 		mutex_init(&lock->mutex);
-	else
+		lockdep_set_class_and_name(&lock->mutex,
+					   &tio_lock_keys[class][1],
+					   tio_lock_names[class]);
+	} else {
 		spin_lock_init(&lock->spin);
+		lockdep_set_class_and_name(&lock->spin,
+					   &tio_lock_keys[class][0],
+					   tio_lock_names[class]);
+	}
 	return lock;
 }
-void tio_c_lock_free(void *lock)
+
+void tio_c_lock_free(struct tio_lock *lock)
 {
 	tio_c_free(lock);
 }
+
 unsigned long tio_c_lock(struct tio_lock *lock, bool sleeping)
 {
 	unsigned long flags = 0;
@@ -106,6 +128,7 @@ unsigned long tio_c_lock(struct tio_lock *lock, bool sleeping)
 		spin_lock_irqsave(&lock->spin, flags);
 	return flags;
 }
+
 void tio_c_unlock(struct tio_lock *lock, bool sleeping, unsigned long flags)
 {
 	if (sleeping)
@@ -130,7 +153,7 @@ int tio_c_grant_pin(struct klet_inst *inst, u64 paddr, u64 len, u32 max_pages,
 		return -EINVAL;
 	first = (paddr - base) >> PAGE_SHIFT;
 	nr = DIV_ROUND_UP((paddr & ~PAGE_MASK) + len, PAGE_SIZE);
-	if (!nr || nr > max_pages || max_pages > 256)
+	if (!nr || nr > max_pages || max_pages > TIO_MAX_BUFFER_PAGES)
 		return -EINVAL;
 	spin_lock_irqsave(&inst->grant_lock, flags);
 	if (!inst->grant_pages || inst->typedio_detached)
@@ -152,11 +175,13 @@ unlock:
 	spin_unlock_irqrestore(&inst->grant_lock, flags);
 	return result;
 }
+
 void tio_c_unpin(struct page **pages, size_t nr)
 {
 	while (nr)
 		put_page(pages[--nr]);
 }
+
 void tio_c_page_copy(struct page *page, size_t offset, void *bytes, size_t len,
 		     bool write)
 {
@@ -176,18 +201,16 @@ static bool contains(u64 base, u64 size, u64 ptr, size_t len)
 {
 	return ptr >= base && ptr - base <= size && len <= size - (ptr - base);
 }
+
 static bool owned_range(struct klet_inst *inst, u64 ptr, size_t len, bool write)
 {
+	u64 meta_bytes = klet_grant_meta_pages(inst->memory_max) * PAGE_SIZE;
 	unsigned int i;
 
-	if (len > 4192 || ptr + len < ptr)
+	if (len > TIO_MAX_METADATA_COPY || ptr + len < ptr)
 		return false;
-	if (contains(
-		    (unsigned long)inst->grant_meta +
-			    klet_grant_meta_pages(inst->memory_max) * PAGE_SIZE,
-		    inst->memory_max -
-			    klet_grant_meta_pages(inst->memory_max) * PAGE_SIZE,
-		    ptr, len))
+	if (contains((unsigned long)inst->grant_meta + meta_bytes,
+		     inst->memory_max - meta_bytes, ptr, len))
 		return true;
 	for (i = 0; i < inst->kind->nr_segments; i++) {
 		struct klet_image_segment *segment = &inst->kind->segments[i];
@@ -199,17 +222,35 @@ static bool owned_range(struct klet_inst *inst, u64 ptr, size_t len, bool write)
 	}
 	return klet_kstack_contains(inst, ptr, len);
 }
+
 int tio_c_copy_from(struct klet_inst *inst, void *dst, u64 src, size_t len)
 {
 	if (!owned_range(inst, src, len, false))
 		return -EFAULT;
 	return copy_from_kernel_nofault(dst, (void *)src, len);
 }
+
 int tio_c_copy_to(struct klet_inst *inst, u64 dst, const void *src, size_t len)
 {
 	if (!owned_range(inst, dst, len, true))
 		return -EFAULT;
 	return copy_to_kernel_nofault((void *)dst, src, len);
+}
+
+// Copies tenant memory with the same no-VMA fault fixup as vOSTD user_access.
+// The Rust adapter bounds the user range and retains the reserved host range.
+size_t tio_c_pipe_tenant_copy(u64 host, u64 user, size_t len, bool write,
+			      u64 *fault)
+{
+	struct klet_user_access_op op = {
+		.kind = KLET_ACCESS_COPY,
+		.src = (const void *)(write ? user : host),
+	};
+	struct klet_access_result result =
+		klet_user_access((void *)(write ? host : user), len, op);
+
+	*fault = result.error_code;
+	return len - result.value;
 }
 
 // The routing lock is separate from inst->lock, whose legacy callers need not
@@ -225,6 +266,7 @@ void klet_typedio_carrier_online(struct klet_carrier *carrier)
 	inst->typedio_vcpus[carrier->vcpu] = carrier;
 	spin_unlock_irqrestore(&inst->typedio_irq_lock, flags);
 }
+
 void klet_typedio_carrier_offline(struct klet_carrier *carrier)
 {
 	struct klet_inst *inst = carrier->inst;
@@ -235,13 +277,14 @@ void klet_typedio_carrier_offline(struct klet_carrier *carrier)
 		inst->typedio_vcpus[carrier->vcpu] = NULL;
 	spin_unlock_irqrestore(&inst->typedio_irq_lock, flags);
 }
+
 void tio_c_notify(struct klet_inst *inst, u32 vcpu, u32 line)
 {
 	struct klet_carrier *carrier = NULL;
 	unsigned long flags;
 	unsigned int i;
 
-	if (line >= 256)
+	if (line >= KLET_NR_IRQ_LINES)
 		return;
 	spin_lock_irqsave(&inst->typedio_irq_lock, flags);
 	if (!READ_ONCE(inst->dying)) {
@@ -250,8 +293,10 @@ void tio_c_notify(struct klet_inst *inst, u32 vcpu, u32 line)
 		for (i = 0; !carrier && i < inst->nr_vcpus; i++)
 			carrier = inst->typedio_vcpus[i];
 		if (carrier) {
-			atomic64_or(BIT_ULL(line % 64),
-				    &inst->typedio_lines.pending[line / 64]);
+			atomic64_or(
+				BIT_ULL(line % BITS_PER_TYPE(u64)),
+				&inst->typedio_lines
+					 .pending[line / BITS_PER_TYPE(u64)]);
 			klet_virq_raise(carrier, KLET_VIRQ_LINES);
 		}
 	}
@@ -264,6 +309,7 @@ struct tio_work {
 	void *data;
 	struct mem_cgroup *memcg;
 };
+
 static void tio_run_work(struct work_struct *work)
 {
 	struct tio_work *item = container_of(work, struct tio_work, work);
@@ -277,6 +323,7 @@ static void tio_run_work(struct work_struct *work)
 	kfree(item);
 	module_put(THIS_MODULE);
 }
+
 int tio_c_defer(void (*run)(void *), void *data)
 {
 	struct tio_work *item = kmalloc(sizeof(*item), GFP_KERNEL_ACCOUNT);
@@ -298,13 +345,10 @@ int tio_c_defer(void (*run)(void *), void *data)
 	queue_work(typedio_wq, &item->work);
 	return 0;
 }
+
 void __noreturn tio_c_panic(void)
 {
 	panic("TypedIO host Rust panic");
-}
-void tio_c_print(const char *bytes, size_t len)
-{
-	pr_info("typedio: %.*s\n", (int)min_t(size_t, len, 4096), bytes);
 }
 
 s64 klet_typedio_service(struct klet_inst *inst, u32 vcpu, u64 op, u64 a0,
@@ -320,12 +364,30 @@ s64 klet_typedio_service(struct klet_inst *inst, u32 vcpu, u64 op, u64 a0,
 	return result;
 }
 
+// Caller holds `inst->mutex` and has validated the device-specific arguments.
+long klet_typedio_attach_kind(struct klet_inst *inst, u32 kind, u32 flags,
+			      u64 argument)
+{
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *previous;
+	long result;
+
+	css = cgroup_get_e_css(inst->cgrp, &memory_cgrp_subsys);
+	previous = set_active_memcg(mem_cgroup_from_css(css));
+	if (!inst->typedio)
+		inst->typedio = tio_instance_new((unsigned long)inst);
+	result = inst->typedio ?
+			 tio_attach(inst->typedio, kind, flags, argument) :
+			 -ENOMEM;
+	set_active_memcg(previous);
+	css_put(css);
+	return result;
+}
+
 long klet_typedio_attach(struct klet_inst *inst,
 			 const struct klet_device __user *arg)
 {
 	struct klet_device dev;
-	struct cgroup_subsys_state *css;
-	struct mem_cgroup *previous;
 	bool same;
 	long result;
 
@@ -353,23 +415,18 @@ long klet_typedio_attach(struct klet_inst *inst,
 		result = -EOPNOTSUPP;
 		goto out;
 	}
-	if (dev.fd != -1 || !dev.value || dev.flags & ~KLET_DEVICE_READONLY) {
+	if (dev.fd != -1 || !dev.ramdisk_bytes ||
+	    dev.flags & ~KLET_DEVICE_READONLY) {
 		result = -EINVAL;
 		goto out;
 	}
-	css = cgroup_get_e_css(inst->cgrp, &memory_cgrp_subsys);
-	previous = set_active_memcg(mem_cgroup_from_css(css));
-	if (!inst->typedio)
-		inst->typedio = tio_instance_new((unsigned long)inst);
-	result = inst->typedio ? tio_attach(inst->typedio, dev.type, dev.flags,
-					    dev.value) :
-				 -ENOMEM;
-	set_active_memcg(previous);
-	css_put(css);
+	result = klet_typedio_attach_kind(inst, dev.type, dev.flags,
+					  dev.ramdisk_bytes);
 out:
 	mutex_unlock(&inst->mutex);
 	return result;
 }
+
 void klet_typedio_detach(struct klet_inst *inst)
 {
 	unsigned long flags;
@@ -386,6 +443,7 @@ void klet_typedio_detach(struct klet_inst *inst)
 	spin_unlock_irqrestore(&inst->grant_lock, flags);
 	mutex_unlock(&inst->mutex);
 }
+
 int klet_typedio_init(void)
 {
 	int err;
@@ -396,36 +454,15 @@ int klet_typedio_init(void)
 	initializing = true;
 	err = tio_init();
 	initializing = false;
-	if (!err) {
-		err = klet_typedio_vsock_init();
-		if (err)
-			tio_exit();
-	}
 	if (err)
 		destroy_workqueue(typedio_wq);
 	return err;
 }
+
 void klet_typedio_exit(void)
 {
-	klet_typedio_vsock_exit();
 	tio_exit();
 	// A worker may have just dropped the last module reference. Wait for its
 	// return to workqueue code before the module's text can be unmapped.
 	destroy_workqueue(typedio_wq);
-}
-
-// Copies tenant memory with the same no-VMA fault fixup as vOSTD user_access.
-// The Rust adapter bounds the user range and retains the reserved host range.
-size_t tio_c_pipe_tenant_copy(u64 host, u64 user, size_t len, bool write,
-			      u64 *fault)
-{
-	struct klet_user_access_op op = {
-		.kind = KLET_ACCESS_COPY,
-		.src = (const void *)(write ? user : host),
-	};
-	struct klet_access_result result =
-		klet_user_access((void *)(write ? host : user), len, op);
-
-	*fault = result.error_code;
-	return len - result.value;
 }

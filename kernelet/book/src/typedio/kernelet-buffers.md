@@ -41,7 +41,7 @@ impl<A: Access> KletBuf<A> {
 }
 ```
 
-`Access` is sealed to the two host access modes. `Permits<A>` is the sealed relation between DMA direction and host access: `ToDevice` permits `Readable`, `FromDevice` permits `Writable`, and bidirectional or coherent storage permits either. `BufferError` aliases `TransferError`; invalid construction ranges report `Invalid`.
+`Access` is sealed to the two host access modes. Only `new` checks DMA direction through `Permits`; `from_coherent` deliberately allows either host access mode. `from_segment` and `from_owned_segment` accept either mode for any untyped segment, so the caller must select `Readable` or `Writable` to match its operation. `Permits<A>` is the sealed relation between DMA direction and host access: `ToDevice` permits `Readable`, `FromDevice` permits `Writable`, and bidirectional or coherent storage permits either. `BufferError` aliases `TransferError`; invalid construction ranges report `Invalid`.
 
 The image value owns the covering `USegment`, an offset into its first page, and a nonzero byte length. Borrowing constructors validate the range and clone only covering frame references, without copying payload. `from_owned_segment` instead consumes already retained covering frames; the range must begin in the first page and end in the last. `is_empty()` is always false. Segment clone/drop costs scale with covered pages.
 
@@ -60,11 +60,7 @@ impl KletBuf<Writable> {
 
 The host value is a pointer to a preallocated queue slot. Copy methods validate the complete range before changing bytes; a zero-length copy through offset `len()` succeeds. They walk retained pages without allocation or sleeping and expose no Rust slice into shared payload. Each page is locally mapped and copied with the C shim’s opaque `rep movsb`. Concurrent writers can change what a read observes; this is not an atomic snapshot. A crate-private accessor supplies page vectors only to trusted adapters.
 
-<div class="background">
-
-**Asterinas: BIO storage.** `BioSegment::dma_slice()` exposes `Slice<DmaBuffer<FromAndToDevice>>`. A `DmaBuffer` is `Direct`, `Pooled`, or `Arena`. `SubmittedBio` retains the request and its segments until completion. These image objects are distinct from Linux I/O records.
-
-</div>
+[One request from end to end](one-request-from-end-to-end.md#the-frontend-submits-a-request) introduces BIO storage and its ownership.
 
 Under the `kernelet` feature, `DmaBuffer::retained_range` exports all three variants. Direct storage starts at the stream’s segment. Pooled storage includes `DmaSegment::storage()`’s suballocation offset; arena storage includes `DmaArena::backing()`’s page-range offset. The function adds the BIO slice range with checked arithmetic, rounds to covering pages, and returns those frames with a relative byte range. The block frontend passes that pair to `KletBuf::from_owned_segment` and retains the BIO separately.
 
@@ -99,7 +95,7 @@ Host return can run in a Linux completion interrupt. It allocates nothing and us
 5. **Return.** Host buffer drop ends access and publishes the slot number. Finishing an unsplit `AcceptedRequest` drops its message before publishing a reply; split owners can have different lifetimes.
 6. **Release.** A live queue drains returns through `try_pop_completion` or `cancel`. Each drain can release slots even without a completion.
 
-Every opened image queue already has a registry entry and cleanup line. Queue drop closes host admission, moves notification to that cleanup line, and marks the image record closed without allocating. vOSTD invokes bounded closed-queue cleanup on device interrupts and timer ticks, independently of frontend callbacks. Once all host records drain, `RETIRE_QUEUE` releases the host registry entry and the image drops its retained queue state.
+Closed queues drain through a bounded cleanup pass; see [Lifetime and resource bounds](lifetime-and-resource-bounds.md#retaining-and-retiring-requests).
 
 After sandbox death, image destructors need not run. The host disables delivery and drops grant references through ordinary teardown without waiting for accepted leases. Host buffers retain their pages and required bookkeeping until dropped. [Lifetime and resource bounds](lifetime-and-resource-bounds.md) distinguishes these releases and their costs.
 

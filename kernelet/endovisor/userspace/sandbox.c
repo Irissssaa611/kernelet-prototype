@@ -505,7 +505,7 @@ int sandbox_attach_ramdisk(const struct sandbox *sb, unsigned int bytes,
 				      .fd = -1,
 				      .flags = readonly ? KLET_DEVICE_READONLY :
 							  0,
-				      .value = bytes };
+				      .ramdisk_bytes = bytes };
 
 	return sandbox_attach_device(sb, &device);
 }

@@ -53,7 +53,7 @@ pub struct BootArgs {
     pub grant_max_bytes: u64,    // bytes reserved at grant_base
     pub balloon_shared: u64,     // address of this instance's shared record
     pub pte_pfn_mask: u64,       // PFN bits in a page-table entry
-    pub typedio_irq_lines: u64,  // address of the pending device lines
+    pub typed_io_irq_lines: u64,  // address of the pending device lines
 }
 
 /// The host functions the kernelet may call. Its only way out.

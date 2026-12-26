@@ -1,6 +1,7 @@
 #!/bin/bash
 
 # SPDX-License-Identifier: MPL-2.0
+# Keep the test disk options in sync with kernelet/test/benchmark/run-asterinas-benchmarks.py.
 
 set -e
 set -o pipefail

@@ -23,6 +23,7 @@ pub unsafe trait Message: Sized + 'static {
     fn encode(&self, cx: &mut EncodeCx<'_>) -> Result<Self::Wire, TransferError>;
     fn decode(wire: &Self::Wire, cx: &mut DecodeCx<'_>) -> Result<Self, TransferError>;
 }
+
 pub trait Protocol: 'static {
     type Config: Message;
     type Request: Message;
@@ -33,7 +34,7 @@ pub trait Protocol: 'static {
 
 `TypeDigest` and `ProtocolId` are `u64` aliases. `EncodeCx` and `DecodeCx` select the active half’s transfer context. `TransferError` distinguishes `Invalid`, `WouldBlock`, `NoMemory`, `Unsupported`, and `Fault`. Encoders initialize every byte; decoders validate semantic constraints before constructing a message. Zero is a valid wire bit pattern but need not decode into a valid message. Attachment construction and image queue opening assert that each applicable wire form fits the 4096-byte `MAX_WIRE_SIZE`.
 
-The derive emits a public `TypeWire` record with a four-byte little-endian `tag` followed by field wires named `v<variant-index>_f<field-index>`. Structs use tag zero. Enums use declaration-order tags starting at zero and store the fields of *all* variants in declaration order, without a union. Encoding zeros inactive fields; decoding visits only the selected variant. This representation spends space to avoid union access and uninitialized padding.
+The derive emits a public, `#[doc(hidden)]` `<Type>Wire` record (for example, `VsockConfigWire`) with a four-byte little-endian `tag` followed by field wires named `v<variant-index>_f<field-index>`. Structs use tag zero. Enums use declaration-order tags starting at zero and store the fields of *all* variants in declaration order, without a union. Encoding zeros inactive fields; decoding visits only the selected variant. This representation spends space to avoid union access and uninitialized padding.
 
 `DIGEST` uses const FNV-1a 64 over the type name, kind, field/variant names and shapes, declaration order, child digests, and wire size/alignment. Names are length-prefixed. Digests detect definition mismatches; they do not authenticate a peer or prove semantic compatibility. Changes to generator behavior or resource hooks still require rebuilding both sides together.
 

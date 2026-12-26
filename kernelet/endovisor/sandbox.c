@@ -863,7 +863,7 @@ int klet_sandbox_start(struct klet_inst *inst)
 	inst->boot.vmemmap_base = (unsigned long)vmemmap;
 	inst->boot.sizeof_struct_page = sizeof(struct page);
 	inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
-	inst->boot.typedio_irq_lines = (unsigned long)&inst->typedio_lines;
+	inst->boot.typed_io_irq_lines = (unsigned long)&inst->typedio_lines;
 	inst->boot.nr_vcpus = inst->nr_vcpus;
 	klet_fpu_configure(&inst->boot);
 	inst->boot.tsc_khz = tsc_khz;

@@ -7,10 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <sys/epoll.h>
 #include "klet_vsock.h"
 
 #define CHECK(condition)                                                            \
@@ -93,7 +93,7 @@ static void edge_polling(void)
 	struct klet_vsock_addr address;
 	int l = klet_vsock_open(O_CLOEXEC);
 	CHECK(l >= 0 && !klet_vsock_bind(l, 0) && !klet_vsock_listen(l, 2));
-	CHECK(!klet_vsock_name(l, 0, &address));
+	CHECK(!klet_vsock_getname(l, &address));
 	int ep = epoll_create1(EPOLL_CLOEXEC);
 	struct epoll_event event = { .events = EPOLLIN | EPOLLET,
 				     .data.fd = l };
@@ -102,7 +102,8 @@ static void edge_polling(void)
 	// Accept exactly one connection per event, never probing an empty backlog.
 	for (int i = 0; i < 2; i++) {
 		int fd = klet_vsock_open(O_CLOEXEC);
-		CHECK(fd >= 0 && !klet_vsock_connect(fd, 2, address.port));
+		CHECK(fd >= 0 && !klet_vsock_connect(fd, KLET_VSOCK_CID_HOST,
+						     address.port));
 		edge_event(ep, EPOLLIN);
 		int peer = klet_vsock_accept(l, O_CLOEXEC, NULL);
 		edge_check(peer >= 0, "edge accept");
@@ -121,30 +122,33 @@ static void edge_polling(void)
 	close(l);
 	puts("PASS klet-vsock edge-triggered short read/write/accept");
 }
-int main(int argc, char **argv)
+// Observe the child sleeping in its socket read before publishing the byte.
+static void wait_for_reader(pid_t child)
 {
-	int listener, client, peer, other, status;
-	struct klet_vsock_addr address;
-	struct pollfd p;
-	char buf[65536], output[65536];
-	size_t filled = 0;
-	ssize_t n;
-	pid_t child;
-
-	if (argc == 2 && !strcmp(argv[1], "--help")) {
-		puts("Usage: klet-vsock-test (load endovisor.ko first; 20-second timeout)");
-		return 0;
+	char path[64], state[1024];
+	snprintf(path, sizeof(path), "/proc/%d/stat", child);
+	for (int attempt = 0; attempt < 5000; attempt++) {
+		FILE *file = fopen(path, "re");
+		CHECK(file && fgets(state, sizeof(state), file));
+		fclose(file);
+		char *end = strrchr(state, ')');
+		CHECK(end != NULL);
+		if (end[2] == 'S')
+			return;
+		CHECK(end[2] != 'Z');
+		usleep(1000);
 	}
-	CHECK(argc == 1);
-	signal(SIGALRM, timeout);
-	signal(SIGPIPE, SIG_IGN);
-	alarm(20);
-	edge_polling();
+	CHECK(!"reader did not block");
+}
+static int test_listener(struct klet_vsock_addr *out)
+{
+	int listener, other;
+	struct klet_vsock_addr address;
 	listener = klet_vsock_open(O_CLOEXEC | O_NONBLOCK);
 	CHECK(listener >= 0);
 	CHECK(klet_vsock_bind(listener, 0) == 0);
-	CHECK(klet_vsock_name(listener, 0, &address) == 0 && address.cid == 2 &&
-	      address.port);
+	CHECK(klet_vsock_getname(listener, &address) == 0 &&
+	      address.cid == KLET_VSOCK_CID_HOST && address.port);
 	CHECK(klet_vsock_listen(listener, 1) == 0);
 	CHECK(klet_vsock_accept(listener, 0, NULL) == -1 && errno == EAGAIN);
 	other = klet_vsock_open(O_CLOEXEC);
@@ -153,23 +157,43 @@ int main(int argc, char **argv)
 	      errno == EADDRINUSE);
 	close(other);
 	puts("PASS klet-vsock bind/listen/empty-accept/duplicate-port");
+	*out = address;
+	return listener;
+}
 
+static void test_connect(int listener, struct klet_vsock_addr address,
+			 int *client_out, int *peer_out)
+{
+	int client, peer, other;
+	char output[1];
 	client = klet_vsock_open(O_CLOEXEC | O_NONBLOCK);
 	CHECK(client >= 0);
-	CHECK(klet_vsock_connect(client, 2, address.port) == 0);
+	CHECK(klet_vsock_connect(client, KLET_VSOCK_CID_HOST, address.port) ==
+	      0);
 	other = klet_vsock_open(O_CLOEXEC);
 	CHECK(other >= 0);
-	CHECK(klet_vsock_connect(other, 2, address.port) == -1 &&
+	CHECK(klet_vsock_connect(other, KLET_VSOCK_CID_HOST, address.port) ==
+		      -1 &&
 	      errno == ECONNREFUSED);
 	close(other);
 	peer = klet_vsock_accept(listener, O_CLOEXEC | O_NONBLOCK, &address);
-	CHECK(peer >= 0 && address.cid == 2);
+	CHECK(peer >= 0 && address.cid == KLET_VSOCK_CID_HOST);
 	CHECK(fcntl(peer, F_GETFD) & FD_CLOEXEC);
 	CHECK(fcntl(peer, F_GETFL) & O_NONBLOCK);
-	CHECK(klet_vsock_name(client, 1, &address) == 0 && address.cid == 2);
+	CHECK(klet_vsock_getpeername(client, &address) == 0 &&
+	      address.cid == KLET_VSOCK_CID_HOST);
 	CHECK(read(peer, output, 1) == -1 && errno == EAGAIN);
 	puts("PASS klet-vsock connect/accept/backlog/nonblock/names");
+	*client_out = client;
+	*peer_out = peer;
+}
 
+static void test_capacity(int client, int peer)
+{
+	char buf[65536], output[65536];
+	size_t filled = 0;
+	ssize_t n;
+	struct pollfd p;
 	memset(buf, 0x5a, sizeof(buf));
 	while ((n = write(client, buf, sizeof(buf))) > 0) {
 		filled += n;
@@ -186,7 +210,14 @@ int main(int argc, char **argv)
 	}
 	CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLOUT));
 	puts("PASS klet-vsock capacity/backpressure/contents/poll");
+}
 
+static void test_blocking(int client, int peer)
+{
+	char output[1];
+	pid_t child;
+	int status;
+	struct pollfd p;
 	CHECK(fcntl(peer, F_SETFL, fcntl(peer, F_GETFL) & ~O_NONBLOCK) == 0);
 	child = fork();
 	CHECK(child >= 0);
@@ -195,6 +226,7 @@ int main(int argc, char **argv)
 		CHECK(write(peer, "Y", 1) == 1);
 		_exit(0);
 	}
+	wait_for_reader(child);
 	CHECK(write(client, "X", 1) == 1);
 	p = (struct pollfd){ .fd = client, .events = POLLIN };
 	CHECK(poll(&p, 1, 5000) == 1 && (p.revents & POLLIN));
@@ -202,7 +234,11 @@ int main(int argc, char **argv)
 	CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
 	      !WEXITSTATUS(status));
 	puts("PASS klet-vsock blocking-wake/full-duplex");
+}
 
+static void test_half_close(int listener, int client, int peer)
+{
+	char output[5];
 	CHECK(write(client, "last", 4) == 4);
 	CHECK(klet_vsock_shutdown(client, SHUT_WR) == 0);
 	CHECK(write(client, "x", 1) == -1 && errno == EPIPE);
@@ -216,13 +252,38 @@ int main(int argc, char **argv)
 	close(client);
 	close(listener);
 	puts("PASS klet-vsock half-close/drain/EOF/EPIPE/cleanup");
+}
 
+static void test_unknown(void)
+{
+	int other;
 	other = klet_vsock_open(O_CLOEXEC);
 	CHECK(other >= 0);
 	CHECK(klet_vsock_connect(other, 0xfffffffeU, 8000) == -1 &&
 	      errno == EHOSTUNREACH);
 	close(other);
 	puts("PASS klet-vsock unknown-destination");
+}
+int main(int argc, char **argv)
+{
+	int listener, client, peer;
+	struct klet_vsock_addr address;
+
+	if (argc == 2 && !strcmp(argv[1], "--help")) {
+		puts("Usage: klet-vsock-test (load endovisor.ko first; 20-second timeout)");
+		return 0;
+	}
+	CHECK(argc == 1);
+	signal(SIGALRM, timeout);
+	signal(SIGPIPE, SIG_IGN);
+	alarm(20);
+	edge_polling();
+	listener = test_listener(&address);
+	test_connect(listener, address, &client, &peer);
+	test_capacity(client, peer);
+	test_blocking(client, peer);
+	test_half_close(listener, client, peer);
+	test_unknown();
 	puts("PASS klet-vsock ALL");
 	return 0;
 }

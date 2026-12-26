@@ -17,30 +17,32 @@ struct klet_device {
 	__u32 type; // `enum klet_device_type`
 	__s32 fd;
 	__u32 flags; // `KLET_DEVICE_*`
-	__u32 value;
+	union {
+		__u32 ramdisk_bytes; // `KLET_DEVICE_RAMDISK`: capacity in bytes
+		__u32 vsock_cid; // `KLET_DEVICE_VSOCK`: guest context ID
+		__u32 reserved; // `KLET_DEVICE_BLOCK`: must be zero
+	};
 };
 #define KLET_ATTACH_DEVICE _IOW(KLET_IOC, 0x11, struct klet_device)
 ```
 
-The record is 16 bytes. `KLET_DEVICE_READONLY`, flag bit 0, restricts Block or RAM-disk writes. A successful attach returns the nonnegative attachment index; errors return negative Linux errno internally and follow ordinary ioctl error reporting to userspace.
+The record is 16 bytes. Its final union names `ramdisk_bytes`, `vsock_cid`, or `reserved` according to device type. `KLET_DEVICE_READONLY`, flag bit 0, restricts Block or RAM-disk writes. A successful attach returns the nonnegative attachment index; errors return negative Linux errno internally and follow ordinary ioctl error reporting to userspace.
 
 | Type | Holder input |
 |---|---|
-| `KLET_DEVICE_BLOCK` (1) | Regular-file or block-device `fd`; `value = 0`; optional read-only flag |
-| `KLET_DEVICE_RAMDISK` (3) | `fd = -1`; byte size in `value`; optional read-only flag |
-| `KLET_DEVICE_VSOCK` (4) | `fd = -1`; context ID in `value`; zero flags |
+| `KLET_DEVICE_BLOCK` (1) | Regular-file or block-device `fd`; `reserved = 0`; optional read-only flag |
+| `KLET_DEVICE_RAMDISK` (3) | `fd = -1`; byte size in `ramdisk_bytes`; optional read-only flag |
+| `KLET_DEVICE_VSOCK` (4) | `fd = -1`; context ID in `vsock_cid`; zero flags |
 
-A factory registered at module initialization validates the input, retains resources, constructs the backend, and encodes its configuration once. Failed construction exposes no attachment. A RAM disk is zeroed, nonempty, sector-aligned, and at most 1 GiB. A Vsock **context ID** (CID) addresses the kernelet in host routing: valid assigned CIDs are 3 through `u32::MAX - 1`, unique among live attachments; CID 2 identifies the host. `KLET_DEVICE_NET` is declared but unsupported.
+A factory registered at module initialization validates the input, retains resources, constructs the backend, and encodes its configuration once. Failed construction exposes no attachment. A RAM disk is zeroed, nonempty, sector-aligned, and at most 1 GiB. A Vsock **context ID** (CID) addresses the kernelet in host routing: valid assigned CIDs are 3 through `u32::MAX - 1`, unique among live attachments; CID 2 identifies the host. A sandbox may have only one Vsock attachment; a second returns `EBUSY`. `KLET_DEVICE_NET` is declared but unsupported.
 
-For Block, the adapter takes its own file reference, so the holder can close its descriptor after attachment. The file must be readable and implement `read_iter`; writable attachments additionally require write permission and `write_iter`, and reject append mode. Block-device read-only state is enforced. Geometry derives from device size and alignment or, for regular files, file size and conservative filesystem-block alignment. Capacity is rounded down to that alignment. Alignments outside 512 bytes through one page are rejected.
-
-**Current limitation.** Attachment configuration is immutable, but the backing file or device is not frozen. External truncation, shared writes, removal, and file-flag changes can affect later I/O. There is no exclusive-use policy, configuration-change notification, arbitrary sub-file extent, or holder-configurable peer restriction. The ioctl exposes neither queue quotas nor pipe-capacity tuning.
+[TypedIO Block](block.md) defines file validation, geometry, and the backing-file limitations. The holder UAPI does not expose queue quotas, pipe-capacity tuning, or a per-peer CID access policy.
 
 `discover<P>` enumerates matching attachments in attachment-index order. It claims no device, and repeated calls return handles to the same records. For each attachment it checks `DeviceInfo`, then fetches and decodes the exact configuration wire. A failure returns no handles from that discovery call.
 
 `DeviceInfo` contains the attachment index, TypedIO ABI version, configuration length, three type digests, and a zero reserved field. The image checks the ABI version, the configuration length, the three digests, and the reserved field before exposing `config()`, and uses the attachment index that the host reported to fetch the configuration. Queue opening supplies the same digests for a second host check. TypedIO’s `abi::VERSION` is currently 1; the shared image/UAPI `KLET_VERSION` remains 0 during prototyping. Neither number permits arbitrary mixed revisions: rebuild the endovisor, host tools, and images together. There is no optional-feature negotiation or independent protocol-evolution policy.
 
-*Simplified from `typedio/core/src/image/queue.rs` (`Device`, `discover`, `QueueOptions`). Method bodies and private fields are omitted.*
+*Simplified from `typedio/core/src/image/device.rs` and `typedio/core/src/image/queue.rs` (`Device`, `discover`, `QueueOptions`). Method bodies and private fields are omitted.*
 
 ```rust
 pub struct Device<P: Protocol> { /* private binding and config */ }
@@ -60,14 +62,16 @@ pub struct QueueOptions {
 
 `depth` bounds accepted requests including unread completions; `buffer_slots` bounds independently retained buffers; `max_buffer_pages` reserves each slot’s page-pointer capacity. Limits are depth 1–256, slots 0–1024, and pages per buffer 1–256, even when slots are zero. The public defaults are 64, 256, and 256. The host permits at most 16 attachments and 64 queues per instance, further restricted by each attachment. Capacities are accepted exactly or rejected, never silently reduced.
 
-Opening reserves image tags, buffer slots, the entries of the saved-result backlog, one reusable pop record, a cleanup IRQ line, and an entry in the image’s fixed queue registry before opening the host queue. Host opening reserves request/result records, a private capture buffer, completion and return rings, a pop-output buffer, and per-slot page arrays. A **completion credit** is the reserved result slot for one request, so completion publication does not allocate or wait for another result to be consumed. Setup failure unwinds acquired resources.
+Opening reserves image tags, buffer slots, the entries of the saved-result backlog, `depth + 1` reusable boxed pop records, a cleanup IRQ line, and an entry in the image’s fixed queue registry before opening the host queue. Host opening reserves request/result records, a private capture buffer, completion and return rings, a pop-output buffer, and per-slot page arrays. A **completion credit** is the reserved result slot for one request, so completion publication does not allocate or wait for another result to be consumed. Setup failure unwinds acquired resources.
 
 Queue opening requires task context, enabled virtual interrupts, and no spin locks. Submission has the same sleeping-service constraints even though framework admission uses reserved storage: backend preparation can allocate and Linux submission can take sleeping locks. Nonblocking queue admission does not mean atomic-context execution.
 
 Block and RAM-disk attachments permit one queue. The closed queue remains counted until `RETIRE_QUEUE` confirms that requests, leases, completions, and returns have drained. A replacement queue therefore cannot introduce a flush ahead of the old queue’s writes. Vsock permits two control queues; the frontend separates sends from posted receives so held receive requests cannot exhaust send credits. The common queue ABI does not assign queue roles.
 
-`BlockConfig` advertises capacity in 512-byte sectors, logical-block size, maximum segments, maximum request bytes, read-only policy, and flush support. Both backends advertise up to 32 segments and 1 MiB per request. RAM-disk flush orders volatile copies and does not provide power-loss durability. `VsockConfig` advertises CID, attempt epoch, 128 flows, 1 MiB pipes per direction, two control queues, and maximum control depth 256. The attempt epoch distinguishes connection attempts from successive attachments that reuse a CID. The current Asterinas Vsock frontend selects the first discovered attachment and opens queues of depth 32; Block registers all discovered disks.
+`BlockConfig` advertises capacity in 512-byte sectors, logical-block size, maximum segments, maximum request bytes, read-only policy, and flush support. Both backends advertise up to 32 segments and 1 MiB per request. RAM-disk flush orders volatile copies and does not provide power-loss durability. `VsockConfig` advertises CID, attempt epoch, 128 flows, 1 MiB pipes per direction, two control queues, and maximum control depth 256. The attempt epoch distinguishes connection attempts from successive attachments that reuse a CID. The current Asterinas Vsock frontend uses the single permitted attachment and opens queues of depth 32; Block registers all discovered disks.
 
 The Asterinas launcher attaches devices before starting carriers. `ASTER_BLOCK` names the outer Linux backing path; the launcher tries `O_DIRECT` and falls back to buffered open when direct open is unsupported. `ASTER_BLOCK_RO=1` restricts disk writes, including RAM-disk writes. `ASTER_RAMDISK_MIB` selects RAM-disk size, with zero disabling it; `ASTER_VSOCK_CID` selects the CID. No device is attached by default. `ASTER_VSOCK_SPIN=0` adds `typedio_vsock_spin=0` to disable guest adaptive polling; `ASTER_HOST_VSOCK_SPIN_US` sets the host module’s polling limit from 0 through 50 microseconds, default 20. The [Vsock chapter](vsock.md#data-path-and-waiting-policy) explains that CPU/latency tradeoff.
 
-The integration targets are `make -C kernelet typedio-block-test`, `make -C kernelet typedio-vsock-test`, and `make -C kernelet typedio-vsock-bench`. The block test writes its selected disk; its default disposable RAM disk avoids modifying a holder’s persistent storage. Tests cover one and two vCPUs and require clean sandbox teardown and module unload. [Performance results](performance-results.md) reports measurements separately from these functional checks.
+The integration targets are `make typedio-block-test`, `make typedio-vsock-test`, and `make typedio-vsock-bench`. The block test writes its selected disk; its default disposable RAM, file, and VirtIO-disk matrix avoids modifying a holder’s persistent storage. Tests cover one and two vCPUs and require clean sandbox teardown and module unload. [Performance results](performance-results.md) reports measurements separately from these functional checks.
+
+`ASTER_TYPEDIO_SELFTEST=1` adds `typedio.selftest` before the kernel command-line `--` separator. The block fixture always sets it; ordinary boots do not run destructive frontend probes.

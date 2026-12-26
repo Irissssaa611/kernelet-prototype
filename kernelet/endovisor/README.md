@@ -1,43 +1,18 @@
 # endovisor: the kernel module that hosts kernelets
 
-The endovisor is the component inside the host kernel that creates, runs,
-schedules and destroys kernelets. Here it is one loadable Linux module,
-`endovisor.ko`, which offers the endovisor UAPI, `uapi/endovisor.h`: the
-device node `/dev/endovisor`, its `ioctl`s and their structures, described in
-the book's [Endovisor UAPI] and used by `userspace/sandbox.c`.
+The endovisor is the component inside the host kernel that creates, runs, schedules and destroys kernelets. Here it is one loadable Linux module, `endovisor.ko`, which offers the endovisor UAPI, `uapi/endovisor.h`: the device node `/dev/endovisor`, its `ioctl`s and their structures, described in the book’s [Endovisor UAPI] and used by `userspace/sandbox.c`.
 
-The module carries no kernelet image. An image is a self-contained PIE
-(`ET_DYN`) containing a kernel proper and vOSTD. `KLET_KIND_REGISTER` reads it
-as a module file is read and validates it as a *kind*. The kind retains shared
-code/read-only pages and a pristine data template. Each sandbox maps the same
-layout at its own virtual address, with private writable pages and only
-`R_X86_64_RELATIVE` runtime relocations (`image.c`). A sandbox (`KLET_CREATE`) is one instance of a
-kind; its carriers are children the holder forked, each of which executed its
-virtual CPU's exec descriptor, a file the binary-format handler recognizes by
-its inode. The endovisor serves the image ABI's other half for each sandbox:
-it allocates the grant at the sandbox's start, writes the boot arguments,
-publishes the GS displacement of the current virtual CPU record pointer,
-implements every service in the service table, and calls the image through
-its entry table. A carrier enters through a syscall or resume hook.
-Native x86-64 syscalls can use a dedicated assembly entry.
-A separate hook checks interrupts returning to guest kernel code.
+The module carries no kernelet image. An image is a self-contained PIE (`ET_DYN`) containing a kernel proper and vOSTD. `KLET_KIND_REGISTER` reads it as a module file is read and validates it as a *kind*. The kind retains shared code/read-only pages and a pristine data template. Each sandbox maps the same layout at its own virtual address, with private writable pages and only `R_X86_64_RELATIVE` runtime relocations (`image.c`). A sandbox (`KLET_CREATE`) is one instance of a kind; its carriers are children the holder forked, each of which executed its virtual CPU’s exec descriptor, a file the binary-format handler recognizes by its inode. The endovisor serves the image ABI’s other half for each sandbox: it allocates the grant at the sandbox’s start, writes the boot arguments, publishes the GS displacement of the current virtual CPU record pointer, implements every service in the service table, and calls the image through its entry table. A carrier enters through a syscall or resume hook. Native x86-64 syscalls can use a dedicated assembly entry. A separate hook checks interrupts returning to guest kernel code.
 
-At the first carrier's arrival the endovisor reserves `memory_max` bytes and maps `memory_initial` bytes. Every 4 KiB of capacity has a permanent 64-byte metadata slot in the grant's prefix. vOSTD manages the remaining pages for frames and heap allocations, reads a frame's host physical address from its metadata and writes it into the leaf page-table entry. The endovisor keeps a private array of Linux pages to validate balloon requests and to release the entire grant after exit and last close, even when the guest ran no destructors.
+At the first carrier’s arrival the endovisor reserves `memory_max` bytes and maps `memory_initial` bytes. Every 4 KiB of capacity has a permanent 64-byte metadata slot in the grant’s prefix. vOSTD manages the remaining pages for frames and heap allocations, reads a frame’s host physical address from its metadata and writes it into the leaf page-table entry. The endovisor keeps a private array of Linux pages to validate balloon requests and to release the entire grant after exit and last close, even when the guest ran no destructors.
 
-It depends on the patch (`../linux/patches`) and on nothing else that is not
-exported to modules, bar the one prototype it repeats for `flush_tlb_mm_range`.
+It depends on the patch (`../linux/patches`) and on nothing else that is not exported to modules, bar the one prototype it repeats for `flush_tlb_mm_range`.
 
 ## How it is built
 
-`make endovisor-module` from the top level: an ordinary out-of-tree module
-build against the patched tree in `.build/linux-6.16` (`make module
-DIR=endovisor`). `Makefile` in this directory is the Kbuild file. The
-images are built apart, by `make image` (`.build/<kernel>.image`), and one
-module serves every kernel proper.
+`make endovisor-module` from the top level: an ordinary out-of-tree module build against the patched tree in `.build/linux-6.16` (`make module DIR=endovisor`). `Makefile` in this directory is the Kbuild file. The images are built apart, by `make image` (`.build/<kernel>.image`), and one module serves every kernel proper.
 
-The supplied Linux kernel defaults to `preempt=full`. With any of the tested modes (`none`, `voluntary` and `full`),
-Linux checks for pending reschedules before it resumes guest code after a physical interrupt.
-Guest preemption guards and virtual IRQ masks cannot prevent this check.
+The supplied Linux kernel defaults to `preempt=full`. With any of the tested modes (`none`, `voluntary` and `full`), Linux checks for pending reschedules before it resumes guest code after a physical interrupt. Guest preemption guards and virtual IRQ masks cannot prevent this check.
 
 ## Module parameters
 
@@ -50,16 +25,11 @@ Guest preemption guards and virtual IRQ masks cannot prevent this check.
 | `klet_test_fail_carrier` | 0 | fail carrier allocation while test hooks are enabled |
 | `klet_test_sleep_ms` | 20 | how long the test hook in `vm_alloc_page_tables` sleeps, in milliseconds |
 
-Vsock starts with a 4 µs window per connection direction. Unsuccessful spinning
-halves it down to zero; successful retries and wakes within the configured limit
-increase it by 2 µs. Retries run with preemption enabled and stop for rescheduling
-or pending signals. Nonblocking calls never spin. The limit is writable through
-`/sys/module/endovisor/parameters/vsock_spin_us`.
+Vsock starts with a 4 µs window per connection direction. Unsuccessful spinning halves it down to zero; successful retries and wakes within the configured limit increase it by 2 µs. Retries run with preemption enabled and stop for rescheduling or pending signals. Nonblocking calls never spin. The limit is writable through `/sys/module/endovisor/parameters/vsock_spin_us`.
 
-The Asterinas runner accepts `ASTER_HOST_VSOCK_SPIN_US` (0–50, default 20) and
-`ASTER_VSOCK_SPIN=0` to disable guest spinning. For an off comparison, run
-`ASTER_VSOCK_SPIN=0 ASTER_HOST_VSOCK_SPIN_US=0 make -C kernelet typedio-vsock-bench SMP=1`
-from the enclosing repository. The runner records both settings in `run.json`.
+The Asterinas runner accepts `ASTER_HOST_VSOCK_SPIN_US` (0–50, default 20) and `ASTER_VSOCK_SPIN=0` to disable guest spinning. For an off comparison, run `ASTER_VSOCK_SPIN=0 ASTER_HOST_VSOCK_SPIN_US=0 make -C kernelet typedio-vsock-bench SMP=1` from the enclosing repository. The runner records both settings in `run.json`.
+
+The module also exposes `/dev/klet-vsock` through `uapi/klet_vsock.h`. [TypedIO](../typedio/README.md) documents the host Rust library and device contracts. `make endovisor-module` builds that library and localizes its archive into `endovisor/typedio_rust.o_prebuilt`, which Kbuild links into the module.
 
 ## Files
 
@@ -67,6 +37,9 @@ from the enclosing repository. The runner records both settings in `run.json`.
 |---|---|---|
 | `Makefile` | the Kbuild file: which objects make `endovisor.ko` | [Kernelet ABI] |
 | `uapi/endovisor.h` | the endovisor UAPI, shared with host programs | [Endovisor UAPI] |
+| `typedio.c`, `typedio.h` | Linux allocation, locking, page retention, copies, IRQ routing, and workqueue shims | [TypedIO](../typedio/README.md) |
+| `typedio_block.c` | File-backed Block adapter | [TypedIO Block](../book/src/typedio/block.md) |
+| `typedio_vsock.c`, `uapi/klet_vsock.h` | Host Vsock endpoint device, attachment path, and UAPI | [TypedIO Vsock](../book/src/typedio/vsock.md) |
 | `kernelet.h` | the C mirror of the image ABI (`struct klet_boot_args`, `klet_meta_slot`, `klet_services`, `klet_entry_table`, `klet_vcpu_rec`, `klet_space_rec`, `klet_mem_stats`), the kind, instance and carrier records, the counters and their module totals, and every internal declaration | [Kernelet ABI] |
 | `main.c` | module init and exit (including the refusal to load on a kernel that emulates the vsyscall page); the device and its system operations (`KLET_GET_API_VERSION`, `KLET_KIND_REGISTER` with the checks of `init_module`, `KLET_KIND_LIST`, `KLET_KIND_UNREGISTER`); the lifeline file; the binary-format handler `klet_load_binary`, which makes the executing process the carrier of its virtual CPU: the checks, an emptied address space, every signal it can ignore ignored, not dumpable, named `kernelet/<slot>/<i>`, and the first arrival starting the sandbox; the module parameters; and the totals printed at unload | [Endovisor UAPI], [Kernelet ABI], [Carriers], [User mode] |
 | `image.c` | the PIE loader: ELF/program-header and relocation checks; shared physical code/read-only pages; per-sandbox mappings and private data; the relocated entry table; mapping teardown | [Endovisor UAPI], [Kernelet ABI] |
@@ -82,7 +55,7 @@ from the enclosing repository. The runner records both settings in `run.json`.
 | `evict.c` | the eviction sweep: taking a processor back from kernelet code of a dying sandbox, armed by every end of a sandbox while it has carriers | [Stopping a kernelet] |
 | `switch.S`, `offsets.c` | Carrier offsets generated by Kbuild, `klet_flat_entry` for native carrier syscalls, `klet_resume_user` and `klet_user_run` for user-mode transitions, `klet_switch` for a departing coroutine, `klet_run_on_linux_stack` and the eviction exit stub | [Two stacks], [Processor sharing], [Stopping a kernelet] |
 
-Build products (`*.o`, `*.ko`, Kbuild's own files) are not in the repository.
+Build products (`*.o`, `*.ko`, Kbuild’s own files) are not in the repository.
 
 [Endovisor UAPI]: ../book/src/design/the-endovisor-uapi.md
 [Kernelet ABI]: ../book/src/design/the-kernelet-abi.md
@@ -96,6 +69,4 @@ Build products (`*.o`, `*.ko`, Kbuild's own files) are not in the repository.
 [Tenant memory]: ../book/src/design/tenant-memory-on-linux-page-tables.md
 [vOSTD memory management]: ../book/src/design/what-vostd-adds-on-top.md
 
-## TypedIO
-
-`typedio.c` and `typedio.h` bridge the Rust host framework to Linux allocation, locks, page pinning, fault-safe copies, IRQ routing and workqueues. `typedio_block.c` and `typedio_vsock.c` are explicit unsupported adapter boundaries. The build links the offline Cargo static library in `../typedio/hostlib/` into this module; see [TypedIO](../typedio/README.md) for the shared ABI, lifecycle rules and test commands.
+`typedio_ffi.h` contains private C/Rust declarations and shared adapter helpers; only the TypedIO C adapters include it. `typedio.h` exposes endovisor lifecycle and service entry points. Numeric ABI limits come from the generated `typedio_abi_generated.h`, built through `typedio/abi.mk`. Established host Vsock files retain direct Rust connection handles; setup and close use the router, while read/write/poll/request/reset avoid it.

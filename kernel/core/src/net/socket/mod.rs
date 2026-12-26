@@ -15,7 +15,7 @@ use crate::{
     },
     net::socket::util::ioctl::socket_ioctl,
     prelude::*,
-    util::{MultiRead, MultiWrite, ioctl::RawIoctl},
+    util::{MultiRead, MultiWrite, VmReaderArray, VmWriterArray, ioctl::RawIoctl},
 };
 
 pub(crate) mod ip;
@@ -59,15 +59,7 @@ mod private {
                 try_op()
             } else {
                 self.wait_events(events, timeout.as_ref(), try_op)
-                    .map_err(|err| match err.error() {
-                        Errno::ERESTARTSYS if timeout.is_some() => {
-                            errno!(EINTR, "the socket operation is interrupted by a signal")
-                        }
-                        Errno::ETIME => {
-                            errno!(EAGAIN, "the socket timeout expired")
-                        }
-                        _ => err,
-                    })
+                    .map_err(|error| super::map_socket_wait_error(error, timeout))
             }
         }
 
@@ -75,6 +67,17 @@ mod private {
         fn protocol_ioctl(&self, _raw_ioctl: RawIoctl) -> Result<i32> {
             Err(errno!(ENOTTY, "the socket ioctl command is unknown"))
         }
+    }
+}
+
+/// Applies the common timeout and interruption policy for socket waits.
+pub(crate) fn map_socket_wait_error(error: Error, timeout: Option<core::time::Duration>) -> Error {
+    match error.error() {
+        Errno::ERESTARTSYS if timeout.is_some() => {
+            errno!(EINTR, "the socket operation is interrupted by a signal")
+        }
+        Errno::ETIME => errno!(EAGAIN, "the socket timeout expired"),
+        _ => error,
     }
 }
 
@@ -165,6 +168,25 @@ impl<T: Socket + 'static> FileLike for T {
         // TODO: Set correct flags
         self.sendmsg(
             reader,
+            MessageHeader::new(None, Vec::new()),
+            SendFlags::empty(),
+        )
+    }
+
+    fn read_vectored(&self, writers: &mut VmWriterArray<'_>) -> Result<usize> {
+        if MultiWrite::is_empty(writers) {
+            return Ok(0);
+        }
+        self.recvmsg(writers, RecvFlags::empty())
+            .map(|(output, _)| output.len())
+    }
+
+    fn write_vectored(&self, readers: &mut VmReaderArray<'_>) -> Result<usize> {
+        if MultiRead::is_empty(readers) {
+            return Ok(0);
+        }
+        self.sendmsg(
+            readers,
             MessageHeader::new(None, Vec::new()),
             SendFlags::empty(),
         )

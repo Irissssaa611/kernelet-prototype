@@ -1,20 +1,29 @@
 // SPDX-License-Identifier: MPL-2.0
+
 //! Page-backed leases. A live lease contributes one strong queue reference.
+
 use alloc::{sync::Arc, vec::Vec};
 use core::{cell::UnsafeCell, marker::PhantomData, ptr::NonNull};
 
 use super::{
-    queue::{DecodeCx, EncodeCx, Queue, reserve_vec},
+    queue::{DecodeCx, EncodeCx, Queue},
     sys,
 };
 use crate::{Access, BufferError, Message, Readable, TransferError, Writable, abi::*};
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum SlotState {
     Free,
     Provisional,
     Leased,
     Returned,
 }
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CopyDirection {
+    IntoGuest,
+    OutOfGuest,
+}
+
 struct Lease {
     pages: Vec<usize>,
     nr: usize,
@@ -26,9 +35,10 @@ pub(super) struct Slot {
     index: u32,
     lease: UnsafeCell<Lease>,
 }
+
 impl Slot {
-    pub fn new(index: u32, max_pages: u32) -> Result<Self, i32> {
-        let mut pages = reserve_vec(max_pages as usize)?;
+    pub(super) fn new(index: u32, max_pages: u32) -> Result<Self, i32> {
+        let mut pages = super::try_vec_with_capacity(max_pages as usize)?;
         pages.resize(max_pages as usize, 0);
         Ok(Self {
             index,
@@ -42,11 +52,13 @@ impl Slot {
         })
     }
 }
+
 /// An owned page lease, never a slice of concurrently mutable guest memory.
 pub struct KletBuf<A: Access> {
     slot: NonNull<Slot>,
     access: PhantomData<A>,
 }
+
 // SAFETY: A lease retains its slot and queue; payload is accessed only by C copies.
 unsafe impl<A: Access> Send for KletBuf<A> {}
 // SAFETY: No Rust references are made to shared page contents; lease metadata is immutable.
@@ -57,23 +69,27 @@ impl<A: Access> KletBuf<A> {
         // Fields remain immutable until its Drop; byte copies never borrow payload.
         unsafe { &*self.slot.as_ref().lease.get() }
     }
+
     pub fn len(&self) -> usize {
         self.lease().len
     }
+
     pub fn is_empty(&self) -> bool {
         false
     }
+
     /// Adapter-only page access: no safe backend receives a page pointer.
     pub(crate) fn pages(&self) -> (&[usize], usize, usize) {
         let l = self.lease();
         (&l.pages[..l.nr], l.offset, l.len)
     }
+
     fn transfer(
         &self,
         offset: usize,
         bytes: *mut u8,
         len: usize,
-        write: bool,
+        direction: CopyDirection,
     ) -> Result<(), BufferError> {
         let lease = self.lease();
         if offset > lease.len || len > lease.len - offset {
@@ -82,16 +98,16 @@ impl<A: Access> KletBuf<A> {
         let mut at = lease.offset + offset;
         let mut copied = 0;
         while copied < len {
-            let n = (4096 - at % 4096).min(len - copied);
+            let n = (crate::abi::PAGE_SIZE - at % crate::abi::PAGE_SIZE).min(len - copied);
             // SAFETY: The pinned page and both copy ranges are in bounds. C uses an
             // opaque copy compatible with concurrent guest accesses, never Rust loads.
             unsafe {
                 sys::tio_c_page_copy(
-                    lease.pages[at / 4096],
-                    at % 4096,
+                    lease.pages[at / crate::abi::PAGE_SIZE],
+                    at % crate::abi::PAGE_SIZE,
                     bytes.add(copied),
                     n,
-                    write,
+                    direction == CopyDirection::IntoGuest,
                 )
             };
             at += n;
@@ -100,29 +116,46 @@ impl<A: Access> KletBuf<A> {
         Ok(())
     }
 }
+
 impl KletBuf<Readable> {
     pub fn read_bytes(&self, offset: usize, destination: &mut [u8]) -> Result<(), BufferError> {
-        self.transfer(offset, destination.as_mut_ptr(), destination.len(), false)
+        self.transfer(
+            offset,
+            destination.as_mut_ptr(),
+            destination.len(),
+            CopyDirection::OutOfGuest,
+        )
     }
 }
+
 impl KletBuf<Writable> {
     pub fn write_bytes(&self, offset: usize, source: &[u8]) -> Result<(), BufferError> {
-        self.transfer(offset, source.as_ptr().cast_mut(), source.len(), true)
+        self.transfer(
+            offset,
+            source.as_ptr().cast_mut(),
+            source.len(),
+            CopyDirection::IntoGuest,
+        )
     }
 }
+
 // SAFETY: The descriptor is a padding-free byte array. Decode pins before granting
 // access, rejects occupied slots and wrong access, and rollback drops all pins.
 unsafe impl<A: Access> Message for KletBuf<A> {
-    type Wire = [u8; 24];
+    type Wire = [u8; core::mem::size_of::<BufferDescriptor>()];
     const DIGEST: u64 = crate::buffer_digest::<A>();
     fn encode(&self, _: &mut EncodeCx<'_>) -> Result<Self::Wire, TransferError> {
         Err(TransferError::Unsupported)
     }
+
     fn decode(w: &Self::Wire, cx: &mut DecodeCx<'_>) -> Result<Self, TransferError> {
-        let paddr = u64::from_le_bytes(w[0..8].try_into().unwrap());
-        let len = u64::from_le_bytes(w[8..16].try_into().unwrap());
-        let index = u32::from_le_bytes(w[16..20].try_into().unwrap()) as usize;
-        let access = u32::from_le_bytes(w[20..24].try_into().unwrap());
+        let BufferDescriptor {
+            paddr,
+            len,
+            slot,
+            access,
+        } = BufferDescriptor::from_wire(w);
+        let index = slot as usize;
         if access != A::WIRE || len == 0 {
             return Err(TransferError::Invalid);
         }
@@ -139,18 +172,20 @@ unsafe impl<A: Access> Message for KletBuf<A> {
         }
         // SAFETY: State lock plus Free proves no live wrapper can access these fields.
         let lease = unsafe { &mut *slot.lease.get() };
-        let nr = q.instance.pin(paddr, len, q.max_pages, &mut lease.pages)?;
+        let nr = q.instance.pin(paddr, len, &mut lease.pages)?;
         lease.nr = nr;
-        lease.offset = paddr as usize % 4096;
+        lease.offset = paddr as usize % crate::abi::PAGE_SIZE;
         lease.len = len as usize;
         lease.queue = Arc::into_raw(Arc::clone(q));
         state.slots[index] = SlotState::Provisional;
+        state.provisional.push(index);
         Ok(Self {
             slot: NonNull::from(slot),
             access: PhantomData,
         })
     }
 }
+
 impl<A: Access> Drop for KletBuf<A> {
     fn drop(&mut self) {
         // SAFETY: One strong queue count was transferred into this unique wrapper.
@@ -165,6 +200,14 @@ impl<A: Access> Drop for KletBuf<A> {
             let status = &mut state.slots[slot.index as usize];
             if *status == SlotState::Provisional {
                 *status = SlotState::Free; // Rejection: the image rolls back, no return record.
+                // A decoder may discard a provisional buffer and reuse its slot.
+                // Keep each live lease listed once, without growing under the lock.
+                let position = state
+                    .provisional
+                    .iter()
+                    .position(|index| *index == slot.index as usize)
+                    .unwrap();
+                state.provisional.swap_remove(position);
             } else {
                 *status = SlotState::Returned; // Not reusable until POP acknowledges it.
                 state.returns.push_back(slot.index);

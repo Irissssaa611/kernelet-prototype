@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Block protocol. Buffers are returned before completion; one ordered queue.
+
+//! Block protocol with one queue per attachment.
+//! Buffers are returned before completion.
+//! Reads and writes may complete in any order.
+//! `Flush` waits for all earlier writes and holds later requests until it completes.
+
 use typed_io::{BoundedVec, KletBuf, Message, Protocol, Readable, Writable};
 pub const BLOCK_PROTOCOL_ID: u64 = 0x0042_4c4f_434b;
-pub const MAX_SEGMENTS: usize = 32;
-pub const SECTOR_SIZE: usize = 512;
-pub const MAX_REQUEST_BYTES: u32 = 1024 * 1024;
-#[derive(Message)]
+pub use typed_io::abi::{
+    BLOCK_MAX_REQUEST_BYTES as MAX_REQUEST_BYTES, BLOCK_MAX_SEGMENTS as MAX_SEGMENTS,
+    BLOCK_SECTOR_SIZE as SECTOR_SIZE,
+};
+#[derive(Clone, Copy, Message)]
 pub struct BlockConfig {
     pub capacity_sectors: u64,
+    /// Preferred target alignment; validity requires only 512-byte sector alignment.
     pub logical_block_size: u32,
     pub max_segments: u32,
     pub max_request_bytes: u32,
     pub read_only: bool,
     pub flush_supported: bool,
 }
+
 #[derive(Clone, Copy, Message)]
 pub struct Sector(pub u64);
 impl Sector {
@@ -21,6 +29,7 @@ impl Sector {
         usize::try_from(self.0.checked_mul(SECTOR_SIZE as u64)?).ok()
     }
 }
+
 #[derive(Message)]
 pub enum BlockRequest {
     Read {
@@ -33,7 +42,8 @@ pub enum BlockRequest {
     },
     Flush,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Message)]
+
+#[derive(Clone, Copy, Debug, Eq, Message, PartialEq)]
 pub enum BlockStatus {
     Success,
     IoError,
@@ -43,10 +53,12 @@ pub enum BlockStatus {
     Unsupported,
     NoSpace,
 }
+
 #[derive(Message)]
 pub struct BlockReply {
     pub status: BlockStatus,
 }
+
 pub struct BlockProtocol;
 impl Protocol for BlockProtocol {
     type Config = BlockConfig;
@@ -54,6 +66,7 @@ impl Protocol for BlockProtocol {
     type Reply = BlockReply;
     const ID: u64 = BLOCK_PROTOCOL_ID;
 }
+
 const _: () = {
     assert!(core::mem::size_of::<<BlockConfig as Message>::Wire>() <= typed_io::abi::MAX_WIRE_SIZE);
     assert!(

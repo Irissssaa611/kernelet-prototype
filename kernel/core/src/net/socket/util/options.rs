@@ -78,6 +78,16 @@ impl SocketOptionSet {
         }
     }
 
+    /// Creates stream options whose default sizes match the fixed TypedIO rings.
+    #[cfg(feature = "kernelet")]
+    pub(in crate::net) fn new_vsock_stream(capacity: u32) -> Self {
+        Self {
+            send_buf: capacity,
+            recv_buf: capacity,
+            ..Self::default()
+        }
+    }
+
     /// Returns the default socket level options for unix stream socket.
     pub(in crate::net) fn new_unix_stream() -> Self {
         Self {

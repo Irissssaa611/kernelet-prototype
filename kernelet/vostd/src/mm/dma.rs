@@ -32,6 +32,7 @@ mod private {
 pub enum ToDevice {}
 
 impl private::Sealed for ToDevice {}
+
 impl DmaDirection for ToDevice {
     const CAN_READ_FROM_DEVICE: bool = false;
     const CAN_WRITE_TO_DEVICE: bool = true;
@@ -44,6 +45,7 @@ impl DmaDirection for ToDevice {
 pub enum FromDevice {}
 
 impl private::Sealed for FromDevice {}
+
 impl DmaDirection for FromDevice {
     const CAN_READ_FROM_DEVICE: bool = true;
     const CAN_WRITE_TO_DEVICE: bool = false;
@@ -54,6 +56,7 @@ impl DmaDirection for FromDevice {
 pub enum FromAndToDevice {}
 
 impl private::Sealed for FromAndToDevice {}
+
 impl DmaDirection for FromAndToDevice {
     const CAN_READ_FROM_DEVICE: bool = true;
     const CAN_WRITE_TO_DEVICE: bool = true;
@@ -67,7 +70,8 @@ pub struct DmaStream<D: DmaDirection = FromAndToDevice> {
 }
 
 impl<D: DmaDirection> DmaStream<D> {
-    /// Allocates zeroed storage. The coherence hint is immaterial for host CPU access.
+    /// Allocates zeroed storage.
+    /// The coherence hint is immaterial for host CPU access.
     pub fn alloc(frames: usize, coherent: bool) -> Result<Self> {
         const { assert!(D::CAN_WRITE_TO_DEVICE) };
         let dma = Self::alloc_uninit(frames, coherent)?;
@@ -118,6 +122,7 @@ impl<D: DmaDirection> DmaStream<D> {
         Ok(())
     }
 }
+
 impl<D: DmaDirection> Split for DmaStream<D> {
     fn split(self, offset: usize) -> (Self, Self) {
         let (left, right) = self.segment.split(offset);
@@ -133,21 +138,25 @@ impl<D: DmaDirection> Split for DmaStream<D> {
         )
     }
 }
+
 impl<D: DmaDirection> HasSize for DmaStream<D> {
     fn size(&self) -> usize {
         self.segment.size()
     }
 }
+
 impl<D: DmaDirection> HasPaddr for DmaStream<D> {
     fn paddr(&self) -> usize {
         self.segment.paddr()
     }
 }
+
 impl<D: DmaDirection> HasDaddr for DmaStream<D> {
     fn daddr(&self) -> usize {
         self.paddr()
     }
 }
+
 impl<D: DmaDirection> HasVmReaderWriter for DmaStream<D> {
     type Types = VmReaderWriterResult;
     fn reader(&self) -> Result<VmReader<'_, Infallible>> {
@@ -156,6 +165,7 @@ impl<D: DmaDirection> HasVmReaderWriter for DmaStream<D> {
         }
         Ok(self.segment.reader())
     }
+
     fn writer(&self) -> Result<VmWriter<'_, Infallible>> {
         if !D::CAN_WRITE_TO_DEVICE {
             return Err(Error::AccessDenied);
@@ -169,6 +179,7 @@ impl<D: DmaDirection> HasVmReaderWriter for DmaStream<D> {
 pub struct DmaCoherent {
     segment: USegment,
 }
+
 impl DmaCoherent {
     /// Allocates zeroed storage.
     pub fn alloc(frames: usize, coherent: bool) -> Result<Self> {
@@ -176,6 +187,7 @@ impl DmaCoherent {
         dma.writer().fill_zeros(dma.size());
         Ok(dma)
     }
+
     /// Allocates uninitialized storage.
     pub fn alloc_uninit(frames: usize, _coherent: bool) -> Result<Self> {
         Ok(Self {
@@ -185,37 +197,44 @@ impl DmaCoherent {
                 .into(),
         })
     }
+
     /// Returns the backing frames for a bounded cross-kernel lease.
     pub fn segment(&self) -> &USegment {
         &self.segment
     }
 }
+
 impl Split for DmaCoherent {
     fn split(self, offset: usize) -> (Self, Self) {
         let (left, right) = self.segment.split(offset);
         (Self { segment: left }, Self { segment: right })
     }
 }
+
 impl HasSize for DmaCoherent {
     fn size(&self) -> usize {
         self.segment.size()
     }
 }
+
 impl HasPaddr for DmaCoherent {
     fn paddr(&self) -> usize {
         self.segment.paddr()
     }
 }
+
 impl HasDaddr for DmaCoherent {
     fn daddr(&self) -> usize {
         self.paddr()
     }
 }
+
 impl HasVmReaderWriter for DmaCoherent {
     type Types = VmReaderWriterIdentity;
     fn reader(&self) -> VmReader<'_, Infallible> {
         self.segment.reader()
     }
+
     fn writer(&self) -> VmWriter<'_, Infallible> {
         self.segment.writer()
     }

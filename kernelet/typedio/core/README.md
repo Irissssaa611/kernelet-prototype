@@ -14,3 +14,5 @@ Vsock uses a preallocated, spin-locked receive list bounded by its event limit,
 so cancellation/closure needs neither control traffic nor a cleanup worker.
 CANCEL returns ENOENT for completed requests, including unread completions;
 callers must continue to POP those completions.
+
+`export_abi.py` exports integer definitions from `src/abi.rs` to C or standalone Rust (`--format rust`), with `--constant` selecting names. `../abi.mk` generates the header for C consumers; vOSTD invokes the exporter from its build script.

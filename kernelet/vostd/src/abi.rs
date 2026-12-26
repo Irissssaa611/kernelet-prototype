@@ -130,7 +130,7 @@ pub struct BootArgs {
     /// Linux's `PTE_PFN_MASK`, excluding any host memory encryption bit.
     pub pte_pfn_mask: u64,
     /// Address of four atomic pending IRQ-line words, valid until image teardown.
-    pub typedio_irq_lines: u64,
+    pub typed_io_irq_lines: u64,
 }
 
 /// The range lock's words per space.
@@ -275,6 +275,10 @@ pub struct Services {
     /// Submits the shared reclaim batch. Zero transfers ownership until Done.
     /// A negative error leaves every page mapped. Never sleeps.
     pub(crate) mem_reclaim: unsafe extern "C" fn() -> i64,
+    /// Performs TypedIO operation op with its ABI-defined arguments a0..a3.
+    /// Returns a nonnegative operation result or a negative Linux errno.
+    /// OPEN_QUEUE and SUBMIT may sleep and require enabled virtual IRQs and no spinlocks.
+    /// Other operations do not sleep; pointer arguments must remain live for the call.
     pub(crate) typed_io: unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64,
 }
 
@@ -370,6 +374,9 @@ pub struct VcpuRec {
 unsafe impl Sync for VcpuRec {}
 
 const _: () = {
+    assert!(core::mem::offset_of!(Services, typed_io) == 208);
+    assert!(core::mem::offset_of!(BootArgs, typed_io_irq_lines) == 256);
+
     assert!(core::mem::size_of::<UserAccessOp>() == 16);
     assert!(core::mem::size_of::<AccessResult>() == 16);
     assert!(core::mem::offset_of!(AccessResult, value) == 0);
@@ -383,7 +390,8 @@ const _: () = {
 /// Virtual interrupt lines.
 pub const VIRQ_TICK: u32 = 1 << 0;
 pub const VIRQ_KICK: u32 = 1 << 1;
-/// The summary bit for device lines. No device currently raises it.
+/// The summary bit for TypedIO device lines.
+/// Pending bits reside in the record at BootArgs::typed_io_irq_lines.
 pub const VIRQ_LINES: u32 = 1 << 2;
 /// Console input is available to read. Delivered to the boot vCPU.
 pub const VIRQ_CONSOLE: u32 = 1 << 3;
@@ -454,7 +462,8 @@ pub(crate) unsafe fn init_tables(boot: *const BootArgs, svc: *const Services) {
     SPACE_RECS.store(boot.space_recs as usize, Ordering::Relaxed);
     NR_SPACE_RECS.store(boot.nr_space_recs as usize, Ordering::Relaxed);
     MEM_STATS.store(boot.mem_stats as usize, Ordering::Relaxed);
-    crate::irq::init_lines(boot.typedio_irq_lines as usize);
+    // SAFETY: BootArgs retains the aligned pending-line record for the image lifetime.
+    unsafe { crate::irq::init_lines(boot.typed_io_irq_lines as usize) };
     SERVICES.store(svc as usize, Ordering::Release);
     // Last: this is what makes the vCPU record reachable.
     crate::vcpu::init_host_offsets(boot);
@@ -512,8 +521,3 @@ pub(crate) fn mem_stats() -> Option<&'static MemStats> {
         Some(unsafe { &*(p as *const MemStats) })
     }
 }
-
-const _: () = {
-    assert!(core::mem::offset_of!(Services, typed_io) == 208);
-    assert!(core::mem::offset_of!(BootArgs, typedio_irq_lines) == 256);
-};

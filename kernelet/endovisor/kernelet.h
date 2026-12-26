@@ -162,7 +162,7 @@ struct klet_boot_args {
 	u64 grant_max_bytes;
 	u64 balloon_shared;
 	u64 pte_pfn_mask; // Host physical address bits in a PTE (excludes memory encryption bits).
-	u64 typedio_irq_lines; // Four atomic u64 pending-line words, aligned to 64 bytes.
+	u64 typed_io_irq_lines; // Four atomic u64 pending-line words, aligned to 64 bytes.
 };
 
 // The first fifteen words of x86-64 pt_regs, in the same order.
@@ -233,7 +233,8 @@ struct klet_vcpu_rec {
 /* Virtual interrupt lines. */
 #define KLET_VIRQ_TICK (1u << 0)
 #define KLET_VIRQ_KICK (1u << 1)
-/* The summary bit for device lines. No device currently raises it. */
+// The summary bit for device lines.
+// TypedIO queues and byte pipes raise it when an armed request is satisfied.
 #define KLET_VIRQ_LINES (1u << 2)
 #define KLET_VIRQ_CONSOLE (1u << 3)
 #define KLET_VIRQ_BALLOON (1u << 4)
@@ -303,7 +304,7 @@ struct klet_services {
 	s64 (*typed_io)(u64 op, u64 a0, u64 a1, u64 a2, u64 a3);
 };
 
-static_assert(offsetof(struct klet_boot_args, typedio_irq_lines) == 256);
+static_assert(offsetof(struct klet_boot_args, typed_io_irq_lines) == 256);
 static_assert(offsetof(struct klet_services, typed_io) == 208);
 
 struct klet_entry_table {
@@ -635,8 +636,10 @@ static_assert(sizeof(struct klet_balloon) ==
 	      128 + KLET_RECLAIM_RANGES * sizeof(struct kernelet_range));
 
 // Shared with the image; only the four atomic words carry state.
+// Mirrors the TypedIO IrqLines ABI in typedio/core/src/abi.rs.
+#define KLET_NR_IRQ_LINES TIO_IRQ_LINES
 struct klet_irq_lines {
-	atomic64_t pending[4];
+	atomic64_t pending[TIO_IRQ_PENDING_WORDS];
 } __aligned(64);
 static_assert(sizeof(struct klet_irq_lines) == 64);
 
@@ -674,11 +677,16 @@ struct klet_inst {
 	struct klet_boot_args boot;
 	spinlock_t
 		grant_lock; // Excludes page reference removal during TypedIO pinning.
+
+	// TypedIO devices: `mutex` protects the opaque Rust handle and attachment setup.
 	unsigned long typedio;
-	spinlock_t typedio_irq_lock;
-	struct klet_carrier *typedio_vcpus[KLET_MAX_VCPUS];
-	bool typedio_detached;
-	struct klet_irq_lines typedio_lines;
+	spinlock_t typedio_irq_lock; // Protects carrier routing in any context.
+	struct klet_carrier
+		*typedio_vcpus[KLET_MAX_VCPUS]; // Under `typedio_irq_lock`.
+	bool typedio_detached; // Under `grant_lock`.
+	bool typedio_vsock_attached; // One context per sandbox, under `mutex`.
+	struct klet_irq_lines
+		typedio_lines; // Atomic pending bits shared with the image.
 
 	unsigned int nr_vcpus;
 	struct klet_carrier *vcpus[KLET_MAX_VCPUS];

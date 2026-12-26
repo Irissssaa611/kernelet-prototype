@@ -1,6 +1,6 @@
 # The endovisor UAPI
 
-The endovisor's user-space interface, its UAPI, is one header, `endovisor/uapi/endovisor.h`: one device node, three kinds of file descriptor, and one rule about who creates the tasks. Linux calls the set of system calls, device nodes and file formats that user space may use its **UAPI**, the user-space application programming interface, and keeps the headers that define it in a directory of that name. Everything the rest of the book builds is behind this interface, and nothing a tenant does ever touches it.
+The endovisor’s user-space interface, its UAPI, is defined by `endovisor/uapi/endovisor.h` for sandbox management: the `/dev/endovisor` device node, three kinds of file descriptor, and one rule about who creates the tasks. Linux calls the set of system calls, device nodes and file formats that user space may use its **UAPI**, the user-space application programming interface, and keeps the headers that define it in a directory of that name. Everything the rest of the book builds is behind this interface, and nothing a tenant does ever touches it. Host Vsock endpoints use a separate device, `/dev/klet-vsock`, and header, `endovisor/uapi/klet_vsock.h`; [TypedIO Vsock](../typedio/vsock.md#frontend-and-backend-integration) specifies that interface.
 
 This chapter first shows the interface in use, by the holder program, then says why it has the shape it has, and then specifies every operation.
 
@@ -8,7 +8,7 @@ This chapter first shows the interface in use, by the holder program, then says 
 
 ## The holder runtime
 
-The program that drives a kernelet sandbox is its **holder**: the one process of the kernelet runtime that creates the sandbox, keeps its descriptor open for as long as the sandbox lives, and closes it to release the sandbox. A container runtime has such a process per container; here the holder is `holder.c`, a static C program of two commands, `register` and `run`, around the client functions of `sandbox.c`, which the test drivers share. The tests run through the interface: the holder registers each kernel's image and runs the sandbox, and a self-test run before the hello kernel boots exercises every operation.
+The program that drives a kernelet sandbox is its **holder**: the one process of the kernelet runtime that creates the sandbox, keeps its descriptor open for as long as the sandbox lives, and closes it to release the sandbox. A container runtime has such a process per container; here the holder is `holder.c`, a static C program of two commands, `register` and `run`, around the client functions of `sandbox.c`, which the test drivers share. The tests run through the interface: the holder registers each kernel’s image and runs the sandbox, and a self-test run before the hello kernel boots exercises every operation.
 
 <div class="background">
 
@@ -75,7 +75,7 @@ sandbox_reap(&sb);
 sandbox_close(&sb);
 ```
 
-The handle records the sandbox descriptor and each carrier PID as it is forked. The wait helper monitors both the descriptor and the children. If a child dies before its exec succeeds, the holder can still end the sandbox. A **carrier**, the [introduction](../introduction/why-a-kernel-of-your-own.md#the-words)'s term for a Linux task that carries one of the sandbox's virtual CPUs and may run the tenant's programs, is not made by the kernel. The holder forks a child for it, the child arranges itself with ordinary system calls, and then the child *executes* a descriptor the sandbox handed out:
+The handle records the sandbox descriptor and each carrier PID as it is forked. The wait helper monitors both the descriptor and the children. If a child dies before its exec succeeds, the holder can still end the sandbox. A **carrier**, the [introduction](../introduction/why-a-kernel-of-your-own.md#the-words)'s term for a Linux task that carries one of the sandbox’s virtual CPUs and may run the tenant’s programs, is not made by the kernel. The holder forks a child for it, the child arranges itself with ordinary system calls, and then the child *executes* a descriptor the sandbox handed out:
 
 *Simplified from `endovisor/userspace/sandbox.c`: `start_carrier`, `join_cgroup`.*
 
@@ -108,7 +108,7 @@ void join_cgroup(const char *dir)                    /* write our process identi
 }
 ```
 
-Between the `fork` and the `execveat` the child is an ordinary process of the holder's user, and anything Linux lets a process set on itself can go there: the processor it is pinned to, as here; its priority or scheduling class; the user it runs as; the namespaces it is in; its resource limits; a seccomp filter, which bounds what the tenant may ask of its kernelet. All of it survives the `exec`, because these are properties of the task and not of the program it runs, and all of it is per carrier, so two virtual CPUs can be pinned to two processors and given two priorities.
+Between the `fork` and the `execveat` the child is an ordinary process of the holder’s user, and anything Linux lets a process set on itself can go there: the processor it is pinned to, as here; its priority or scheduling class; the user it runs as; the namespaces it is in; its resource limits; a seccomp filter, which bounds what the tenant may ask of its kernelet. All of it survives the `exec`, because these are properties of the task and not of the program it runs, and all of it is per carrier, so two virtual CPUs can be pinned to two processors and given two priorities.
 
 In summary, the whole life of a sandbox is, in order:
 
@@ -123,7 +123,7 @@ In summary, the whole life of a sandbox is, in order:
 
 A runtime can give the endovisor a reference to a sandbox so that later CLI invocations can reopen it. Before requesting any vCPU exec descriptor, the runtime persists a random 16-byte instance key and calls `KLET_MANAGE` on the sandbox descriptor. The request contains the key, a pidfd for the host PID proxy, and two connected Unix stream sockets for the guest agent. The endovisor takes its own references. A duplicate key returns `EEXIST`. A runtime that reuses a container name generates a fresh key for the new instance.
 
-The endovisor watches the pidfd and stops the sandbox if the proxy exits. The exit record remains readable through a descriptor returned by `KLET_REOPEN` on `/dev/endovisor`. To delete an instance, the runtime reads the final exit record, calls `KLET_RETIRE` on the sandbox descriptor, and closes it. Retirement removes the key immediately and releases the endovisor's retained reference. Other open descriptors keep their references until close. Managing, reopening, and retiring an instance require `CAP_SYS_ADMIN` in the initial user namespace.
+The endovisor watches the pidfd and stops the sandbox if the proxy exits. The exit record remains readable through a descriptor returned by `KLET_REOPEN` on `/dev/endovisor`. To delete an instance, the runtime reads the final exit record, calls `KLET_RETIRE` on the sandbox descriptor, and closes it. Retirement removes the key immediately and releases the endovisor’s retained reference. Other open descriptors keep their references until close. Managing, reopening, and retiring an instance require `CAP_SYS_ADMIN` in the initial user namespace.
 
 ## Why it is shaped so
 
@@ -136,9 +136,9 @@ The endovisor UAPI is designed with four requirements in mind:
 
 ### Learning from the KVM UAPI
 
-Linux already has one interface that meets the first three requirements, that of KVM, Linux's hypervisor, and it is the one to draw on. The KVM module runs virtual machines whose virtual processors are ordinary user threads: a program such as QEMU opens `/dev/kvm`, asks it for a descriptor that stands for a virtual machine, asks that for a descriptor per virtual processor, and runs each virtual processor from a thread of its own by calling an operation on its descriptor ([`KVM_CREATE_VM`](https://elixir.bootlin.com/linux/v6.12/source/Documentation/virt/kvm/api.rst#L138), [`KVM_CREATE_VCPU`](https://elixir.bootlin.com/linux/v6.12/source/Documentation/virt/kvm/api.rst#L294), [`KVM_RUN`](https://elixir.bootlin.com/linux/v6.12/source/Documentation/virt/kvm/api.rst#L379)). The threads are QEMU's: it created them, it can pin them and renice them, `ps` shows them, and the machine dies when QEMU does, because closing the last descriptor destroys it.
+Linux already has one interface that meets the first three requirements, that of KVM, Linux’s hypervisor, and it is the one to draw on. The KVM module runs virtual machines whose virtual processors are ordinary user threads: a program such as QEMU opens `/dev/kvm`, asks it for a descriptor that stands for a virtual machine, asks that for a descriptor per virtual processor, and runs each virtual processor from a thread of its own by calling an operation on its descriptor ([`KVM_CREATE_VM`](https://elixir.bootlin.com/linux/v6.12/source/Documentation/virt/kvm/api.rst#L138), [`KVM_CREATE_VCPU`](https://elixir.bootlin.com/linux/v6.12/source/Documentation/virt/kvm/api.rst#L294), [`KVM_RUN`](https://elixir.bootlin.com/linux/v6.12/source/Documentation/virt/kvm/api.rst#L379)). The threads are QEMU’s: it created them, it can pin them and renice them, `ps` shows them, and the machine dies when QEMU does, because closing the last descriptor destroys it.
 
-A kernelet's interface has the same three levels: a system descriptor, a sandbox descriptor, and a descriptor per virtual CPU, each made from the one above it using ioctl, as shown by the diagram below:
+A kernelet’s interface has the same three levels: a system descriptor, a sandbox descriptor, and a descriptor per virtual CPU, each made from the one above it using ioctl, as shown by the diagram below:
 
 ```mermaid
 flowchart TB
@@ -153,9 +153,9 @@ flowchart TB
 
 The UAPI of the endovisor differs from that of KVM in two major aspects.
 
-First, the endovisor has a dedicated API for image registration, whereas KVM leaves loading the guest's kernel to user space or to the guest's own boot loader. KVM is given guest memory and virtual CPU state; the kernel image is just bytes in that memory, and hardware virtualization confines the guest even if those bytes are hostile. A kernelet's image, by contrast, becomes executable code inside the host kernel. Its isolation rests on safe Rust and vOSTD, so the operator must trust how the image was built; checking its format cannot establish that trust. `KLET_KIND_REGISTER` therefore requires the right to load kernel code, while `KLET_CREATE` lets an unprivileged runtime create a sandbox from an already registered kind. Separating the two also lets the endovisor validate the image once and retain one copy of its code for all sandboxes of that kind. Each sandbox maps those shared code pages at its own virtual address and gets private data pages, whose pointers are relocated for that address.
+First, the endovisor has a dedicated API for image registration, whereas KVM leaves loading the guest’s kernel to user space or to the guest’s own boot loader. KVM is given guest memory and virtual CPU state; the kernel image is just bytes in that memory, and hardware virtualization confines the guest even if those bytes are hostile. A kernelet’s image, by contrast, becomes executable code inside the host kernel. Its isolation rests on safe Rust and vOSTD, so the operator must trust how the image was built; checking its format cannot establish that trust. `KLET_KIND_REGISTER` therefore requires the right to load kernel code, while `KLET_CREATE` lets an unprivileged runtime create a sandbox from an already registered kind. Separating the two also lets the endovisor validate the image once and retain one copy of its code for all sandboxes of that kind. Each sandbox maps those shared code pages at its own virtual address and gets private data pages, whose pointers are relocated for that address.
 
-Second, the endovisor uses the `execveat` syscall to run a vCPU, whereas KVM does the `KVM_RUN` ioctl. The reason is that a carrier must start with an address space that holds nothing of the host's, and only an exec gives it one. A carrier is to the kernelet what a processor is to an ordinary kernel: the kernelet runs its tenant's processes on it, one at a time. Those processes run in Linux's own user mode, on Linux's own page tables, so at every switch the kernelet switches the carrier's address space to the current process's, and the carrier's address space is always one of the tenant's. It must therefore start holding nothing of the host's: not the holder's program, not its heap, not a stack with the holder's secrets on it. The one operation in Linux that gives a process a fresh address space is `execve`. So the exec descriptor is not called; it is executed.
+Second, the endovisor uses the `execveat` syscall to run a vCPU, whereas KVM does the `KVM_RUN` ioctl. The reason is that a carrier must start with an address space that holds nothing of the host’s, and only an exec gives it one. A carrier is to the kernelet what a processor is to an ordinary kernel: the kernelet runs its tenant’s processes on it, one at a time. Those processes run in Linux’s own user mode, on Linux’s own page tables, so at every switch the kernelet switches the carrier’s address space to the current process’s, and the carrier’s address space is always one of the tenant’s. It must therefore start holding nothing of the host’s: not the holder’s program, not its heap, not a stack with the holder’s secrets on it. The one operation in Linux that gives a process a fresh address space is `execve`. So the exec descriptor is not called; it is executed.
 
 <div class="background">
 
@@ -178,23 +178,17 @@ The image contract has four requirements:
 - **Only relative runtime relocations.** Each relocation is an x86-64 `R_X86_64_RELATIVE` record with an explicit addend. It writes the sandbox's load base plus the addend into a private 64-bit field. Its symbol index must be zero, its destination must lie wholly within writable image data, and its resulting pointer must refer to the image. There is no external symbol lookup.
 - **An explicit entry table.** By this image ABI's convention, ELF's `e_entry` identifies `kernelet_entry_table`, a data object rather than an instruction to execute. After relocation, its function pointers must point into that sandbox's executable segment, and its ABI version must match the endovisor's. The table is described in [the kernelet ABI](the-kernelet-abi.md#the-three-tables).
 
-The endovisor rejects images requiring an ELF interpreter, external libraries, unsupported dynamic relocations or relocations into shared pages.
-The final linker assigns storage to common symbols and rejects image TLS, `.preinit_array`, `.fini_array`, legacy constructor/destructor sections and `.init` or `.fini` routines.
-It collects `.init_array.*` in priority order followed by `.init_array` in writable instance data.
-After relocation and heap setup, the bootstrap vCPU invokes those registrations once per sandbox before entering the kernel proper.
-Image registration executes no guest code.
+The endovisor rejects images requiring an ELF interpreter, external libraries, unsupported dynamic relocations or relocations into shared pages. The final linker assigns storage to common symbols and rejects image TLS, `.preinit_array`, `.fini_array`, legacy constructor/destructor sections and `.init` or `.fini` routines. It collects `.init_array.*` in priority order followed by `.init_array` in writable instance data. After relocation and heap setup, the bootstrap vCPU invokes those registrations once per sandbox before entering the kernel proper. Image registration executes no guest code.
 
-At registration, the loader in `endovisor/image.c` validates the image and retains its shared pages and pristine data template. When a sandbox starts, it creates a mapping at the segment offsets specified by the linker, using the kind's physical pages for code and read-only data and fresh physical pages for writable data. It copies the data template, zeroes uninitialized storage, applies the private relocations and sets the mapping's permissions. The kind's shared pages stay alive until every sandbox of that kind has been destroyed and the kind is unregistered.
+At registration, the loader in `endovisor/image.c` validates the image and retains its shared pages and pristine data template. When a sandbox starts, it creates a mapping at the segment offsets specified by the linker, using the kind’s physical pages for code and read-only data and fresh physical pages for writable data. It copies the data template, zeroes uninitialized storage, applies the private relocations and sets the mapping’s permissions. The kind’s shared pages stay alive until every sandbox of that kind has been destroyed and the kind is unregistered.
 
-These checks validate the image format and the declared ABI version.
-A matching version of `0` cannot rule out incompatible changes between development builds.
-The checks also do not establish that arbitrary machine code obeys the safe-Rust and vOSTD boundary. That still depends on the trusted build, which is why registering an image requires the right to load kernel code.
+These checks validate the image format and the declared ABI version. A matching version of `0` cannot rule out incompatible changes between development builds. The checks also do not establish that arbitrary machine code obeys the safe-Rust and vOSTD boundary. That still depends on the trusted build, which is why registering an image requires the right to load kernel code.
 
 <div class="background">
 
 **ELF: relocations.** ELF, the Executable and Linkable Format, records how code and data refer to addresses that may not yet be known. A relocation is an instruction to a linker or loader to patch a field. A call between two sections, a reference to a global variable, or a function pointer stored in a table may need such a patch. Build-time relocations and runtime relocations do different work: the final linker can resolve distances within the image, while the loader must still fill in absolute pointers that depend on the chosen load address.
 
-Let `S` be a symbol's address, `P` the address of the field being patched, `A` an explicit addend, and `B` the image's load base. Some relevant x86-64 relocation calculations are:
+Let `S` be a symbol’s address, `P` the address of the field being patched, `A` an explicit addend, and `B` the image’s load base. Some relevant x86-64 relocation calculations are:
 
 | Relocation | Value written | Role in this image format |
 |---|---|---|
@@ -214,21 +208,21 @@ The endovisor maps the same physical code pages at a different kernel virtual ad
 
 **ELF: PIC.** Position-independent code can execute at different load addresses without changing its instruction bytes to suit each address. On x86-64, one technique is to address code or data relative to the instruction pointer, `RIP`. When the instruction and its target move by the same amount, the encoded displacement remains valid. The same instructions can therefore reach a different instance's private data when that data has the same position relative to its code mapping. Position independence does not itself allocate or separate those instances' data.
 
-A **global offset table**, or **GOT**, provides indirection for addresses that cannot be reached using a fixed displacement alone. Instead of embedding the target's absolute address in an instruction, the code reads it from a table entry. On x86-64, the code can reach that entry relative to `RIP`; the loader fills the entry with the target's address. The instruction bytes can stay shared while the table entries differ between instances, provided each code mapping reaches its own table. Entries that depend on an instance must be private, even if the table becomes read-only after loading. A GOT is one technique used by PIC, not a requirement for every reference: references within an image can often use relative addressing directly.
+A **global offset table**, or **GOT**, provides indirection for addresses that cannot be reached using a fixed displacement alone. Instead of embedding the target’s absolute address in an instruction, the code reads it from a table entry. On x86-64, the code can reach that entry relative to `RIP`; the loader fills the entry with the target’s address. The instruction bytes can stay shared while the table entries differ between instances, provided each code mapping reaches its own table. Entries that depend on an instance must be private, even if the table becomes read-only after loading. A GOT is one technique used by PIC, not a requirement for every reference: references within an image can often use relative addressing directly.
 
 PIC can still need relocations during linking and when initializing private data. It is a property of the generated code, separate from the ELF file type: an `ET_REL` object can contain PIC. A position-independent executable, **PIE**, is a linked executable that can run at different load addresses. It is another possible way to package the code, rather than an additional requirement for sharing.
 
 </div>
 
-The precise sharing rule is that **every relocation applied to a physically shared page must produce identical bytes for every mapping**. An absolute relocation whose value depends on the sandbox's load address violates that rule. Absolute relocations can still appear in private data, such as a table of pointers to that sandbox's code mapping, or in shared pages when the resulting value is identical for all instances. Relative relocations remain identical only when the referenced target stays at the same distance from the field being patched. Merely banning the absolute relocation types from the whole image would therefore be both too restrictive for private data and insufficient to guarantee sharing.
+The precise sharing rule is that **every relocation applied to a physically shared page must produce identical bytes for every mapping**. An absolute relocation whose value depends on the sandbox’s load address violates that rule. Absolute relocations can still appear in private data, such as a table of pointers to that sandbox’s code mapping, or in shared pages when the resulting value is identical for all instances. Relative relocations remain identical only when the referenced target stays at the same distance from the field being patched. Merely banning the absolute relocation types from the whole image would therefore be both too restrictive for private data and insufficient to guarantee sharing.
 
-The PIE format makes those relative positions part of the image. The endovisor preserves them when mapping each sandbox and puts every runtime relocation in private pages. Consequently, concurrent sandboxes of the same kind can execute the same physical code while changing their globals and pointer tables independently. Their carrier entry points, interrupt upcalls and executable-address checks all use the individual sandbox's mapping.
+The PIE format makes those relative positions part of the image. The endovisor preserves them when mapping each sandbox and puts every runtime relocation in private pages. Consequently, concurrent sandboxes of the same kind can execute the same physical code while changing their globals and pointer tables independently. Their carrier entry points, interrupt upcalls and executable-address checks all use the individual sandbox’s mapping.
 
-A sandbox's mapping remains valid throughout its carriers' execution. Destroying that sandbox releases its mapping and private pages; it does not release shared pages still owned by the registered kind. The shared pages can be released only after all sandboxes are destroyed and the kind is unregistered.
+A sandbox’s mapping remains valid throughout its carriers' execution. Destroying that sandbox releases its mapping and private pages; it does not release shared pages still owned by the registered kind. The shared pages can be released only after all sandboxes are destroyed and the kind is unregistered.
 
 ## The operations
 
-The header `endovisor/uapi/endovisor.h` is the interface's definition, and its comments are written to be the reference: for each operation they say what it does, what its arguments are, what it returns and how it fails. This section quotes the header unchanged, one operation at a time, and adds only what a header cannot carry: a figure, a Linux mechanism, and the reasons. The header opens with the three descriptors and the conventions every operation follows:
+The header `endovisor/uapi/endovisor.h` is the interface’s definition, and its comments are written to be the reference: for each operation they say what it does, what its arguments are, what it returns and how it fails. This section quotes the header unchanged, one operation at a time, and adds only what a header cannot carry: a figure, a Linux mechanism, and the reasons. The header opens with the three descriptors and the conventions every operation follows:
 
 *Simplified from `endovisor/uapi/endovisor.h`: the opening comment.*
 
@@ -325,7 +319,7 @@ struct klet_kind_register {
 #define KLET_KIND_REGISTER _IOW(KLET_IOC, 0x01, struct klet_kind_register)
 ```
 
-The [image format and its requirements](#the-image-format-and-its-requirements) above explain the accepted relocations and distinguish the endovisor's loading scheme from the requirements for sharing code across concurrent sandboxes.
+The [image format and its requirements](#the-image-format-and-its-requirements) above explain the accepted relocations and distinguish the endovisor’s loading scheme from the requirements for sharing code across concurrent sandboxes.
 
 <div class="background">
 
@@ -447,23 +441,13 @@ struct klet_create {
 
 ##### Per-image vCPU limit
 
-The image declares its vCPU limit and boot requirements in the entry table.
-Registration rejects a zero CPU limit, unknown requirement bits or a missing mandatory bit. Every image must set `KLET_BOOT_IRQ_STACK`, `KLET_BOOT_SYSCALL_FRAME`, `KLET_BOOT_FIXED_GRANT`, `KLET_BOOT_DIRECT_FPU`, `KLET_BOOT_BALLOON` and `KLET_BOOT_NO_VMA`. The [image ABI](the-kernelet-abi.md#the-three-tables) lists the boot requirements and their meanings.
-For an image declaring eight vCPUs, `KLET_CREATE` accepts eight and rejects nine with `EINVAL`.
-vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT` and `KLET_BOOT_NO_PKU`.
-The endovisor checks the host paging mode before entering the image.
-It refuses to load with `EOPNOTSUPP` if Linux has enabled user protection keys.
-Boot Linux with `nopku` to disable them on a dedicated host.
-Images using the extended service table set `KLET_BOOT_AGENT_XFER`. Images using `KLET_SPACE_CURRENT` with `vm_flush` set `KLET_BOOT_FLUSH_CURRENT`.
-Asterinas also sets `KLET_BOOT_STABLE_TSC`.
-The first carrier's exec requires a calibrated, constant-rate, nonstop TSC that Linux considers stable, and reports `EOPNOTSUPP` if any check fails.
+The image declares its vCPU limit and boot requirements in the entry table. Registration rejects a zero CPU limit, unknown requirement bits or a missing mandatory bit. Every image must set `KLET_BOOT_IRQ_STACK`, `KLET_BOOT_SYSCALL_FRAME`, `KLET_BOOT_FIXED_GRANT`, `KLET_BOOT_DIRECT_FPU`, `KLET_BOOT_BALLOON` and `KLET_BOOT_NO_VMA`. The [image ABI](the-kernelet-abi.md#the-three-tables) lists the boot requirements and their meanings. For an image declaring eight vCPUs, `KLET_CREATE` accepts eight and rejects nine with `EINVAL`. vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT` and `KLET_BOOT_NO_PKU`. The endovisor checks the host paging mode before entering the image. It refuses to load with `EOPNOTSUPP` if Linux has enabled user protection keys. Boot Linux with `nopku` to disable them on a dedicated host. Images using the extended service table set `KLET_BOOT_AGENT_XFER`. Images using `KLET_SPACE_CURRENT` with `vm_flush` set `KLET_BOOT_FLUSH_CURRENT`. Asterinas also sets `KLET_BOOT_STABLE_TSC`. The first carrier’s exec requires a calibrated, constant-rate, nonstop TSC that Linux considers stable, and reports `EOPNOTSUPP` if any check fails.
 
 ### On the sandbox descriptor
 
 #### `KLET_SET_INITRAMFS`
 
-The driver supplies a regular file containing one byte through 1 GiB of boot archive data.
-The endovisor charges the allocation to the sandbox memory cgroup.
+The driver supplies a regular file containing one byte through 1 GiB of boot archive data. The endovisor charges the allocation to the sandbox memory cgroup.
 
 *Unchanged from `endovisor/uapi/endovisor.h`: `KLET_INITRAMFS_MAX`, `KLET_SET_INITRAMFS`.*
 
@@ -545,27 +529,30 @@ The endovisor charges the allocation to the sandbox memory cgroup.
 // The ioctl for attaching a TypedIO device to the sandbox.
 //
 // `type` selects the device type.
-// The meaning of `fd`, `flags`, and `value` depends on it:
+// The meaning of `fd`, `flags`, and the type-specific union field depends on it:
 //
 // - `KLET_DEVICE_BLOCK` is a disk backed by `fd`, a regular file or a block device.
-//   `value` must be 0.
+//   `reserved` must be 0.
 //   The endovisor takes its own reference to the file;
 //   the caller may close `fd` afterwards.
 //   The file must be readable, and writable unless `flags` has `KLET_DEVICE_READONLY`.
 //   A writable disk's file must not be open for appending.
-//   I/O bypasses the host page cache if the caller opened the file with `O_DIRECT`.
+//   With `O_DIRECT`, aligned requests bypass the host page cache.
+//   Other requests use buffered I/O, including on an `O_DIRECT` file.
+//   Every request aligned to 512-byte sectors is supported.
 // - `KLET_DEVICE_RAMDISK` is a disk backed by host memory, charged to the sandbox's control group.
-//   `fd` must be -1, and `value` is the size in bytes:
+//   `fd` must be -1, and `ramdisk_bytes` is the size in bytes:
 //   a nonzero multiple of 512 that is at most 1 GiB.
 //   `flags` may have `KLET_DEVICE_READONLY`.
 // - `KLET_DEVICE_VSOCK` gives the kernelet a Vsock context.
-//   `fd` must be -1, `flags` must be 0, and `value` is the context ID,
+//   Only one Vsock attachment is allowed per sandbox (`EBUSY` for a second).
+//   `fd` must be -1, `flags` must be 0, and `vsock_cid` is the context ID,
 //   which is at least 3 and less than `U32_MAX`.
 //   The context reaches the other sandboxes' contexts and the host's, which is 2.
 //   Host applications use `/dev/klet-vsock` (see `klet_vsock.h`).
 // - `KLET_DEVICE_NET` is reserved.
 //
-// Attaching is legal until the sandbox starts (`EBUSY` after).
+// Attaching is legal until the sandbox starts or teardown begins (`EBUSY` after).
 // A sandbox's devices never change once it has started.
 //
 // The ioctl returns the device's index among the sandbox's attachments,
@@ -575,7 +562,7 @@ The endovisor charges the allocation to the sandbox memory cgroup.
 // with `EBADF` or `EACCES` for a file that cannot back a disk,
 // with `EROFS` for a writable disk on a read-only block device,
 // with `EADDRINUSE` for a context ID that a live sandbox has,
-// with `ENOSPC` for more than 16 attachments,
+// with `ENOSPC` if the attachment or host-wide Vsock context limit is reached,
 // with `ENOMEM` if memory or the control group's limit is exhausted,
 // and with `EOPNOTSUPP` for a reserved or unknown type.
 //
@@ -584,17 +571,21 @@ The endovisor charges the allocation to the sandbox memory cgroup.
 // The calling task must be in the sandbox's control group (`EPERM` otherwise).
 // A disk is backed by a file the caller opened under its own permissions.
 enum klet_device_type {
-	KLET_DEVICE_BLOCK = 1,
-	KLET_DEVICE_NET = 2,
-	KLET_DEVICE_RAMDISK = 3,
-	KLET_DEVICE_VSOCK = 4,
+	KLET_DEVICE_BLOCK = TIO_DEVICE_BLOCK,
+	KLET_DEVICE_NET = TIO_DEVICE_NET,
+	KLET_DEVICE_RAMDISK = TIO_DEVICE_RAMDISK,
+	KLET_DEVICE_VSOCK = TIO_DEVICE_VSOCK,
 };
-#define KLET_DEVICE_READONLY 0x1
+#define KLET_DEVICE_READONLY TIO_DEVICE_READONLY
 struct klet_device {
 	__u32 type; // `enum klet_device_type`
 	__s32 fd;
 	__u32 flags; // `KLET_DEVICE_*`
-	__u32 value;
+	union {
+		__u32 ramdisk_bytes; // `KLET_DEVICE_RAMDISK`: capacity in bytes
+		__u32 vsock_cid; // `KLET_DEVICE_VSOCK`: guest context ID
+		__u32 reserved; // `KLET_DEVICE_BLOCK`: must be zero
+	};
 };
 #define KLET_ATTACH_DEVICE _IOW(KLET_IOC, 0x11, struct klet_device)
 ```
@@ -621,7 +612,7 @@ struct klet_device {
 #define KLET_SET_LOG _IOW(KLET_IOC, 0x13, __s32)
 ```
 
-A host process supplies console input with `write(sandbox_fd, bytes, len)`. Each sandbox has a 4 KiB queue. Writes may accept a prefix, including before the first carrier starts. A full queue blocks the writer or returns `EAGAIN` with `O_NONBLOCK`. Poll the descriptor for `POLLOUT` to wait for space. Writes during teardown return `EPIPE`. The guest's console file configured above receives output.
+A host process supplies console input with `write(sandbox_fd, bytes, len)`. Each sandbox has a 4 KiB queue. Writes may accept a prefix, including before the first carrier starts. A full queue blocks the writer or returns `EAGAIN` with `O_NONBLOCK`. Poll the descriptor for `POLLOUT` to wait for space. Writes during teardown return `EPIPE`. The guest’s console file configured above receives output.
 
 #### `KLET_KILL`
 
@@ -654,7 +645,7 @@ A host process supplies console input with `write(sandbox_fd, bytes, len)`. Each
 #define KLET_KILL _IOW(KLET_IOC, 0x15, __u32)
 ```
 
-Closing the last copy of the sandbox descriptor requests the same stop if the sandbox is still live, using the endovisor's reason `KLET_KILLED_REQUESTED`. That close does not wait for the carriers to stop. Once the sandbox has exited, the endovisor releases its remaining resources automatically; if it had already exited, the last close releases them then. Duplicated or inherited copies keep the descriptor alive until they too are closed. This ties cleanup to the holder's lifetime, including when it crashes.
+Closing the last copy of the sandbox descriptor requests the same stop if the sandbox is still live, using the endovisor’s reason `KLET_KILLED_REQUESTED`. That close does not wait for the carriers to stop. Once the sandbox has exited, the endovisor releases its remaining resources automatically; if it had already exited, the last close releases them then. Duplicated or inherited copies keep the descriptor alive until they too are closed. This ties cleanup to the holder’s lifetime, including when it crashes.
 
 #### Reading and polling the sandbox descriptor
 
@@ -784,7 +775,7 @@ struct klet_stats {
 
 ### On the exec descriptor
 
-The exec descriptor is returned by `KLET_GET_VCPU_EXEC_FD` on the sandbox descriptor and identifies one virtual CPU of that sandbox. Its operation is `execveat(fd, "", argv, envp, AT_EMPTY_PATH)`: the calling process becomes that virtual CPU's carrier. The holder passes the descriptor to a child it has forked and configured, and the child executes it. A successful exec never returns to the holder's code; the arguments and environment are discarded.
+The exec descriptor is returned by `KLET_GET_VCPU_EXEC_FD` on the sandbox descriptor and identifies one virtual CPU of that sandbox. Its operation is `execveat(fd, "", argv, envp, AT_EMPTY_PATH)`: the calling process becomes that virtual CPU’s carrier. The holder passes the descriptor to a child it has forked and configured, and the child executes it. A successful exec never returns to the holder’s code; the arguments and environment are discarded.
 
 The descriptor grants the right to start that virtual CPU once, subject to the checks below. It refers to a file that exists only in memory, owned by root and execute-only. The endovisor recognizes the file by its identity, not its contents: copying its bytes into another file grants no right to start a virtual CPU. The descriptor is a path-only one (`O_PATH`), which `execveat` accepts but `read`, `write` and `fchmod` refuse. Duplicating it does not grant another start: once the virtual CPU has started, executing any copy fails with `EBUSY`.
 
@@ -792,9 +783,9 @@ The descriptor grants the right to start that virtual CPU once, subject to the c
 
 **Controlling the resulting carrier.** Once the exec has succeeded, the runtime controls the virtual CPU through its Linux task. The task is named `kernelet/<slot>/<i>`, identifying the sandbox's slot and the virtual CPU's index; `KLET_GET_STATS` on the sandbox descriptor reports its process identifier. `ps` and `top` list the carriers, and `taskset` and `chrt` change their processor affinity and scheduling class while the sandbox runs. The host sees the holder and one child per virtual CPU in the sandbox's control group. The tenant's own processes are known only to the kernelet.
 
-The exec changes two aspects of how those task interfaces work. First, the carrier is not *dumpable*: sharing its user identity does not permit attaching a debugger or reading its memory through `/proc`, which could expose the tenant's memory. Linux normally makes a process non-dumpable when it executes a file it cannot read ([`begin_new_exec()`](https://elixir.bootlin.com/linux/v6.12/source/fs/exec.c#L1342)), but root can read an execute-only file, and the rule also depends on `fs.suid_dumpable`. The handler therefore clears the dumpable bits itself, for the carrier and for every address space later made for the tenant. Root can still inspect and profile the carrier.
+The exec changes two aspects of how those task interfaces work. First, the carrier is not *dumpable*: sharing its user identity does not permit attaching a debugger or reading its memory through `/proc`, which could expose the tenant’s memory. Linux normally makes a process non-dumpable when it executes a file it cannot read ([`begin_new_exec()`](https://elixir.bootlin.com/linux/v6.12/source/fs/exec.c#L1342)), but root can read an execute-only file, and the rule also depends on `fs.suid_dumpable`. The handler therefore clears the dumpable bits itself, for the carrier and for every address space later made for the tenant. Root can still inspect and profile the carrier.
 
-Second, signals control the carrier's execution but do not deliver events to the tenant. `SIGSTOP` stops the virtual CPU until `SIGCONT`; `SIGKILL` to any carrier ends the whole sandbox. Other signals are discarded. The runtime can therefore stop the sandbox through `kill -KILL` on a carrier or `cgroup.kill` on its group, as well as through `KLET_KILL` on the sandbox descriptor.
+Second, signals control the carrier’s execution but do not deliver events to the tenant. `SIGSTOP` stops the virtual CPU until `SIGCONT`; `SIGKILL` to any carrier ends the whole sandbox. Other signals are discarded. The runtime can therefore stop the sandbox through `kill -KILL` on a carrier or `cgroup.kill` on its group, as well as through `KLET_KILL` on the sandbox descriptor.
 
 **Current limitations.** The endovisor’s devices are the [TypedIO](../typedio/README.md) disks and Vsock; it has no network device, so `KLET_ATTACH_DEVICE` fails with `EOPNOTSUPP` for `KLET_DEVICE_NET`. The endovisor sends unconfigured output to the host kernel log. A panic ends the kernelet as a power-off does, with no message in the exit record, and of the endovisor's own kill reasons it detects only a lost carrier. Each of those is named where the book reaches the place it would go.
 
