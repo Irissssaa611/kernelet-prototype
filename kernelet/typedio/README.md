@@ -31,6 +31,8 @@ cargo test --offline -p typed-io-backends
 cargo fmt --check
 ```
 
+This workspace has its own `Cargo.lock`. Tests build offline from the crates cached in the pinned development image. Every crate version here must also appear in the repository’s root `Cargo.lock`, so that the crates cached for Asterinas satisfy this workspace too; `make check-layout` enforces this. After a dependency change, pin a differing version with `cargo update -p NAME@VERSION --precise ROOT_VERSION`.
+
 Host tests use mock C shims; they cover transport state, pipe behavior, and Vsock routing without loading Linux code. From `kernelet/`, build the module, image, and integration archives with:
 
 ```sh

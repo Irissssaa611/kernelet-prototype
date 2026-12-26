@@ -347,24 +347,39 @@ CRATES_STAMP := $(BUILD)/crates.stamp
 CRATES_LOCK := Cargo.lock
 endif
 FETCH_STD    := -Zbuild-std=core,alloc,compiler_builtins --target $(RUST_TARGET)
+# The TypedIO workspace has its own lockfile, which every kernel's module build
+# and the lint read. tools/check-layout.py keeps its crate versions among the
+# root lockfile's, so a registry filled for Asterinas already satisfies it.
+TYPEDIO_CRATES_STAMP := $(BUILD)/typedio-crates.stamp
+TYPEDIO_MANIFEST := --manifest-path typedio/Cargo.toml
 
 .PHONY: crates
 crates:
 	cd $(CURDIR) && $(CARGO) fetch $(FETCH_MANIFEST)
 	cd $(CURDIR) && $(CARGO) fetch $(FETCH_MANIFEST) $(FETCH_STD)
-	@mkdir -p $(BUILD) && touch $(CRATES_STAMP)
+	cd $(CURDIR) && $(CARGO) fetch $(TYPEDIO_MANIFEST)
+	cd $(CURDIR) && $(CARGO) fetch $(TYPEDIO_MANIFEST) $(FETCH_STD)
+	@mkdir -p $(BUILD) && touch $(CRATES_STAMP) $(TYPEDIO_CRATES_STAMP)
 
-$(CRATES_STAMP): $(CRATES_LOCK)
+# $(1) is the workspace's --manifest-path argument, empty for this directory.
+define fetch-missing-crates
 	@cd $(CURDIR) && \
-	 if $(CARGO) fetch $(FETCH_MANIFEST) --offline >/dev/null 2>&1 && \
-	    $(CARGO) fetch $(FETCH_MANIFEST) --offline $(FETCH_STD) >/dev/null 2>&1; then \
+	 if $(CARGO) fetch $(1) --offline >/dev/null 2>&1 && \
+	    $(CARGO) fetch $(1) --offline $(FETCH_STD) >/dev/null 2>&1; then \
 	   echo "crates: every crate is in the local registry"; \
 	 else \
 	   echo "crates: downloading what the local registry lacks (once; needs the network)"; \
-	   $(CARGO) fetch $(FETCH_MANIFEST) && $(CARGO) fetch $(FETCH_MANIFEST) $(FETCH_STD) || \
+	   $(CARGO) fetch $(1) && $(CARGO) fetch $(1) $(FETCH_STD) || \
 	   { echo "crates: the download failed; run make crates where there is a network"; exit 1; }; \
 	 fi
 	@mkdir -p $(BUILD) && touch $@
+endef
+
+$(CRATES_STAMP): $(CRATES_LOCK)
+	$(call fetch-missing-crates,$(FETCH_MANIFEST))
+
+$(TYPEDIO_CRATES_STAMP): typedio/Cargo.lock
+	$(call fetch-missing-crates,$(TYPEDIO_MANIFEST))
 
 CLANG_FORMAT ?= clang-format
 .PHONY: check-format check-rust-format check-c-format clippy
@@ -384,10 +399,12 @@ clippy: clippy-typedio
 	$(MAKE) -C poc clippy
 
 .PHONY: clippy-typedio
-clippy-typedio:
+clippy-typedio: $(TYPEDIO_CRATES_STAMP)
 	$(CARGO) clippy --manifest-path typedio/Cargo.toml --offline -p typed-io -p typed-io-derive --no-default-features -- -D warnings
 	$(CARGO) clippy --manifest-path typedio/Cargo.toml --offline -p typed-io-backends -- -D warnings
-	@hardening=$$(python3 tools/typedio-rustflags.py "$(CONFIG)") || exit $$?; \
+	@# The lint also runs where no Linux tree is configured, and then without hardening flags.
+	@hardening=; if [ -f "$(CONFIG)" ]; then \
+	  hardening=$$(python3 tools/typedio-rustflags.py "$(CONFIG)") || exit $$?; fi; \
 	CARGO_TARGET_DIR=$(TYPEDIO_TARGET) RUSTFLAGS="$(TYPEDIO_FLAGS)$${hardening:+ $$hardening}" $(CARGO) clippy \
 	  --manifest-path typedio/Cargo.toml --offline -p typed-io-hostlib --target $(RUST_TARGET) \
 	  -Zbuild-std=core,alloc,compiler_builtins -- -D warnings
@@ -761,7 +778,7 @@ TYPEDIO_TARGET := $(BUILD)/typedio-cargo
 TYPEDIO_ARCHIVE := $(TYPEDIO_TARGET)/x86_64-unknown-none/release/libtyped_io_hostlib.a
 TYPEDIO_FLAGS := -C relocation-model=static -C code-model=kernel -C no-redzone=y -C panic=abort -Zplt=yes
 .PHONY: typedio-cargo
-$(TYPEDIO_ARCHIVE): typedio-cargo $(CONFIG)
+$(TYPEDIO_ARCHIVE): typedio-cargo $(CONFIG) $(TYPEDIO_CRATES_STAMP)
 	@hardening=$$(python3 tools/typedio-rustflags.py "$(CONFIG)") || exit $$?; \
 	CARGO_TARGET_DIR=$(TYPEDIO_TARGET) RUSTFLAGS="$(TYPEDIO_FLAGS)$${hardening:+ $$hardening}" $(CARGO) build \
 	  --manifest-path typedio/Cargo.toml --offline --release -p typed-io-hostlib \
