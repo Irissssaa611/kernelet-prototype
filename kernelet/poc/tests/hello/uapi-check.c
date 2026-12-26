@@ -1166,9 +1166,15 @@ int main(int argc, char **argv)
 	   "wrong");
 
 	refused(ioctl(fd, KLET_ATTACH_DEVICE,
+		      &(struct klet_device){ .type = KLET_DEVICE_NET,
+					     .fd = -1 }),
+		EOPNOTSUPP,
+		"KLET_ATTACH_DEVICE refuses the reserved network type (EOPNOTSUPP)");
+	refused(ioctl(fd, KLET_ATTACH_DEVICE,
 		      &(struct klet_device){ .type = KLET_DEVICE_BLOCK,
-					     .fd = 0 }),
-		EOPNOTSUPP, "KLET_ATTACH_DEVICE: EOPNOTSUPP");
+					     .fd = -1 }),
+		EINVAL,
+		"KLET_ATTACH_DEVICE refuses a disk without a file (EINVAL)");
 	reason = 0x80000000u;
 	refused(ioctl(fd, KLET_KILL, &reason), EINVAL,
 		"KLET_KILL refuses the endovisor's own reasons (EINVAL)");
