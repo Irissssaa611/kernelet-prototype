@@ -1,6 +1,6 @@
 # Performance results
 
-This chapter reports end-to-end measurements of TypedIO Vsock and TypedIO Block. Each device is compared with the VirtIO device that does the same job for a standalone Asterinas virtual machine, and the disk is also compared with Linux. The [previous chapter](performance-and-validation.md) states the hypotheses that these measurements test.
+This chapter reports end-to-end measurements of TypedIO Vsock and TypedIO Block. Each device is compared with the VirtIO device that does the same job in a standalone Asterinas virtual machine and in a Linux virtual machine. The [previous chapter](performance-and-validation.md) states the hypotheses that these measurements test.
 
 All numbers come from one machine and are medians of three runs unless a table says otherwise. They show how the systems rank on that machine. They are not predictions for other hardware.
 
@@ -20,7 +20,7 @@ Three systems are measured.
 
 - **Kernelet.** A virtual machine runs Linux 6.16 with the endovisor. Asterinas runs in it as a kernelet, and its devices are TypedIO devices whose backends are in the endovisor.
 - **Standalone Asterinas.** A virtual machine runs Asterinas on OSTD. Its devices are VirtIO devices whose backends are QEMU and the bare-metal kernel.
-- **Linux.** A virtual machine runs Linux 6.16 with the same VirtIO devices. This system appears only in the disk tables.
+- **Linux.** A virtual machine runs Linux 6.16 with the same VirtIO devices. Asterinas’s VirtIO drivers are not tuned, so this system shows what a mature VirtIO driver achieves on the same devices.
 
 The three systems therefore run under one level of hardware virtualization. A kernelet’s device backend is one function call away, in the Linux kernel of the same virtual machine. A standalone kernel’s device backend is outside its virtual machine, so reaching it costs a virtual machine exit or an interrupt injection.
 
@@ -28,78 +28,80 @@ The three systems therefore run under one level of hardware virtualization. A ke
 
 ### Method
 
-One program, `vsock_bench`, runs in the guest on both systems. It is a static Linux program that uses `AF_VSOCK` stream sockets and blocking `read` and `write` calls. Its peer runs on the host side of the device.
+One program, `vsock_bench`, runs in the guest on all three systems. It is a static Linux program that uses `AF_VSOCK` stream sockets and blocking `read` and `write` calls. Its peer runs on the host side of the device.
 
-| | Kernelet | Standalone Asterinas |
+| | Kernelet | Standalone Asterinas and Linux |
 |---|---|---|
-| Guest device | TypedIO Vsock | VirtIO Vsock |
+| Guest device | TypedIO Vsock | VirtIO Vsock, driven by Asterinas’s driver or by Linux’s |
 | Device backend | The endovisor’s Vsock backend | `vhost-vsock` in the bare-metal kernel |
 | Host peer | `klet-vsock-bench` on `/dev/klet-vsock`, in the virtual machine’s Linux | `vsock-host-bench` on `AF_VSOCK`, on the bare-metal Linux |
 | Processors | The kernelet’s vCPUs, plus one for the host peer | The guest’s vCPUs; the peer and the `vhost` thread run on other cores |
 
 The stream cases move 8 GiB in one direction in messages of one size, from 4 KiB to 1 MiB. Both sides allocate and touch their buffers before the clock starts and do not generate or check a pattern, so the figures measure the transport. The round-trip case sends a 64-byte message and waits for its 64-byte echo, 200,000 times, on one connection.
 
-Each configuration ran three times, and the tables give the median. For TypedIO, the runs of a stream case stayed within 6% of their median, with one exception noted below, and the round-trip rates within 16%. For VirtIO, most cases stayed within 10%, and a few two-vCPU cases varied by up to 43%.
+Each configuration ran three times, and the tables give the median. For TypedIO, the runs of a stream case stayed within 6% of their median, with one exception noted below, and the round-trip rates within 16%. For VirtIO on Linux, every case stayed within 10%. For VirtIO on Asterinas, most cases stayed within 10%, and a few two-vCPU cases varied by up to 43%.
 
 TypedIO Vsock [spins for up to 20 microseconds](vsock.md#data-path-and-waiting-policy) before a blocked reader or writer sleeps. The tables report TypedIO with that default and with spinning disabled on both sides.
 
-The standalone virtual machine uses its own default CPU model, `Icelake-Server,+x2apic,+vmx`. The kernelet’s virtual machine uses the model in the environment table, which hides PCID.
+The two VirtIO virtual machines have 8 GiB of memory and use the standalone kernel’s default CPU model, `Icelake-Server,+x2apic,+vmx`. The kernelet’s virtual machine uses the model in the environment table, which hides PCID.
 
 ### One guest vCPU
 
-Throughput in MiB/s; the last column is the ratio of TypedIO with spinning to VirtIO.
+Throughput in MiB/s; the last two columns are the ratios of TypedIO with spinning to VirtIO on Asterinas and to VirtIO on Linux.
 
-| Direction | Message | VirtIO | TypedIO, no spin | TypedIO | Ratio |
-|---|---:|---:|---:|---:|---:|
-| Guest to host | 4 KiB | 702 | 6,167 | 6,419 | 9.1× |
-| | 16 KiB | 988 | 13,908 | 13,961 | 14.1× |
-| | 64 KiB | 971 | 21,172 | 21,194 | 21.8× |
-| | 256 KiB | 1,003 | 20,889 | 21,332 | 21.3× |
-| | 1 MiB | 976 | 10,831 | 10,817 | 11.1× |
-| Host to guest | 4 KiB | 821 | 6,227 | 6,072 | 7.4× |
-| | 16 KiB | 2,875 | 16,124 | 16,374 | 5.7× |
-| | 64 KiB | 3,502 | 22,823 | 22,967 | 6.6× |
-| | 256 KiB | 3,582 | 21,611 | 21,441 | 6.0× |
-| | 1 MiB | 3,416 | 10,658 | 10,889 | 3.2× |
+| Direction | Message | VirtIO, Asterinas | VirtIO, Linux | TypedIO, no spin | TypedIO | To Asterinas | To Linux |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Guest to host | 4 KiB | 702 | 1,172 | 6,167 | 6,419 | 9.1× | 5.5× |
+|  | 16 KiB | 988 | 2,349 | 13,908 | 13,961 | 14.1× | 5.9× |
+|  | 64 KiB | 971 | 5,072 | 21,172 | 21,194 | 21.8× | 4.2× |
+|  | 256 KiB | 1,003 | 5,034 | 20,889 | 21,332 | 21.3× | 4.2× |
+|  | 1 MiB | 976 | 5,092 | 10,831 | 10,817 | 11.1× | 2.1× |
+| Host to guest | 4 KiB | 821 | 1,880 | 6,227 | 6,072 | 7.4× | 3.2× |
+|  | 16 KiB | 2,875 | 3,352 | 16,124 | 16,374 | 5.7× | 4.9× |
+|  | 64 KiB | 3,502 | 2,928 | 22,823 | 22,967 | 6.6× | 7.8× |
+|  | 256 KiB | 3,582 | 2,900 | 21,611 | 21,441 | 6.0× | 7.4× |
+|  | 1 MiB | 3,416 | 2,943 | 10,658 | 10,889 | 3.2× | 3.7× |
 
-| | VirtIO | TypedIO, no spin | TypedIO | Ratio |
-|---|---:|---:|---:|---:|
-| 64-byte round trips per second | 58,078 | 75,266 | 717,336 | 12.4× |
+| | VirtIO, Asterinas | VirtIO, Linux | TypedIO, no spin | TypedIO | To Asterinas | To Linux |
+|---|---:|---:|---:|---:|---:|---:|
+| 64-byte round trips per second | 58,078 | 50,614 | 75,266 | 717,336 | 12.4× | 14.2× |
 
 One of the three host-to-guest runs at 256 KiB with spinning measured 14,094 MiB/s; the other two measured 21,441 and 22,240.
 
 ### Two guest vCPUs
 
-| Direction | Message | VirtIO | TypedIO, no spin | TypedIO | Ratio |
-|---|---:|---:|---:|---:|---:|
-| Guest to host | 4 KiB | 472 | 6,281 | 6,547 | 13.9× |
-| | 16 KiB | 966 | 13,510 | 14,501 | 15.0× |
-| | 64 KiB | 893 | 20,932 | 21,236 | 23.8× |
-| | 256 KiB | 957 | 20,648 | 21,152 | 22.1× |
-| | 1 MiB | 931 | 10,753 | 10,695 | 11.5× |
-| Host to guest | 4 KiB | 605 | 5,864 | 5,933 | 9.8× |
-| | 16 KiB | 2,559 | 15,583 | 15,784 | 6.2× |
-| | 64 KiB | 3,256 | 23,253 | 22,441 | 6.9× |
-| | 256 KiB | 3,520 | 21,537 | 21,744 | 6.2× |
-| | 1 MiB | 3,405 | 10,772 | 10,742 | 3.2× |
+| Direction | Message | VirtIO, Asterinas | VirtIO, Linux | TypedIO, no spin | TypedIO | To Asterinas | To Linux |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Guest to host | 4 KiB | 472 | 950 | 6,281 | 6,547 | 13.9× | 6.9× |
+|  | 16 KiB | 966 | 2,108 | 13,510 | 14,501 | 15.0× | 6.9× |
+|  | 64 KiB | 893 | 4,730 | 20,932 | 21,236 | 23.8× | 4.5× |
+|  | 256 KiB | 957 | 4,636 | 20,648 | 21,152 | 22.1× | 4.6× |
+|  | 1 MiB | 931 | 4,819 | 10,753 | 10,695 | 11.5× | 2.2× |
+| Host to guest | 4 KiB | 605 | 1,823 | 5,864 | 5,933 | 9.8× | 3.3× |
+|  | 16 KiB | 2,559 | 3,304 | 15,583 | 15,784 | 6.2× | 4.8× |
+|  | 64 KiB | 3,256 | 3,161 | 23,253 | 22,441 | 6.9× | 7.1× |
+|  | 256 KiB | 3,520 | 2,877 | 21,537 | 21,744 | 6.2× | 7.6× |
+|  | 1 MiB | 3,405 | 2,756 | 10,772 | 10,742 | 3.2× | 3.9× |
 
-| | VirtIO | TypedIO, no spin | TypedIO | Ratio |
-|---|---:|---:|---:|---:|
-| 64-byte round trips per second | 56,715 | 73,800 | 803,603 | 14.2× |
+| | VirtIO, Asterinas | VirtIO, Linux | TypedIO, no spin | TypedIO | To Asterinas | To Linux |
+|---|---:|---:|---:|---:|---:|---:|
+| 64-byte round trips per second | 56,715 | 44,840 | 73,800 | 803,603 | 14.2× | 17.9× |
 
 ### Reading the Vsock results
 
-**Bulk throughput is 3 to 24 times that of VirtIO Vsock.** A TypedIO stream costs each side one copy between its buffer and the pipe and, while both sides keep up, no notification. A VirtIO stream costs a copy into a packet buffer, a queue notification that leaves the virtual machine, the `vhost` thread’s copy into the host socket, and an interrupt injected for each batch of used buffers. The gap is widest from guest to host, where VirtIO Vsock in Asterinas stays near 1 GiB/s at every message size.
+**Bulk throughput is 2 to 8 times that of VirtIO Vsock on Linux.** A TypedIO stream costs each side one copy between its buffer and the pipe and, while both sides keep up, no notification. A VirtIO stream costs a copy into a packet buffer, a queue notification that leaves the virtual machine, the `vhost` thread’s copy into the host socket, and an interrupt injected for each batch of used buffers. Linux’s driver is mature, and it still peaks at about 5 GiB/s from guest to host and 3.3 GiB/s from host to guest, where TypedIO reaches 21 to 22 GiB/s at its best message sizes. The smallest ratio, 2.1 times, is for 1 MiB messages from guest to host, where the pipe’s capacity limits TypedIO.
+
+**Asterinas’s VirtIO Vsock driver is much the weaker baseline from guest to host.** In that direction it stays near 1 GiB/s at every message size, a fifth of what Linux’s driver reaches with large messages, so TypedIO’s ratio to it is 9 to 24 times. From host to guest, Asterinas’s driver is the faster of the two at 64 KiB and above and the slower at 4 and 16 KiB. In 64-byte round trips Asterinas’s driver is also slightly ahead of Linux’s. The ratios to Linux are therefore the ones to quote for TypedIO against VirtIO; the ratios to Asterinas say what an Asterinas guest gains by running as a kernelet today.
 
 **Throughput peaks at 64 to 256 KiB.** Below that, the cost of a system call per message limits both sides. At 1 MiB a message is as large as the pipe, whose default capacity is 1 MiB, so the writer fills the pipe and the reader empties it in turn and their copies no longer overlap.
 
-**Spinning decides request-response latency and nothing else.** With spinning, a 64-byte round trip takes about 1.4 microseconds, and without it about 13. In a request-response exchange each side blocks once per message, so each message costs a notification, a virtual interrupt, and a wake-up unless the waiting side is still polling when the message arrives. Bulk transfers rarely block, so spinning changes them by less than the run-to-run variation. Without spinning, TypedIO still completes 1.3 times as many round trips as VirtIO.
+**Spinning decides request-response latency and nothing else.** With spinning, a 64-byte round trip takes about 1.4 microseconds, and without it about 13. In a request-response exchange each side blocks once per message, so each message costs a notification, a virtual interrupt, and a wake-up unless the waiting side is still polling when the message arrives. Bulk transfers rarely block, so spinning changes them by less than the run-to-run variation. Without spinning, TypedIO still completes 1.3 times as many round trips as VirtIO on Asterinas and 1.5 times as many as VirtIO on Linux.
 
 **The spinning result needs a spare processor.** The host peer had a processor of its own in these runs. When the two sides share one processor, the side that waits cannot be answered while it spins, so spinning cannot help; that configuration was not measured.
 
 **A second vCPU changes little.** One connection keeps one guest task and one host task busy, so the second vCPU has nothing to run. The experiment says nothing about many connections; [every host socket operation takes one global lock](open-questions.md#notifications-spinning-and-scalability), and that has not been measured.
 
-**What the comparison does not isolate.** The two systems differ in more than the device: the peer of the kernelet runs inside the virtual machine and uses a character device, while the peer of the standalone guest runs on bare metal and uses a socket. The figures compare the two complete paths that an application would use, and they do not attribute the difference to any single mechanism.
+**What the comparison does not isolate.** The kernelet differs from the two VirtIO guests in more than the device: its peer runs inside the virtual machine and uses a character device, while the peer of a VirtIO guest runs on bare metal and uses a socket. The figures compare the two complete paths that an application would use, and they do not attribute the difference to any single mechanism.
 
 Two defects found during these measurements account for most of the distance between the first working implementation and these figures. The first implementation reached 175 MiB/s at 4 KiB and 2,900 round trips per second. [Lessons from TypedIO](performance-and-validation.md#lessons-from-typedio) describes both: a preemption request after every device interrupt, and an interrupt for every message.
 
@@ -200,11 +202,12 @@ The Vsock figures come from these commands; `SMP` selects the number of guest vC
 make -C kernelet typedio-vsock-bench SMP=1 BENCHMARK=vsock/stream
 ASTER_VSOCK_SPIN=0 ASTER_HOST_VSOCK_SPIN_US=0 \
     make -C kernelet typedio-vsock-bench SMP=1 BENCHMARK=vsock/stream
-# VirtIO Vsock on standalone Asterinas.
+# VirtIO Vsock on standalone Asterinas, then on Linux.
 SMP=1 kernelet/endovisor/userspace/bench-virtio-vsock.sh
+GUEST=linux SMP=1 kernelet/endovisor/userspace/bench-virtio-vsock.sh
 ```
 
-The first command writes its results to `kernelet/.build/typedio-vsock/bench-cpu1/results.csv`. The script prints the guest’s result lines and the host peers’ result lines.
+The first command writes its results to `kernelet/.build/typedio-vsock/bench-cpu1/results.csv`. The script prints the guest’s result lines and the host peers’ result lines. With `GUEST=linux` it boots the Linux built by `make -C kernelet benchmark-linux-baseline`, loads that kernel’s VirtIO Vsock modules, and runs the same guest program.
 
 The disk figures come from the two runners that the three-system comparison uses. The first runs a workload on the kernelet, and the second runs it on standalone Asterinas and on Linux.
 

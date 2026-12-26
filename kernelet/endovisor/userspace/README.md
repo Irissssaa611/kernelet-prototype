@@ -75,7 +75,15 @@ export LINUX_MIRROR=file:///opt/kernelet/linux
 make -C kernelet asterinas-initramfs BENCHMARK=vsock/stream
 # Start all native host peers, then build/boot the native Asterinas VM:
 SMP=1 kernelet/endovisor/userspace/bench-virtio-vsock.sh
+# The same peers and guest program, with a native Linux VM as the guest:
+GUEST=linux SMP=1 kernelet/endovisor/userspace/bench-virtio-vsock.sh
 ```
+
+`GUEST=linux` boots the comparator Linux that `make -C kernelet
+benchmark-linux-baseline` builds (set `BENCHMARK_LINUX_DIR` if its build tree
+is elsewhere), with the same CPU model, memory, and Vsock device as the
+Asterinas VM. That kernel configures VirtIO Vsock as modules; the helper
+builds them and loads them from the initramfs.
 
 The helper invokes `make run_kernel VSOCK=on BENCHMARK=vsock/stream AUTO_TEST=none
 SMP=1` from the repository root. `tools/qemu_args.sh` assigns guest CID 3.
