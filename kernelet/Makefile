@@ -326,7 +326,7 @@ module: $(PATCH_STAMP)
 endif
 module:
 	@test -n "$(DIR)" || { echo "usage: make module DIR=<dir>"; exit 2; }
-	$(KBUILD) -j$(JOBS) M=$(abspath $(DIR)) modules
+	$(KBUILD) -j$(JOBS) M=$(abspath $(DIR)) KLET_ROOT=$(CURDIR) modules
 
 stage-module: module
 	mkdir -p $(STAGE)/modules
@@ -785,14 +785,15 @@ $(TYPEDIO_ARCHIVE): typedio-cargo $(CONFIG) $(TYPEDIO_CRATES_STAMP)
 	  --target x86_64-unknown-none -Zbuild-std=core,alloc,compiler_builtins
 # Only tio_* entry points cross into C. Localize Rust runtime symbols so they
 # cannot collide with or resolve against another runtime linked by Linux.
-endovisor/typedio_rust.o_prebuilt: $(TYPEDIO_ARCHIVE) $(MAKEFILE_LIST)
+%/typedio_rust.o_prebuilt: $(TYPEDIO_ARCHIVE) $(MAKEFILE_LIST)
 	ld -r --whole-archive $< --no-whole-archive -o $@.tmp
 	nm --defined-only -g $@.tmp | awk '$$3 !~ /^tio_/ {print $$3}' > $@.localize
 	objcopy --localize-symbols=$@.localize $@.tmp $@
 	rm -f $@.tmp $@.localize
 endovisor-module: endovisor/typedio_rust.o_prebuilt
-ifeq ($(abspath $(DIR)),$(abspath endovisor))
-module: endovisor/typedio_rust.o_prebuilt
+# The endovisor links that object, and so does a staged copy of its sources.
+ifneq ($(wildcard $(DIR)/typedio.c),)
+module: $(DIR)/typedio_rust.o_prebuilt
 endif
 
 # Destructive TypedIO disk regression, with a preformatted guest filesystem.

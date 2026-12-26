@@ -111,11 +111,19 @@ def build(work):
                               ["make", "linux", f"BUILD={work}", f"FRAGMENT={fragment}", jobs], force)
 
     module = work / "module"
-    sources = [ROOT / "endovisor/Makefile", ROOT / "endovisor/kernelet.h",
-               ROOT / "endovisor/uapi/endovisor.h",
+    # offsets.h is generated in the staging directory.
+    sources = [ROOT / "endovisor/Makefile",
+               *sorted(p for p in (ROOT / "endovisor").glob("*.h") if p.name != "offsets.h"),
+               *sorted((ROOT / "endovisor/uapi").glob("*.h")),
                *sorted(p for p in (ROOT / "endovisor").glob("*.c") if not p.name.endswith(".mod.c")),
                *sorted((ROOT / "endovisor").glob("*.S"))]
-    module_inputs = {**common, "kernel": kernel, "sources": contents(sources)}
+    # The module links the TypedIO host library, which make builds from these.
+    typedio = [p for p in sorted((ROOT / "typedio").rglob("*"))
+               if p.is_file() and "target" not in p.relative_to(ROOT).parts
+               and (p.suffix in {".rs", ".toml", ".py", ".mk"} or p.name == "Cargo.lock")]
+    typedio.append(ROOT / "tools/typedio-rustflags.py")
+    module_inputs = {**common, "kernel": kernel, "sources": contents(sources),
+                     "typedio": contents(p for p in typedio if p.is_file())}
     for source in sources:
         copy_if_changed(source, module / source.relative_to(ROOT / "endovisor"))
     # Removed/renamed source files must not survive in the staging directory.
@@ -124,7 +132,8 @@ def build(work):
             if not path.name.endswith(".mod.c") and not (ROOT / "endovisor" / path.name).exists():
                 path.unlink()
     build_if_changed(work / "module-build.json", module_inputs, [module / "endovisor.ko"],
-                     ["make", "module", f"DIR={module}", f"LINUX_DIR={tree}", jobs], force)
+                     ["make", "module", f"DIR={module}", f"BUILD={work}", f"FRAGMENT={fragment}",
+                      f"LINUX_DIR={tree}", jobs], force)
     copy_if_changed(tree / "arch/x86/boot/bzImage", work / "bzImage")
     copy_if_changed(module / "endovisor.ko", work / "endovisor.ko")
 

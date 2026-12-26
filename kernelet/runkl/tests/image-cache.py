@@ -134,6 +134,9 @@ class ImageCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copy2(HERE.parents[1] / "Makefile", root / "Makefile")
+            # The Makefile includes this fragment by a path relative to itself.
+            (root / "typedio").mkdir()
+            shutil.copy2(HERE.parents[1] / "typedio/abi.mk", root / "typedio/abi.mk")
             (root / "tools").mkdir()
             (root / "tools/check-image.py").write_text("")
             for name in ("crates.stamp", "Cargo.lock", "linker.lds"):

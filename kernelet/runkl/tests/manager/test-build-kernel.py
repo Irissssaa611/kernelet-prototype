@@ -83,6 +83,25 @@ class KernelBuildTests(unittest.TestCase):
         self.build(["module"])
         self.assertFalse((self.work / "module/extra.c").exists())
         self.build([])
+        for name in ("endovisor/typedio.h", "endovisor/uapi/klet_vsock.h"):
+            (self.root / name).write_text("new header")
+            self.build(["module"])
+            self.assertTrue((self.work / "module" / Path(name).relative_to("endovisor")).is_file())
+        (self.root / "endovisor/offsets.h").write_text("generated")
+        self.build([])
+        self.assertFalse((self.work / "module/offsets.h").exists())
+
+    def test_typedio_host_library_edits_only_build_module(self):
+        self.build(["linux", "module"])
+        for name in ("typedio/core/src/lib.rs", "typedio/Cargo.lock", "typedio/abi.mk",
+                     "tools/typedio-rustflags.py"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+            self.build(["module"])
+        (self.root / "typedio/target/debug").mkdir(parents=True)
+        (self.root / "typedio/target/debug/build.rs").write_text("Cargo output")
+        self.build([])
 
     def test_configuration_and_patch_changes_build_both(self):
         self.build(["linux", "module"])

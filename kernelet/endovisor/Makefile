@@ -5,7 +5,10 @@
 # The module carries no kernelet image: an image is a file of its own, which
 # the holder registers as a kind (KLET_KIND_REGISTER) and image.c loads and
 # relocates. One endovisor.ko serves every kernel proper.
-include $(src)/../typedio/abi.mk
+# `make module` names the Kernelet tree, which a staged copy of this directory
+# is not inside.
+KLET_ROOT ?= $(abspath $(src)/..)
+include $(KLET_ROOT)/typedio/abi.mk
 ccflags-y += -I$(TYPEDIO_INCLUDE)
 obj-m += endovisor.o
 
