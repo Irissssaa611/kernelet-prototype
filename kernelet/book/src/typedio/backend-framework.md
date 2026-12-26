@@ -112,7 +112,7 @@ The waiting FIFO is reserved to `MAX_DEPTH` at attachment time. Every completion
 
 </div>
 
-The build does not enable `compiler-builtins-mem`, so memory routines resolve to Linux’s symbols. `objcopy` localizes defined symbols other than `tio_` names. An explicit Kbuild copy rule with `FORCE` and `if_changed` imports `endovisor/typedio_rust.o_prebuilt`; the host does not require `CONFIG_RUST`. This TypedIO workspace is separate from the image workspace, keeping host build settings out of native Asterinas dependencies.
+The build does not enable `compiler-builtins-mem`, so memory routines resolve to Linux’s symbols. `objcopy` localizes defined symbols other than `tio_` names. An explicit Kbuild copy rule with `FORCE` and `if_changed` imports that object, which the top-level `Makefile` writes into the `endovisor` directory as `typedio_rust.o_prebuilt`; the host does not require `CONFIG_RUST`. This TypedIO workspace is separate from the image workspace, keeping host build settings out of native Asterinas dependencies.
 
 C passes authenticated service context to `tio_service`. Rust calls C shims through `host::sys` and adapter-specific declarations. Host `SpinLock<T>` saves hardware IRQ state; `Mutex<T>` sleeps. The allocator uses accounted Linux storage and embeds a work record for allocation-free deferred freeing. Dynamic allocations retain module code until that free completes. Host Rust panic calls Linux `panic()` and never unwinds. [Lifetime and resource bounds](lifetime-and-resource-bounds.md) describes accounting and the limits of this ownership scheme.
 
