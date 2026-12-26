@@ -165,7 +165,7 @@ The same results as ratios of the kernelet to each other system, with times inve
 | `lat_fs` 10 KiB, deletions | 0.90× | | 10.2× |
 | SQLite `speedtest1`, total | 0.94× | | 0.65× |
 
-The kernelet’s runs stayed within 8% of the medians in this table. The other two systems varied more in a few rows. Standalone Asterinas with the IOMMU measured 843 to 1,177 MB/s for direct writes, and one of its runs of the 0 KiB case created 51,974 files per second. Linux measured 999 to 1,303 MB/s for direct writes and 4,077 to 4,617 MB/s for buffered writes, and one of its six direct-read runs measured 3,934 MB/s where the other five measured 6,608 to 7,270.
+The kernelet’s runs stayed within 8% of the medians in this table. Direct writes also vary from day to day: they end in the bare-metal host’s page cache and its writeback, and later runs of the same kernelet build measured 1,161 and 1,194 MB/s where the three runs in the table measured 1,406 to 1,449. Each row compares runs made in the same passes, so compare along a row and not with a figure measured at another time. The other two systems varied more in a few rows. Standalone Asterinas with the IOMMU measured 843 to 1,177 MB/s for direct writes, and one of its runs of the 0 KiB case created 51,974 files per second. Linux measured 999 to 1,303 MB/s for direct writes and 4,077 to 4,617 MB/s for buffered writes, and one of its six direct-read runs measured 3,934 MB/s where the other five measured 6,608 to 7,270.
 
 SQLite reports a time for each phase of its test. Five of them show where the kernelet gains and where it loses against standalone Asterinas:
 

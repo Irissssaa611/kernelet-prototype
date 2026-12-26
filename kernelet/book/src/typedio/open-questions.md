@@ -42,6 +42,8 @@ The holder grants a file reference and read-only policy, with no exclusive-use o
 
 Frontend staging is unbounded because current BIO callers turn refusal into an I/O error; a bounded stage caused `fsync` to return `EBUSY`. A bounded alternative needs a caller-visible retry/backpressure contract that preserves accepted order, including writes before flush. Measure staged BIO retention separately from the fixed pending table and host queue.
 
+Requests with more pages than the target accepts segments always fail their NOWAIT attempt and repeat on the worker, as [the Block chapter](block.md#safe-host-submission) records. Decide between joining adjacent pages into multi-page vector entries and routing such requests to the worker directly, and measure both.
+
 Fault injection still needs to cover early callbacks, asynchronous NOWAIT `EAGAIN`, preparation failure, cancellation around barriers, and teardown with active I/O. Persistence needs a power-loss or controlled volatile-cache oracle beyond readback/remount. Decide whether applications need a stronger aggregation of preceding write failures than the current per-request result contract supplies.
 
 ## Vsock limits and host UAPI
