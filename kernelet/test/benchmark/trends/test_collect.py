@@ -129,6 +129,16 @@ class DeviceSuiteTests(unittest.TestCase):
             launch.assert_not_called()
             self.assertEqual(result["status"], "unsupported")
 
+    def test_gvisor_ext2_mount_follows_the_workload(self):
+        with tempfile.TemporaryDirectory() as directory, patch("collect.subprocess.run") as launch, \
+             patch.dict(os.environ, RUNSC_PROBE_OUTCOME="success"):
+            launch.return_value.returncode = 0
+            for name, uses_ext2 in (("lmbench/ext2_copy_files_bw", True), ("lmbench/mem_mmap_bw", True),
+                                    ("sqlite/ext2_benchmarks", True), ("lmbench/ramfs_copy_files_bw", False)):
+                result = measure("gvisor", name, {}, None, Path(directory), [0, 1])
+                self.assertEqual("--ext2" in launch.call_args.args[0], uses_ext2)
+                self.assertEqual("ext2" in result["settings"], uses_ext2)
+
     def test_fio_ext2_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             record = Path(directory) / "plan.json"

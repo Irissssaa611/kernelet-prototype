@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # Use the benchmark initramfs from the same checkout as the VM baselines.
 if [ "${1:-}" = "--help" ]; then
-    printf '%s\n' "Usage: $0 WORKLOAD|--probe CPUS MEMORY_MIB" \
+    printf '%s\n' "Usage: $0 WORKLOAD|--probe CPUS MEMORY_MIB [--ext2]" \
         "Run a workload or probe with gVisor. RUNSC_PLATFORM selects the platform."
     exit 0
 fi
@@ -21,6 +21,9 @@ cleanup() {
     if mountpoint -q "$bundle/state/null-netns"; then
         umount "$bundle/state/null-netns"
     fi
+    if mountpoint -q "$bundle/ext2"; then
+        umount "$bundle/ext2"
+    fi
     rm -rf -- "$bundle"
 }
 trap cleanup EXIT
@@ -33,6 +36,13 @@ else
     rootfs=$(realpath test/initramfs/build/initramfs)
 fi
 cd "$bundle"
+if [[ ${4:-} == --ext2 ]]; then
+    # Match the VM test volume without making the initramfs writable.
+    mkdir ext2
+    truncate -s 2G ext2.img
+    mke2fs -q -t ext2 -F -O ^ext_attr,^resize_inode,^dir_index ext2.img
+    mount -t ext2 -o loop,nodev,nosuid ext2.img ext2
+fi
 runsc spec
 python3 - "$workload" "$cpus" "$memory_mib" "$rootfs" <<'PY'
 import json
@@ -54,6 +64,9 @@ spec["linux"]["resources"] = {"cpu": {"cpus": ",".join(map(str, allowed))},
                               "memory": {"limit": int(memory) * 1024**2}}
 spec["mounts"].append({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
                        "options": ["rw", "mode=1777", f"size={memory}m"]})
+if Path("ext2").is_mount():
+    spec["mounts"].append({"destination": "/ext2", "type": "bind", "source": str(Path("ext2").resolve()),
+                           "options": ["bind", "rw"]})
 Path("config.json").write_text(json.dumps(spec))
 PY
 "${runtime[@]}" run --bundle "$bundle" "$id"

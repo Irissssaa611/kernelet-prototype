@@ -149,7 +149,7 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
     if system == "gvisor" and name.startswith("boot/"):
         return {"status": "unsupported", "reason": "Guest uptime has no equivalent start event in runsc."}
     if system == "gvisor" and name.startswith("fio/ext2_"):
-        return {"status": "unsupported", "reason": "The runsc sandbox has no ext2 test volume."}
+        return {"status": "unsupported", "reason": "fio compares the block devices of the three VMs."}
     env = None
     completion = None
     if name == "vsock/stream" and system != "kernelet":
@@ -170,6 +170,9 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
             return {"status": "unsupported", "settings": settings,
                     "reason": f"Requires {cpus} CPUs, more than the runner permits."}
         cmd = [HERE / "run-gvisor.sh", name, str(cpus), str(mib)]
+        if "/ext2" in (BENCH / name / "run.sh").read_text():
+            cmd.append("--ext2")
+            settings["ext2"] = "host loopback bind mount"
     else:
         settings["qemu_cpu"] = NATIVE["benchmark_settings"](name, cpus)["outer_cpu"]
         env = {**os.environ, "BENCHMARK_QEMU_CPU": settings["qemu_cpu"]}

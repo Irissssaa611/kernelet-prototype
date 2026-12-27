@@ -262,9 +262,9 @@ run_benchmark() {
     # Run the benchmark depending on the mode
     case "${run_mode}" in
         "guest_only")
-            # Linux leaves /ext2/fio-test on the shared image after its run.
-            # Start each standalone fio sample without the previous sample's file.
-            if [[ "$benchmark" == fio/ext2_* && "$single_system" != linux ]]; then
+            # Linux can leave a 1 GiB fio file on the shared 2 GiB image.
+            # Reformat before any standalone workload that writes to /ext2.
+            if [[ "$single_system" != linux ]] && grep -q '/ext2' "$BENCHMARK_ROOT/$benchmark/run.sh"; then
                 make -C test/initramfs data-disk-images
                 format_ext2_image
             fi

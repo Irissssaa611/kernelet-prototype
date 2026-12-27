@@ -84,7 +84,7 @@ def lmbench_group(name):
 
 
 def suite_systems(suite):
-    # The runsc sandbox has neither a Vsock peer nor an ext2 test volume.
+    # Vsock and fio compare the VM transports and block devices.
     return ("kernelet", "asterinas", "linux") if suite in ("vsock", "fio") else SYSTEMS
 
 

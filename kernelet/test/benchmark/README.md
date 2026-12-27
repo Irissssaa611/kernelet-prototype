@@ -144,7 +144,7 @@ means faster than the Linux VM in that run. Throughput uses system / Linux,
 and latency uses Linux / system. Geometric means are shown separately for each
 suite.
 Vsock and fio require positive, finite results from the three VMs.
-The runsc sandbox has no Vsock peer or ext2 test volume.
+These suites compare VM transports and block devices.
 LMbench and SQLite continue to require all four systems.
 Metrics are combined within each workload, then workloads receive equal weight within
 their suite. There is no combined score across suites. Select a suite name in
@@ -194,6 +194,10 @@ The runner's kernel, OS and image version, CPU identification and flags, socket,
 core, SMT and NUMA topology, memory, disk characteristics and hashed boot ID are
 stored in the run JSON on `benchmark-data`. Identical hardware profiles across
 runs can come from different runner boots. The dashboard identifies each boot.
+For LMbench and SQLite workloads that use `/ext2`, runsc receives a writable
+bind mount of a fresh 2 GiB ext2 image on a host loop device.
+The runner must support loop devices and ext2 mounts.
+The sandbox root remains read-only.
 Guest-uptime boot metrics have no comparable start event on gVisor.
 
 The workflow appends `runs/<run_id>.json` and the dashboard to the
