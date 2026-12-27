@@ -97,6 +97,7 @@ RUN url=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git \
     && git update-ref --no-deref HEAD 'v7.3^{commit}'
 
 COPY kernelet/Makefile /opt/kernelet-build/Makefile
+COPY kernelet/typedio/abi.mk /opt/kernelet-build/typedio/abi.mk
 COPY kernelet/linux/ /opt/kernelet-build/linux/
 RUN make -C /opt/kernelet-build cache-linux BUILD=/tmp/kernelet-linux \
         FRAGMENT=/opt/kernelet-build/linux/runkl.config.fragment \
