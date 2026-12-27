@@ -39,8 +39,8 @@ struct RangeLock {
 pub(crate) struct RangeLockItem {
     /// The lock data including its properties.
     lock: RangeLock,
-    /// Waiters that are being blocked by this lock.
-    waitqueue: Arc<WaitQueue>,
+    /// Allocated on the first blocking conflict and shared when a lock splits.
+    waitqueue: Option<Arc<WaitQueue>>,
 }
 
 impl RangeLockItem {
@@ -61,7 +61,13 @@ impl RangeLockItem {
         };
         Self {
             lock,
-            waitqueue: Arc::new(WaitQueue::new()),
+            waitqueue: None,
+        }
+    }
+
+    fn wake_waiters(&self) {
+        if let Some(queue) = &self.waitqueue {
+            queue.wake_all();
         }
     }
 
@@ -157,7 +163,7 @@ impl RangeLockItem {
             .set_start(new_start)
             .expect("invalid new start");
         if let FileRangeChange::Shrunk = change {
-            self.waitqueue.wake_all();
+            self.wake_waiters();
         }
     }
 
@@ -166,7 +172,7 @@ impl RangeLockItem {
     pub(crate) fn set_end(&mut self, new_end: usize) {
         let change = self.lock.range.set_end(new_end).expect("invalid new end");
         if let FileRangeChange::Shrunk = change {
-            self.waitqueue.wake_all();
+            self.wake_waiters();
         }
     }
 }
@@ -175,7 +181,7 @@ impl RangeLockItem {
 /// Ensures that all waiting processes are woken when this item goes out of scope
 impl Drop for RangeLockItem {
     fn drop(&mut self) {
-        self.waitqueue.wake_all();
+        self.wake_waiters();
     }
 }
 
@@ -254,9 +260,12 @@ impl RangeLockList {
     /// - If waker is `None`, the function returns `EAGAIN`.
     fn try_set_lock(&self, req_lock: &RangeLockItem, waker: Option<&Arc<Waker>>) -> Result<()> {
         let mut list = self.inner.write();
-        if let Some(conflict_lock) = list.iter().find(|l| req_lock.conflict_with(l)) {
+        if let Some(conflict_lock) = list.iter_mut().find(|l| req_lock.conflict_with(l)) {
             if let Some(waker) = waker {
-                conflict_lock.waitqueue.enqueue(waker.clone());
+                conflict_lock
+                    .waitqueue
+                    .get_or_insert_with(|| Arc::new(WaitQueue::new()))
+                    .enqueue(waker.clone());
             }
             Err(errno!(EAGAIN, "the file is locked"))
         } else {
@@ -274,19 +283,22 @@ impl RangeLockList {
             "set_lock with RangeLock: {:?}, is_nonblocking: {}",
             req_lock, is_nonblocking
         );
-        if is_nonblocking {
-            self.try_set_lock(req_lock, None)
-        } else {
-            let (waiter, waker) = Waiter::new_pair();
-            waiter.pause_until(|| {
-                let result = self.try_set_lock(req_lock, Some(&waker));
-                if result.is_err_and(|err| err.error() == Errno::EAGAIN) {
-                    None
-                } else {
-                    Some(result)
-                }
-            })?
+        match self.try_set_lock(req_lock, None) {
+            Err(err) if !is_nonblocking && err.error() == Errno::EAGAIN => {}
+            result => return result,
         }
+
+        // Recheck under the list lock before enqueueing, so an unlock during
+        // waiter creation cannot be missed.
+        let (waiter, waker) = Waiter::new_pair();
+        waiter.pause_until(|| {
+            let result = self.try_set_lock(req_lock, Some(&waker));
+            if result.is_err_and(|err| err.error() == Errno::EAGAIN) {
+                None
+            } else {
+                Some(result)
+            }
+        })?
     }
 
     /// Insert a lock into the list.
