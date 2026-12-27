@@ -38,6 +38,8 @@ jobs:
     env:
       # Use the toolchain and Cargo cache installed in the development image.
       HOME: /root
+      # The test namespace has no network. Build checkout-specific outputs from the image store.
+      NIX_CONFIG: "substitute = false"
     defaults:
       run:
         working-directory: kernelet
