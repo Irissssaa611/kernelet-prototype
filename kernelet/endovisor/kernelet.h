@@ -599,8 +599,13 @@ enum klet_agent_channel {
 	KLET_AGENT_CHANNELS,
 };
 
-#define KLET_RECLAIM_RANGES 32
-#define KLET_RECLAIM_PAGES 4096
+#define KLET_ASSIGN_RANGES 32
+#define KLET_ASSIGN_CHUNK_PAGES 64
+#define KLET_ASSIGN_PAGES 16384
+#define KLET_RECLAIM_SLOTS 2
+#define KLET_RECLAIM_RANGES 512
+#define KLET_SLOT_PAGES 8192
+#define KLET_RECLAIM_PAGES (KLET_RECLAIM_SLOTS * KLET_SLOT_PAGES)
 #define KLET_PAGE_RECLAIMING 1UL
 
 static inline bool klet_page_is_reclaiming(const struct page *page)
@@ -613,27 +618,67 @@ static inline struct page *klet_page_unmark(struct page *page)
 	return (struct page *)((unsigned long)page & ~KLET_PAGE_RECLAIMING);
 }
 
+enum {
+	KLET_SLOT_EMPTY = 0,
+	KLET_SLOT_BUSY = 1,
+	KLET_SLOT_SUBMITTED = 2,
+	KLET_SLOT_DONE = 3,
+};
+#define KLET_SLOT_PHASE_MASK 3UL
+#define KLET_SLOT_LAST BIT(2)
+#define KLET_SLOT_FAILED BIT(3)
+
+struct klet_balloon_slot {
+	// Bits 0..1 hold Empty (0), Busy (1), Submitted (2), or Done (3).
+	// Bit 2 (KLET_SLOT_LAST) marks the final submission of a reclaim wave.
+	// Bit 3 (KLET_SLOT_FAILED) marks a host-rejected submission awaiting guest abort.
+	atomic_long_t state;
+	unsigned long nr_ranges;
+	u8 pad[64 - 2 * sizeof(unsigned long)];
+	struct kernelet_range ranges[KLET_RECLAIM_RANGES];
+} __aligned(64);
+
+static_assert(offsetof(struct klet_balloon_slot, state) == 0);
+static_assert(offsetof(struct klet_balloon_slot, nr_ranges) == 8);
+static_assert(offsetof(struct klet_balloon_slot, ranges) == 64);
+static_assert(sizeof(struct klet_balloon_slot) ==
+	      64 + KLET_RECLAIM_RANGES * sizeof(struct kernelet_range));
+
+#define KLET_REQ_ACTIVE BIT(0)
+#define KLET_REQ_COUNT_SHIFT 1
+
 // Shared with vOSTD. Keep free_pages on its own cache line from host fields.
 struct klet_balloon {
 	atomic_long_t free_pages;
 	u8 pad0[64 - sizeof(atomic_long_t)];
 	atomic_long_t low;
-	// Bits 0 and 1 hold Empty (0), Busy (1) or Done (2).
-	// The upper bits hold the next request's page count. A scan can post
-	// it during Done, so vOSTD clears only the phase when collecting.
-	atomic_long_t state;
-	unsigned long nr_ranges;
-	u8 pad1[64 - 3 * sizeof(unsigned long)];
-	struct kernelet_range ranges[KLET_RECLAIM_RANGES];
+	// Bit 0 is active; upper bits hold the requested page budget for a wave.
+	atomic_long_t req;
+	u8 pad1[64 - 2 * sizeof(atomic_long_t)];
+	struct klet_balloon_slot slots[KLET_RECLAIM_SLOTS];
 } __aligned(64);
 
 static_assert(offsetof(struct klet_balloon, free_pages) == 0);
 static_assert(offsetof(struct klet_balloon, low) == 64);
-static_assert(offsetof(struct klet_balloon, state) == 72);
-static_assert(offsetof(struct klet_balloon, nr_ranges) == 80);
-static_assert(offsetof(struct klet_balloon, ranges) == 128);
+static_assert(offsetof(struct klet_balloon, req) == 72);
+static_assert(offsetof(struct klet_balloon, slots) == 128);
 static_assert(sizeof(struct klet_balloon) ==
-	      128 + KLET_RECLAIM_RANGES * sizeof(struct kernelet_range));
+	      128 + KLET_RECLAIM_SLOTS * sizeof(struct klet_balloon_slot));
+
+struct klet_reclaim_job {
+	struct list_head link;
+	struct klet_inst *inst;
+	unsigned int slot_idx;
+	unsigned int nr_ranges;
+	bool queued;
+	bool in_flight;
+	struct kernelet_range ranges[KLET_RECLAIM_RANGES];
+};
+
+struct klet_reclaim_waiter {
+	unsigned long freed;
+	bool done;
+};
 
 // Shared with the image; only the four atomic words carry state.
 // Mirrors the TypedIO IrqLines ABI in typedio/core/src/abi.rs.
@@ -665,15 +710,17 @@ struct klet_inst {
 	struct cgroup_subsys_state *grant_css;
 	atomic_long_t granted_pages;
 	struct klet_balloon balloon;
-	// Only the endovisor can change a submitted batch.
-	atomic_t reclaim_active;
+	// Serializes concurrent klet_mem_reclaim() submissions on this sandbox.
+	spinlock_t reclaim_lock;
+	// Protected by inst->lock; tracks active reclaim wave, in-flight slots,
+	// and the active shrinker waiter for the current wave.
+	bool reclaim_wave_open;
+	unsigned int reclaim_inflight;
+	unsigned long wave_reclaimed;
+	struct klet_reclaim_waiter *reclaim_waiter;
 	wait_queue_head_t reclaim_wait;
-	atomic64_t reclaim_seq;
-	atomic64_t reclaimed_total;
 	unsigned int reclaim_vcpu;
-	struct list_head reclaim_link;
-	unsigned int nr_reclaim;
-	struct kernelet_range reclaim[KLET_RECLAIM_RANGES];
+	struct klet_reclaim_job reclaim_jobs[KLET_RECLAIM_SLOTS];
 	struct klet_boot_args boot;
 	spinlock_t
 		grant_lock; // Excludes page reference removal during TypedIO pinning.

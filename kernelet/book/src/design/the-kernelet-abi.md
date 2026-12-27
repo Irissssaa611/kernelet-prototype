@@ -253,17 +253,37 @@ pub(crate) fn host_paddr_to_vaddr(paddr: HostPaddr) -> Vaddr {
 
 ## Frames and the heap
 
-At boot, `vostd/src/mm/frame/meta.rs` initializes the backed data pages' reference counts and passes only their address range to the registered frame allocator. The OSDK buddy allocator keeps free blocks whose sizes are powers of two. It can split a block in half to satisfy a request. Two free blocks of the same size can merge if they are the two halves of a single aligned block.
+At boot, `vostd/src/mm/frame/meta.rs` initializes the backed data pages' reference counts and passes only their address range to the registered frame allocator.
+The OSDK buddy allocator keeps free blocks whose sizes are powers of two.
+It can split a block in half to satisfy a request.
+Two free blocks of the same size can merge if they are the two halves of a single aligned block.
 
-Each virtual CPU caches runs of one to four pages and has a local buddy pool. The local pools exchange blocks with a shared buddy pool. If a cache refill fails, the allocator tries to allocate just the requested run.
+Each virtual CPU caches runs of one to four pages and has a local buddy pool.
+The local pools exchange blocks with a shared buddy pool.
+If a cache refill fails, the allocator tries to allocate just the requested run.
 
-The last free pages may be in an idle virtual CPU's cache. If allocation fails, the caller locks all local allocators in virtual CPU order and tries the request on each one. For example, a peer might have exactly three pages cached as a single run. That run can satisfy a three-page request even when the buddy pools have no aligned four-page block to split.
+The last free pages may be in an idle virtual CPU's cache.
+If allocation fails, the caller locks all local allocators in virtual CPU order and tries the request on each one.
+For example, a peer might have exactly three pages cached as a single run.
+That run can satisfy a three-page request even when the buddy pools have no aligned four-page block to split.
 
-If no local allocator succeeds, the caller returns all cached runs and local free blocks to the shared pool. This lets free buddies from different pools merge. The caller retries the original request before releasing the local locks. If it still fails, vOSTD tries to grow the grant. Another vCPU may take the newly mapped pages before the caller retries. The caller can request another aligned run as long as the previous transfer supplied a full run. Otherwise it retries once before reporting `Error::NoMemory`.
+If no local allocator succeeds, the caller returns all cached runs and local free blocks to the shared pool.
+This lets free buddies from different pools merge.
+The caller retries the original request before releasing the local locks.
+If it still fails, vOSTD tries to grow the grant.
+Another vCPU may take the newly mapped pages before the caller retries.
+The caller requests another aligned run only when the previous transfer supplied a full aligned run.
+If no aligned run is available, it falls back to pulling the largest unbacked ranges; after either a partial aligned transfer or the fallback, it retries once before reporting `Error::NoMemory`.
 
-The registered OSDK heap allocator uses these same frames for Rust objects such as `Vec`, `Box` and `Arc`. A slab divides a frame into equal-sized slots for small allocations. Larger allocations use whole pages. Freeing a frame returns it to the allocator. Linux can request these free pages under memory pressure.
+The registered OSDK heap allocator uses these same frames for Rust objects such as `Vec`, `Box` and `Arc`.
+A slab divides a frame into equal-sized slots for small allocations.
+Larger allocations use whole pages.
+Freeing a frame returns it to the allocator.
+Linux can request these free pages under memory pressure.
 
-vOSTD folds per-vCPU usage deltas into atomic current and peak page counts. It counts a page as allocated while a caller, including the heap allocator, holds it. Refilling a frame cache or moving free blocks between pools leaves both counts unchanged.
+vOSTD folds per-vCPU usage deltas into atomic current and peak page counts.
+It counts a page as allocated while a caller, including the heap allocator, holds it.
+Refilling a frame cache or moving free blocks between pools leaves both counts unchanged.
 
 ## Resizing the grant
 
@@ -271,29 +291,36 @@ The balloon owns sandbox addresses without backing.
 It groups ranges by the largest aligned power-of-two run each can supply and keeps the lists in the permanently mapped slots.
 vOSTD asks for more pages when the allocator runs low.
 Only the host initiates reclaim.
-Both services accept at most 32 disjoint ranges covering up to 4,096 data pages per call.
+`mem_assign` accepts 1 to 32 disjoint ranges (possibly unsorted) covering up to 16,384 data pages (64 MiB) per call.
+`mem_reclaim` reads one of two shared slots per call; each slot accepts 0 to 512 non-overlapping ranges in ascending order covering up to 8,192 data pages (32 MiB), pipelined across up to two slots for up to 16,384 data pages (64 MiB) per reclaim wave.
 Each range holds a page-aligned sandbox address and a page count.
 Neither service sleeps.
 
-**Growth.** `mem_assign(ranges, nr)` borrows the array for the call. The endovisor processes ranges in array order, mapping each from high to low addresses. It stops at the first failure and returns the number of pages mapped, or a negative error if none succeeded. This order lets vOSTD identify the mapped pages from the count alone. It gives those pages to the buddy allocator and returns the rest to the balloon.
+**Growth.** `mem_assign(ranges, nr)` borrows the array for the call.
+The endovisor processes ranges in array order, mapping each from high to low addresses.
+It stops at the first failure and returns the number of pages mapped, or a negative error if none succeeded.
+This order lets vOSTD identify the mapped pages from the count alone.
+It gives those pages to the buddy allocator and returns the rest to the balloon.
 
 <div class="background">
 
 **Linux: shrinkers.** Under memory pressure, Linux calls a registered shrinker's `count_objects()` to estimate how much memory it can reclaim.
 It then gives `scan_objects()` a budget.
 Linux tracks [scan progress and the number of objects freed separately](https://elixir.bootlin.com/linux/v6.12/source/mm/shrinker.c#L435).
-For blocking callers outside the target sandbox, the endovisor waits for the worker batch and returns the pages freed; otherwise it counts the request in `nr_scanned` and returns zero on submission.
+Whenever at least one sandbox accepts a request, `scan_objects()` records the requested pages in `sc->nr_scanned`.
+For blocking callers outside the target sandbox, the endovisor shares a 500 ms killable wait across the requested sandboxes for each reclaim wave to finish and returns the exact pages freed by each completed wave (zero if the wait times out or is killed); otherwise it returns zero on submission.
 
 </div>
 
-**Reclaim.** The endovisor posts a page count in the shared record and raises virtual interrupt 4 on an online carrier.
-vOSTD takes a free block from the allocator and claims its slots.
-Other vCPUs may have allocated pages since the scan, so vOSTD atomically deducts the block only if the remaining free count meets the low watermark.
-Otherwise it returns that block to the allocator.
-It submits the accepted ranges with `mem_reclaim()`.
-A negative return leaves all mappings intact.
-On success the endovisor copies the batch and returns zero.
-Its worker removes the mappings, flushes the kernel TLB, releases the backing pages and publishes completion.
+**Reclaim.** The endovisor posts a page budget in the shared record and raises virtual interrupt 4 on an online carrier.
+vOSTD pipelines up to two shared slots per reclaim wave.
+For each slot it collects multiple free blocks (up to 512 ranges and 8,192 pages, bounded by the remaining wave budget and `free_pages - low`) and claims their slots.
+After collecting the batch, it flushes per-vCPU free deltas once and atomically deducts the batch; if `free_pages` would drop below the low watermark, it pops trailing ranges back to the allocator until the reserve is met.
+It sorts and coalesces the accepted ranges in place, marks `KLET_SLOT_LAST` on the final slot, and calls `mem_reclaim()`.
+An empty (`nr_ranges == 0`) submission resets the slot to `KLET_SLOT_EMPTY` and closes the wave without queuing worker work.
+If validation or sealing of a busy slot fails, the endovisor marks the slot `KLET_SLOT_FAILED`, closes the wave, and returns `-EINVAL`; vOSTD returns those ranges via `abort_slot()` and resets the slot to `KLET_SLOT_EMPTY` with a compare-and-exchange so it never overwrites a live `KLET_SLOT_SUBMITTED` or `KLET_SLOT_DONE` slot.
+On success the endovisor seals the pages, marks the slot `KLET_SLOT_SUBMITTED`, queues the job, and returns zero.
+Its single-threaded worker merges disjoint ranges from all pending slot jobs into one kernel TLB flush before clearing links, releasing backing pages in batches, and publishing `KLET_SLOT_DONE` per slot.
 Only then can vOSTD reuse those addresses.
 
 ## Three small services
@@ -305,7 +332,16 @@ vOSTD sends diagnostic records, including panic messages, to `log_write`, which 
 The endovisor queues both streams for a host worker so that a call made under a guest spin lock can return without blocking on the destination.
 When the holder omits an output file, the endovisor uses Linux's kernel log for that stream.
 
-**Temporary guest agent channels.** vOSTD sets bit 2 (`KLET_BOOT_AGENT_XFER`) in `boot_requirements` to require the `agent_xfer(channel, send, buf, size)` service. The endovisor connects channel 0 to the runtime's control stream and channel 1 to its stdio stream. The call transfers up to 4096 bytes and returns the number transferred. A receive returns zero at EOF. Either direction can return `-EAGAIN`, and an unconfigured channel returns `-ENODEV`. Asterinas checks that the caller is PID 1 each time it opens, reads, or writes its guest device. The separate control stream lets PID 1 service keepalive and signal requests while workload output is blocked. The temporary guest devices support nonblocking transfers and report `POLLERR` for polling. A guest-local control ioctl lets PID 1 distinguish a child that committed exec from a child that died before exec. Asterinas answers that query without a new endovisor service.
+**Temporary guest agent channels.** vOSTD sets bit 2 (`KLET_BOOT_AGENT_XFER`) in `boot_requirements` to require the `agent_xfer(channel, send, buf, size)` service.
+The endovisor connects channel 0 to the runtime's control stream and channel 1 to its stdio stream.
+The call transfers up to 4096 bytes and returns the number transferred.
+A receive returns zero at EOF.
+Either direction can return `-EAGAIN`, and an unconfigured channel returns `-ENODEV`.
+Asterinas checks that the caller is PID 1 each time it opens, reads, or writes its guest device.
+The separate control stream lets PID 1 service keepalive and signal requests while workload output is blocked.
+The temporary guest devices support nonblocking transfers and report `POLLERR` for polling.
+A guest-local control ioctl lets PID 1 distinguish a child that committed exec from a child that died before exec.
+Asterinas answers that query without a new endovisor service.
 
 **Power-off.** `poweroff` is the service `stop`, which never returns. The endovisor ends the sandbox with it, never the host.
 

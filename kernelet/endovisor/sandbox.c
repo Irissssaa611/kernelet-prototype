@@ -366,6 +366,7 @@ long klet_sandbox_create(struct klet_create __user *uarg)
 	spin_lock_init(&inst->lock);
 	spin_lock_init(&inst->grant_lock);
 	spin_lock_init(&inst->typedio_irq_lock);
+	spin_lock_init(&inst->reclaim_lock);
 	init_waitqueue_head(&inst->arrive_wq);
 	init_waitqueue_head(&inst->exit_wq);
 	init_waitqueue_head(&inst->input_wq);
@@ -773,15 +774,19 @@ static int alloc_grant(struct klet_inst *inst)
 	if (!area)
 		goto fail;
 	meta = area->addr;
-	for (i = 0; i < total; i++) {
-		err = kernelet_map_grant_page(
-			(unsigned long)meta + i * PAGE_SIZE, pages[i]);
+	for (i = 0; i < total;) {
+		unsigned long chunk = min_t(unsigned long, total - i,
+					    KLET_ASSIGN_CHUNK_PAGES);
+
+		err = kernelet_map_grant_range(
+			(unsigned long)meta + i * PAGE_SIZE, &pages[i], chunk);
 		if (err) {
 			free_vm_area(area);
 			vm_unmap_aliases();
 			area = NULL;
 			goto fail;
 		}
+		i += chunk;
 		cond_resched();
 	}
 	for (i = 0; i < total; i++) {
@@ -822,10 +827,12 @@ static int klet_alloc_instance_memory(struct klet_inst *inst)
 	if (!err)
 		err = alloc_grant(inst);
 	set_active_memcg(previous);
-	if (err)
+	if (err) {
 		css_put(css);
-	else {
+	} else {
+		mutex_lock(&klet_table_lock);
 		inst->grant_css = css;
+		mutex_unlock(&klet_table_lock);
 		klet_balloon_register_sandbox(inst);
 	}
 	return err;
@@ -1006,6 +1013,7 @@ static void klet_fold_counters(struct klet_inst *inst)
 // Release remaining resources after exit and the last descriptor close.
 static long klet_sandbox_destroy(struct klet_inst *inst)
 {
+	struct cgroup_subsys_state *css;
 	unsigned int i;
 	long err = 0;
 
@@ -1029,8 +1037,12 @@ static long klet_sandbox_destroy(struct klet_inst *inst)
 	klet_balloon_drain(inst);
 	free_grant(inst->grant_pages, inst->grant_area,
 		   inst->memory_max >> PAGE_SHIFT);
-	if (inst->grant_css)
-		css_put(inst->grant_css);
+	mutex_lock(&klet_table_lock);
+	css = inst->grant_css;
+	inst->grant_css = NULL;
+	mutex_unlock(&klet_table_lock);
+	if (css)
+		css_put(css);
 	atomic_long_set(&inst->granted_pages, 0);
 	inst->grant_pages = NULL;
 	inst->grant_meta = NULL;

@@ -7,17 +7,18 @@
 #include <linux/sched/mm.h>
 #include <linux/shrinker.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 
 #include "kernelet.h"
 
-enum { EMPTY, BUSY, DONE };
-#define COUNT_SHIFT 2
-#define KLET_ASSIGN_CHUNK 32
-#define KLET_RECLAIM_WAIT_MS 200
+#define KLET_FREE_BATCH_PAGES 128
+#define KLET_RECLAIM_WAIT_MS 500
 #define KLET_SHRINKER_BATCH KLET_RECLAIM_PAGES
 
 static struct shrinker *balloon_shrinker;
 static struct workqueue_struct *reclaim_wq;
+// Only reclaim_pages() accesses this buffer; reclaim_wq has max_active = 1.
+static struct kernelet_range *reclaim_unmap_batch;
 static DEFINE_SPINLOCK(pending_lock);
 static LIST_HEAD(pending);
 static unsigned int next_sandbox;
@@ -27,10 +28,10 @@ static unsigned long page_index(struct klet_inst *inst, unsigned long addr)
 	return (addr - (unsigned long)inst->grant_meta) >> PAGE_SHIFT;
 }
 
-// Check the private snapshot before changing any mapping. Both services
-// operate only on page-aligned data ranges outside the permanent prefix.
-static bool valid_ranges(struct klet_inst *inst, struct kernelet_range *ranges,
-			 unsigned int nr, unsigned long limit)
+// Validate arbitrary (possibly unsorted) assign ranges.
+static bool valid_assign_ranges(struct klet_inst *inst,
+				struct kernelet_range *ranges, unsigned int nr,
+				unsigned long limit)
 {
 	unsigned long total = inst->memory_max >> PAGE_SHIFT;
 	unsigned long first = klet_grant_meta_pages(inst->memory_max);
@@ -55,13 +56,36 @@ static bool valid_ranges(struct klet_inst *inst, struct kernelet_range *ranges,
 	return true;
 }
 
-// Reserve and map up to KLET_ASSIGN_CHUNK pages from the high end of a range.
-// Sets *partial if fewer than chunk_len pages were mapped due to conflict or OOM.
+// Reclaim ranges are submitted in strictly ascending non-overlapping order.
+static bool valid_reclaim_ranges(struct klet_inst *inst,
+				 struct kernelet_range *ranges, unsigned int nr,
+				 unsigned long limit)
+{
+	unsigned long total = inst->memory_max >> PAGE_SHIFT;
+	unsigned long first = klet_grant_meta_pages(inst->memory_max);
+	unsigned long prev_end = first;
+	unsigned int i;
+
+	for (i = 0; i < nr; i++) {
+		unsigned long start = page_index(inst, ranges[i].start);
+		unsigned long n = ranges[i].nr_pages;
+
+		if (!PAGE_ALIGNED(ranges[i].start) || start < prev_end ||
+		    start >= total || !n || n > total - start || n > limit)
+			return false;
+		limit -= n;
+		prev_end = start + n;
+	}
+	return true;
+}
+
+// Reserve and map up to KLET_ASSIGN_CHUNK_PAGES pages from the high end of a range.
+// Sets *partial if fewer than chunk_len pages were mapped due to conflict, OOM, or mapping failure.
 static noinline int assign_chunk(struct klet_inst *inst, unsigned long start,
 				 unsigned long chunk_len, unsigned long *mapped,
 				 bool *partial)
 {
-	struct page *chunk[KLET_ASSIGN_CHUNK];
+	struct page *chunk[KLET_ASSIGN_CHUNK_PAGES];
 	unsigned long base_idx = page_index(inst, start);
 	unsigned long reserved = 0, got = 0, k;
 	unsigned int max_order = ilog2(chunk_len);
@@ -148,7 +172,7 @@ static noinline int assign_chunk(struct klet_inst *inst, unsigned long start,
 s64 klet_mem_assign(struct klet_inst *inst, const struct kernelet_range *input,
 		    u64 nr)
 {
-	struct kernelet_range ranges[KLET_RECLAIM_RANGES];
+	struct kernelet_range ranges[KLET_ASSIGN_RANGES];
 	struct mem_cgroup *previous;
 	unsigned int i;
 	long done = 0;
@@ -156,7 +180,7 @@ s64 klet_mem_assign(struct klet_inst *inst, const struct kernelet_range *input,
 
 	if (!nr || nr > ARRAY_SIZE(ranges) ||
 	    copy_from_kernel_nofault(ranges, input, nr * sizeof(*input)) ||
-	    !valid_ranges(inst, ranges, nr, KLET_RECLAIM_PAGES))
+	    !valid_assign_ranges(inst, ranges, nr, KLET_ASSIGN_PAGES))
 		return -EINVAL;
 
 	previous = set_active_memcg(mem_cgroup_from_css(inst->grant_css));
@@ -165,7 +189,7 @@ s64 klet_mem_assign(struct klet_inst *inst, const struct kernelet_range *input,
 
 		while (remaining > 0) {
 			unsigned long len = min_t(unsigned long, remaining,
-						  KLET_ASSIGN_CHUNK);
+						  KLET_ASSIGN_CHUNK_PAGES);
 			unsigned long start =
 				ranges[i].start + (remaining - len) * PAGE_SIZE;
 			unsigned long mapped = 0;
@@ -187,19 +211,39 @@ out:
 	return done ? done : err;
 }
 
-// Publish Done only after the shared TLB flush, pointer clear, and page release.
-static void finish_sandbox_reclaim(struct klet_inst *inst)
+static bool complete_wave_locked(struct klet_inst *inst)
 {
-	unsigned int r, released = 0;
+	lockdep_assert_held(&inst->lock);
+	if (inst->reclaim_wave_open || inst->reclaim_inflight)
+		return false;
+	if (inst->reclaim_waiter) {
+		inst->reclaim_waiter->freed = inst->wave_reclaimed;
+		smp_store_release(&inst->reclaim_waiter->done, true);
+		inst->reclaim_waiter = NULL;
+	}
+	inst->wave_reclaimed = 0;
+	return true;
+}
 
-	for (r = 0; r < inst->nr_reclaim; r++) {
-		struct kernelet_range range = inst->reclaim[r];
+// Publish Done only after the shared TLB flush, pointer clear, and bulk page release.
+static void finish_slot_reclaim(struct klet_reclaim_job *job)
+{
+	struct klet_inst *inst = job->inst;
+	struct klet_balloon_slot *shared_slot =
+		&inst->balloon.slots[job->slot_idx];
+	struct page *free_batch[KLET_FREE_BATCH_PAGES];
+	unsigned int r, batch_nr = 0;
+	unsigned long released = 0;
+	unsigned long flags;
+	bool wake;
+
+	for (r = 0; r < job->nr_ranges; r++) {
+		struct kernelet_range range = job->ranges[r];
 		unsigned long first = page_index(inst, range.start);
 		unsigned long i;
 
 		for (i = first; i < first + range.nr_pages; i++) {
 			struct page *page;
-			unsigned long flags;
 
 			spin_lock_irqsave(&inst->grant_lock, flags);
 			page = klet_page_unmark(inst->grant_pages[i]);
@@ -207,57 +251,88 @@ static void finish_sandbox_reclaim(struct klet_inst *inst)
 			page->__folio_index = 0;
 			WRITE_ONCE(inst->grant_meta[i].page, NULL);
 			smp_store_release(&inst->grant_pages[i], NULL);
-			__free_page(page);
 			spin_unlock_irqrestore(&inst->grant_lock, flags);
+
+			// TypedIO can no longer pin this page through the grant.
+			free_batch[batch_nr++] = page;
+			if (batch_nr == KLET_FREE_BATCH_PAGES) {
+				release_pages(free_batch, batch_nr);
+				batch_nr = 0;
+			}
 			released++;
 		}
 	}
+	if (batch_nr)
+		release_pages(free_batch, batch_nr);
+
 	atomic_long_sub(released, &inst->granted_pages);
 	atomic64_add(released, &klet_totals.grant_released);
-	atomic64_add(released, &inst->reclaimed_total);
-	atomic_set(&inst->reclaim_active, 0);
-	atomic_long_set_release(&inst->balloon.state, DONE);
-	atomic64_inc_return(&inst->reclaim_seq);
-	wake_up_all(&inst->reclaim_wait);
+
+	spin_lock_irqsave(&inst->lock, flags);
+	job->in_flight = false;
+	atomic_long_set_release(&shared_slot->state, KLET_SLOT_DONE);
+	inst->wave_reclaimed += released;
+	if (inst->reclaim_inflight > 0)
+		inst->reclaim_inflight--;
+	wake = complete_wave_locked(inst);
+	spin_unlock_irqrestore(&inst->lock, flags);
+	if (wake)
+		wake_up_all(&inst->reclaim_wait);
 }
 
-// Combine disjoint ranges from all pending sandboxes in one flush.
+// Combine disjoint ranges from all pending slot jobs in one TLB flush.
 static void reclaim_pages(struct work_struct *work)
 {
-	static struct kernelet_range
-		batch[KLET_MAX_SANDBOXES * KLET_RECLAIM_RANGES];
-	struct klet_inst *inst, *next;
+	const unsigned int max_batch =
+		KLET_MAX_SANDBOXES * KLET_RECLAIM_SLOTS * KLET_RECLAIM_RANGES;
+	struct klet_reclaim_job *job, *next;
 	unsigned int nr = 0;
 	LIST_HEAD(local);
 
 	spin_lock(&pending_lock);
 	list_splice_init(&pending, &local);
-	spin_unlock(&pending_lock);
-	list_for_each_entry(inst, &local, reclaim_link)
+	list_for_each_entry(job, &local, link)
 	{
-		memcpy(&batch[nr], inst->reclaim,
-		       inst->nr_reclaim * sizeof(*batch));
-		nr += inst->nr_reclaim;
+		job->queued = false;
 	}
-	kernelet_unmap_grant_ranges(batch, nr);
+	spin_unlock(&pending_lock);
 
-	list_for_each_entry_safe(inst, next, &local, reclaim_link)
+	list_for_each_entry(job, &local, link)
 	{
-		list_del(&inst->reclaim_link);
-		finish_sandbox_reclaim(inst);
+		if (WARN_ON_ONCE(job->nr_ranges > max_batch - nr)) {
+			if (nr) {
+				kernelet_unmap_grant_ranges(reclaim_unmap_batch,
+							    nr);
+				nr = 0;
+			}
+			if (WARN_ON_ONCE(job->nr_ranges > max_batch))
+				continue;
+		}
+		memcpy(&reclaim_unmap_batch[nr], job->ranges,
+		       job->nr_ranges * sizeof(*reclaim_unmap_batch));
+		nr += job->nr_ranges;
+	}
+	if (nr)
+		kernelet_unmap_grant_ranges(reclaim_unmap_batch, nr);
+
+	list_for_each_entry_safe(job, next, &local, link)
+	{
+		list_del(&job->link);
+		finish_slot_reclaim(job);
 	}
 }
 static DECLARE_WORK(reclaim_work, reclaim_pages);
 
-static void unseal_reclaim_prefix(struct klet_inst *inst, unsigned int ranges,
-				  unsigned long last_first,
+static void unseal_reclaim_prefix(struct klet_inst *inst,
+				  struct klet_reclaim_job *job,
+				  unsigned int ranges, unsigned long last_first,
 				  unsigned long last_end)
 {
 	unsigned int r;
 
 	for (r = 0; r < ranges; r++) {
-		unsigned long first = page_index(inst, inst->reclaim[r].start);
-		unsigned long end = first + inst->reclaim[r].nr_pages;
+		unsigned long first = page_index(inst, job->ranges[r].start);
+		unsigned long end = first + job->ranges[r].nr_pages;
 		unsigned long i;
 
 		for (i = first; i < end; i++)
@@ -271,35 +346,32 @@ static void unseal_reclaim_prefix(struct klet_inst *inst, unsigned int ranges,
 			klet_page_unmark(inst->grant_pages[last_first]));
 }
 
-s64 klet_mem_reclaim(struct klet_inst *inst)
+static void close_reclaim_wave(struct klet_inst *inst)
 {
-	struct klet_balloon *shared = &inst->balloon;
-	unsigned long nr, r;
+	unsigned long flags;
+	bool wake;
 
-	if (atomic_cmpxchg(&inst->reclaim_active, 0, 1))
-		return -EBUSY;
-	nr = smp_load_acquire(&shared->nr_ranges);
-	if (atomic_long_read_acquire(&shared->state) != BUSY ||
-	    nr > ARRAY_SIZE(inst->reclaim))
-		goto fail;
-	if (!nr) {
-		atomic_set(&inst->reclaim_active, 0);
-		atomic_long_set_release(&shared->state, EMPTY);
-		atomic64_inc_return(&inst->reclaim_seq);
+	spin_lock_irqsave(&inst->lock, flags);
+	inst->reclaim_wave_open = false;
+	wake = complete_wave_locked(inst);
+	spin_unlock_irqrestore(&inst->lock, flags);
+	if (wake)
 		wake_up_all(&inst->reclaim_wait);
-		return 0;
-	}
-	memcpy(inst->reclaim, shared->ranges, nr * sizeof(*inst->reclaim));
-	if (!valid_ranges(inst, inst->reclaim, nr, KLET_RECLAIM_PAGES))
-		goto fail;
-	for (r = 0; r < nr; r++) {
-		struct kernelet_range range = inst->reclaim[r];
-		unsigned long first = page_index(inst, range.start);
-		unsigned long i;
+}
 
-		// Each tenant mapping owns a reference. vOSTD claims the slot
-		// exclusively (count zero) before submitting it for reclaim.
-		// Seal grant_pages[i] so lookups and assignments reject it until freed.
+// Each tenant mapping owns a reference. vOSTD claims the slot exclusively
+// (count zero) before submitting it for reclaim. Seal grant_pages[i] so
+// lookups and assignments reject it until freed.
+static int seal_reclaim_ranges(struct klet_inst *inst,
+			       struct klet_reclaim_job *job)
+{
+	unsigned long first = 0, i = 0;
+	unsigned int r;
+
+	for (r = 0; r < job->nr_ranges; r++) {
+		struct kernelet_range range = job->ranges[r];
+
+		first = page_index(inst, range.start);
 		for (i = first; i < first + range.nr_pages; i++) {
 			struct page *page = klet_grant_data_page(inst, i);
 			struct klet_meta_slot *slot = &inst->grant_meta[i];
@@ -307,47 +379,139 @@ s64 klet_mem_reclaim(struct klet_inst *inst)
 
 			if (!page || READ_ONCE(slot->ref_count) ||
 			    READ_ONCE(slot->page) != page ||
-			    page->__folio_index != (unsigned long)slot) {
-				unseal_reclaim_prefix(inst, r, first, i);
+			    page->__folio_index != (unsigned long)slot)
 				goto fail;
-			}
 			sealed = (struct page *)((unsigned long)page |
 						 KLET_PAGE_RECLAIMING);
 			if (cmpxchg(&inst->grant_pages[i], page, sealed) !=
-			    page) {
-				unseal_reclaim_prefix(inst, r, first, i);
+			    page)
 				goto fail;
-			}
 		}
 	}
-	inst->nr_reclaim = nr;
+	return 0;
+
+fail:
+	unseal_reclaim_prefix(inst, job, r, first, i);
+	return -EINVAL;
+}
+
+s64 klet_mem_reclaim(struct klet_inst *inst)
+{
+	struct klet_balloon *shared = &inst->balloon;
+	struct klet_balloon_slot *shared_slot = NULL;
+	struct klet_reclaim_job *job = NULL;
+	unsigned int s, slot_idx = 0;
+	unsigned long state = 0, nr;
+	unsigned long flags;
+	bool last;
+
+	spin_lock(&inst->reclaim_lock);
+	spin_lock_irqsave(&inst->lock, flags);
+	for (s = 0; s < KLET_RECLAIM_SLOTS; s++) {
+		unsigned long st =
+			atomic_long_read_acquire(&shared->slots[s].state);
+
+		if ((st & ~KLET_SLOT_LAST) == KLET_SLOT_BUSY &&
+		    !inst->reclaim_jobs[s].in_flight) {
+			shared_slot = &shared->slots[s];
+			slot_idx = s;
+			state = st;
+			job = &inst->reclaim_jobs[s];
+			job->in_flight = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&inst->lock, flags);
+	if (!shared_slot) {
+		spin_unlock(&inst->reclaim_lock);
+		return -EINVAL;
+	}
+
+	last = (state & KLET_SLOT_LAST) != 0;
+	nr = smp_load_acquire(&shared_slot->nr_ranges);
+	if (nr > KLET_RECLAIM_RANGES)
+		goto fail;
+	if (!nr) {
+		spin_lock_irqsave(&inst->lock, flags);
+		job->in_flight = false;
+		atomic_long_set_release(&shared_slot->state, KLET_SLOT_EMPTY);
+		spin_unlock_irqrestore(&inst->lock, flags);
+		if (last)
+			close_reclaim_wave(inst);
+		spin_unlock(&inst->reclaim_lock);
+		return 0;
+	}
+
+	job->inst = inst;
+	job->slot_idx = slot_idx;
+	job->nr_ranges = nr;
+	memcpy(job->ranges, shared_slot->ranges, nr * sizeof(*job->ranges));
+	if (!valid_reclaim_ranges(inst, job->ranges, nr, KLET_SLOT_PAGES) ||
+	    seal_reclaim_ranges(inst, job))
+		goto fail;
+
+	atomic_long_set_release(&shared_slot->state, KLET_SLOT_SUBMITTED);
+	spin_lock_irqsave(&inst->lock, flags);
+	inst->reclaim_inflight++;
+	if (last)
+		inst->reclaim_wave_open = false;
+	spin_unlock_irqrestore(&inst->lock, flags);
+
 	spin_lock(&pending_lock);
-	list_add_tail(&inst->reclaim_link, &pending);
+	job->queued = true;
+	list_add_tail(&job->link, &pending);
 	spin_unlock(&pending_lock);
+	spin_unlock(&inst->reclaim_lock);
 	queue_work(reclaim_wq, &reclaim_work);
 	return 0;
+
 fail:
-	atomic_set(&inst->reclaim_active, 0);
+	spin_lock_irqsave(&inst->lock, flags);
+	job->in_flight = false;
+	atomic_long_set_release(&shared_slot->state, KLET_SLOT_FAILED);
+	spin_unlock_irqrestore(&inst->lock, flags);
+	close_reclaim_wave(inst);
+	spin_unlock(&inst->reclaim_lock);
 	return -EINVAL;
 }
 
 void klet_balloon_drain(struct klet_inst *inst)
 {
-	// No carrier can submit more work. Drop a batch still on the queue,
+	bool dropped_slots[KLET_RECLAIM_SLOTS] = {};
+	unsigned int s, dropped = 0;
+	unsigned long flags;
+	bool wake;
+
+	// No carrier can submit more work. Drop any queued slot jobs,
 	// leaving those pages for free_grant(). Wait for any active flush.
 	spin_lock(&pending_lock);
-	if (!list_empty(&pending)) {
-		struct klet_inst *entry;
+	for (s = 0; s < KLET_RECLAIM_SLOTS; s++) {
+		struct klet_reclaim_job *job = &inst->reclaim_jobs[s];
 
-		list_for_each_entry(entry, &pending, reclaim_link)
-		{
-			if (entry == inst) {
-				list_del(&inst->reclaim_link);
-				break;
-			}
+		if (job->queued) {
+			list_del(&job->link);
+			job->queued = false;
+			dropped_slots[s] = true;
+			dropped++;
 		}
 	}
 	spin_unlock(&pending_lock);
+
+	if (dropped) {
+		spin_lock_irqsave(&inst->lock, flags);
+		for (s = 0; s < KLET_RECLAIM_SLOTS; s++)
+			if (dropped_slots[s])
+				inst->reclaim_jobs[s].in_flight = false;
+		if (inst->reclaim_inflight >= dropped)
+			inst->reclaim_inflight -= dropped;
+		else
+			inst->reclaim_inflight = 0;
+		inst->reclaim_wave_open = false;
+		wake = complete_wave_locked(inst);
+		spin_unlock_irqrestore(&inst->lock, flags);
+		if (wake)
+			wake_up_all(&inst->reclaim_wait);
+	}
 	flush_work(&reclaim_work);
 }
 
@@ -378,21 +542,25 @@ static bool has_live_carrier(const struct klet_inst *inst)
 }
 
 // Both shrinker callbacks check eligibility under inst->lock.
-static unsigned long reclaimable_pages(struct klet_inst *inst,
-				       unsigned long state)
+static unsigned long reclaimable_pages(struct klet_inst *inst)
 {
 	struct klet_balloon *shared = &inst->balloon;
+	unsigned long low, granted;
 	long free;
-	unsigned long low;
 
 	lockdep_assert_held(&inst->lock);
 	if (inst->dying || !has_live_carrier(inst))
 		return 0;
-	if (state != EMPTY && state != DONE)
+	if (inst->reclaim_wave_open || inst->reclaim_inflight ||
+	    atomic_long_read(&shared->req))
 		return 0;
 	low = atomic_long_read_acquire(&shared->low);
 	free = atomic_long_read(&shared->free_pages);
-	return low && free > (long)low ? (unsigned long)(free - (long)low) : 0;
+	if (!low || low > (unsigned long)LONG_MAX || free <= (long)low)
+		return 0;
+	granted =
+		(unsigned long)max(0L, atomic_long_read(&inst->granted_pages));
+	return min((unsigned long)(free - (long)low), granted);
 }
 
 static struct klet_carrier *pick_target_carrier(struct klet_inst *inst)
@@ -421,27 +589,24 @@ static struct klet_carrier *pick_target_carrier(struct klet_inst *inst)
 }
 
 static unsigned long request_reclaim(struct klet_inst *inst,
-				     unsigned long budget, s64 *out_seq,
-				     s64 *out_reclaimed)
+				     unsigned long budget,
+				     struct klet_reclaim_waiter *waiter)
 {
 	struct klet_balloon *shared = &inst->balloon;
 	struct klet_carrier *target = NULL;
-	unsigned long state, n;
+	unsigned long n;
 
 	spin_lock_irq(&inst->lock);
-	for (;;) {
-		state = atomic_long_read(&shared->state);
-		n = min(reclaimable_pages(inst, state), budget);
-		if (!n)
-			break;
-		*out_seq = atomic64_read(&inst->reclaim_seq);
-		*out_reclaimed = atomic64_read(&inst->reclaimed_total);
-		if (atomic_long_cmpxchg(&shared->state, state,
-					state | (n << COUNT_SHIFT)) == state) {
-			// Keep the interrupt target alive past inst->lock.
-			target = pick_target_carrier(inst);
-			break;
-		}
+	n = min(reclaimable_pages(inst), budget);
+	if (n) {
+		inst->reclaim_wave_open = true;
+		inst->wave_reclaimed = 0;
+		inst->reclaim_waiter = waiter;
+		atomic_long_set_release(&shared->req,
+					(n << KLET_REQ_COUNT_SHIFT) |
+						KLET_REQ_ACTIVE);
+		// Keep the interrupt target alive past inst->lock.
+		target = pick_target_carrier(inst);
 	}
 	spin_unlock_irq(&inst->lock);
 	if (target) {
@@ -468,8 +633,7 @@ static unsigned long count_objects(struct shrinker *s,
 		spin_lock_irq(&inst->lock);
 		if (!inst->dying)
 			any_live = true;
-		n += reclaimable_pages(inst,
-				       atomic_long_read(&inst->balloon.state));
+		n += reclaimable_pages(inst);
 		spin_unlock_irq(&inst->lock);
 	}
 	mutex_unlock(&klet_table_lock);
@@ -481,8 +645,7 @@ static unsigned long count_objects(struct shrinker *s,
 
 struct waited_sandbox {
 	struct klet_inst *inst;
-	s64 seq;
-	s64 reclaimed;
+	struct klet_reclaim_waiter waiter;
 };
 
 static unsigned long scan_objects(struct shrinker *s, struct shrink_control *sc)
@@ -492,6 +655,7 @@ static unsigned long scan_objects(struct shrinker *s, struct shrink_control *sc)
 		current->carrier_hooks ? klet_current_carrier()->inst : NULL;
 	bool may_wait = gfpflags_allow_blocking(sc->gfp_mask);
 	unsigned long budget = sc->nr_to_scan;
+	unsigned long deadline;
 	unsigned long freed = 0;
 	unsigned int nr_waited = 0, i;
 
@@ -499,23 +663,24 @@ static unsigned long scan_objects(struct shrinker *s, struct shrink_control *sc)
 		return SHRINK_STOP;
 	for (i = 0; budget && i < KLET_MAX_SANDBOXES; i++) {
 		struct klet_inst *inst = klet_sandboxes[next_sandbox];
+		struct klet_reclaim_waiter *waiter = NULL;
 		unsigned long requested;
-		s64 seq = 0, reclaimed_before = 0;
 
 		next_sandbox = (next_sandbox + 1) % KLET_MAX_SANDBOXES;
 		if (!inst || !matches_memcg(inst, sc->memcg))
 			continue;
-		requested = request_reclaim(inst,
-					    min(budget, KLET_RECLAIM_PAGES),
-					    &seq, &reclaimed_before);
+		if (may_wait && inst != self_inst) {
+			waiter = &waited[nr_waited].waiter;
+			*waiter = (struct klet_reclaim_waiter){};
+		}
+		requested = request_reclaim(
+			inst, min(budget, KLET_RECLAIM_PAGES), waiter);
 		if (!requested)
 			continue;
 		budget -= requested;
-		if (may_wait && inst != self_inst) {
+		if (waiter) {
 			klet_inst_get(inst);
 			waited[nr_waited].inst = inst;
-			waited[nr_waited].seq = seq;
-			waited[nr_waited].reclaimed = reclaimed_before;
 			nr_waited++;
 		}
 	}
@@ -525,24 +690,23 @@ static unsigned long scan_objects(struct shrinker *s, struct shrink_control *sc)
 	if (budget == sc->nr_to_scan)
 		return SHRINK_STOP;
 
+	deadline = jiffies + msecs_to_jiffies(KLET_RECLAIM_WAIT_MS);
 	for (i = 0; i < nr_waited; i++) {
 		struct klet_inst *inst = waited[i].inst;
-		s64 seq = waited[i].seq;
 
-		wait_event_killable_timeout(
-			inst->reclaim_wait,
-			atomic64_read(&inst->reclaim_seq) != seq ||
-				atomic_long_read(&inst->balloon.state) ==
-					EMPTY ||
-				READ_ONCE(inst->dying),
-			msecs_to_jiffies(KLET_RECLAIM_WAIT_MS));
-		if (atomic64_read(&inst->reclaim_seq) != seq) {
-			s64 after = atomic64_read(&inst->reclaimed_total);
-
-			if (after > waited[i].reclaimed)
-				freed += (unsigned long)(after -
-							 waited[i].reclaimed);
+		if (time_before(jiffies, deadline)) {
+			wait_event_killable_timeout(
+				inst->reclaim_wait,
+				smp_load_acquire(&waited[i].waiter.done) ||
+					READ_ONCE(inst->dying),
+				deadline - jiffies);
 		}
+		spin_lock_irq(&inst->lock);
+		if (inst->reclaim_waiter == &waited[i].waiter)
+			inst->reclaim_waiter = NULL;
+		if (waited[i].waiter.done)
+			freed += waited[i].waiter.freed;
+		spin_unlock_irq(&inst->lock);
 		klet_inst_put(inst);
 	}
 
@@ -554,28 +718,38 @@ static unsigned long scan_objects(struct shrinker *s, struct shrink_control *sc)
 
 int klet_balloon_init(void)
 {
+	reclaim_unmap_batch = kvmalloc_array(
+		KLET_MAX_SANDBOXES * KLET_RECLAIM_SLOTS * KLET_RECLAIM_RANGES,
+		sizeof(*reclaim_unmap_batch), GFP_KERNEL);
+	if (!reclaim_unmap_batch)
+		return -ENOMEM;
 	reclaim_wq = alloc_workqueue("klet_reclaim", WQ_MEM_RECLAIM, 1);
 	if (!reclaim_wq)
-		return -ENOMEM;
+		goto err_free_batch;
 	balloon_shrinker = shrinker_alloc(
 		SHRINKER_MEMCG_AWARE | SHRINKER_NONSLAB, "kernelet");
-	if (!balloon_shrinker) {
-		destroy_workqueue(reclaim_wq);
-		return -ENOMEM;
-	}
+	if (!balloon_shrinker)
+		goto err_destroy_wq;
 	balloon_shrinker->count_objects = count_objects;
 	balloon_shrinker->scan_objects = scan_objects;
 	balloon_shrinker->batch = KLET_SHRINKER_BATCH;
-	// Replacing an unused page needs no I/O. With seeks = 1, priority 0
-	// scans 2 * freeable so small sandboxes and drop_caches finish in one
-	// pass while large reclaims use 16 MiB batches instead of 1 MiB.
 	balloon_shrinker->seeks = 1;
 	shrinker_register(balloon_shrinker);
 	return 0;
+
+err_destroy_wq:
+	destroy_workqueue(reclaim_wq);
+	reclaim_wq = NULL;
+err_free_batch:
+	kvfree(reclaim_unmap_batch);
+	reclaim_unmap_batch = NULL;
+	return -ENOMEM;
 }
 
 void klet_balloon_exit(void)
 {
 	shrinker_free(balloon_shrinker);
 	destroy_workqueue(reclaim_wq);
+	kvfree(reclaim_unmap_batch);
+	reclaim_unmap_batch = NULL;
 }

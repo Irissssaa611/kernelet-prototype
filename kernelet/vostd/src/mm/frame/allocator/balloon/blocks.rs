@@ -64,6 +64,10 @@ fn slot(addr: Paddr) -> &'static meta::MetaSlot {
 }
 
 impl Blocks {
+    pub(super) fn is_empty(&self) -> bool {
+        self.nonempty == 0
+    }
+
     pub(super) fn insert(&mut self, range: MemoryRange, origin: RangeOrigin) {
         let mut start = range.start;
         let mut end = start + range.nr_pages * PAGE_SIZE;
@@ -128,7 +132,7 @@ impl Blocks {
 
     fn block(&self, head: Paddr) -> &Block {
         let slot = slot(head);
-        assert_eq!(slot.in_list.load(Ordering::Relaxed), HEAD);
+        debug_assert_eq!(slot.in_list.load(Ordering::Relaxed), HEAD);
         // SAFETY: A head tag identifies an initialized Block. The list lock
         // protects the slot, which stays busy even when the page is unmapped.
         unsafe { &*slot.storage.get().cast::<Block>() }
@@ -136,7 +140,7 @@ impl Blocks {
 
     fn block_mut(&mut self, head: Paddr) -> &mut Block {
         let slot = slot(head);
-        assert_eq!(slot.in_list.load(Ordering::Relaxed), HEAD);
+        debug_assert_eq!(slot.in_list.load(Ordering::Relaxed), HEAD);
         // SAFETY: As in block(), with exclusive access to the list.
         unsafe { &mut *slot.storage.get().cast::<Block>() }
     }

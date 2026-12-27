@@ -1,8 +1,8 @@
-kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
+kernelet: reserve sparse grants, batch kernel TLB invalidation, and wire memcg shrinker tracking
 
 --- a/include/linux/kernelet.h
 +++ b/include/linux/kernelet.h
-@@ -17,3 +17,20 @@
+@@ -17,3 +17,19 @@
  struct pt_regs;
 +struct vm_struct;
 +struct page;
@@ -15,7 +15,6 @@ kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
 +};
 +
 +struct vm_struct *kernelet_reserve_grant(unsigned long size);
-+int kernelet_map_grant_page(unsigned long addr, struct page *page);
 +int kernelet_map_grant_range(unsigned long start, struct page **pages,
 +			     unsigned long nr_pages);
 +void kernelet_unmap_grant_ranges(const struct kernelet_range *ranges, unsigned int nr);
@@ -54,7 +53,7 @@ kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
  #include <linux/vmalloc.h>
 +#include <linux/kernelet.h>
  #include <linux/mm.h>
-@@ -758,1 +759,102 @@
+@@ -758,1 +759,87 @@
 +#ifdef CONFIG_KERNELET
 +// Reserve and populate the page tables while the carrier may sleep.
 +// Growth later runs with the guest's local interrupts disabled.
@@ -71,21 +70,6 @@ kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
 +	return area;
 +}
 +EXPORT_SYMBOL_GPL(kernelet_reserve_grant);
-+
-+// The endovisor validates the address and excludes changes to this slot.
-+// A previous owner has already completed the kernel TLB flush.
-+int kernelet_map_grant_page(unsigned long addr, struct page *page)
-+{
-+	unsigned int level;
-+	pte_t *pte = lookup_address(addr, &level);
-+
-+	if (!pte || level != PG_LEVEL_4K || !pte_none(ptep_get(pte)))
-+		return -EINVAL;
-+	set_pte_at(&init_mm, addr, pte, mk_pte(page, PAGE_KERNEL));
-+	flush_cache_vmap(addr, addr + PAGE_SIZE);
-+	return 0;
-+}
-+EXPORT_SYMBOL_GPL(kernelet_map_grant_page);
 +
 +// Map a batch of exclusively reserved 4 KiB grant pages, walking each upper
 +// level once per PMD boundary. All page tables were preallocated at startup.
@@ -173,23 +157,46 @@ kernelet: reserve sparse grants and batch kernel TLB invalidation on x86-64
  #include <linux/mm.h>
 +#include <linux/kernelet.h>
  #include <linux/sched/mm.h>
-@@ -338,6 +339,12 @@
- 	 */
--	if (current->reclaim_state && root_reclaim(sc)) {
--		sc->nr_reclaimed += current->reclaim_state->reclaimed;
--		current->reclaim_state->reclaimed = 0;
-+	if (current->reclaim_state) {
-+		if (root_reclaim(sc)) {
-+			sc->nr_reclaimed += current->reclaim_state->reclaimed;
-+			current->reclaim_state->reclaimed = 0;
-+		}
+@@ -305,4 +306,16 @@
 +#ifdef CONFIG_KERNELET
++static void flush_memcg_reclaim_state(struct scan_control *sc)
++{
++	if (current->reclaim_state) {
 +		sc->nr_reclaimed += current->reclaim_state->memcg_reclaimed;
 +		current->reclaim_state->memcg_reclaimed = 0;
++	}
++}
++#else
++static inline void flush_memcg_reclaim_state(struct scan_control *sc) {}
 +#endif
++
+ /*
+  * flush_reclaim_state(): add pages reclaimed outside of LRU-based reclaim to
+  * scan_control->nr_reclaimed.
+  */
+@@ -338,6 +351,7 @@
+ 	 */
+ 	if (current->reclaim_state && root_reclaim(sc)) {
+ 		sc->nr_reclaimed += current->reclaim_state->reclaimed;
+ 		current->reclaim_state->reclaimed = 0;
  	}
++	flush_memcg_reclaim_state(sc);
  }
-@@ -7764,1 +7771,10 @@
+@@ -4947,5 +4961,6 @@
+ 	shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
++	flush_memcg_reclaim_state(sc);
+ 
+ 	if (!sc->proactive)
+ 		vmpressure(sc->gfp_mask, memcg, false, sc->nr_scanned - scanned,
+ 			   sc->nr_reclaimed - reclaimed);
+@@ -6043,5 +6058,6 @@
+ 		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
+ 			    sc->priority);
++		flush_memcg_reclaim_state(sc);
+ 
+ 		/* Record the group's reclaim efficiency */
+ 		if (!sc->proactive)
+@@ -7764,1 +7780,10 @@
  EXPORT_SYMBOL_GPL(check_move_unevictable_folios);
 +
 +#ifdef CONFIG_KERNELET
