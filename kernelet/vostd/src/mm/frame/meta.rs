@@ -49,6 +49,18 @@ const _: () = {
 };
 
 impl MetaSlot {
+    /// # Safety
+    ///
+    /// The caller must exclusively own a busy slot with no live metadata, and
+    /// every byte of the backing page must be zero.
+    #[inline]
+    pub(super) unsafe fn mark_unused_zeroed(&self) {
+        debug_assert_eq!(self.ref_count.load(Ordering::Relaxed), 0);
+        // Pairs with claim_with_zeroed so the next owner observes the zeroed page.
+        self.ref_count
+            .store(REF_COUNT_UNUSED_ZEROED, Ordering::Release);
+    }
+
     pub(super) fn reference_count(&self) -> u64 {
         let count = self.ref_count.load(Ordering::Relaxed);
         debug_assert!(count < REF_COUNT_MAX);

@@ -186,6 +186,7 @@ impl<'a> VmWriterArray<'a> {
 /// Trait defining the read behavior for a collection of [`VmReader`]s.
 pub(crate) trait MultiRead: ReadCString {
     /// Returns the sole contiguous view, when this is not a scatter/gather buffer.
+    #[cfg_attr(not(feature = "kernelet"), expect(dead_code))]
     fn as_contiguous(&mut self) -> Option<VmReader<'_>> {
         None
     }
@@ -219,6 +220,7 @@ pub(crate) trait MultiRead: ReadCString {
 /// Trait defining the write behavior for a collection of [`VmWriter`]s.
 pub(crate) trait MultiWrite {
     /// Returns the sole contiguous view, when this is not a scatter/gather buffer.
+    #[cfg_attr(not(feature = "kernelet"), expect(dead_code))]
     fn as_contiguous(&mut self) -> Option<VmWriter<'_>> {
         None
     }

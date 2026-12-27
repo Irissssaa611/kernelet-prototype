@@ -148,7 +148,7 @@ impl MetaSlot {
 
     /// Reserves an unused slot without making the frame accessible.
     #[inline]
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub(super) fn claim(paddr: Paddr) -> Result<&'static Self, GetFrameError> {
         Self::claim_with_zeroed(paddr).map(|(slot, _)| slot)
     }
@@ -350,19 +350,6 @@ impl MetaSlot {
         debug_assert_eq!(self.ref_count.load(Ordering::Relaxed), 0);
         // Pairs with claim so the next owner observes completed destruction.
         self.ref_count.store(REF_COUNT_UNUSED, Ordering::Release);
-    }
-
-    /// # Safety
-    ///
-    /// The caller must exclusively own a busy slot with no live metadata, and
-    /// every byte of the backing page must be zero.
-    #[inline]
-    #[allow(dead_code)]
-    pub(super) unsafe fn mark_unused_zeroed(&self) {
-        debug_assert_eq!(self.ref_count.load(Ordering::Relaxed), 0);
-        // Pairs with claim_with_zeroed so the next owner observes the zeroed page.
-        self.ref_count
-            .store(REF_COUNT_UNUSED_ZEROED, Ordering::Release);
     }
 
     /// Drops the metadata of a slot in place.
