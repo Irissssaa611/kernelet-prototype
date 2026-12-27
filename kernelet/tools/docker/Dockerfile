@@ -108,6 +108,11 @@ RUN --mount=type=bind,target=/src --mount=type=tmpfs,target=/tmp/kernelet-fetch 
     && make -C poc crates BUILD=/tmp/kernelet-fetch \
     && make -C runkl crates
 
+# Seed the Nix store before the self-hosted runner builds its benchmark image.
+# The runner still evaluates the measured checkout to pick up changed tools.
+RUN --mount=type=bind,target=/src \
+    nix-build /src/test/initramfs/nix --fallback --tarball-ttl 2592000 --no-out-link -A benchmark.package
+
 # Bind the finished stage so only its compressed archive enters the development image.
 RUN --mount=type=bind,from=manager-root,target=/mnt/manager-root \
     mkdir -p /opt/kernelet/runkl \
