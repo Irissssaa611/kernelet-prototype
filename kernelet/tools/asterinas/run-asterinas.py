@@ -60,8 +60,8 @@ def configure(path, archive):
         "PJDFSTEST_FS_TYPE": "ext2",
         "XFSTESTS_FS_TYPE": "ext2",
         "XFSTESTS_RUNLIST": "short.list",
-        "XFSTESTS_TEST_DEV": "/dev/vdd",
-        "XFSTESTS_SCRATCH_DEV": "/dev/vde",
+        "XFSTESTS_TEST_DEV": "/dev/vde",
+        "XFSTESTS_SCRATCH_DEV": "/dev/vdf",
         "INTEL_TDX": "0",
     }
     settings = {key: env.get(key, default) for key, default in defaults.items()}

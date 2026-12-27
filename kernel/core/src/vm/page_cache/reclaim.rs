@@ -67,16 +67,14 @@ fn worker() {
         const CHECK_INTERVAL: Duration = Duration::from_millis(100);
         let _ = sleep_waiter.wait_until_or_timeout(|| -> Option<()> { None }, &CHECK_INTERVAL);
         // Reading the total sums per-CPU counters, so keep it off the page-publication path.
-        if osdk_frame_allocator::load_total_free_size() >= low_watermark {
+        if crate::vm::mem_free() >= low_watermark {
             continue;
         }
 
         const MAX_PAGES_INSPECTED_PER_CHECK: usize = 32 * SCAN_PAGE_LIMIT;
         let mut inspected = 0;
         let mut round_progress = 0;
-        while inspected < MAX_PAGES_INSPECTED_PER_CHECK
-            && osdk_frame_allocator::load_total_free_size() < high_watermark
-        {
+        while inspected < MAX_PAGES_INSPECTED_PER_CHECK && crate::vm::mem_free() < high_watermark {
             let scan = ROOT.scan();
             inspected += scan.inspected;
             round_progress += scan.removed + scan.referenced;

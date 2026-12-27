@@ -23,3 +23,5 @@ set -e
 ./mmap/mmap_vmrss
 with_fixture /dev/vda ./mmap/rev_map_ext2
 ./mmap/rev_map_tmpfs
+
+with_fixture /dev/vda ./page_cache_reclaim
