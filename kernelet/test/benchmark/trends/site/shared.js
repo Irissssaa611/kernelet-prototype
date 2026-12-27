@@ -9,6 +9,8 @@ export const systems = [
 
 export const suiteNames = new Map([
   ["lmbench", "LMbench"],
+  ["lmbench-ext2", "LMbench · ext2 only"],
+  ["lmbench-no-ext2", "LMbench · excluding ext2"],
   ["sqlite", "SQLite"],
   ["vsock", "Vsock"],
   ["fio", "fio"],

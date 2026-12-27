@@ -8,7 +8,7 @@ import {
   read,
   relativeScore,
   ratio,
-} from "./shared.js?v=suites";
+} from "./shared.js?v=lmbench-groups";
 
 const linux = systems.findIndex(([key]) => key === "linux");
 const labels = systems.map(([key, label]) =>
@@ -17,9 +17,11 @@ const labels = systems.map(([key, label]) =>
 const visible = new Set(systems.map(([key]) => key));
 let run,
   runIndex,
+  catalog,
   suiteScores,
   rows = [],
-  suites = new Map();
+  suites = new Map(),
+  scoreGroups = new Map();
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -32,7 +34,7 @@ function link(label, href) {
   node.href = href;
   return node;
 }
-function metricRows(record) {
+function metricRows(record, catalog) {
   const result = [];
   for (const [workload, job] of Object.entries(record.workloads).sort(
     ([a], [b]) => a.localeCompare(b),
@@ -62,6 +64,7 @@ function metricRows(record) {
       result.push({
         workload,
         group,
+        subgroup: catalog[workload].group,
         metric,
         definition,
         samples,
@@ -140,7 +143,7 @@ function rawDetails(row) {
 }
 function coverageDetails(group) {
   const groups = [element("ul"), element("ul")];
-  for (const row of suites.get(group))
+  for (const row of scoreGroups.get(group))
     groups[Number(row.shared)].append(
       element("li", row.workload + " · " + row.metric),
     );
@@ -163,7 +166,7 @@ function drawScores() {
     header.append(th);
   });
   const body = table.createTBody();
-  for (const [group, metrics] of suites) {
+  for (const [group, metrics] of scoreGroups) {
     const total = suiteScores[group];
     const row = body.insertRow();
     const heading = element("th");
@@ -205,7 +208,7 @@ function drawScores() {
 }
 
 function drawPlot() {
-  const totals = Array.from(suites, ([group, metrics]) => ({
+  const totals = Array.from(scoreGroups, ([group, metrics]) => ({
     group,
     metrics,
     ...suiteScores[group],
@@ -241,6 +244,7 @@ function drawPlot() {
   for (const suite of totals) {
     const button = element("button", suiteLabel(suite.group), "suite-name");
     button.onclick = () => {
+      if (!suites.has(suite.group)) return coverageDetails(suite.group);
       if ($("search").value) {
         $("search").value = "";
         drawTables();
@@ -359,13 +363,15 @@ async function loadRun() {
     if ($("run").value !== id) return;
     run = record;
     suiteScores = runIndex.get(id).suites;
-    rows = metricRows(run);
+    rows = metricRows(run, catalog);
     const groups = new Set(rows.map((row) => row.group));
-    suites = new Map(
-      [...new Set([...suiteNames.keys(), ...groups])]
-        .filter((group) => groups.has(group))
-        .map((group) => [group, rows.filter((row) => row.group === group)]),
-    );
+    // Only the score table and plot include subgroups. List each measurement once.
+    scoreGroups = new Map();
+    for (const key of new Set([...suiteNames.keys(), ...groups])) {
+      if (suiteScores[key])
+        scoreGroups.set(key, rows.filter((r) => r.group === key || r.subgroup === key));
+    }
+    suites = new Map([...scoreGroups].filter(([key]) => groups.has(key)));
     const params = new URLSearchParams({ run: id });
     if (
       id !== $("run").options[0].value ||
@@ -411,7 +417,8 @@ $("method").onclick = () =>
 $("run").onchange = loadRun;
 $("search").oninput = drawTables;
 try {
-  const { branch, runs } = await read("index.json?v=suites");
+  const { branch, runs, workloads } = await read("index.json?v=lmbench-groups");
+  catalog = workloads;
   runIndex = new Map(runs.map((entry) => [String(entry.id), entry]));
   $("branch").textContent = branch;
   if (!runs.length) notice("No benchmark runs have been published yet.");

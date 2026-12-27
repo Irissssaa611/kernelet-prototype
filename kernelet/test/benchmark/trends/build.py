@@ -68,6 +68,21 @@ def valid_sample(point):
             and value > 0 and math.isfinite(value))
 
 
+# These LMbench scripts use files on /ext2 even though their names omit the filesystem.
+EXT2_FILE_WORKLOADS = {
+    "lmbench/mem_mmap_bw",
+    "lmbench/mem_mmap_lat",
+    "lmbench/mem_pagefault_lat",
+    "lmbench/signal_prot_lat",
+    "lmbench/vfs_read_pagecache_bw",
+}
+
+
+def lmbench_group(name):
+    uses_ext2 = name.startswith("lmbench/ext2_") or name in EXT2_FILE_WORKLOADS
+    return "lmbench-ext2" if uses_ext2 else "lmbench-no-ext2"
+
+
 def suite_systems(suite):
     # The runsc sandbox has neither a Vsock peer nor an ext2 test volume.
     return ("kernelet", "asterinas", "linux") if suite in ("vsock", "fio") else SYSTEMS
@@ -154,6 +169,14 @@ def build_branch(branch, records, site):
                 prior = item["metrics"].get(metric)
                 if prior is None or prior["time"] < run["time"]:
                     item["metrics"][metric] = {**definition, "time": run["time"]}
+        if "lmbench" in suites:
+            # Keep all three means available even when an older run has no ext2 samples.
+            suites["lmbench-ext2"] = []
+            suites["lmbench-no-ext2"] = []
+            for item in suites["lmbench"]:
+                group = lmbench_group(item[0])
+                suites[group].append(item)
+                catalog[item[0]]["group"] = group
         runs[-1]["suites"] = {name: suite_score(metrics, suite_systems(name)) for name, metrics in suites.items()}
     for file, series in timelines.items():
         write(site / "workloads" / file, series)

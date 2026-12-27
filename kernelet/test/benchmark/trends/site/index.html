@@ -105,6 +105,12 @@
         separately; there is no combined score across suites.
       </p>
       <p>
+        The LMbench overall score includes all qualifying workloads. The two
+        additional means split them by whether the test uses files on /ext2.
+        This includes memory mapping, page faults, signal protection and
+        page-cache reads that use an ext2 file.
+      </p>
+      <p>
         Vsock and fio compare Kernelet, standalone Asterinas and Linux. Other suites
         also include gVisor. A metric counts when every participating system
         has a positive, finite result. The table includes partial results. Search and legend selections
@@ -123,7 +129,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js?v=4");
+        await import("./summary.js?v=5");
       }
     </script>
   </body>

@@ -163,6 +163,13 @@ gh workflow run kernelet-benchmark-trends.yml --ref main -f branch=my-branch
 The book deployment workflow also accepts `operation=measure` and the same
 `branch` input. With no `branch` input, CI benchmarks the workflow branch.
 Each run uses the code and benchmark inventory from the tested revision.
+The dashboard shows the overall LMbench mean and two additional means.
+One covers workloads that use files on `/ext2`, including memory mapping,
+page faults, signal protection and page-cache reads.
+The other covers the remaining LMbench workloads.
+Each mean weights its workloads equally.
+The split leaves the overall score and the number of measurements unchanged.
+
 CI measures Vsock, the four ext2 fio workloads and all eligible LMbench and SQLite workloads, including
 `lmbench/tcp_loopback_connect_lat`, which the dashboard hides.
 To resume all eligible suites, remove the workload filter in

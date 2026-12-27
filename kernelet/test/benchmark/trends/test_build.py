@@ -145,6 +145,45 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(suite["scores"]["linux"], 1)
         self.assertEqual(suites["sqlite"]["scores"]["kernelet"], 2)
 
+    def test_lmbench_groups_partition_the_visible_workloads(self):
+        self.record(1, "main")
+        path = self.history / "runs/1.json"
+        run = json.loads(path.read_text())
+        jobs = run["workloads"]
+        base = jobs["lmbench/process_getppid_lat"]
+        for name in ("ext2_copy_files_bw", "mem_mmap_bw", "mem_mmap_lat", "mem_pagefault_lat",
+                     "signal_prot_lat", "vfs_read_pagecache_bw"):
+            job = jobs["lmbench/" + name] = copy.deepcopy(base)
+            job["systems"]["linux"]["metrics"]["latency"]["value"] = 4
+        jobs["lmbench/ext2_copy_files_bw"]["systems"]["gvisor"]["status"] = "failed"
+        jobs["lmbench/tcp_loopback_connect_lat"] = copy.deepcopy(base)
+        jobs["sqlite/ext2_benchmarks"] = copy.deepcopy(base)
+        path.write_text(json.dumps(run))
+
+        build(self.history, self.site)
+        index = self.index(self.site)
+        entry = index["runs"][0]
+        scores = entry["suites"]
+        self.assertEqual((entry["measured"], entry["expected"]), (32, 32))
+        self.assertEqual(len(index["workloads"]), 8)
+        self.assertEqual(scores["lmbench"]["workloadCount"], 6)
+        self.assertAlmostEqual(scores["lmbench"]["scores"]["kernelet"], 4 ** (5 / 6))
+        ext2 = scores["lmbench-ext2"]
+        self.assertEqual((ext2["shared"], ext2["metricCount"]), (5, 6))
+        self.assertAlmostEqual(ext2["scores"]["kernelet"], 4)
+        other = scores["lmbench-no-ext2"]
+        self.assertEqual((other["workloadCount"], other["scores"]["kernelet"]), (1, 1))
+        self.assertEqual(index["workloads"]["lmbench/signal_prot_lat"]["group"], "lmbench-ext2")
+        self.assertNotIn("group", index["workloads"]["sqlite/ext2_benchmarks"])
+
+    def test_lmbench_history_without_ext2_keeps_the_original_mean(self):
+        self.record(1, "main")
+        build(self.history, self.site)
+        scores = self.index(self.site)["runs"][0]["suites"]
+        self.assertEqual(scores["lmbench"], scores["lmbench-no-ext2"])
+        self.assertEqual(scores["lmbench-ext2"]["metricCount"], 0)
+        self.assertEqual(scores["lmbench-ext2"]["scores"], dict.fromkeys(SYSTEMS))
+
     def test_device_suites_require_three_vms_and_do_not_change_other_suites(self):
         self.record(1, "main")
         path = self.history / "runs/1.json"
