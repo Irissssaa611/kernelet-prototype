@@ -107,65 +107,31 @@ fn read_until_nul_byte(
     buffer: &mut Vec<u8>,
     max_len: usize,
 ) -> Result<bool> {
-    macro_rules! read_one_byte_at_a_time_while {
-        ($cond:expr) => {
-            while $cond {
-                let byte = reader.read_val::<u8>()?;
-                buffer.push(byte);
-                if byte == 0 {
-                    return Ok(true);
-                }
-            }
-        };
-    }
-
-    // Handle the first few bytes to make `cur_addr` aligned with `size_of::<usize>`
-    read_one_byte_at_a_time_while!(
-        !is_addr_aligned(reader.cursor() as usize) && buffer.len() < max_len && reader.has_remain()
-    );
-
-    // Handle the rest of the bytes in bulk
-    let mut cloned_reader = reader.clone();
-    while (buffer.len() + size_of::<usize>()) <= max_len {
-        let Ok(word) = cloned_reader.read_val::<usize>() else {
-            break;
+    let mut chunk = [0u8; 32];
+    while buffer.len() < max_len && reader.has_remain() {
+        // Never fault on the next page before checking this page for a terminator.
+        let page_left = PAGE_SIZE - reader.cursor().addr() % PAGE_SIZE;
+        let len = chunk.len().min(page_left).min(max_len - buffer.len());
+        let mut writer = VmWriter::from(&mut chunk[..len]);
+        let result = reader.clone().read_fallible(&mut writer);
+        let copied = match result {
+            Ok(n) | Err((_, n)) => n,
         };
 
-        if has_zero(word) {
-            for byte in word.to_ne_bytes() {
-                reader.skip(1);
-                buffer.push(byte);
-                if byte == 0 {
-                    return Ok(true);
-                }
-            }
-            unreachable!("The branch should never be reached unless `has_zero` has bugs.")
+        // Consume only the prefix through the NUL, even on a partial copy.
+        let bytes = &chunk[..copied];
+        if let Some(pos) = bytes.iter().position(|&b| b == 0) {
+            reader.skip(pos + 1);
+            buffer.extend_from_slice(&bytes[..=pos]);
+            return Ok(true);
         }
 
-        reader.skip(size_of::<usize>());
-        buffer.extend_from_slice(&word.to_ne_bytes());
+        reader.skip(copied);
+        buffer.extend_from_slice(bytes);
+        result.map_err(|(err, _)| err)?;
     }
 
-    // Handle the last few bytes that are not enough for a word
-    read_one_byte_at_a_time_while!(buffer.len() < max_len && reader.has_remain());
-
     Ok(false)
-}
-
-/// Determines whether the value contains a zero byte.
-///
-/// This magic algorithm is from the Linux `has_zero` function:
-/// <https://elixir.bootlin.com/linux/v6.0.9/source/include/asm-generic/word-at-a-time.h#L93>
-const fn has_zero(value: usize) -> bool {
-    const ONE_BITS: usize = usize::from_le_bytes([0x01; size_of::<usize>()]);
-    const HIGH_BITS: usize = usize::from_le_bytes([0x80; size_of::<usize>()]);
-
-    value.wrapping_sub(ONE_BITS) & !value & HIGH_BITS != 0
-}
-
-/// Checks if the given address is aligned.
-const fn is_addr_aligned(addr: usize) -> bool {
-    (addr & (size_of::<usize>() - 1)) == 0
 }
 
 #[cfg(ktest)]
