@@ -1,0 +1,11 @@
+alert:
+  bigger_is_better: true
+  threshold: 125%
+chart:
+  description: AF_VSOCK stream
+  legend: 64 B round trips on {system}
+  title: '[Vsock] 64 B round trips'
+  unit: roundtrips/s
+result_extraction:
+  result_index: 4
+  search_pattern: '^latency +64 +'

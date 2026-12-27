@@ -7,6 +7,13 @@ export const systems = [
   ["gvisor", "gVisor", "#945b9f"],
 ];
 
+export const suiteNames = new Map([
+  ["lmbench", "LMbench"],
+  ["sqlite", "SQLite"],
+  ["vsock", "Vsock"],
+  ["fio", "fio"],
+]);
+
 export const fmt = (n) =>
   new Intl.NumberFormat("en-US", { maximumSignificantDigits: 5 }).format(n);
 

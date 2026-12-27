@@ -68,28 +68,33 @@ def valid_sample(point):
             and value > 0 and math.isfinite(value))
 
 
-def suite_score(metrics):
+def suite_systems(suite):
+    # The runsc sandbox has neither a Vsock peer nor an ext2 test volume.
+    return ("kernelet", "asterinas", "linux") if suite in ("vsock", "fio") else SYSTEMS
+
+
+def suite_score(metrics, participants=SYSTEMS):
     """Give each workload equal weight, using only metrics shared by all systems."""
     workloads = defaultdict(list)
     included = {}
     for name, metric, higher, row in metrics:
-        if not all(valid_sample(point) for point in row.values()):
+        if not all(valid_sample(row[key]) for key in participants):
             continue
         linux = row["linux"]["value"]
-        ratios = {key: point["value"] / linux if higher else linux / point["value"]
-                  for key, point in row.items()}
+        ratios = {key: row[key]["value"] / linux if higher else linux / row[key]["value"]
+                  for key in participants}
         if not all(score > 0 and math.isfinite(score) for score in ratios.values()):
             continue
         workloads[name].append(ratios)
         # A change in coverage or settings must not look like a speedup.
-        included.setdefault(name, {})[metric] = [higher, [row[key]["cohort"] for key in SYSTEMS]]
+        included.setdefault(name, {})[metric] = [higher, [row[key]["cohort"] for key in participants]]
 
-    scores = {}
-    for key in SYSTEMS:
+    scores = dict.fromkeys(SYSTEMS)
+    for key in participants:
         means = [geometric_mean(row[key] for row in group) for group in workloads.values()]
         scores[key] = geometric_mean(means) if means else None
     return {
-        "scores": scores, "workloadCount": len(workloads),
+        "scores": scores, "participants": participants, "workloadCount": len(workloads),
         "shared": sum(map(len, workloads.values())), "metricCount": len(metrics),
         "cohort": fingerprint(included),
     }
@@ -109,9 +114,13 @@ def build_branch(branch, records, site):
         run_id = str(run["id"])
         runs.append({key: run[key] for key in ("id", "attempt", "time", "sha", "trigger", "branch", "repository")})
         machine = run.get("machine", {})
-        measured = sum("value" in metric for job in run["workloads"].values()
-                       for result in job["systems"].values() for metric in result.get("metrics", {}).values())
-        runs[-1].update(measured=measured, expected=sum(len(job["metrics"]) * len(SYSTEMS) for job in run["workloads"].values()),
+        measured = expected = 0
+        for name, job in run["workloads"].items():
+            for key in suite_systems(name.partition("/")[0]):
+                expected += len(job["metrics"])
+                result = job["systems"].get(key, {})
+                measured += sum("value" in point for point in result.get("metrics", {}).values())
+        runs[-1].update(measured=measured, expected=expected,
                         arch=run["environment"].get("arch"), cpu=run["environment"].get("cpu"),
                         boot=machine.get("boot_id_sha256"), kernel=machine.get("kernel"))
         write(site / "runs" / f"{run_id}.json", run)
@@ -145,7 +154,7 @@ def build_branch(branch, records, site):
                 prior = item["metrics"].get(metric)
                 if prior is None or prior["time"] < run["time"]:
                     item["metrics"][metric] = {**definition, "time": run["time"]}
-        runs[-1]["suites"] = {name: suite_score(metrics) for name, metrics in suites.items()}
+        runs[-1]["suites"] = {name: suite_score(metrics, suite_systems(name)) for name, metrics in suites.items()}
     for file, series in timelines.items():
         write(site / "workloads" / file, series)
     write(site / "index.json", {"branch": branch, "runs": sorted(runs, key=lambda r: (r["time"], r["id"])), "workloads": catalog})

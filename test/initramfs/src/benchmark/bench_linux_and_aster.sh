@@ -262,6 +262,12 @@ run_benchmark() {
     # Run the benchmark depending on the mode
     case "${run_mode}" in
         "guest_only")
+            # Linux leaves /ext2/fio-test on the shared image after its run.
+            # Start each standalone fio sample without the previous sample's file.
+            if [[ "$benchmark" == fio/ext2_* && "$single_system" != linux ]]; then
+                make -C test/initramfs data-disk-images
+                format_ext2_image
+            fi
             if [[ "$single_system" == asterinas ]]; then
                 "${asterinas_cmd_arr[@]}"
                 return

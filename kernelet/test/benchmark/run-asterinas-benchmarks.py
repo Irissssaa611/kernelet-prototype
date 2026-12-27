@@ -8,6 +8,7 @@ import json
 import math
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 from collections import Counter
@@ -207,11 +208,45 @@ def benchmark_invocation(name, cpus, run, serial):
         work = Path(directory)
         (work / "run").symlink_to(run.resolve(), target_is_directory=True)
         (work / "logs").symlink_to(serial.parent.resolve(), target_is_directory=True)
+        if name == "vsock/stream":
+            for filename in ("serial.log", "host-console.log", "run.json"):
+                (run / filename).unlink(missing_ok=True)
+            try:
+                yield ["env", f"VSOCK_BENCH_RUN={work / 'run'}", "make", "-C", KERNELET,
+                       "typedio-vsock-bench", f"BENCHMARK={name}", f"SMP={cpus}"]
+            finally:
+                if run != serial.parent:
+                    for filename in ("serial.log", "host-console.log"):
+                        if (run / filename).exists():
+                            shutil.copyfile(run / filename, serial.parent / filename)
+            return
         with test_disk(work / "run") as disk:
             yield benchmark_command(name, cpus, work / "run", work / "logs" / serial.name, disk)
 
 
-def run_benchmark(name, directory, run):
+def typedio_vsock_settings(run):
+    """Read the grants and transport options used by the integration fixture."""
+    config = json.loads((run / "run.json").read_text())
+    return {
+        "memory_mib": config["guest_memory_mib"],
+        "initial_memory_mib": config["guest_memory_initial_mib"],
+        "outer_vcpus": config["guest_vcpus"] + 1,
+        **{key: value for key, value in config["typedio"].items() if key.startswith("vsock_")},
+    }
+
+
+def virtio_vsock_command(system, cpus):
+    """Run a standalone guest and its native AF_VSOCK peers."""
+    if system not in ("asterinas", "linux"):
+        raise ValueError(f"No Vsock controller for {system}")
+    cpu = benchmark_settings("vsock/stream", cpus)["outer_cpu"]
+    return ["env", f"GUEST={system}", f"SMP={cpus}", "MEM=8G", f"BENCHMARK_QEMU_CPU={cpu}",
+            KERNELET / "endovisor/userspace/bench-virtio-vsock.sh"], {
+        "vcpus": cpus, "memory_mib": 8192, "qemu_cpu": cpu,
+    }
+
+
+def run_benchmark(name, directory, run, system="kernelet"):
     import yaml
 
     files = sorted(directory.glob("bench_result.yaml")) or sorted(
@@ -221,14 +256,23 @@ def run_benchmark(name, directory, run):
         raise ValueError(f"missing metric definitions for {name}")
     specs = {file.stem: yaml.safe_load(file.read_text()) for file in files}
     cpus = max(spec.get("runtime_config", {}).get("smp", 1) for spec in specs.values())
-    settings = benchmark_settings(name, cpus)
     serial = run / "serial.log"
     digest = run / "archive.sha256"
     digest.unlink(missing_ok=True)
     serial.unlink(missing_ok=True)
-    with benchmark_invocation(name, cpus, run, serial) as command:
-        with (run / "run.log").open("w") as log:
-            rc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
+    if name == "vsock/stream" and system != "kernelet":
+        command, settings = virtio_vsock_command(system, cpus)
+        with serial.open("w") as log:
+            rc = subprocess.run(["timeout", "-k", "15", "1800", *command],
+                                stdout=log, stderr=subprocess.STDOUT).returncode
+    else:
+        settings = benchmark_settings(name, cpus)
+        with benchmark_invocation(name, cpus, run, serial) as command:
+            with (run / "run.log").open("w") as log:
+                rc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
+        if name == "vsock/stream" and not rc:
+            settings.update(typedio_vsock_settings(run))
+            serial = run / "run.log"
     record = {"status": "failed", **settings}
     if digest.exists():
         words = digest.read_text().split()

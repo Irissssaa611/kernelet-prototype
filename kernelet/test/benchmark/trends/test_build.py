@@ -145,6 +145,39 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(suite["scores"]["linux"], 1)
         self.assertEqual(suites["sqlite"]["scores"]["kernelet"], 2)
 
+    def test_device_suites_require_three_vms_and_do_not_change_other_suites(self):
+        self.record(1, "main")
+        path = self.history / "runs/1.json"
+        run = json.loads(path.read_text())
+        jobs = run["workloads"]
+        original = jobs["lmbench/process_getppid_lat"]
+        original["systems"]["gvisor"] = {"status": "unsupported"}
+        jobs["sqlite/other"] = copy.deepcopy(original)
+        fio = jobs["fio/ext2_seq_read_bw"] = copy.deepcopy(original)
+        fio["metrics"]["latency"]["higher"] = True
+        fio["systems"]["kernelet"]["metrics"]["latency"]["value"] = 4
+        jobs["fio/ext2_seq_write_bw"] = copy.deepcopy(original)
+        vsock = jobs["vsock/stream"] = copy.deepcopy(original)
+        vsock["systems"]["linux"]["metrics"]["latency"]["value"] = 2
+        path.write_text(json.dumps(run))
+        build(self.history, self.site)
+        entry = self.index(self.site)["runs"][0]
+        self.assertEqual((entry["measured"], entry["expected"]), (15, 17))
+        self.assertEqual(entry["suites"]["fio"]["scores"],
+                         {"kernelet": 2, "asterinas": 1, "linux": 1, "gvisor": None})
+        suites = entry["suites"]
+        self.assertEqual(suites["vsock"]["shared"], 1)
+        self.assertEqual(suites["vsock"]["scores"],
+                         {"kernelet": 2, "asterinas": 2, "linux": 1, "gvisor": None})
+        for name in ("lmbench", "sqlite"):
+            self.assertEqual(suites[name]["shared"], 0)
+        vsock["systems"]["asterinas"]["status"] = "failed"
+        path.write_text(json.dumps(run))
+        build(self.history, self.site)
+        suite = self.index(self.site)["runs"][0]["suites"]["vsock"]
+        self.assertEqual(suite["shared"], 0)
+        self.assertEqual(suite["scores"], dict.fromkeys(SYSTEMS))
+
     def test_suite_cohort_tracks_coverage_and_settings_but_not_values(self):
         for run_id in range(1, 6):
             self.record(run_id, "main", "lmbench/test")

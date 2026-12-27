@@ -2,17 +2,14 @@
 import {
   $,
   systems,
+  suiteNames,
   fmt,
   symbol,
   read,
   relativeScore,
   ratio,
-} from "./shared.js?v=score";
+} from "./shared.js?v=suites";
 
-const suiteNames = new Map([
-  ["lmbench", "LMbench"],
-  ["sqlite", "SQLite"],
-]);
 const linux = systems.findIndex(([key]) => key === "linux");
 const labels = systems.map(([key, label]) =>
   key === "asterinas" ? "Asterinas" : label,
@@ -69,7 +66,10 @@ function metricRows(record) {
         definition,
         samples,
         scores,
-        shared: scores.every((v) => v != null),
+        shared: systems.every(
+          ([key], i) =>
+            !suiteScores[group].participants.includes(key) || scores[i] != null,
+        ),
       });
     }
   }
@@ -132,7 +132,7 @@ function rawDetails(row) {
         : "Score = Linux / system. ") +
         (row.shared
           ? "Included in this suite’s geometric mean."
-          : "Excluded from this suite’s four-system geometric mean."),
+          : "Excluded from this suite’s geometric mean."),
     ),
     explanation,
     link("View this metric in Trends →", "trends/?" + params),
@@ -186,7 +186,7 @@ function drawScores() {
           " metrics",
       ),
     );
-    if (group === "lmbench") {
+    if (suiteNames.has(group)) {
       const params = new URLSearchParams({ workload: group, run: run.id });
       heading.append(link("Mean trend →", "trends/?" + params));
     }
@@ -196,7 +196,9 @@ function drawScores() {
       const cell = row.insertCell();
       cell.textContent = ratio(score);
       if (score == null)
-        cell.title = "No metrics shared by all four systems in this suite.";
+        cell.title = total.participants.includes(key)
+          ? "No metrics shared by the participating systems."
+          : "This system does not participate in this suite.";
     }
   }
   $("scores").replaceChildren(table);
@@ -256,7 +258,7 @@ function drawPlot() {
       track.append(tick);
     }
     if (!suite.shared)
-      track.append(element("span", "No four-system overlap", "no-overlap"));
+      track.append(element("span", "No shared metrics", "no-overlap"));
     systems.forEach(([key], i) => {
       const score = suite.scores[key];
       if (score == null || !visible.has(key)) return;

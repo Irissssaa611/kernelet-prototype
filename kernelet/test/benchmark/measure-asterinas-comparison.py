@@ -81,8 +81,7 @@ def capture_environment(source, revision, started, guest_sample):
             "enclosing_vm_memory_mib": sample.get("outer_memory_mib", 4096),
             "enclosing_vm_cpu": sample.get("outer_cpu", base_cpu + ",+invtsc"),
             "enclosing_vm_machine": sample.get("outer_machine", "QEMU default"),
-            "enclosing_vm_vcpus": ("guest vCPU count" if "outer_vcpus" in sample else
-                                   "2 for a single guest vCPU, otherwise the guest vCPU count"),
+            "enclosing_vm_vcpus": sample.get("outer_vcpus", "2 for a single guest vCPU, otherwise the guest vCPU count"),
         },
         "asterinas": {
             "profile": bundle["config"]["run"]["build"]["profile"],
@@ -118,6 +117,17 @@ def collect_baselines(source, output, workload, revision):
         run = output / system / workload
         run.mkdir(parents=True, exist_ok=True)
         (run / "result.json").unlink(missing_ok=True)
+    if workload == "vsock/stream":
+        linux_baseline(source)
+        runner = runpy.run_path(str(benchmark_runner(source)))
+        for system in systems:
+            run = output / system / workload
+            result = runner["run_benchmark"](workload, bench / workload, run, system)
+            write_json(run / "result.json", dict(result, workload=workload, revision=revision))
+            if result["status"] != "passed":
+                shutil.copyfile(run / "serial.log", pair / f"{system}.log")
+                raise subprocess.CalledProcessError(result.get("exit_code", 1), system)
+        return
     _, _, _, cpu = kernelet_build(source, workload)
     with combined.open("wb") as log:
         subprocess.run(

@@ -29,9 +29,12 @@ if [[ $GUEST == linux && ! -f $linux/arch/x86/boot/bzImage ]]; then
     echo "no Linux image in $linux; run make -C kernelet benchmark-linux-baseline" >&2
     exit 1
 fi
-make -C kernelet/endovisor/userspace
 logs="$repo/kernelet/.build/typedio-vsock/virtio-host"
 mkdir -p "$logs"
+# Both guests use the same listeners, log files and guest CID.
+exec 9>"$logs/.lock"
+flock -n 9 || { echo "A VirtIO Vsock benchmark is already running in this checkout" >&2; exit 1; }
+make -C kernelet/endovisor/userspace
 pids=()
 cleanup() {
     for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
@@ -97,11 +100,17 @@ for port in "${ports[@]}"; do
     done
     grep -q 'READY vsock-bench' "$logs/$port.log"
 done
+# Keep the guest stream separate. Each host peer prints the opposite direction.
 case $GUEST in
-    linux) run_linux_guest ;;
-    asterinas) make run_kernel VSOCK=on BENCHMARK=vsock/stream AUTO_TEST=none SMP="$SMP" ;;
+    linux) run_linux_guest | tee "$logs/guest.log" ;;
+    asterinas)
+        make run_kernel VSOCK=on BENCHMARK=vsock/stream AUTO_TEST=none SMP="$SMP" 2>&1 |
+            tee "$logs/guest.log"
+        ;;
 esac
+python3 kernelet/test/integration/bench-typedio-vsock.py --build "$repo/kernelet/.build" \
+    --cpus "$SMP" --guest-log "$logs/guest.log"
 for pid in "${pids[@]}"; do wait "$pid"; done
 pids=()
-cat "$logs"/*.log
+for port in "${ports[@]}"; do cat "$logs/$port.log"; done
 echo 'VIRTIO-VSOCK-BENCH: PASS host ALL'

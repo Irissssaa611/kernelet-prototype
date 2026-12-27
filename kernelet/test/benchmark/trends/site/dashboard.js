@@ -2,12 +2,13 @@
 import {
   $,
   systems,
+  suiteNames,
   fmt,
   symbol,
   read,
   relativeScore,
   ratio,
-} from "./shared.js?v=score";
+} from "./shared.js?v=suites";
 const query = new URLSearchParams(location.search);
 const visible = new Set(
   systems
@@ -37,7 +38,7 @@ const date = (r) =>
   });
 const current = () => history[selectedRun];
 const definition = () => catalog[$("work").value].metrics[$("metric").value];
-const isMean = () => $("work").value === "lmbench";
+const isMean = () => suiteNames.has($("work").value);
 const displayValue = (point) =>
   point.value == null
     ? "N/A"
@@ -45,9 +46,11 @@ const displayValue = (point) =>
 const start = () => Math.max(0, windowEnd - windowSize + 1);
 function record(i, key) {
   if (isMean()) {
-    const suite = history[i].suites.lmbench;
-    if (!suite?.shared)
-      return { reason: "No LMbench metrics shared by all four systems." };
+    const suite = history[i].suites[$("work").value];
+    if (!suite) return { reason: "Suite was outside this run’s inventory." };
+    if (!suite.participants.includes(key))
+      return { status: "unsupported", reason: "This system does not participate in this suite." };
+    if (!suite.shared) return { reason: "No shared metrics in this suite." };
     return {
       value: suite.scores[key],
       unit: "×",
@@ -125,11 +128,11 @@ function render() {
   $("action").href = repo + "/actions/runs/" + r.id + "/attempts/" + r.attempt;
   $("machine").textContent = r.boot ? r.boot.slice(0, 12) : "Unknown";
   $("machine").title = r.kernel || "";
-  const suite = r.suites.lmbench;
+  const suite = r.suites[$("work").value];
   $("coverage").textContent = isMean()
     ? suite
       ? `${suite.workloadCount} workloads · ${suite.shared} / ${suite.metricCount} metrics`
-      : "No LMbench results"
+      : "No results for this suite"
     : r.measured + " / " + r.expected + " metric values";
   $("trigger").textContent =
     { schedule: "Nightly", workflow_dispatch: "Manual" }[r.trigger] ||
@@ -254,7 +257,7 @@ function draw() {
     ctx.fillText(
       !visible.size
         ? "Select a system above to show its trend"
-        : series
+        : isMean() || series
           ? "No comparable measurements"
           : "Loading…",
       w / 2,
@@ -376,13 +379,14 @@ try {
   history = index.runs;
   catalog = index.workloads;
   const names = Object.keys(catalog).sort();
-  if (history.some((r) => r.suites.lmbench)) {
-    catalog.lmbench = {
+  for (const [key, label] of [...suiteNames].reverse()) {
+    if (!history.some((r) => r.suites[key])) continue;
+    catalog[key] = {
       metrics: {
-        geomean: { title: "LMbench geometric mean", unit: "×", higher: true },
+        geomean: { title: label + " geometric mean", unit: "×", higher: true },
       },
     };
-    names.unshift("lmbench");
+    names.unshift(key);
   }
   if (!history.length || !names.length)
     notice("No benchmark runs have been published yet.");
@@ -390,7 +394,7 @@ try {
     $("work").replaceChildren(
       ...names.map(
         (name) =>
-          new Option(name === "lmbench" ? "LMbench · Overall" : name, name),
+          new Option(suiteNames.has(name) ? suiteNames.get(name) + " · Overall" : name, name),
       ),
     );
     const preferred = query.get("workload") || names[0];

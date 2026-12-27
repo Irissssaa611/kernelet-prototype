@@ -105,8 +105,9 @@
         separately; there is no combined score across suites.
       </p>
       <p>
-        All four systems must have positive, finite results for a metric to
-        count. The table includes partial results. Search and legend selections
+        Vsock and fio compare Kernelet, standalone Asterinas and Linux. Other suites
+        also include gVisor. A metric counts when every participating system
+        has a positive, finite result. The table includes partial results. Search and legend selections
         leave the averages unchanged.
       </p>
     </template>
@@ -122,7 +123,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js?v=3");
+        await import("./summary.js?v=4");
       }
     </script>
   </body>

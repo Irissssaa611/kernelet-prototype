@@ -73,6 +73,12 @@ def plan(destination, selection):
     jobs = {}
     for name in selection or names:
         definitions = specs(name)
+        inputs = common_inputs + (BENCH / name / "run.sh").read_bytes()
+        if name == "vsock/stream":
+            for file in ("vsock_bench.c", "vsock-bench-matrix.h"):
+                inputs += (BENCH / "vsock" / file).read_bytes()
+        elif name.startswith("fio/"):
+            inputs += (BENCH / "fio/common/run_fio.sh").read_bytes()
         vcpus = max(s.get("runtime_config", {}).get("smp", 1) for s in definitions.values())
         budget = max(2, vcpus)
         cpus = host["core_cpus"][:budget]
@@ -86,7 +92,7 @@ def plan(destination, selection):
                   "higher": spec["alert"]["bigger_is_better"],
                   "definition": hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()}
             for key, spec in definitions.items()},
-            "input": hashlib.sha256(common_inputs + (BENCH / name / "run.sh").read_bytes()).hexdigest(), "host_cpus": cpus, "systems": unsupported}
+            "input": hashlib.sha256(inputs).hexdigest(), "host_cpus": cpus, "systems": unsupported}
     started = datetime.now(timezone.utc)
     record = {"schema": 1, "id": os.getenv("GITHUB_RUN_ID", started.strftime("%Y%m%d%H%M%S")),
               "attempt": int(os.getenv("GITHUB_RUN_ATTEMPT", "1")), "time": started.isoformat(),
@@ -142,8 +148,16 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
     settings = {"vcpus": cpus, "memory_mib": mib, "host_cpus": host_cpus}
     if system == "gvisor" and name.startswith("boot/"):
         return {"status": "unsupported", "reason": "Guest uptime has no equivalent start event in runsc."}
+    if system == "gvisor" and name.startswith("fio/ext2_"):
+        return {"status": "unsupported", "reason": "The runsc sandbox has no ext2 test volume."}
     env = None
-    if system == "kernelet":
+    completion = None
+    if name == "vsock/stream" and system != "kernelet":
+        if system == "gvisor":
+            return {"status": "unsupported", "reason": "No AF_VSOCK peer for the runsc sandbox."}
+        cmd, vm = NATIVE["virtio_vsock_command"](system, cpus)
+        settings.update(vm)
+    elif system == "kernelet":
         settings.update(NATIVE["benchmark_settings"](name, cpus))
         serial = log.with_name("serial.log")
         serial.unlink(missing_ok=True)
@@ -162,6 +176,7 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
         if system == "linux":
             env["BENCHMARK_LINUX_KERNEL"] = str(NATIVE["linux_baseline"](ROOT))
         cmd = ["bash", BENCH / "bench_linux_and_aster.sh", name, "x86-64", system]
+        completion = f"Benchmark finished: {name} on {system}"
     try:
         with (NATIVE["benchmark_invocation"](name, cpus, scratch, serial)
               if system == "kernelet" else nullcontext(cmd)) as command, log.open("wb") as transcript:
@@ -177,8 +192,11 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
             if "The kernel seems panicked" in transcript:
                 raise ValueError("Standalone Asterinas panicked during the benchmark.")
             raise ValueError(f"Runner exited with status {rc}. See the run log artifact.")
-        if system in ("linux", "asterinas") and f"Benchmark finished: {name} on {system}" not in log.read_text(errors="replace"):
+        if completion and completion not in log.read_text(errors="replace"):
             raise ValueError("Guest did not report benchmark completion")
+        if system == "kernelet" and name == "vsock/stream":
+            settings.update(NATIVE["typedio_vsock_settings"](scratch))
+            serial = log  # Only the controller prints validated guest measurements.
         metrics = values(definitions, serial)
         status = "ok" if all("value" in m for m in metrics.values()) else "partial"
         return {"status": status, "settings": settings, "metrics": metrics}

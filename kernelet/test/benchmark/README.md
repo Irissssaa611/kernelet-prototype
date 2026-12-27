@@ -31,7 +31,7 @@ baselines through `BENCHMARK_QEMU_CPU`.
 An explicit `QEMU_CPU` override applies to all three VMs.
 Running the standalone benchmark script directly retains its original defaults.
 
-The three benchmark VMs use `q35,kernel-irqchip=split`, 8 GiB of RAM and the
+Except for the Vsock configuration below, the three benchmark VMs use `q35,kernel-irqchip=split`, 8 GiB of RAM and the
 workload's vCPU count.
 For a single-vCPU workload, the outer Linux kernel and the Asterinas kernelet
 share one vCPU.
@@ -94,6 +94,33 @@ and links to individual samples. To inspect a collection in progress, pass
 `--partial` to the reporting tool. Its `partial-summary.md` lists completed
 and pending samples and displays a median once all three samples are available.
 
+## Vsock and fio
+
+The Vsock suite compares TypedIO in Kernelet with VirtIO in standalone
+Asterinas and Linux.
+The host needs `/dev/vhost-vsock` and free AF_VSOCK
+ports 9000 through 9010.
+The controllers use guest CID 3.
+Each guest has one vCPU.
+The outer Linux VM has a second vCPU for the TypedIO peer.
+The kernelet starts with 256 MiB and can grow to 512 MiB.
+The VirtIO peers run on the physical host.
+The two-core CI budget covers both ends in all three configurations.
+
+Each direction transfers 8 GiB with each of five message sizes
+from 4 KiB through 1 MiB.
+The eleventh metric is the rate of 200,000
+64-byte round trips.
+Only guest measurements enter the score.
+The controllers check the result order, sizes and byte counts
+against the [shared matrix](../../endovisor/userspace/vsock-bench-matrix.h).
+
+The fio suite runs sequential reads and writes with both buffered and
+direct I/O on the ext2 volume.
+Each case uses 1 MiB operations on a 1 GiB
+file, with a 60-second warmup and 100 seconds of measurement.
+The twelve VM runs take at least 32 minutes in total.
+
 ## Balloon benchmarks
 
 See [Kernelet balloon benchmarks](balloon/README.md) for the HyperAlloc-derived dynamic grant suite (`hotpath-fixed`, `hotpath-dynamic`, `inflate`, `stream`, `ftq`, and `multivm`).
@@ -115,8 +142,11 @@ The [run summary](https://tongminglaic.github.io/kernelet/benchmarks/)
 shows every metric from one run, grouped by benchmark suite. A score above 1×
 means faster than the Linux VM in that run. Throughput uses system / Linux,
 and latency uses Linux / system. Geometric means are shown separately for each
-suite, using metrics with positive, finite results on all four systems. Metrics
-are combined within each workload, then workloads receive equal weight within
+suite.
+Vsock and fio require positive, finite results from the three VMs.
+The runsc sandbox has no Vsock peer or ext2 test volume.
+LMbench and SQLite continue to require all four systems.
+Metrics are combined within each workload, then workloads receive equal weight within
 their suite. There is no combined score across suites. Select a suite name in
 the score table to see which metrics count toward its score; a suite with no
 shared metrics shows N/A.
@@ -133,7 +163,7 @@ gh workflow run kernelet-benchmark-trends.yml --ref main -f branch=my-branch
 The book deployment workflow also accepts `operation=measure` and the same
 `branch` input. With no `branch` input, CI benchmarks the workflow branch.
 Each run uses the code and benchmark inventory from the tested revision.
-CI currently measures all eligible LMbench and SQLite workloads, including
+CI measures Vsock, the four ext2 fio workloads and all eligible LMbench and SQLite workloads, including
 `lmbench/tcp_loopback_connect_lat`, which the dashboard hides.
 To resume all eligible suites, remove the workload filter in
 the `plan` step of `kernelet-benchmark-trends.yml`.
@@ -149,7 +179,9 @@ the allowed CPU topology before collection and grants all runtimes the same
 Docker cpuset, using one logical CPU per distinct core reported by the runner.
 A one-vCPU workload gets two host cores, including its runtime helpers. An
 eight-vCPU workload gets eight. A runner with too few distinct cores records an
-unsupported result. QEMU keeps the workload’s guest vCPU count, and runsc uses
+unsupported result.
+Except for the TypedIO Vsock peer, QEMU keeps the workload’s guest vCPU count.
+The runsc sandbox uses
 the common host cpuset with the workload's affinity set inside the sandbox.
 The runner's kernel, OS and image version, CPU identification and flags, socket,
 core, SMT and NUMA topology, memory, disk characteristics and hashed boot ID are

@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 """Check the settings recorded by the collectors against the QEMU command."""
+import io
+import json
 import os
+import runpy
 import shlex
 import subprocess
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
-from collect import NATIVE
+from collect import NATIVE, measure, plan, specs, values
 
 
 class VmSettingsTests(unittest.TestCase):
@@ -66,6 +73,79 @@ class VmSettingsTests(unittest.TestCase):
         self.assertEqual(args[args.index("-m") + 1], "2G")
         self.assertEqual(args[args.index("-cpu") + 1], "host,-la57,-amx-tile,-amx-int8,-amx-bf16,-pku,+invtsc")
 
+
+class DeviceSuiteTests(unittest.TestCase):
+    def test_inventory_and_guest_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "plan.json"
+            with patch("collect.machine.capture", return_value={"core_cpus": [2, 4]}):
+                plan(record, [])
+            job = json.loads(record.read_text())["workloads"]["vsock/stream"]
+            self.assertEqual(job["host_cpus"], [2, 4])
+            self.assertEqual(len(job["metrics"]), 11)
+            self.assertTrue(all(m["higher"] for m in job["metrics"].values()))
+
+            integration = NATIVE["KERNELET"] / "test/integration"
+            with patch.object(sys, "path", [str(integration), *sys.path]):
+                report = runpy.run_path(str(integration / "bench-typedio-vsock.py"))["report"]
+            sizes = (4096, 16384, 65536, 262144, 1048576)
+            cases = [(mode, size, 8589934592, rate, 0) for mode, rate in (("source", 120.5), ("sink", 71.5))
+                     for size in sizes]
+            cases.append(("roundtrip", 64, 12800000, 2.0, 32000.5))
+            matrix = "\n".join(f"{mode} peer {size} {count} {9000+i}"
+                               for i, (mode, size, count, _, _) in enumerate(cases))
+            rows = [f"PASS vsock-bench mode={mode} bytes={count} seconds=1 MiB/s={rate} "
+                    f"size={size} fast=1 roundtrips/s={rps}" for mode, size, count, rate, rps in cases]
+            table = io.StringIO()
+            with patch("subprocess.check_output", return_value=matrix), redirect_stdout(table):
+                for invalid in (rows[:-1], rows[::-1]):
+                    with self.assertRaises(SystemExit):
+                        report("\n".join(invalid), 1, integration)
+                report("\n".join(rows), 1, integration)
+            log = Path(directory) / "run.log"
+            # A raw host result with the opposite direction must be ignored.
+            log.write_text(rows[5] + "\n" + table.getvalue())
+            results = values(specs("vsock/stream"), log)
+            self.assertEqual(set(results), set(job["metrics"]))
+            for name, point in results.items():
+                expected = 32000.5 if name == "roundtrips_64b" else 120.5 if name.startswith("guest") else 71.5
+                self.assertEqual(point["value"], expected)
+            log.write_text("\n".join(table.getvalue().splitlines()[:-1]))
+            self.assertIn("reason", values(specs("vsock/stream"), log)["roundtrips_64b"])
+
+    def test_paired_controllers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            with NATIVE["benchmark_invocation"]("vsock/stream", 1, run, run / "serial.log") as cmd:
+                self.assertIn("typedio-vsock-bench", cmd)
+                self.assertFalse((run / "ext2.img").exists())
+        for system in ("asterinas", "linux"):
+            cmd, vm = NATIVE["virtio_vsock_command"](system, 1)
+            self.assertEqual(vm["qemu_cpu"], NATIVE["benchmark_settings"]("vsock/stream", 1)["outer_cpu"])
+            self.assertIn(f"GUEST={system}", cmd)
+            self.assertEqual(cmd[-1].name, "bench-virtio-vsock.sh")
+        with tempfile.TemporaryDirectory() as directory, patch("collect.subprocess.run") as launch:
+            result = measure("gvisor", "vsock/stream", {}, None, Path(directory), [0, 1])
+            launch.assert_not_called()
+            self.assertEqual(result["status"], "unsupported")
+
+    def test_fio_ext2_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "plan.json"
+            selection = [f"fio/ext2_seq_{direction}_bw{suffix}"
+                         for direction in ("read", "write") for suffix in ("", "_direct")]
+            with patch("collect.machine.capture", return_value={"core_cpus": [2, 4]}):
+                plan(record, selection)
+            jobs = json.loads(record.read_text())["workloads"]
+            self.assertEqual(set(jobs), set(selection))
+            for name, job in jobs.items():
+                self.assertEqual(job["metrics"]["bench_result"]["unit"], "MB/s")
+                with patch("collect.subprocess.run") as launch:
+                    result = measure("gvisor", name, specs(name), None, Path(directory), [2, 4])
+                    launch.assert_not_called()
+                    self.assertEqual(result["status"], "unsupported")
+
+
 class BenchmarkRegressionTests(unittest.TestCase):
     def test_fio_shape_failures_are_workload_errors(self):
         import json
@@ -93,8 +173,6 @@ class BenchmarkRegressionTests(unittest.TestCase):
                 NATIVE["fio_measurement"](rule, serial({"jobs": [{**good["jobs"][0], **update}]}))
 
     def test_trend_disk_exists_during_run_and_is_removed(self):
-        import tempfile
-        from pathlib import Path
         import collect
         from types import SimpleNamespace
         for rc in (0, 1):
@@ -116,8 +194,6 @@ class BenchmarkRegressionTests(unittest.TestCase):
                 self.assertFalse((base / "scratch/ext2.img").exists())
 
     def test_disk_cleanup_after_format_failure(self):
-        import tempfile
-        from pathlib import Path
         def fail(disk):
             disk.touch()
             raise OSError("format failed")
@@ -128,7 +204,6 @@ class BenchmarkRegressionTests(unittest.TestCase):
             self.assertFalse((Path(directory) / "ext2.img").exists())
 
     def test_disk_options_preserve_spaces_and_commas(self):
-        from pathlib import Path
         disk = Path("/tmp/test run,one/ext2.img")
         command = NATIVE["benchmark_command"]("fio/read", 1, Path("/tmp/run"), Path("/tmp/log"), disk)
         option = next(arg for arg in command if arg.startswith("QEMU_EXTRA="))
@@ -139,8 +214,6 @@ class BenchmarkRegressionTests(unittest.TestCase):
             NATIVE["benchmark_command"]("fio/read", 1, Path("/tmp/$run"), Path("/tmp/log"), disk)
 
     def test_invocation_aliases_awkward_output_paths(self):
-        import tempfile
-        from pathlib import Path
         globals_ = NATIVE["test_disk"].__wrapped__.__globals__
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory) / 'spaces,quotes" and $dollars;literal'
