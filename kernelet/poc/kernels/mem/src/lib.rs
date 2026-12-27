@@ -679,6 +679,30 @@ fn finish() {
 // func: E2, E3, E4, E10
 // ---------------------------------------------------------------------------
 
+// Force recovery without entering the guest fault handler.
+#[inline(never)]
+fn check_short_stack_copy(space: &VmSpace, next: usize) {
+    let mut padding = [0u8; 16 * 1024];
+    let mut src = space.reader(next - 8, 32).unwrap();
+    let mut dst = space.writer(next - PAGE_SIZE, 32).unwrap();
+    assert_eq!(
+        src.read_fallible(&mut dst),
+        Err((ostd::Error::PageFault, 8))
+    );
+    assert_eq!((src.remain(), dst.avail()), (24, 24));
+
+    let mut out = space.writer(next - 4, 8).unwrap();
+    let mut data = VmReader::from(&[1u8; 8][..]);
+    assert_eq!(
+        out.write_fallible(&mut data),
+        Err((ostd::Error::PageFault, 4))
+    );
+    assert_eq!((data.remain(), out.avail()), (4, 4));
+    let missing = space.reader(next, 4).unwrap();
+    assert_eq!(missing.atomic_load::<u32>(), Err(ostd::Error::PageFault));
+    core::hint::black_box(&mut padding);
+}
+
 /// Exercise the user-copy fault contract used by Asterinas page-backed files.
 fn check_lazy_copy(space: &Arc<VmSpace>) {
     struct PageTag(Arc<AtomicUsize>);
@@ -695,18 +719,25 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     static LAST_FAULT: SpinLock<Option<(Vaddr, PageFaultErrorCode)>> = SpinLock::new(None);
     const PAGE: usize = REGION_F;
     const NEXT: usize = PAGE + PAGE_SIZE;
+    const READ: PageFaultErrorCode = PageFaultErrorCode::from_bits_truncate(0);
 
     ostd::mm::fault::inject_user_page_fault_handler(|exception| {
         let CpuException::PageFault(fault) = exception else {
             return Err(());
         };
         *LAST_FAULT.lock() = Some((fault.addr, fault.error_code));
-        if fault.addr != NEXT - 4 {
+        if fault.addr != NEXT && fault.addr != NEXT - 4 {
             return Err(());
         }
         let (space, frame) = PENDING.lock().take().ok_or(())?;
         assert_eq!(fault.error_code, PageFaultErrorCode::WRITE);
-        map_frames(&space, PAGE, &[frame], rw());
+        if fault.addr == NEXT - 4 {
+            // A nested fixup must leave the outer fault's retry state intact.
+            let missing = space.reader(NEXT, 4).unwrap();
+            assert_eq!(missing.atomic_load::<u32>(), Err(ostd::Error::PageFault));
+            assert_eq!(LAST_FAULT.lock().take(), Some((NEXT, READ)));
+        }
+        map_frames(&space, fault.addr & !(PAGE_SIZE - 1), &[frame], rw());
         Ok(())
     });
 
@@ -718,8 +749,16 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     *PENDING.lock() = Some((space.clone(), page.into()));
     space.activate(&ostd::irq::disable_local());
 
+    let mut before = stats().kernel_faults;
+    let read = Some((NEXT, READ));
+    let write = Some((NEXT, PageFaultErrorCode::WRITE));
+    let mut check_faults = |expected, last| {
+        let now = stats().kernel_faults;
+        assert_eq!(now - before, expected);
+        assert_eq!(LAST_FAULT.lock().take(), last);
+        before = now;
+    };
     // Only the first four bytes are in the page our handler will map.
-    let before = stats().kernel_faults;
     let mut writer = space.writer(NEXT - 4, 8).unwrap();
     let payload = [1, 2, 3, 4, 5, 6, 7, 8];
     let mut reader = VmReader::from(&payload[..]);
@@ -732,11 +771,8 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
             Err((ostd::Error::PageFault, 4))
         );
     }
+    check_faults(3, write); // First write, nested read, second write.
     assert_eq!((reader.remain(), writer.avail()), (4, 4));
-    assert_eq!(
-        LAST_FAULT.lock().take(),
-        Some((NEXT, PageFaultErrorCode::WRITE))
-    );
 
     // While IRQs are masked these reads require no sleeping host service.
     let (mapped, word) = space.reader_writer(NEXT - 4, 4).unwrap();
@@ -755,6 +791,7 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     drop(transferred);
     assert_eq!(missing.atomic_load::<u32>(), Err(ostd::Error::PageFault));
     drop(original);
+    check_faults(1, read);
 
     let mut reader = space.reader(NEXT - 4, 8).unwrap();
     let mut data = [0xff; 8];
@@ -762,6 +799,7 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     assert_eq!(result, Err((ostd::Error::PageFault, 4)));
     assert_eq!(data, [1, 2, 3, 4, 0xff, 0xff, 0xff, 0xff]);
     assert_eq!(reader.remain(), 4);
+    check_faults(1, read);
 
     // With two user addresses, a read fault must name the source.
     let mut dst = space.writer(PAGE, 4).unwrap();
@@ -769,20 +807,42 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
         reader.read_fallible(&mut dst),
         Err((ostd::Error::PageFault, 0))
     );
-    assert_eq!(
-        LAST_FAULT.lock().take(),
-        Some((NEXT, PageFaultErrorCode::from_bits_truncate(0)))
-    );
     assert_eq!((reader.remain(), dst.avail()), (4, 4));
+    check_faults(1, read);
+
+    let mut byte = space.writer(NEXT - 1, 2).unwrap();
+    assert_eq!(byte.fill_zeros(1), Ok(1));
+    assert_eq!(
+        mapped.atomic_load::<u32>(),
+        Ok(u32::from_ne_bytes([1, 2, 3, 0]))
+    );
+    assert_eq!(byte.fill_zeros(1), Err((ostd::Error::PageFault, 0)));
+    assert_eq!(byte.avail(), 1);
+    check_faults(1, write);
 
     let mut zero = space.writer(NEXT - 4, 8).unwrap();
     assert_eq!(zero.fill_zeros(8), Err((ostd::Error::PageFault, 4)));
-    assert_eq!(
-        LAST_FAULT.lock().take(),
-        Some((NEXT, PageFaultErrorCode::WRITE))
-    );
     assert_eq!(zero.avail(), 4);
+    check_faults(1, write);
     assert_eq!(mapped.atomic_load::<u32>(), Ok(0));
+
+    // Fault on either word of the short-copy loop, on both loads and stores.
+    for prefix in [8, 16] {
+        let mut src = space.reader(NEXT - prefix, 32).unwrap();
+        let mut dst = space.writer(PAGE, 32).unwrap();
+        assert_eq!(
+            src.read_fallible(&mut dst),
+            Err((ostd::Error::PageFault, prefix))
+        );
+        check_faults(1, read);
+        let mut src = space.reader(PAGE, 32).unwrap();
+        let mut dst = space.writer(NEXT - prefix, 32).unwrap();
+        assert_eq!(
+            dst.write_fallible(&mut src),
+            Err((ostd::Error::PageFault, prefix))
+        );
+        check_faults(1, write);
+    }
 
     assert_eq!(
         word.atomic_compare_exchange(&mapped, 0u32, 1),
@@ -797,19 +857,49 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
         word.atomic_compare_exchange(&mapped, 1u32, 2),
         Err(ostd::Error::PageFault)
     );
-    assert_eq!(
-        LAST_FAULT.lock().take(),
-        Some((
-            NEXT - 4,
-            PageFaultErrorCode::PRESENT | PageFaultErrorCode::WRITE
-        ))
-    );
+    let protection = PageFaultErrorCode::PRESENT | PageFaultErrorCode::WRITE;
+    check_faults(1, Some((NEXT - 4, protection)));
     assert_eq!(mapped.atomic_load::<u32>(), Ok(1));
-    // One resolved write, five missing-page accesses and a write-protection fault.
-    assert_eq!(stats().kernel_faults - before, 7);
 
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     assert_eq!(unmap_pages(space, PAGE, 1), 1);
+
+    // Resume a copy after the first four bytes have already been stored.
+    map_frames(space, PAGE, &new_frames(1), rw());
+    *PENDING.lock() = Some((
+        space.clone(),
+        FrameAllocOptions::new().alloc_frame().unwrap().into(),
+    ));
+    check_short_stack_copy(space, NEXT);
+    check_faults(3, None);
+    assert!(PENDING.lock().is_some());
+    // With room again, the same write can supply the page and retry.
+    let mut writer = space.writer(NEXT - 4, 8).unwrap();
+    let mut reader = VmReader::from(&payload[..]);
+    assert_eq!(writer.write_fallible(&mut reader), Ok(8));
+    check_faults(1, write);
+    assert!(PENDING.lock().is_none());
+    assert_eq!((reader.remain(), writer.avail()), (0, 0));
+    for (addr, bytes) in [(NEXT - 4, [1, 2, 3, 4]), (NEXT, [5, 6, 7, 8])] {
+        let mapped = space.reader(addr, 4).unwrap();
+        assert_eq!(mapped.atomic_load::<u32>(), Ok(u32::from_ne_bytes(bytes)));
+    }
+    assert_eq!(unmap_pages(space, PAGE, 2), 2);
+
+    // A long string operation must report the entire completed prefix.
+    const PREFIX: usize = 64 * 1024;
+    map_frames(space, PAGE, &new_frames(PREFIX / PAGE_SIZE), rw());
+    let mut long = space.writer(PAGE, PREFIX + 1).unwrap();
+    assert_eq!(
+        long.fill_zeros(PREFIX + 1),
+        Err((ostd::Error::PageFault, PREFIX))
+    );
+    assert_eq!(long.avail(), 1);
+    check_faults(1, Some((PAGE + PREFIX, PageFaultErrorCode::WRITE)));
+    assert_eq!(
+        unmap_pages(space, PAGE, PREFIX / PAGE_SIZE),
+        PREFIX / PAGE_SIZE
+    );
     expect(
         "lazy user copy preserves partial progress and page metadata",
         drops.load(Ordering::Relaxed) == 1,
@@ -834,9 +924,11 @@ fn check_irq_activation(restore: &Arc<VmSpace>) {
     TlbFlushOp::for_all().perform_on_current();
     ostd::timer::register_callback_on_cpu(move || {
         if !SWITCHED.load(Ordering::Relaxed) {
-            next.upgrade()
-                .unwrap()
-                .activate(&ostd::irq::disable_local());
+            let space = next.upgrade().unwrap();
+            space.activate(&ostd::irq::disable_local());
+            // A synchronous fixup on the IRQ stack must preserve the callback.
+            let missing = space.reader(REGION_F, 4).unwrap();
+            assert_eq!(missing.atomic_load::<u32>(), Err(ostd::Error::PageFault));
             SWITCHED.store(true, Ordering::Release);
         }
     });

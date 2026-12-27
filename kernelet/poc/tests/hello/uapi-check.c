@@ -73,6 +73,9 @@ static void refused(int ret, int err, const char *what)
 	ok(ret < 0 && errno == err, what, how);
 }
 
+#define PT_KLET_SMAP 0x6b6c6574
+#define PT_KLET_FIXUPS 0x6b6c6575
+
 // Mandatory image features from `endovisor/kernelet.h`.
 enum {
 	KLET_BOOT_IRQ_STACK = 1U << 4,
@@ -81,6 +84,7 @@ enum {
 	KLET_BOOT_DIRECT_FPU = 1U << 14,
 	KLET_BOOT_BALLOON = 1U << 15,
 	KLET_BOOT_NO_VMA = 1U << 16,
+	KLET_BOOT_KERNEL_PAGE_FAULT = 1U << 18,
 };
 
 enum {
@@ -145,6 +149,14 @@ static void malformed_images(int sys_fd, const char *path)
 		OLD_FPU_ABI,
 		OLD_BALLOON_ABI,
 		OLD_VM_ABI,
+		OLD_KERNEL_FAULT_ABI,
+		MISSING_SMAP_TABLE,
+		SHORT_SMAP_RECORD,
+		SMAP_SITE_IN_DATA,
+		BAD_SMAP_SLOT,
+		SMAP_FILE_ALIAS,
+		SMAP_OVERLAP,
+		SHORT_FIXUP,
 		WRITABLE_RELOCATIONS,
 		BAD_LOCAL_START,
 		BAD_LOCAL_ALIGN,
@@ -179,6 +191,14 @@ static void malformed_images(int sys_fd, const char *path)
 		"image without the direct FPU contract",
 		"image without balloon services",
 		"image without the VMA-free page table contract",
+		"image without the kernel page fault upcall contract",
+		"missing SMAP program header",
+		"partial SMAP record",
+		"SMAP site in read-only data",
+		"SMAP site shifted by one byte",
+		"SMAP header naming a different copy of the table",
+		"SMAP sites sharing a slot",
+		"incomplete exception address pair",
 		"writable relocation table",
 		"unaligned CPU-local template",
 		"invalid CPU-local alignment",
@@ -196,7 +216,7 @@ static void malformed_images(int sys_fd, const char *path)
 	size_t null_dynamic = 0, image_end = 0, flags_dynamic = 0,
 	       rela_segment = 0;
 	size_t rela_size = 0, local_start = 0, local_align = 0;
-	size_t writable = 0;
+	size_t writable = 0, smap = 0, fixups = 0;
 	Elf64_Addr trailer = 0;
 	int image_fd = open(path, O_RDONLY | O_CLOEXEC), i;
 
@@ -221,6 +241,10 @@ static void malformed_images(int sys_fd, const char *path)
 		exit(1);
 	ph = (Elf64_Phdr *)(original + eh->e_phoff);
 	for (i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type == PT_KLET_SMAP)
+			smap = i;
+		if (ph[i].p_type == PT_KLET_FIXUPS)
+			fixups = i;
 		if (ph[i].p_type == PT_DYNAMIC)
 			dyn_off = ph[i].p_offset;
 		if (ph[i].p_type == PT_LOAD) {
@@ -234,7 +258,10 @@ static void malformed_images(int sys_fd, const char *path)
 				image_end = ph[i].p_vaddr + ph[i].p_memsz;
 		}
 	}
-	if (!dyn_off || !second_load || !writable)
+	if (!dyn_off || !second_load || !writable || !smap || !fixups ||
+	    ph[fixups].p_filesz < 16 ||
+	    ph[smap].p_filesz < 2 * sizeof(int32_t) ||
+	    ph[smap].p_offset > length - 2 * sizeof(int32_t))
 		exit(1);
 	for (size_t at = dyn_off; at <= length - sizeof(Elf64_Dyn);
 	     at += sizeof(Elf64_Dyn)) {
@@ -295,6 +322,8 @@ static void malformed_images(int sys_fd, const char *path)
 		int result, saved;
 		int expected = i == OLD_ABI_AT_END ? EPROTO : ENOEXEC;
 
+		if (sys_fd < 0 && (i < MISSING_SMAP_TABLE || i > SHORT_FIXUP))
+			continue;
 		memcpy(copy, original, length);
 		header = (Elf64_Ehdr *)copy;
 		segments = (Elf64_Phdr *)(copy + header->e_phoff);
@@ -369,7 +398,8 @@ static void malformed_images(int sys_fd, const char *path)
 		case OLD_GRANT_ABI:
 		case OLD_FPU_ABI:
 		case OLD_BALLOON_ABI:
-		case OLD_VM_ABI: {
+		case OLD_VM_ABI:
+		case OLD_KERNEL_FAULT_ABI: {
 			// Clear one mandatory bit in the entry's boot requirements.
 			static const Elf64_Word masks[] = {
 				[OLD_STACK_ABI] = KLET_BOOT_IRQ_STACK,
@@ -379,6 +409,8 @@ static void malformed_images(int sys_fd, const char *path)
 				[OLD_FPU_ABI] = KLET_BOOT_DIRECT_FPU,
 				[OLD_BALLOON_ABI] = KLET_BOOT_BALLOON,
 				[OLD_VM_ABI] = KLET_BOOT_NO_VMA,
+				[OLD_KERNEL_FAULT_ABI] =
+					KLET_BOOT_KERNEL_PAGE_FAULT,
 			};
 			size_t entry = ph[writable].p_offset + eh->e_entry -
 				       ph[writable].p_vaddr;
@@ -388,6 +420,49 @@ static void malformed_images(int sys_fd, const char *path)
 			*requirements &= ~masks[i];
 			break;
 		}
+		case MISSING_SMAP_TABLE:
+			segments[smap].p_type = PT_NULL;
+			break;
+		case SHORT_SMAP_RECORD:
+			segments[smap].p_filesz--;
+			segments[smap].p_memsz--;
+			break;
+		case SMAP_SITE_IN_DATA:
+			// A zero displacement points at the record itself.
+			memset(copy + ph[smap].p_offset, 0, sizeof(int32_t));
+			break;
+		case BAD_SMAP_SLOT:
+			(*(int32_t *)(copy + ph[smap].p_offset))++;
+			break;
+		case SMAP_FILE_ALIAS:
+			// Duplicate one record outside its load segment.
+			memcpy(copy + length, original + ph[smap].p_offset,
+			       sizeof(int32_t));
+			segments[smap].p_offset = length;
+			segments[smap].p_filesz = sizeof(int32_t);
+			segments[smap].p_memsz = sizeof(int32_t);
+			copy_length += sizeof(int32_t);
+			break;
+		case SMAP_OVERLAP: {
+			// Share the closing slot with the next opening slot.
+			enum { SITE_SIZE = 14, END_SLOT = 11 };
+			int32_t *records = (void *)(copy + ph[smap].p_offset);
+			size_t at = ph[rx].p_offset + ph[smap].p_vaddr +
+				    records[0] - ph[rx].p_vaddr;
+
+			if (at > length - END_SLOT - SITE_SIZE)
+				exit(1);
+			memcpy(copy + at + END_SLOT, original + at, SITE_SIZE);
+			records[1] =
+				records[0] + END_SLOT - (int)sizeof(*records);
+			segments[smap].p_filesz = 2 * sizeof(*records);
+			segments[smap].p_memsz = 2 * sizeof(*records);
+			break;
+		}
+		case SHORT_FIXUP:
+			segments[fixups].p_filesz -= sizeof(uint64_t);
+			segments[fixups].p_memsz -= sizeof(uint64_t);
+			break;
 		case BAD_LOCAL_START:
 			((Elf64_Rela *)(copy + local_start))->r_addend++;
 			break;
@@ -417,11 +492,22 @@ static void malformed_images(int sys_fd, const char *path)
 			segments[rela_segment].p_flags |= PF_W;
 			break;
 		}
-		reg.image_fd = memfd_create("bad-pie", MFD_CLOEXEC);
+		if (sys_fd < 0) {
+			snprintf(what, sizeof(what), "invalid-%d.image", i);
+			reg.image_fd =
+				open(what, O_CREAT | O_EXCL | O_WRONLY, 0600);
+		} else {
+			reg.image_fd = memfd_create("bad-pie", MFD_CLOEXEC);
+		}
 		if (reg.image_fd < 0 ||
 		    write(reg.image_fd, copy, copy_length) !=
 			    (ssize_t)copy_length)
 			exit(1);
+		if (sys_fd < 0) {
+			if (close(reg.image_fd))
+				exit(1);
+			continue;
+		}
 		snprintf(reg.name, sizeof(reg.name), "bad-pie-%d", i);
 		result = ioctl(sys_fd, KLET_KIND_REGISTER, &reg);
 		saved = errno;
@@ -1037,6 +1123,10 @@ int main(int argc, char **argv)
 	__u32 reason;
 
 	sandbox_who = "UAPI-CHECK";
+	if (argc == 3 && !strcmp(argv[1], "--emit-image-tests")) {
+		malformed_images(-1, argv[2]);
+		return 0;
+	}
 	if (argc != 3) {
 		sandbox_say("usage: uapi-check IMAGE LARGE_IMAGE");
 		return 2;

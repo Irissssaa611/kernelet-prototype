@@ -144,6 +144,12 @@ endef
 # The hello boot runs uapi-check, the endovisor UAPI's errors, first; then the
 # 100-line kernel with its console and log in files, which are shown after it.
 stage-hello: endovisor-module image $(HOLDER) $(BUILD)/uapi-check $(RUNTEST)
+	@set -eu; dir=$$(mktemp -d "$(BUILD)/.image-tests.XXXXXX"); \
+	  trap 'rm -f "$$dir"/invalid-*.image; rmdir "$$dir"' EXIT; \
+	  (cd "$$dir" && "$(abspath $(BUILD))/uapi-check" --emit-image-tests "$(abspath $(IMAGE))"); \
+	  for file in "$$dir"/invalid-*.image; do \
+	    python3 tools/check-image.py --expect-invalid "$$file"; \
+	  done
 	$(call stage_base,klet_test_hooks=1)
 	# Relink the same kernel with 512 KiB of extra data per carrier.
 	awk '/HIDDEN[[:space:]]*\([[:space:]]*__cpu_local_end[[:space:]]*=/ { print "        . += 512K;"; n++ } \
@@ -490,6 +496,7 @@ SWAP_IMG      := $(MEM_LOGDIR)/swap.img
 .PHONY: check-mem-log check-mem-r2 check-mem-perf check-mem-kill check-mem-kill-quiet
 
 stage-mem: endovisor-module image $(HOLDER) $(BUILD)/run-mem
+	python3 tools/check-image.py --check-access $(IMAGE)
 	$(call stage_base,$(MEM_MODPARAMS))
 	cp $(BUILD)/run-mem $(STAGE)/tests/10-mem
 	chmod +x $(STAGE)/tests/10-mem
@@ -883,7 +890,7 @@ check-probe-seccomp:
 	exit $$rc
 
 # uapi-check's checks, every one of which must pass (poc/tests/hello/uapi-check.c).
-UAPI_CHECKS := 148
+UAPI_CHECKS := 156
 # The probe ended by KLET_KILL: the sandbox is marked dying first, so the
 # return hook and the eviction sweep can both catch the spinning carrier.
 check-probe-klet-kill:
