@@ -101,11 +101,18 @@ struct carrier_event_hooks {
 	enum kernelet_irq_action (*on_kernel_return)(struct pt_regs *regs, unsigned long deny_mask);
 	// Redirect a fault in guest kernel text to the exit stub.
 	bool (*on_kernel_fault)(struct pt_regs *regs, int trapnr);
+	// IRQs off. Redirect the saved frame without invoking guest code.
+	bool (*on_kernel_page_fault)(struct pt_regs *regs, unsigned long address,
+				     unsigned long error_code);
 };
 
 /* include/linux/sched.h, inside struct task_struct */
 	struct carrier_event_hooks	*carrier_hooks;	/* NULL for every ordinary task */
 ```
+
+**A supervisor access to tenant memory.** After the SMAP check and before VMA lookup, Linux calls `on_kernel_page_fault` with hardware interrupts disabled. The carrier must be running guest code in image text with the tenant address space active. The address must be in user space, the error code may contain only the protection and write bits, the interrupted flags must have `IF` set, and the carrier's fault vector must be empty.
+
+On a recognized task or vCPU stack with enough room, the hook redirects the return to [vOSTD's page fault handler](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant). With less room it can only return to a registered recovery instruction. Linux continues its normal fault processing if the checks fail or the short-stack path finds no recovery entry.
 
 **A fault in guest kernel code.** When Linux finds no exception-table fixup for a synchronous fault, `on_kernel_fault` checks the interrupted instruction address and carrier state. For a fault in guest kernel text it redirects execution to the exit stub. Linux resets the carrier's user registers before the stub runs because a failed floating-point restore may have changed some registers. The endovisor then stops the sandbox.
 

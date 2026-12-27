@@ -202,7 +202,7 @@ The handler dispatches on the system call number, which is in `rax` by Linux's c
 
 The kernel never dereferences a user address. For `write` it must read `buf_len` bytes of the *program's* memory at `buf_addr`, so it asks the address space for a **reader** over that range; `reader` refuses a range outside user space, and refuses an address space that is not the one active on this processor, which is why piece 1's `activate` matters. `read_fallible` copies through the reader into a kernel buffer, wrapped as a `VmWriter`.
 
-A bad buffer ends in a panic, never in a stray access. Under vOSTD an unmapped page makes `read_fallible` return an error rather than fault; the kernel then calls `unwrap` on it and panics. On a machine, OSTD turns the page fault into that error only if the kernel has registered a page-fault handler, which this one has not, so OSTD panics in its fault handler instead. A kernelet's panic, like `poweroff`, ends only its sandbox.
+This kernel registers no page-fault handler. On both OSTD and vOSTD, a fault delivered to OSTD for an unmapped buffer therefore causes a panic before OSTD consults its exception table. A kernel that registers a handler can decline the fault and let the exception table turn it into a copy error. A kernelet's panic, like `poweroff`, ends only its sandbox.
 
 **What it asks of the machine:** a safe way to copy from a user address, which may be bad; a console; and power-off.
 
@@ -221,7 +221,7 @@ Here is everything the hundred-line kernel needs, with what OSTD does on a machi
 | `TaskOptions`, `Task::run`, `Task::current` | its own tasks, stacks and scheduler | OSTD's code, ported with small changes, on stacks the endovisor allocates for the kernelet's tasks (*Two stacks*; *Tasks and virtual CPUs*) |
 | `disable_preempt` | a per-processor count the scheduler checks | keep the count in the virtual CPU's record so only guest task switches are blocked (*Sharing a processor politely*) |
 | `UserMode::loop_with_until` | the processor's instruction for entering user mode, and its trap handlers | a carrier, a Linux task that enters user mode on the kernelet's behalf, with a patch to Linux that routes the system call back (*Carrier hooks* through *Into user mode and back*) |
-| `VmSpace::reader`, `read_fallible` | reads the user address; a fault goes to the trap handler, which needs a page-fault handler the kernel registers (this one registers none, so it panics) | copy through the active user address with `user_access` (*What vOSTD adds on top*) |
+| `VmSpace::reader`, `read_fallible` | reads the user address; a fault goes to the trap handler, which needs a page-fault handler the kernel registers (this one registers none, so it panics) | copy directly through the active user address in vOSTD (*What vOSTD adds on top*) |
 | `println!`, `poweroff` | the serial port; QEMU's exit port, or a halt | two calls into the host (*The kernelet ABI*) |
 
 <div class="recap">

@@ -223,7 +223,7 @@ void klet_svc_body(struct klet_svc_args *args)                /* runs on the Lin
 }
 ```
 
-For [`vm_alloc_page_tables`](tenant-memory-on-linux-page-tables.md#the-four-edits), the three arguments are the space ID, the virtual address and a flag used by the contention test. The [`user_access` service](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant) goes directly to `klet_user_access` on the kernelet stack.
+For [`vm_alloc_page_tables`](tenant-memory-on-linux-page-tables.md#the-four-edits), the three arguments are the space ID, the virtual address and a flag used by the contention test.
 
 The endovisor finds the calling carrier from Linux's `current` task and the hooks pointer in it: `klet_current_carrier()` is `container_of(current->carrier_hooks, struct klet_carrier, hooks)` (given a pointer to a field, `container_of` subtracts the field's offset to get the enclosing structure). No service takes a "which kernelet" argument, so a kernelet cannot claim to be another.
 

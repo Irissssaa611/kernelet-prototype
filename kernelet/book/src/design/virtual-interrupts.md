@@ -56,27 +56,13 @@ When the carrier is in kernelet code with virtual IRQs enabled and enough stack 
 *Simplified from `endovisor/irq_return.c`.*
 
 ```c
-static bool klet_can_redirect(struct klet_carrier *c, struct pt_regs *regs)
+static void klet_redirect(struct klet_carrier *c, struct pt_regs *regs)
 {
-	u64 limit, left;
-
-	if (!atomic_read(&c->vrec.pending) || klet_irq_off(c))
-		return false;
-	limit = READ_ONCE(c->vrec.stack_limit);
-	if (!limit || regs->sp < limit)
-		return false;
-	left = regs->sp - limit;
-	if (limit == (unsigned long)c->stack)
-		return left <= KLET_VCPU_STACK_SIZE &&
-		       left >= KLET_BOOT_UPCALL_HEADROOM;
-	return left <= KLET_TASK_STACK_SIZE && left >= KLET_UPCALL_HEADROOM;
-}
-
-static void klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs)
-{
-	WRITE_ONCE(c->vrec.dispatch, 1);
-	WRITE_ONCE(c->vrec.virq_ip, regs->ip);
+	c->upcall.ip = regs->ip;
+	c->upcall.flags = regs->flags;
+	c->upcall.irq_off = READ_ONCE(c->vrec.irq_off);
 	WRITE_ONCE(c->vrec.irq_off, KLET_IRQ_EXPLICIT);
+	regs->flags &= ~X86_EFLAGS_AC;
 	regs->ip = (unsigned long)c->inst->entry->virq_entry;
 }
 ```
@@ -95,7 +81,7 @@ Linux may schedule another task before the first upcall instruction.
 The [guest return check](../endovisor/carrier-scheduling.md#eligible-interrupt-returns) makes that scheduling decision
 before resuming the carrier, even when virtual interrupts are masked.
 
-The stub, in vOSTD's assembly, saves everything on the *current task's* kernelet stack, calls a Rust function, and returns to the interrupted instruction. It is assembly because it is entered between two arbitrary instructions and must put every general register and the flags back exactly.
+The assembly stub saves the general registers and entry flags on the interrupted stack. It calls a Rust function and resumes at the address that function returns. For an interrupt or a successful page fault retry, the stub restores the original AC bit from the carrier's record. For a failed copy it keeps AC clear and returns to the recovery instruction.
 
 Two build settings keep the stub short. The kernelet is built without vector instructions, so there is no vector state to save. The kernelet, like Linux, is compiled without a red zone, the 128 bytes below the stack pointer that user-mode code may use without moving it, so the stub may push below the interrupted `rsp`.
 
@@ -106,29 +92,42 @@ The excerpt is in Intel syntax, destination first, as Rust's `global_asm!` has i
 ```asm
 klet_virq_entry:
     lea rsp, [rsp - 8]       ; a slot for the interrupted instruction pointer (lea, not sub: sub would change the flags)
-    pushfq                   ; the flags, exactly as the interrupted code left them
+    pushfq                   ; entry flags with AC cleared by the carrier
     cld                      ; Rust requires the direction flag clear
-    push rax ... push r15    ; every general register but rsp
+    push rdi ... push r15    ; every general register but rsp
     mov rbp, rsp
+    mov rdi, rsp             ; pass the saved registers and flags
     and rsp, -16             ; align for the call
     call klet_virq_body      ; returns the instruction pointer to resume at
     mov rsp, rbp
     mov [rsp + 128], rax     ; into the slot: 15 registers and the flags (128 bytes) above rsp
-    pop r15 ... pop rax
+    pop r15 ... pop rdi
     popfq
-    ret                      ; to the interrupted instruction
+    ret                      ; resume or recover at the address returned by klet_virq_body
 ```
 
 ```rust
-extern "C" fn klet_virq_body() -> u64 {
+extern "C" fn klet_virq_body(saved: &mut UpcallFrame) -> u64 {
     let rec = vrec();
-    let ip = unsafe { read_volatile(rec.virq_ip.get()) } as usize;   // copied to this frame first: the record's field may be reused
-    assert!(IMAGE_TEXT_LO <= ip && ip < IMAGE_TEXT_HI);   // never resume at an address the host made up
+    let info = unsafe { rec.upcall.read_volatile() };
+    let ip = info.ip;
+    assert!(IMAGE_TEXT_LO <= ip && ip < IMAGE_TEXT_HI);
 
-    dispatch_irqs(rec, PrivilegeLevel::Kernel);
-
-    crate::task::preempt::cpu_local::unmask_without_delivery();
-    ip as u64
+    let resume = if info.vector != 0 {
+        unsafe {
+            (&raw mut (*rec.upcall).vector).write_volatile(0);
+            rec.irq_off.get().write_volatile(info.irq_off);
+        }
+        trap::handle_kernel_page_fault(saved.general, info)
+    } else {
+        dispatch_irqs(rec, PrivilegeLevel::Kernel);
+        crate::task::preempt::cpu_local::unmask_without_delivery();
+        ip
+    };
+    if resume == ip {
+        saved.flags |= info.flags & RFLAGS_AC;
+    }
+    resume as u64
 }
 
 extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
@@ -166,6 +165,10 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
 
 The check against the image's text range catches a bug in the endovisor's bookkeeping, so that a wrong address stops the kernelet instead of being jumped to. The host is trusted, so this is not a defense against it.
 
+The same entry thresholds apply to [kernel page faults](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant). With less room, a registered copy instruction goes straight to recovery.
+
+When delivering the fault, the carrier sets `vector` to 14. The stub copies the record to the interrupted stack, clears the vector and restores the previous virtual IRQ mask before invoking OSTD. A nested fault may then reuse the carrier's record. A fault in an IRQ callback uses the space below the callback's live frames and retains the IRQ mask.
+
 ### Where callbacks run
 
 Both the asynchronous stub and synchronous drains call `dispatch_irqs` with virtual IRQs masked. The stack switch checks whether the current stack pointer already lies on the vCPU stack. During bootstrap it does, so the handler continues below the live frames. After the first task switch, the bootstrap context never resumes. The switch saves the task stack pointer, loads `irq_stack_top`, calls `run_handlers` and restores the task stack pointer.
@@ -184,9 +187,9 @@ The scheduler drains pending interrupts before inspecting the run queue. It clea
 
 Two separate fields in the record stand for the two ways a kernel defers work. As on a machine, masking interrupts holds off the handler, and a preemption guard holds off only the task switch.
 
-- In `irq_off`, bit 31 masks interrupts explicitly during startup, an upcall or a local copy.
+- In `irq_off`, bit 31 masks interrupts explicitly during startup or an upcall.
   Bits 0–30 count live IRQ guards.
-  The endovisor can redirect execution only when the entire word is zero.
+  The endovisor delivers asynchronous interrupts only when the entire word is zero.
 - The low 31 bits of `preempt_info` count preemption guards, including those held by spin locks that disable preemption.
   A lock that disables virtual interrupts increments the guard count in `irq_off`.
   What a guard *means* is that no task switch happens on this virtual CPU while it is held.

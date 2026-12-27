@@ -77,8 +77,6 @@ pub struct Services {
     // ... console_write, console_read_byte, agent_xfer
     pub slice_yield: unsafe extern "C" fn(u64),
     pub(crate) tls_base: unsafe extern "C" fn() -> u64,
-    pub(crate) user_access:
-        unsafe extern "C" fn(addr: *mut u8, len: usize, op: UserAccessOp) -> AccessResult,
     pub(crate) mem_assign: unsafe extern "C" fn(*const MemoryRange, usize) -> i64,
     pub(crate) mem_reclaim: unsafe extern "C" fn() -> i64,
     pub(crate) typed_io: unsafe extern "C" fn(op: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64,
@@ -124,6 +122,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS
         | KLET_BOOT_NO_PKU | KLET_BOOT_SYSCALL_FRAME | KLET_BOOT_FIXED_GRANT
         | KLET_BOOT_DIRECT_FPU | KLET_BOOT_BALLOON | KLET_BOOT_NO_VMA
+        | KLET_BOOT_KERNEL_PAGE_FAULT
         | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
@@ -162,13 +161,14 @@ A user thread can change access permissions with `WRPKRU` without making a sysca
 The guest context has no field for these permissions, so the endovisor refuses to load when Linux enables them.
 Older endovisors reject the unknown bit at image registration.
 
-Registration also requires the following five bits. If any is missing, registration returns `ENOEXEC`.
+Registration also requires the following six bits. If any is missing, registration returns `ENOEXEC`.
 
 - Bit 7, `KLET_BOOT_SYSCALL_FRAME`, selects the syscall frame layout.
 - Bit 8, `KLET_BOOT_FIXED_GRANT`, identifies the [slot layout](#the-grant-and-the-direct-map).
 - Bit 14, `KLET_BOOT_DIRECT_FPU`, indicates that vOSTD saves and restores tenant FPU state directly.
 - Bit 15, `KLET_BOOT_BALLOON`, requires the additional boot fields and [memory services](#resizing-the-grant).
-- Bit 16, `KLET_BOOT_NO_VMA`, selects [tenant address spaces without VMAs](tenant-memory-on-linux-page-tables.md), the page-table services and `user_access`.
+- Bit 16, `KLET_BOOT_NO_VMA`, selects [tenant address spaces without VMAs](tenant-memory-on-linux-page-tables.md) and the page-table services.
+- Bit 18, `KLET_BOOT_KERNEL_PAGE_FAULT`, requires the service layout without a copy operation and [synchronous fault delivery](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant) through `virq_entry` when there is room for the handler. The loader applies the [SMAP alternatives and records copy recovery addresses](the-endovisor-uapi.md#the-image-format-and-its-requirements) before sharing code.
 
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.

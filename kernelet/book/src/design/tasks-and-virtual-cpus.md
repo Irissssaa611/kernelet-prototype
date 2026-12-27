@@ -73,7 +73,7 @@ struct klet_vcpu_rec {
 	u32 dispatch;           // a virtual IRQ batch is starting or running
 	u32 preempt_info;       /* OSTD's preemption word: guard count and need-preempt bit */
 	u32 irq_off;            // explicit mask and local IRQ guard count
-	u64 virq_ip;            /* where an upcall interrupted the kernelet: the next chapter */
+	struct klet_upcall *upcall; // Saved state for interrupts and kernel page faults.
 	u64 space;              /* the tenant address space this vCPU has activated: see tenant memory */
 	u64 stack_limit;        /* the bottom of the current task's kernelet stack */
 	u64 grant;              // host-issued time slice grant at byte 48
@@ -128,7 +128,8 @@ unsafe {
 
 A [static cell](../vostd/vcpu-local-state.md) declared by `cpu_local_cell!` lies at the record address plus 128 bytes plus its offset in the template.
 A host migration leaves that address valid.
-A guest kernel upcall also returns to the interrupted vCPU.
+A virtual IRQ callback also returns to the interrupted vCPU.
+A synchronous kernel page fault can block, so vOSTD copies the carrier's saved state onto the interrupted task before calling the fault handler.
 A guest scheduling point can change vCPUs, so vOSTD resolves a fresh address after such a point.
 
 A naturally aligned integer up to eight bytes needs one instruction to read or write its value on x86-64.

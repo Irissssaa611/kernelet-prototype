@@ -35,48 +35,36 @@ The root alone cannot do that, because Linux can [reclaim an empty L1 table](ten
 
 `VmSpace::reader` and `writer` check the user range and require the space to be active.
 The task must keep it active while using either handle.
-A copy passes the user virtual address to `user_access`, so the processor checks the same mapping that the tenant uses.
+vOSTD executes the access at the tenant virtual address, so the processor checks the same mapping that the tenant uses.
 
 <div class="background">
 
 **x86: supervisor-mode access prevention (SMAP).** With SMAP enabled, a supervisor data access to a user page normally faults.
-Linux can briefly permit the access around a specific instruction.
-An exception-table entry tells Linux where to resume if that instruction faults, so the code can close the access window and report the failure.
+`STAC` sets the AC flag to allow the access and `CLAC` clears it. Interrupt entry saves the old flags so the interrupted instruction can resume with the same permissions.
 
 </div>
 
-The endovisor brackets a copy (`rep movsb`), fill (`rep stosb`), atomic load or compare-and-exchange with that window.
-For copies and fills, the processor leaves the remaining byte count in `RCX`.
-The fixup reports the fault code separately because even zero is a valid code for a kernel read of a missing page.
+vOSTD uses scalar instructions for single-byte fills and short whole-word copies when no word crosses a page boundary.
+It records each faulting load and store in OSTD's exception table and counts a word only after its store completes.
+Other copies and fills, atomic loads and compare-and-exchanges use OSTD's x86 routines.
+The source type determines whether a copy can read tenant memory.
+vOSTD emits `LFENCE` before the direct call for a fallible source, an atomic load, or a compare-and-exchange.
+Copies from an infallible kernel source and fills only write tenant memory and use a three-byte no-op in its place.
+At each call site, `user_access!` reserves two three-byte SMAP slots around this instruction and the direct call.
+It emits a signed offset from the corresponding record in `.klet_smap` to the first slot.
+The distance stays constant across sandbox mappings.
 
-vOSTD limits each transfer to 64 KiB per call so a long copy returns to guest code regularly.
-It masks virtual interrupts around the service call. The guest fault handler runs after the service returns and the access window has closed.
+At [image registration](the-endovisor-uapi.md#the-image-format-and-its-requirements), the endovisor selects the instructions using the active `CR4.SMAP` bit. With SMAP enabled it writes `STAC` and `CLAC`. Otherwise it writes a three-byte no-op into each slot.
 
-*Unchanged from `vostd/src/arch/mm.rs`: part of `transfer`.*
+As with Linux's x86 `ALTERNATIVE` mechanism, all instances share the resulting code. Individual accesses need no feature test or host service.
 
-```rust
-        let result = with_irqs_masked(|| access_fn(offset, chunk));
-        let done = chunk - result.value;
-        left -= done;
-        if result.error_code == KLET_ACCESS_OK {
-            debug_assert_eq!(result.value, 0);
-            continue;
-        }
-        let flags = PageFaultErrorCode::from_bits_truncate(result.error_code);
-        let base = if flags.contains(PageFaultErrorCode::WRITE) {
-            dst
-        } else {
-            src
-        };
-        if !fault::handle(base + offset + done, flags) {
-            return left;
-        }
-```
+Linux passes the fault address and error code to the [carrier hook](carrier-hooks.md). For an eligible fault with enough stack space, the endovisor saves the interrupted instruction pointer and flags, clears AC and redirects the return to the [upcall stub](virtual-interrupts.md#the-upcall). The guest can receive a synchronous fault even while virtual interrupts are masked.
 
-For example, suppose a copy starts 16 bytes before the end of a readable page and the next page is missing.
-The first call copies 16 bytes. If the kernel proper supplies the missing page, the loop resumes at byte 16.
-If the handler is absent or declines the fault, the caller learns how many bytes remain.
-An atomic operation retries the whole word after a handled fault.
+vOSTD builds a trap frame and calls OSTD's `handle_user_page_fault`. If the registered handler supplies the page, the stub restores the interrupted AC bit and retries the instruction. If the handler declines, OSTD looks up the instruction in its exception table and resumes at the recovery address with AC clear. A missing handler or an unresolved fault outside the table causes a guest panic.
+
+The linker places OSTD's address pairs in each sandbox's relocated data. The endovisor keeps an immutable view of the same pairs from the image's relocation records. When there is too little room for a handler, it clears AC and resumes at the matching recovery address without consuming more guest stack space. The caller receives a copy error with the completed prefix.
+
+For example, copy 256 bytes into a fully writable buffer from a source that starts 16 bytes before a missing page. This exceeds the 192-byte scalar limit. After copying 16 bytes, `rep movsb` faults with both pointers advanced and 240 bytes left in `RCX`. A retry continues at byte 16. On recovery the native routine returns 240, so the caller can report 16 bytes copied.
 
 ## Who holds the frame
 
