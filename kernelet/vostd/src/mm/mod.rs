@@ -4,6 +4,7 @@
 
 pub(crate) mod backend;
 pub mod dma;
+#[path = "../../../../ostd/src/mm/fault/mod.rs"]
 pub mod fault;
 pub mod frame;
 pub mod heap;
@@ -30,7 +31,7 @@ pub use self::{
     page_prop::{CachePolicy, PageFlags, PageProperty},
     vm_space::{Cursor, CursorMut, VmQueriedItem, VmSpace},
 };
-use crate::arch::mm::PagingConsts;
+use crate::arch::mm::{PagingConsts, memcpy_from_kernel};
 
 /// Virtual addresses.
 pub type Vaddr = usize;

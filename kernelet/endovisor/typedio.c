@@ -237,20 +237,26 @@ int tio_c_copy_to(struct klet_inst *inst, u64 dst, const void *src, size_t len)
 	return copy_to_kernel_nofault((void *)dst, src, len);
 }
 
-// Copies tenant memory with the same no-VMA fault fixup as vOSTD user_access.
+// Return partial progress and the x86 fault code to the pipe endpoint.
 // The Rust adapter bounds the user range and retains the reserved host range.
 size_t tio_c_pipe_tenant_copy(u64 host, u64 user, size_t len, bool write,
 			      u64 *fault)
 {
-	struct klet_user_access_op op = {
-		.kind = KLET_ACCESS_COPY,
-		.src = (const void *)(write ? user : host),
-	};
-	struct klet_access_result result =
-		klet_user_access((void *)(write ? host : user), len, op);
+	u64 dst = write ? host : user, src = write ? user : host;
+	u64 error = U64_MAX;
+	size_t left = len;
 
-	*fault = result.error_code;
-	return len - result.value;
+	pagefault_disable();
+	__uaccess_begin_nospec();
+	asm volatile("1: rep movsb\n2:\n" _ASM_EXTABLE_TYPE(
+			     1b, 2b, EX_TYPE_KERNELET_UACCESS)
+		     : "+D"(dst), "+S"(src), "+c"(left), "+d"(error)
+		     :
+		     : "memory");
+	__uaccess_end();
+	pagefault_enable();
+	*fault = error;
+	return len - left;
 }
 
 // The routing lock is separate from inst->lock, whose legacy callers need not

@@ -53,6 +53,7 @@ const KLET_BOOT_FIXED_GRANT: u32 = 1 << 8;
 const KLET_BOOT_DIRECT_FPU: u32 = 1 << 14;
 const KLET_BOOT_BALLOON: u32 = 1 << 15;
 const KLET_BOOT_NO_VMA: u32 = 1 << 16;
+const KLET_BOOT_KERNEL_PAGE_FAULT: u32 = 1 << 18;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -150,8 +151,8 @@ pub struct SpaceRec {
 }
 
 /// Counters of the memory paths, mirroring `struct klet_mem_stats`.
-/// vOSTD counts leaf edits, unmap batches, and kernel-copy faults; the
-/// endovisor counts user faults and remaining services. Read through
+/// vOSTD counts leaf edits and unmap batches. The endovisor counts
+/// faults and remaining services. Read through
 /// [`crate::klet`] for tests only; a kernel proper never needs them.
 #[repr(C)]
 #[derive(Debug)]
@@ -170,29 +171,6 @@ pub struct MemStats {
     pub wait_sleeps: AtomicU64,
     pub wakes: AtomicU64,
     pub spaces: AtomicU64,
-}
-
-/// Operation and operands for `user_access`, matching `struct klet_user_access_op`.
-#[expect(dead_code, reason = "Only the endovisor reads the operands")]
-#[repr(C, u32)]
-#[derive(Clone, Copy)]
-pub(crate) enum UserAccessOp {
-    Copy(*const u8) = 0,
-    Set(u8) = 1,
-    AtomicLoad = 2,
-    AtomicCmpxchg { old: u32, new: u32 } = 3,
-}
-
-/// Sentinel `AccessResult::error_code` distinguishing success from a zero page fault.
-pub(crate) const KLET_ACCESS_OK: usize = usize::MAX;
-
-/// Result of one x86 user access, matching `struct klet_access_result`.
-#[repr(C)]
-pub(crate) struct AccessResult {
-    /// Bytes remaining or the word observed by an atomic access.
-    pub value: usize,
-    /// Hardware page fault error code, or [`KLET_ACCESS_OK`] on success.
-    pub error_code: usize,
 }
 
 /// The host functions the kernelet may call.
@@ -265,9 +243,6 @@ pub struct Services {
     ///
     /// Returns the FS base and stores the GS base in [`VcpuRec::tls_gs`].
     pub(crate) tls_base: unsafe extern "C" fn() -> u64,
-    /// Copies or fills `len` bytes at `addr`, or atomically accesses one aligned `u32`.
-    pub(crate) user_access:
-        unsafe extern "C" fn(addr: *mut u8, len: usize, op: UserAccessOp) -> AccessResult,
     /// Maps ranges in array order, from high to low addresses within each.
     /// Stops at the first failure and returns the number of pages mapped,
     /// or a negative error if none were mapped. Never sleeps.
@@ -291,7 +266,7 @@ pub struct EntryTable {
     pub kernelet_entry: unsafe extern "C" fn(boot: *const BootArgs, svc: *const Services),
     /// The entry point of virtual CPU `id` (OSTD's application-processor entry).
     pub vcpu_entry: unsafe extern "C" fn(id: u64),
-    /// The virtual-interrupt stub. The endovisor points an interrupted
+    /// The virtual IRQ and kernel page fault entry. The host points an interrupted
     /// instruction pointer here; the stub is never called.
     pub virq_entry: unsafe extern "C" fn(),
     /// Maximum vCPU count supported by this image.
@@ -307,6 +282,21 @@ pub struct EntryTable {
 // SAFETY: the table is read-only after link time and contains only function
 // pointers, template bounds and integers.
 unsafe impl Sync for EntryTable {}
+
+/// A carrier's saved state for an IRQ or a synchronous exception.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Upcall {
+    pub ip: usize,
+    pub flags: usize,
+    pub addr: usize,
+    pub error_code: usize,
+    pub sp: usize,
+    pub irq_off: u32,
+    pub cs: u16,
+    pub ss: u16,
+    pub vector: u32,
+}
 
 /// One virtual CPU's record, embedded in its carrier.
 ///
@@ -331,8 +321,8 @@ pub struct VcpuRec {
     pub irq_off: UnsafeCell<u32>,
     /// Set when the latest user bases still belong to the carrier.
     pub(crate) tls_live: AtomicU32,
-    /// Where the endovisor interrupted the kernelet, for `virq_entry`.
-    pub virq_ip: UnsafeCell<u64>,
+    /// Valid for the carrier's lifetime. Only accessed with upcalls masked.
+    pub(crate) upcall: *mut Upcall,
     /// The address space this vCPU has activated: a space id, or 0 for none.
     /// Published after `vm_activate` switches the carrier's address space.
     /// Checked again by the endovisor on the way to user mode.
@@ -374,16 +364,12 @@ pub struct VcpuRec {
 unsafe impl Sync for VcpuRec {}
 
 const _: () = {
-    assert!(core::mem::offset_of!(Services, typed_io) == 208);
+    assert!(core::mem::offset_of!(Services, typed_io) == 200);
     assert!(core::mem::offset_of!(BootArgs, typed_io_irq_lines) == 256);
-
-    assert!(core::mem::size_of::<UserAccessOp>() == 16);
-    assert!(core::mem::size_of::<AccessResult>() == 16);
-    assert!(core::mem::offset_of!(AccessResult, value) == 0);
-    assert!(core::mem::offset_of!(AccessResult, error_code) == 8);
     assert!(core::mem::offset_of!(VcpuRec, grant) == 48);
     assert!(core::mem::offset_of!(VcpuRec, pending) == 64);
     assert!(core::mem::offset_of!(VcpuRec, irq_stack_top) == 96);
+    assert!(core::mem::size_of::<Upcall>() == 56);
     assert!(core::mem::size_of::<VcpuRec>() == 128);
 };
 
@@ -425,6 +411,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_DIRECT_FPU
         | KLET_BOOT_BALLOON
         | KLET_BOOT_NO_VMA
+        | KLET_BOOT_KERNEL_PAGE_FAULT
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

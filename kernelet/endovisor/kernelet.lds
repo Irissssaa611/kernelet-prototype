@@ -14,6 +14,8 @@ PHDRS
     rodata PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
     dynamic PT_DYNAMIC FLAGS(6);
+    smap 0x6b6c6574 FLAGS(4); /* PT_KLET_SMAP */
+    fixups 0x6b6c6575 FLAGS(4); /* PT_KLET_FIXUPS */
 }
 
 SECTIONS
@@ -29,6 +31,7 @@ SECTIONS
     } :text
 
     . = ALIGN(4096);
+    .klet_smap : ALIGN(4) { KEEP(*(.klet_smap)) } :rodata :smap
     .rodata : { *(.rodata .rodata.*) } :rodata
     /* A single freestanding image needs only the static FDE lookup backend. */
     .eh_frame : {
@@ -47,6 +50,12 @@ SECTIONS
     .data.rel.ro : { *(.data.rel.ro .data.rel.ro.*) } :data
     .dynamic : { *(.dynamic) } :data :dynamic
     .got : { *(.got .got.*) } :data
+    /* OSTD's absolute exception addresses need per-instance relocations. */
+    .klet_fixups : ALIGN(8) {
+        HIDDEN(__ex_table = .);
+        KEEP(*(.klet_ex_table .ex_table))
+        HIDDEN(__ex_table_end = .);
+    } :data :fixups
     .data : {
         *(.data .data.*)
         . = ALIGN(8);

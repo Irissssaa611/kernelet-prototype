@@ -208,6 +208,7 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 
 	/* The kernelet's own view of this virtual CPU. */
 	c->vrec.vcpu_id = vcpu;
+	c->vrec.upcall = &c->upcall;
 	c->vrec.nr_vcpus = inst->nr_vcpus;
 	atomic_set(&c->vrec.pending, 0);
 	/*
@@ -1685,7 +1686,7 @@ static bool klet_on_kernel_fault(struct pt_regs *regs, int trapnr)
 	}
 	c->killed_in = "a guest kernel fault";
 	c->evicted = true;
-	regs->ip = (unsigned long)klet_exit_stub;
+	klet_redirect_to_exit(regs);
 	return true;
 }
 
@@ -1694,6 +1695,7 @@ const struct carrier_event_hooks klet_carrier_hooks = {
 	.on_syscall = klet_on_syscall_slow,
 	.on_resume = klet_on_resume,
 	.on_user_fault = klet_on_user_fault,
+	.on_kernel_page_fault = klet_on_kernel_page_fault,
 	.on_kernel_return = klet_on_kernel_return,
 };
 
@@ -2336,7 +2338,6 @@ const struct klet_services klet_services = {
 	.agent_xfer = klet_svc_agent_xfer,
 	.slice_yield = klet_svc_slice_yield,
 	.tls_base = klet_svc_tls_base,
-	.user_access = klet_user_access,
 	.mem_assign = klet_svc_mem_assign,
 	.mem_reclaim = klet_svc_mem_reclaim,
 	.typed_io = klet_svc_typed_io,

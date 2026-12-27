@@ -8,6 +8,7 @@
 // `e_entry` names the `kernelet_entry_table` object, not executable startup code.
 // No image code runs while registering or mapping the image.
 
+#include <linux/bitmap.h>
 #include <linux/elf.h>
 #include <linux/mm.h>
 #include <linux/overflow.h>
@@ -16,9 +17,15 @@
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 
+#include <asm/nops.h>
 #include <asm/set_memory.h>
+#include <asm/special_insns.h>
 
 #include "kernelet.h"
+
+// OS-specific program headers emitted by `kernelet.lds`.
+#define PT_KLET_SMAP 0x6b6c6574
+#define PT_KLET_FIXUPS 0x6b6c6575
 
 // Values specified by the ELF ABI but absent from Linux's exported ELF header.
 #ifndef DT_GNU_HASH
@@ -116,7 +123,8 @@ static int klet_image_sections(const void *buf, size_t len,
 
 // Record load segments and copy their file contents into the zeroed template.
 static int klet_image_layout(struct klet_kind *kind, const void *buf,
-			     size_t len, Elf64_Phdr *dynamic)
+			     size_t len, Elf64_Phdr *dynamic, Elf64_Phdr *smap,
+			     Elf64_Phdr *fixups)
 {
 	const Elf64_Ehdr *eh = buf;
 	const Elf64_Phdr *ph;
@@ -142,6 +150,20 @@ static int klet_image_layout(struct klet_kind *kind, const void *buf,
 		const Elf64_Phdr *p = &ph[i];
 		struct klet_image_segment *seg;
 
+		if (p->p_type == PT_KLET_SMAP || p->p_type == PT_KLET_FIXUPS) {
+			bool access = p->p_type == PT_KLET_SMAP;
+			Elf64_Phdr *table = access ? smap : fixups;
+			size_t align = access ? sizeof(s32) : sizeof(u64);
+
+			if (table->p_type || p->p_flags != PF_R ||
+			    p->p_filesz != p->p_memsz ||
+			    !IS_ALIGNED(p->p_filesz, align) ||
+			    !IS_ALIGNED(p->p_vaddr, align) ||
+			    !klet_image_range(p->p_offset, p->p_filesz, len))
+				return -ENOEXEC;
+			*table = *p;
+			continue;
+		}
 		if (p->p_type == PT_DYNAMIC) {
 			if (++dynamics != 1 || p->p_filesz != p->p_memsz ||
 			    !p->p_filesz || p->p_filesz % sizeof(Elf64_Dyn) ||
@@ -173,6 +195,7 @@ static int klet_image_layout(struct klet_kind *kind, const void *buf,
 			return -ENOEXEC;
 		seg = &kind->segments[kind->nr_segments++];
 		seg->offset = p->p_vaddr;
+		seg->file_offset = p->p_offset;
 		seg->filesz = p->p_filesz;
 		seg->memsz = p->p_memsz;
 		seg->flags = p->p_flags;
@@ -190,7 +213,7 @@ static int klet_image_layout(struct klet_kind *kind, const void *buf,
 			kind->text_size += PAGE_ALIGN(p->p_memsz);
 		}
 	}
-	if (!executable || !writable || dynamics != 1)
+	if (!executable || !writable || dynamics != 1 || !smap->p_type)
 		return -ENOEXEC;
 	kind->image_size = end;
 	kind->nr_pages = end >> PAGE_SHIFT;
@@ -373,7 +396,8 @@ static int klet_image_entry(struct klet_kind *kind)
 {
 	const u32 required = KLET_BOOT_IRQ_STACK | KLET_BOOT_SYSCALL_FRAME |
 			     KLET_BOOT_FIXED_GRANT | KLET_BOOT_DIRECT_FPU |
-			     KLET_BOOT_BALLOON | KLET_BOOT_NO_VMA;
+			     KLET_BOOT_BALLOON | KLET_BOOT_NO_VMA |
+			     KLET_BOOT_KERNEL_PAGE_FAULT;
 	const u32 supported = required | KLET_BOOT_PLATFORM_REQUIREMENTS |
 			      KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT |
 			      KLET_BOOT_DEFER_TLS;
@@ -431,20 +455,131 @@ static int klet_image_entry(struct klet_kind *kind)
 	return klet_image_cpu_local(kind);
 }
 
+// The auxiliary header must describe the same bytes as its load segment.
+static bool klet_table_in_segment(const struct klet_kind *kind,
+				  const Elf64_Phdr *ph, u32 flags)
+{
+	const struct klet_image_segment *seg =
+		klet_image_segment(kind, ph->p_vaddr, ph->p_filesz);
+
+	return seg && seg->flags == flags &&
+	       klet_image_range(ph->p_vaddr - seg->offset, ph->p_filesz,
+				seg->filesz) &&
+	       ph->p_offset == seg->file_offset + (ph->p_vaddr - seg->offset);
+}
+
+// Use the sorted relocations as an immutable view of OSTD's exception table.
+// Bound the lookup on the fault path, where hardware IRQs are disabled.
+static int klet_image_fixups(struct klet_kind *kind, const Elf64_Phdr *ph,
+			     const struct klet_image_segment *text)
+{
+	unsigned int i, first, words = ph->p_filesz / sizeof(u64);
+
+	if (!ph->p_filesz)
+		return 0;
+	if (!klet_table_in_segment(kind, ph, PF_R | PF_W) ||
+	    ph->p_filesz % (2 * sizeof(u64)) || ph->p_filesz > PAGE_SIZE)
+		return -ENOEXEC;
+	for (first = 0; first < kind->nr_relocs; first++)
+		if (kind->relocs[first].offset >= ph->p_vaddr)
+			break;
+	if (words > kind->nr_relocs - first)
+		return -ENOEXEC;
+	for (i = 0; i < words; i++) {
+		const struct klet_image_reloc *r = &kind->relocs[first + i];
+
+		if (r->offset != ph->p_vaddr + i * sizeof(u64) ||
+		    r->addend - text->offset >= text->filesz)
+			return -ENOEXEC;
+	}
+	kind->first_fixup = first;
+	kind->nr_fixups = words / 2;
+	return 0;
+}
+
+// The x86 access sequence emitted by vOSTD's `user_access!`.
+struct klet_smap_site {
+	u8 begin[3];
+	u8 barrier[3];
+	u8 call;
+	s32 displacement;
+	u8 end[3];
+} __packed;
+
+// Apply both alternatives to the unshared template before any executable
+// mapping exists. Linux pins `CR4.SMAP` across carrier migrations.
+static int klet_image_apply_smap(struct klet_kind *kind, const Elf64_Phdr *ph,
+				 const struct klet_image_segment *text)
+{
+	static const u8 stac[] = { 0x0f, 0x01, 0xcb };
+	static const u8 clac[] = { 0x0f, 0x01, 0xca };
+	static const u8 nop[] = { BYTES_NOP3 };
+	static const u8 slot[] = { 0x90, 0x90, 0x90 };
+	static const u8 lfence[] = { 0x0f, 0xae, 0xe8 };
+	unsigned long *used __free(kvfree) = NULL;
+	bool enabled = __read_cr4() & X86_CR4_SMAP;
+	u64 pos;
+
+	if (!ph->p_filesz)
+		return 0;
+	if (!klet_table_in_segment(kind, ph, PF_R))
+		return -ENOEXEC;
+	used = kvcalloc(BITS_TO_LONGS(text->filesz), sizeof(*used), GFP_KERNEL);
+	if (!used)
+		return -ENOMEM;
+	for (pos = ph->p_vaddr; pos < ph->p_vaddr + ph->p_filesz;
+	     pos += sizeof(s32)) {
+		const s32 *record = (const void *)(kind->image + pos);
+		u64 offset = pos + *record;
+		u64 start = offset - text->offset;
+		struct klet_smap_site *site;
+		u64 target;
+
+		if (!klet_image_range(start, sizeof(*site), text->filesz) ||
+		    find_next_bit(used, start + sizeof(*site), start) <
+			    start + sizeof(*site))
+			return -ENOEXEC;
+		bitmap_set(used, start, sizeof(*site));
+		site = (void *)(kind->image + offset);
+		target = offset + offsetof(struct klet_smap_site, end) +
+			 site->displacement;
+		if (memcmp(site->begin, slot, sizeof(slot)) ||
+		    (memcmp(site->barrier, lfence, sizeof(lfence)) &&
+		     memcmp(site->barrier, nop, sizeof(nop))) ||
+		    site->call != 0xe8 ||
+		    target - text->offset >= text->filesz ||
+		    memcmp(site->end, slot, sizeof(slot)))
+			return -ENOEXEC;
+		memcpy(site->begin, enabled ? stac : nop, sizeof(site->begin));
+		memcpy(site->end, enabled ? clac : nop, sizeof(site->end));
+	}
+	pr_info("kernelet: SMAP %s, applied %llu user access alternatives\n",
+		enabled ? "on" : "off", ph->p_filesz / sizeof(s32));
+	return 0;
+}
+
 // Validate a PIE and allocate immutable backing pages for the kind's lifetime.
 int klet_image_load(struct klet_kind *kind, const void *buf, size_t len)
 {
-	Elf64_Phdr dynamic = {};
+	Elf64_Phdr dynamic = {}, smap = {}, fixups = {};
+	const struct klet_image_segment *text;
 	unsigned int i, j;
 	int err;
 
-	err = klet_image_layout(kind, buf, len, &dynamic);
+	err = klet_image_layout(kind, buf, len, &dynamic, &smap, &fixups);
 	if (err)
 		goto fail;
 	err = klet_image_dynamic(kind, &dynamic);
 	if (err)
 		goto fail;
 	err = klet_image_entry(kind);
+	if (err)
+		goto fail;
+	text = klet_image_segment(kind, kind->text_lo, 1);
+	err = klet_image_fixups(kind, &fixups, text);
+	if (err)
+		goto fail;
+	err = klet_image_apply_smap(kind, &smap, text);
 	if (err)
 		goto fail;
 	kind->shared_pages = kvcalloc(kind->nr_pages,

@@ -50,7 +50,7 @@ pub(crate) use self::{
     page_prop::{PageTableFlags, PrivilegedPageFlags},
     page_table::PageTable,
 };
-use crate::arch::mm::PagingConsts;
+use crate::arch::mm::{__memcpy_fallible as memcpy_from_kernel, PagingConsts};
 
 /// Virtual addresses.
 pub type Vaddr = usize;

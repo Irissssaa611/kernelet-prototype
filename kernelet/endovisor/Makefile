@@ -12,7 +12,7 @@ include $(KLET_ROOT)/typedio/abi.mk
 ccflags-y += -I$(TYPEDIO_INCLUDE)
 obj-m += endovisor.o
 
-endovisor-y := main.o image.o sandbox.o balloon.o agent_channel.o carrier.o space.o usercopy.o evict.o irq_return.o watch.o sched.o slice.o switch.o
+endovisor-y := main.o image.o sandbox.o balloon.o agent_channel.o carrier.o space.o evict.o irq_return.o watch.o sched.o slice.o switch.o
 
 # objtool does not understand a function that returns on a different stack
 # than it was called on.

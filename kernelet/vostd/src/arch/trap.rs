@@ -8,7 +8,8 @@ use core::{
     pin::Pin,
 };
 
-use super::cpu::context::GeneralRegs;
+use super::cpu::context::{CpuException, GeneralRegs};
+use crate::{abi::Upcall, mm::fault};
 
 /// Linux x86-64 user code and data selectors used by the carrier.
 pub const USER_CS_VALUE: usize = 0x33;
@@ -31,6 +32,33 @@ pub struct TrapFrame {
     pub rflags: usize,
     pub rsp: usize,
     pub ss: usize,
+}
+
+impl fault::TrapFrameApi for TrapFrame {
+    fn set_instruction_pointer(&mut self, ip: usize) {
+        self.rip = ip;
+    }
+
+    fn instruction_pointer(&self) -> usize {
+        self.rip
+    }
+}
+
+/// The interrupted task owns this frame even if resolving the fault blocks.
+pub(crate) fn handle_kernel_page_fault(general: GeneralRegs, info: Upcall) -> usize {
+    let mut frame = TrapFrame {
+        general,
+        trap_num: info.vector as usize,
+        error_code: info.error_code,
+        rip: info.ip,
+        cs: info.cs as usize,
+        rflags: info.flags,
+        rsp: info.sp,
+        ss: info.ss as usize,
+    };
+    let exception = CpuException::new(frame.trap_num, frame.error_code, info.addr).unwrap();
+    fault::handle_user_page_fault(&mut frame, &exception, info.addr);
+    frame.rip
 }
 
 /// The portion of Linux x86-64 `pt_regs` used during a syscall.

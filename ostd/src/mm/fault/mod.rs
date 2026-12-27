@@ -38,6 +38,10 @@ pub fn inject_user_page_fault_handler(handler: UserPageFaultHandler) {
     USER_PAGE_FAULT_HANDLER.call_once(|| handler);
 }
 
+pub(crate) fn user_page_fault_handler() -> Option<UserPageFaultHandler> {
+    USER_PAGE_FAULT_HANDLER.get().copied()
+}
+
 /// The common interface that every CPU architecture-specific [`TrapFrame`] implements.
 pub(crate) trait TrapFrameApi {
     /// Sets the instruction pointer.
@@ -62,9 +66,7 @@ pub(crate) fn handle_user_page_fault(
         );
     }
 
-    let handler = USER_PAGE_FAULT_HANDLER
-        .get()
-        .expect("a page fault handler is missing");
+    let handler = user_page_fault_handler().expect("a page fault handler is missing");
 
     let res = handler(exception);
     // Copying bytes by bytes can recover directly

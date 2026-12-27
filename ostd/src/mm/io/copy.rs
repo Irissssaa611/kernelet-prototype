@@ -165,14 +165,13 @@ unsafe impl Memcpy<Fallible> for Infallible {
     }
 }
 
-// SAFETY: Delegates to `__memcpy_fallible`,
-// which handles page faults when copying from infallible to fallible memory.
+// SAFETY: The source is infallible and the copy handles destination faults.
 unsafe impl Memcpy<Infallible> for Fallible {
     type Result = usize;
 
     unsafe fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> usize {
         // SAFETY: The safety is upheld by the caller.
-        let failed_bytes = unsafe { __memcpy_fallible(dst, src, len) };
+        let failed_bytes = unsafe { crate::mm::memcpy_from_kernel(dst, src, len) };
         len - failed_bytes
     }
 }

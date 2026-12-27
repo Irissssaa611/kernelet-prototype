@@ -30,6 +30,7 @@
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/wait.h>
+#include <asm/ptrace.h>
 
 #include "uapi/endovisor.h"
 
@@ -60,6 +61,7 @@ enum klet_grant_kind {
 #define KLET_BOOT_DIRECT_FPU BIT(14)
 #define KLET_BOOT_BALLOON BIT(15)
 #define KLET_BOOT_NO_VMA BIT(16)
+#define KLET_BOOT_KERNEL_PAGE_FAULT BIT(18)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
 	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
@@ -90,8 +92,8 @@ struct klet_space_rec {
 	u64 lock[KLET_SPACE_LOCK_WORDS];
 };
 
-// vOSTD counts leaf edits, unmap batches, and kernel-copy faults;
-// the endovisor counts user faults and remaining services.
+// vOSTD counts leaf edits and unmap batches.
+// The endovisor counts faults and remaining services.
 struct klet_mem_stats {
 	atomic64_t faults;
 	atomic64_t mkwrites; // Write protection faults
@@ -183,6 +185,15 @@ struct klet_user_ctx {
 	u16 fsindex, gsindex;
 } __aligned(16);
 
+// The carrier owns this snapshot until the guest restores `irq_off`.
+struct klet_upcall {
+	u64 ip, flags;
+	u64 addr, error_code, sp;
+	u32 irq_off;
+	u16 cs, ss;
+	u32 vector; // Zero for an asynchronous interrupt.
+};
+
 // Shared between the carrier and its guest virtual CPU.
 struct klet_vcpu_rec {
 	u32 vcpu_id;
@@ -195,7 +206,7 @@ struct klet_vcpu_rec {
 	u32 irq_off;
 	// 1 while the carrier owns both bases. The guest clears it on import.
 	u32 tls_live;
-	u64 virq_ip;
+	struct klet_upcall *upcall;
 	/*
 	 * The address space this vCPU has activated: a space id, 0 for none.
 	 * Published by vm_activate after the carrier switches to that mm.
@@ -239,36 +250,6 @@ struct klet_vcpu_rec {
 #define KLET_VIRQ_CONSOLE (1u << 3)
 #define KLET_VIRQ_BALLOON (1u << 4)
 
-// Mirror of vOSTD's `UserAccessOp`. Both words travel in registers.
-struct klet_user_access_op {
-	enum {
-		KLET_ACCESS_COPY = 0,
-		KLET_ACCESS_SET = 1,
-		KLET_ACCESS_ATOMIC_LOAD = 2,
-		KLET_ACCESS_ATOMIC_CMPXCHG = 3,
-	} kind;
-	union {
-		const void *src;
-		u8 byte;
-		struct {
-			u32 old;
-			u32 new_value;
-		};
-	};
-};
-
-// Sentinel `error_code` distinguishing success from a zero page-fault code.
-#define KLET_ACCESS_OK (~0UL)
-
-// The x86-64 ABI returns these words in AX and DX.
-struct klet_access_result {
-	unsigned long value; // Bytes left or the observed word.
-	unsigned long error_code; // Page fault error code, or `KLET_ACCESS_OK`.
-};
-
-struct klet_access_result klet_user_access(void *addr, unsigned long len,
-					   struct klet_user_access_op op);
-
 struct klet_services {
 	u64 abi_version;
 	void (*log_write)(const char *ptr, u64 len);
@@ -298,14 +279,13 @@ struct klet_services {
 	s64 (*agent_xfer)(u64 channel, u64 send, void *buf, u64 size);
 	void (*slice_yield)(u64 grant);
 	u64 (*tls_base)(void);
-	typeof(klet_user_access) *user_access;
 	s64 (*mem_assign)(const struct kernelet_range *ranges, u64 nr);
 	s64 (*mem_reclaim)(void);
 	s64 (*typed_io)(u64 op, u64 a0, u64 a1, u64 a2, u64 a3);
 };
 
 static_assert(offsetof(struct klet_boot_args, typed_io_irq_lines) == 256);
-static_assert(offsetof(struct klet_services, typed_io) == 208);
+static_assert(offsetof(struct klet_services, typed_io) == 200);
 
 struct klet_entry_table {
 	u64 abi_version;
@@ -502,6 +482,8 @@ struct klet_carrier {
 	refcount_t refs;
 	struct list_head link;
 
+	struct klet_upcall upcall;
+
 	// The guest locates each cell relative to the record, independent of
 	// the size of the host-only prefix.
 	struct klet_vcpu_rec vrec;
@@ -511,6 +493,7 @@ struct klet_carrier {
 static_assert(offsetof(struct klet_vcpu_rec, grant) == 48);
 static_assert(offsetof(struct klet_vcpu_rec, pending) == 64);
 static_assert(offsetof(struct klet_vcpu_rec, irq_stack_top) == 96);
+static_assert(sizeof(struct klet_upcall) == 56);
 static_assert(sizeof(struct klet_vcpu_rec) == 128);
 static_assert(offsetof(struct klet_carrier, cpu_local) -
 		      offsetof(struct klet_carrier, vrec) ==
@@ -545,7 +528,7 @@ struct klet_counters {
 
 // A loadable segment of the restricted PIE image.
 struct klet_image_segment {
-	u64 offset, filesz, memsz;
+	u64 offset, file_offset, filesz, memsz;
 	u32 flags;
 };
 
@@ -567,6 +550,8 @@ struct klet_kind {
 	unsigned int nr_pages, nr_segments, nr_relocs;
 	struct klet_image_segment segments[KLET_IMAGE_SEGMENTS];
 	struct klet_image_reloc *relocs;
+	// Pairs of instruction and recovery offsets in the immutable relocation list.
+	unsigned int first_fixup, nr_fixups;
 	u64 entry_offset;
 	size_t cpu_local_offset, cpu_local_size;
 	u32 cpu_local_align;
@@ -943,6 +928,12 @@ void klet_coro_main(struct klet_carrier *c);
 void klet_run_on_linux_stack(void *linux_sp, struct klet_svc_args *args);
 void klet_exit_stub(void);
 
+static inline void klet_redirect_to_exit(struct pt_regs *regs)
+{
+	regs->flags &= ~X86_EFLAGS_AC;
+	regs->ip = (unsigned long)klet_exit_stub;
+}
+
 /* carrier.c */
 void klet_svc_body(struct klet_svc_args *args);
 void klet_evict_leave(void);
@@ -1047,6 +1038,8 @@ void klet_watch_exit(void);
 void klet_watch_arm(void);
 
 /* irq_return.c */
+bool klet_on_kernel_page_fault(struct pt_regs *regs, unsigned long address,
+			       unsigned long error_code);
 enum kernelet_irq_action klet_on_kernel_return(struct pt_regs *regs,
 					       unsigned long deny_mask);
 

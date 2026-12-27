@@ -2,15 +2,18 @@
 
 //! The paging system of x86-64, and what this virtual CPU has activated.
 
-use core::sync::atomic::Ordering;
+use core::{
+    arch::{asm, naked_asm},
+    sync::atomic::Ordering,
+};
 
 use crate::{
-    abi::{self, AccessResult, KLET_ACCESS_OK, UserAccessOp},
-    arch::cpu::context::PageFaultErrorCode,
-    mm::{PagingConstsTrait, PagingLevel, fault},
-    task::preempt::cpu_local::with_irqs_masked,
+    mm::{PagingConstsTrait, PagingLevel},
     vcpu,
 };
+
+#[path = "../../../../ostd/src/arch/x86/mm/util.rs"]
+mod native;
 
 /// The constants of the 4-level x86-64 paging system.
 #[derive(Clone, Debug)]
@@ -30,95 +33,150 @@ pub(crate) fn is_current_space(id: u64) -> bool {
     vcpu::try_vrec().map_or(0, |rec| rec.space.load(Ordering::Relaxed)) == id
 }
 
-/// Copies or fills bytes, resuming from the faulting offset after handled faults.
-///
-/// Each `user_access` call processes at most `USER_ACCESS_CHUNK` bytes so long
-/// transfers return to guest text promptly for eviction and preemption checks.
-/// `REP MOVSB` and `REP STOSB` leave the unprocessed byte count in `RCX` on a
-/// fault, allowing the loop to resume at the failing byte once resolved.
-fn transfer(
-    dst: usize,
-    src: usize,
-    len: usize,
-    access_fn: impl Fn(usize, usize) -> AccessResult,
-) -> usize {
-    const USER_ACCESS_CHUNK: usize = 64 * 1024;
+// Keep the SMAP slots at fixed offsets. Only accesses that may load from
+// user memory need the speculation barrier after STAC.
+macro_rules! user_access {
+    (@barrier read) => { "lfence" };
+    (@barrier write_only) => { "nop dword ptr [rax]" };
+    ($access:ident, $target:path, $($args:tt)*) => {{
+        let result;
+        asm!(
+            "2:",
+            ".pushsection .klet_smap, \"a\", @progbits",
+            "",
+            ".long 2b - .",
+            ".popsection",
+            "nop; nop; nop",
+            user_access!(@barrier $access),
+            "call {target}",
+            "nop; nop; nop",
+            target = sym $target,
+            $($args)*
+            lateout("rax") result,
+            clobber_abi("C"),
+        );
+        result
+    }};
+}
 
-    let mut left = len;
-    while left != 0 {
-        let offset = len - left;
-        let chunk = left.min(USER_ACCESS_CHUNK);
-        let result = with_irqs_masked(|| access_fn(offset, chunk));
-        let done = chunk - result.value;
-        left -= done;
-        if result.error_code == KLET_ACCESS_OK {
-            debug_assert_eq!(result.value, 0);
-            continue;
-        }
-        let flags = PageFaultErrorCode::from_bits_truncate(result.error_code);
-        let base = if flags.contains(PageFaultErrorCode::WRITE) {
-            dst
-        } else {
-            src
-        };
-        if !fault::handle(base + offset + done, flags) {
-            return left;
-        }
-    }
-    0
+// Empirical limit for small syscall buffers, not an architectural limit.
+const MAX_SCALAR_COPY_BYTES: usize = 192;
+
+/// Avoid REP startup for short copies. No word may straddle a page, since
+/// the caller needs the exact byte prefix on a fault.
+/// Both paths copy forward. Overlapping untyped ranges are allowed but
+/// the resulting bytes are unspecified.
+///
+/// # Safety
+/// Requires the same ranges as `__memcpy_fallible` and an open user access window.
+#[unsafe(naked)]
+unsafe extern "C" fn copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    naked_asm!(
+        "lea rax, [rdx - 8]",
+        "cmp rax, {limit} - 8",
+        "ja {bulk}",
+        "test dl, 7",
+        "jnz {bulk}",
+        // Aligned words cannot straddle pages. For unaligned words the OR
+        // bounds both page offsets from above.
+        "mov eax, edi",
+        "or eax, esi",
+        "test al, 7",
+        "jz 6f",
+        "and eax, {mask}",
+        "add eax, edx",
+        "cmp eax, {page}",
+        "ja {bulk}",
+        "6: xor ecx, ecx",
+        // Enter halfway through the loop for an odd number of words.
+        "test dl, 8",
+        "jnz 4f",
+        "2: mov rax, [rsi + rcx]",
+        "3: mov [rdi + rcx], rax",
+        "add rcx, 8",
+        "4: mov rax, [rsi + rcx]",
+        "5: mov [rdi + rcx], rax",
+        "add rcx, 8",
+        "cmp rcx, rdx",
+        "jb 2b",
+        "xor eax, eax",
+        "ret",
+        // RCX advances only after the store succeeds.
+        "7: mov rax, rdx",
+        "sub rax, rcx",
+        "ret",
+        ".pushsection .klet_ex_table, \"aw\", @progbits",
+        "",
+        ".balign 8",
+        ".quad 2b, 7b, 3b, 7b, 4b, 7b, 5b, 7b",
+        ".popsection",
+        bulk = sym native::__memcpy_fallible,
+        limit = const MAX_SCALAR_COPY_BYTES,
+        mask = const PagingConsts::BASE_PAGE_SIZE - 1,
+        page = const PagingConsts::BASE_PAGE_SIZE,
+    )
+}
+
+/// # Safety
+/// Requires the same range as `__memset_fallible` and an open user access window.
+#[unsafe(naked)]
+unsafe extern "C" fn fill_user(dst: *mut u8, value: u8, len: usize) -> usize {
+    naked_asm!(
+        "cmp rdx, 1",
+        "jne {bulk}",
+        "xor eax, eax",
+        "2: mov [rdi], sil",
+        "ret",
+        "3: mov eax, 1",
+        "ret",
+        ".pushsection .klet_ex_table, \"aw\", @progbits",
+        "",
+        ".balign 8",
+        ".quad 2b, 3b",
+        ".popsection",
+        bulk = sym native::__memset_fallible,
+    )
 }
 
 /// # Safety
 /// Both ranges must be valid for their access or lie in user space.
+#[inline]
 pub(crate) unsafe fn __memcpy_fallible(dst: *mut u8, src: *const u8, len: usize) -> usize {
-    transfer(dst.addr(), src.addr(), len, |offset, left| {
-        let op = UserAccessOp::Copy(src.wrapping_add(offset));
-        // SAFETY: Both suffixes are within the ranges guaranteed by the caller.
-        unsafe { (abi::svc().user_access)(dst.wrapping_add(offset), left, op) }
-    })
+    // SAFETY: The caller guarantees both ranges for the copy.
+    unsafe { user_access!(read, copy_user, in("rdi") dst, in("rsi") src, in("rdx") len,) }
+}
+
+/// # Safety
+/// The source must be readable kernel memory. The destination must be
+/// writable or lie in user space.
+#[inline]
+pub(crate) unsafe fn memcpy_from_kernel(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    // SAFETY: The caller guarantees a kernel source and a valid destination range.
+    unsafe { user_access!(write_only, copy_user, in("rdi") dst, in("rsi") src, in("rdx") len,) }
 }
 
 /// # Safety
 /// The destination must be writable or lie in user space.
+#[inline]
 pub(crate) unsafe fn __memset_fallible(dst: *mut u8, value: u8, len: usize) -> usize {
-    transfer(dst.addr(), dst.addr(), len, |offset, left| {
-        // SAFETY: The suffix is within the range guaranteed by the caller.
-        unsafe {
-            (abi::svc().user_access)(dst.wrapping_add(offset), left, UserAccessOp::Set(value))
-        }
-    })
-}
-
-/// # Safety
-/// `op` must be an atomic operation on an aligned word valid for that access or in user space.
-unsafe fn atomic(ptr: *mut u32, op: UserAccessOp) -> u64 {
-    loop {
-        // SAFETY: The caller guarantees one aligned word. A fault commits no write.
-        let result = with_irqs_masked(|| unsafe {
-            (abi::svc().user_access)(ptr.cast(), size_of::<u32>(), op)
-        });
-        if result.error_code == KLET_ACCESS_OK {
-            return result.value as u64;
-        }
-        if !fault::handle(
-            ptr.addr(),
-            PageFaultErrorCode::from_bits_truncate(result.error_code),
-        ) {
-            return u64::MAX;
-        }
-    }
+    // SAFETY: The caller guarantees the destination range.
+    unsafe { user_access!(write_only, fill_user, in("rdi") dst, in("sil") value, in("rdx") len,) }
 }
 
 /// # Safety
 /// `ptr` must be aligned for `u32`. The word must be readable or in user space.
+#[inline]
 pub(crate) unsafe fn __atomic_load_fallible(ptr: *const u32) -> u64 {
-    // SAFETY: The host only reads the aligned word guaranteed by the caller.
-    unsafe { atomic(ptr.cast_mut(), UserAccessOp::AtomicLoad) }
+    // SAFETY: The caller guarantees an aligned word for the load.
+    unsafe { user_access!(read, native::__atomic_load_fallible, in("rdi") ptr,) }
 }
 
 /// # Safety
 /// `ptr` must be aligned for `u32`. The word must be writable or in user space.
+#[inline]
 pub(crate) unsafe fn __atomic_cmpxchg_fallible(ptr: *mut u32, old: u32, new: u32) -> u64 {
     // SAFETY: The caller guarantees an aligned word for compare-exchange.
-    unsafe { atomic(ptr, UserAccessOp::AtomicCmpxchg { old, new }) }
+    unsafe {
+        user_access!(read, native::__atomic_cmpxchg_fallible, in("rdi") ptr, in("esi") old, in("edx") new,)
+    }
 }

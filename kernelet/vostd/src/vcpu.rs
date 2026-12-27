@@ -13,7 +13,7 @@
 //! each host CPU.
 //! On migration, Linux publishes the same record in the new CPU's slot
 //! before the carrier resumes.
-//! A kernel upcall returns to this vCPU.
+//! IRQ callbacks return to this vCPU. A page fault handler may block.
 //! Discard the pointer before a guest scheduling point.
 
 use core::{
@@ -23,10 +23,12 @@ use core::{
 
 use crate::{
     abi::{self, BootArgs, GrantKind, VcpuRec},
+    arch::{cpu::context::GeneralRegs, trap},
     cpu::PrivilegeLevel,
 };
 
 static GS_VREC: AtomicUsize = AtomicUsize::new(0);
+const RFLAGS_AC: usize = 1 << 18;
 static IMAGE_TEXT_LO: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_TEXT_HI: AtomicUsize = AtomicUsize::new(0);
 
@@ -144,7 +146,7 @@ pub(crate) fn has_pending() -> bool {
 // ```text
 //   S-8                 the interrupted instruction pointer
 //   S-16                RFLAGS
-//   S-24 .. S-136       rax rcx rdx rbx rbp rsi rdi r8 .. r15
+//   S-24 .. S-136       GeneralRegs in the same order as pt_regs
 // ```
 global_asm!(
     // A dedicated section lets the PIE linker retain this entry stub with
@@ -160,22 +162,23 @@ global_asm!(
     "  pushfq",
     // The interrupted instruction may be a backward string copy. Rust requires DF clear.
     "  cld",
-    "  push rax",
-    "  push rcx",
-    "  push rdx",
-    "  push rbx",
-    "  push rbp",
-    "  push rsi",
     "  push rdi",
+    "  push rsi",
+    "  push rdx",
+    "  push rcx",
+    "  push rax",
     "  push r8",
     "  push r9",
     "  push r10",
     "  push r11",
+    "  push rbx",
+    "  push rbp",
     "  push r12",
     "  push r13",
     "  push r14",
     "  push r15",
     "  mov rbp, rsp",
+    "  mov rdi, rsp",
     "  and rsp, -16",
     "  call klet_virq_body",
     "  mov rsp, rbp",
@@ -184,17 +187,17 @@ global_asm!(
     "  pop r14",
     "  pop r13",
     "  pop r12",
+    "  pop rbp",
+    "  pop rbx",
     "  pop r11",
     "  pop r10",
     "  pop r9",
     "  pop r8",
-    "  pop rdi",
-    "  pop rsi",
-    "  pop rbp",
-    "  pop rbx",
-    "  pop rdx",
-    "  pop rcx",
     "  pop rax",
+    "  pop rcx",
+    "  pop rdx",
+    "  pop rsi",
+    "  pop rdi",
     "  popfq",
     "  ret",
     ".size klet_virq_entry, .-klet_virq_entry",
@@ -206,14 +209,22 @@ unsafe extern "C" {
     pub(crate) fn klet_virq_entry();
 }
 
-/// The Rust half of the upcall. Returns the instruction pointer to resume at.
-///
-/// The host masks virtual IRQs before redirecting execution. Handlers may
-/// request rescheduling, but we always resume the interrupted kernel code.
+#[repr(C)]
+struct UpcallFrame {
+    general: GeneralRegs,
+    flags: usize,
+}
+
+const _: () = assert!(size_of::<UpcallFrame>() == 128);
+
+/// Take a synchronous exception before considering asynchronous IRQs.
 #[unsafe(no_mangle)]
-extern "C" fn klet_virq_body() -> u64 {
+extern "C" fn klet_virq_body(saved: &mut UpcallFrame) -> u64 {
     let rec = vrec();
-    let ip = unsafe { core::ptr::read_volatile(rec.virq_ip.get()) } as usize;
+    // SAFETY: Linux masks upcalls before entry. Snapshot the carrier's
+    // registers on this task before a handler can schedule or fault again.
+    let info = unsafe { rec.upcall.read_volatile() };
+    let ip = info.ip;
 
     // The endovisor gave us this address; check it before ever returning to it.
     let lo = IMAGE_TEXT_LO.load(Ordering::Relaxed);
@@ -222,11 +233,22 @@ extern "C" fn klet_virq_body() -> u64 {
         panic!("the host tried to resume kernelet code at {:#x}", ip);
     }
 
-    dispatch_irqs(rec, PrivilegeLevel::Kernel);
-
-    // Keep the saved IP local. Once we unmask, another upcall may reuse the slot.
-    crate::task::preempt::cpu_local::unmask_without_delivery();
-    ip as u64
+    let resume = if info.vector != 0 {
+        // SAFETY: This vCPU owns the slot until the original mask is restored.
+        unsafe {
+            (&raw mut (*rec.upcall).vector).write_volatile(0);
+            rec.irq_off.get().write_volatile(info.irq_off);
+        }
+        trap::handle_kernel_page_fault(saved.general, info)
+    } else {
+        dispatch_irqs(rec, PrivilegeLevel::Kernel);
+        crate::task::preempt::cpu_local::unmask_without_delivery();
+        ip
+    };
+    if resume == ip {
+        saved.flags |= info.flags & RFLAGS_AC;
+    }
+    resume as u64
 }
 
 /// Returns only the grant for the region that just ended.

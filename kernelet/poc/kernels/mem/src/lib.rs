@@ -622,7 +622,11 @@ pub fn main() {
             pressure_main();
             finish();
         }),
-        "conc" => conc_spawn(),
+        "conc" => {
+            // Concurrent unmaps leave a hole until the mapping thread refills it.
+            ostd::mm::fault::inject_user_page_fault_handler(|_| Err(()));
+            conc_spawn();
+        }
         "kill" => {
             spawn(1, kill_victim);
             spawn(0, kill_survivor);

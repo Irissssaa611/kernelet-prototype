@@ -27,10 +27,21 @@ pub unsafe fn service(op: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
 /// must come from that copy's host fault fixup.
 /// No reservation may remain active.
 pub unsafe fn resolve_copy_fault(address: usize, error_code: u64) -> bool {
-    crate::mm::fault::handle(
-        address,
-        crate::arch::cpu::context::PageFaultErrorCode::from_bits_truncate(error_code as usize),
-    )
+    use crate::arch::cpu::context::{CpuException, PageFaultErrorCode, RawPageFaultInfo};
+
+    let Some(handler) = crate::mm::fault::user_page_fault_handler() else {
+        return false;
+    };
+    if let Some(stats) = crate::abi::mem_stats() {
+        stats
+            .kernel_faults
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    handler(&CpuException::PageFault(RawPageFaultInfo {
+        addr: address,
+        error_code: PageFaultErrorCode::from_bits_truncate(error_code as usize),
+    }))
+    .is_ok()
 }
 
 include!(concat!(env!("OUT_DIR"), "/typedio_service_constants.rs"));

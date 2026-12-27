@@ -45,7 +45,7 @@ pub struct MemStats {
     pub mkwrites: u64,
     /// Faults recorded for the kernel proper as a tenant exception.
     pub reported: u64,
-    /// Kernel-mode faults reported to the tenant.
+    /// Kernel-mode faults redirected to the tenant or recovered directly.
     pub kernel_faults: u64,
     pub maps: u64,
     pub unmaps: u64,
