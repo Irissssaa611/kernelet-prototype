@@ -409,8 +409,6 @@ struct klet_carrier {
 	struct klet_tls host_tls;
 	bool guest_tls_installed;
 	bool can_defer_tls;
-	// Only the assembly entry parks a return address without a C register frame.
-	bool flat;
 	// Zero forces full validation on the next flat return.
 	u64 adopted_epoch;
 
@@ -445,12 +443,9 @@ struct klet_carrier {
 	// Adopted slot for the active space, without a reference.
 	struct klet_space *user_space;
 
-	/*
-	 * pt_regs hold the tenant's live registers, because ctx was applied to
-	 * them and the tenant has run since. Only then may the resume hook take a
-	 * snapshot of them into ctx before entering the kernelet for an exception
-	 * or an event.
-	 */
+	// The resume hook may snapshot `pt_regs` when this is set in `KLET_USER`.
+	// A flat syscall borrows the frame while in `KLET_RUNNING`
+	// and restores it before Linux can resume user mode.
 	bool user_live;
 
 	/* a pending exception to report through user_run */

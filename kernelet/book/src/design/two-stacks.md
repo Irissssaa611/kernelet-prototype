@@ -99,8 +99,8 @@ Only a dying coroutine uses `klet_leave` and the one-way `klet_switch`.
 ### A syscall with no suspended C caller
 
 On a native x86-64 syscall, Linux can finish its C entry work before entering the guest.
-When the carrier is the only pending syscall work and kernel stack offset randomization is inactive,
-the entry assembly can call `klet_flat_entry` directly.
+The endovisor publishes `klet_flat_entry` after installing a user frame whose TLS bases can stay in hardware.
+Linux can call the published hook directly when the carrier is the only pending syscall work and kernel stack offset randomization is inactive.
 The return address sits immediately below `pt_regs`.
 The entry jumps to `klet_flat_begin` with that return address still in place.
 If the carrier needs the ordinary hook, that hook returns directly to Linux.
@@ -110,7 +110,10 @@ No Linux C caller needs its registers preserved across the switch.
 
 The guest may block and resume on a different carrier.
 On the way back, `klet_user_run` locates the **current** carrier through the per-CPU record pointer.
-The carrier's `flat` flag tells it which Linux stack layout to restore.
+The current carrier's `flat_entry` pointer identifies the parked stack layout.
+A flat entry leaves the pointer in place.
+Every entry through `klet_enter` clears it before saving a C frame, including a fallback from the flat hook.
+Only the carrier itself changes the pointer, and it must keep the pointer stable until it restores the Linux stack.
 For the assembly entry, `klet_flat_end` returns to Linux using the parked return address.
 Linux then performs the usual exit checks.
 The [user-mode transition](into-user-mode-and-back.md) retains the guest register frame and continuation rules on both paths.

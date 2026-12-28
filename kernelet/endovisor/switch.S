@@ -41,6 +41,8 @@
 .endm
 
 // A dead coroutine leaves its stack for the last time.
+// A non-null `flat_entry` means Linux parked only a return address.
+// `klet_enter` clears the hook before parking a C frame.
 SYM_CODE_START(klet_switch)
 	UNWIND_HINT_FUNC
 	ENDBR
@@ -48,7 +50,7 @@ SYM_CODE_START(klet_switch)
 	movq	%rsp, CARRIER_CORO_SP(%rdi)
 	movq	%rsi, %rsp
 	UNWIND_HINT_UNDEFINED
-	cmpb	$0, CARRIER_FLAT(%rdi)
+	cmpq	$0, CARRIER_FLAT_ENTRY(%rdi)
 	jne	.Lflat_committed
 .Lrestore_host:
 	RESTORE_CALLEE
@@ -104,7 +106,7 @@ SYM_CODE_START(klet_user_run)
 	testq	%r10, %r10
 	jz	.Lprepare
 	movq	CARRIER_LINUX_SP-CARRIER_VREC(%r10), %r8
-	cmpb	$0, CARRIER_FLAT-CARRIER_VREC(%r10)
+	cmpq	$0, CARRIER_FLAT_ENTRY-CARRIER_VREC(%r10)
 	je	.Lprepare
 	cmpq	$0, CARRIER_DEADLINE-CARRIER_VREC(%r10)
 	jne	.Lprepare
@@ -126,7 +128,7 @@ SYM_CODE_START(klet_user_run)
 	testq	%rax, %rax
 	jz	.Lpending
 	movq	CARRIER_LINUX_SP(%rax), %rsp
-	cmpb	$0, CARRIER_FLAT(%rax)
+	cmpq	$0, CARRIER_FLAT_ENTRY(%rax)
 	je	.Lrestore_host
 	movq	%rax, %rdi
 .Lflat_committed:

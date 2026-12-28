@@ -223,10 +223,8 @@ static void klet_on_resume(struct pt_regs *regs)
 			klet_enter(c, KLET_RUN_KERNEL_EVENT);
 			continue;
 		}
-		if (c->state == KLET_USER && !c->exc_pending && klet_drain_signals(c) && c->user_live) {
+		if (c->state == KLET_USER && !c->exc_pending && klet_drain_signals(c) && c->user_live)
 			klet_regs_snapshot(c, regs, false);
-			c->user_live = false;                                /* ctx is the authority again */
-		}
 		if (c->exc_pending) {                                    /* from a signal, or from the endovisor's own fault handler, later */
 			c->exc_pending = false;
 			if (c->state == KLET_USER && c->user_live) {
@@ -234,7 +232,6 @@ static void klet_on_resume(struct pt_regs *regs)
 						 klet_can_defer_tls(c, regs, false);
 
 				klet_regs_snapshot(c, regs, defer_tls);
-				c->user_live = false;
 			}
 			klet_ctx_set_exception(c);                           /* trap, error code, address -> ctx */
 			klet_enter(c, KLET_RUN_EXCEPTION);                   /* user_run returns 1 */
@@ -242,10 +239,8 @@ static void klet_on_resume(struct pt_regs *regs)
 		}
 		if (atomic_read(&c->vrec.pending)) {                     /* a virtual interrupt: the next chapter but one */
 			bool from_user = c->state == KLET_USER && c->user_live;
-			if (from_user) {
+			if (from_user)
 				klet_regs_snapshot(c, regs, false);
-				c->user_live = false;
-			}
 			klet_enter(c, from_user ? KLET_RUN_USER_EVENT : KLET_RUN_KERNEL_EVENT);
 			continue;
 		}
@@ -264,7 +259,16 @@ static void klet_on_resume(struct pt_regs *regs)
 
 The loop shape matters: each `klet_enter` returns when the kernelet calls `user_run` again, and the hook then goes around once more to see whether anything else is pending before it finally applies the registers and returns to Linux.
 
-Before an exception is reported, by either route, the hook copies the current `pt_regs` into the context, so that the kernel proper sees the faulting instruction's registers. The copy, `klet_regs_snapshot`, is needed because the context still holds the registers of the previous trip. `user_live` says which of the two copies is the authority: it is set when the context is applied to `pt_regs`, and cleared when `pt_regs` is copied back into the context, by the syscall hook or by a snapshot; so the snapshot is taken exactly once per trip, and never over registers the kernelet has already seen.
+Before reporting a user exception, the resume hook needs the registers at the faulting instruction.
+When `user_live` is set in `KLET_USER`, it can take them from `pt_regs`.
+The snapshot copies them into the context and clears `user_live`, so the hook cannot overwrite the snapshot on a second pass.
+Installing the selected user context sets the flag again.
+
+A [flat syscall](two-stacks.md#a-syscall-with-no-suspended-c-caller) can borrow the published frame across the entire call.
+The carrier runs the guest in `KLET_RUNNING` and applies the selected registers before Linux can run the resume hook.
+If the TLS bases stay live, both `user_live` and the published entry pointer can stay in place for the next syscall.
+A return that needs fresh TLS validates the selected context before publishing it again.
+A failed installation clears both fields so the exception path cannot snapshot the previous frame.
 
 The same flag keeps the hook from rewinding a tenant when it runs for Linux's own work. The exit loop runs the hook for work of Linux's own as well, a reschedule, a signal the drain dropped, a stop and a continue, and then nothing is pending for the kernelet and the registers in `pt_regs` are the tenant's live ones. Applying the context over them would send the tenant back to the return of its last system call, a rewind of everything it had done since, so the hook leaves them alone and returns. The hook therefore runs for every kind of exit work, not only the kernelet's, and is written to find nothing of its own to do.
 

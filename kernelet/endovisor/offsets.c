@@ -6,7 +6,7 @@
 
 int main(void)
 {
-	OFFSET(CARRIER_FLAT, klet_carrier, flat);
+	OFFSET(CARRIER_FLAT_ENTRY, klet_carrier, hooks.flat_entry);
 	OFFSET(CARRIER_LINUX_SP, klet_carrier, linux_sp);
 	OFFSET(CARRIER_CORO_SP, klet_carrier, coro_sp);
 	OFFSET(CARRIER_VREC, klet_carrier, vrec);
