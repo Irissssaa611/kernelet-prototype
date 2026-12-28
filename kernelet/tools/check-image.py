@@ -63,7 +63,7 @@ def check_access_policy(path, sites):
             copies.append((start, start + int(size, 16), '::FallibleVmWrite<ostd::mm::io::Fallible>' in name))
 
     expected = {'fill_user': False, '__atomic_load_fallible': True,
-                '__atomic_cmpxchg_fallible': True, 'copy_in': True, 'copy_out': False}
+                '__atomic_cmpxchg_fallible': True, 'copy_in': False, 'copy_out': False}
     seen = set()
     for pc, (target, fenced) in sites.items():
         op = targets.get(target, '').split('::')[-1]
