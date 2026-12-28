@@ -128,6 +128,32 @@ def storage_sharing(env):
     print("PASS Docker and Podman share unchanged image layers across runs", flush=True)
 
 
+def restart(env):
+    """Restart on the same manager and after its VM has been discarded."""
+    for backend in ("docker", "podman", "containerd"):
+        name = "restart-" + backend
+        make(env, "run-runkl", "IMAGE=alpine:3.22.8", f"NAME={name}", f"MANAGER={backend}",
+             "MANAGER_DAEMON=1", stdin="echo first > /tmp/marker\n")
+        selector = f"NAME={name}"
+        info = json.loads(make(env, "inspect-runkl", selector).stdout)
+        disk = Path(env["RUNKL_WORK_DIR"]) / "runs" / info["id"] / "root.ext2"
+        assert disk.is_file() and info["snapshot_generation"] == info["attempt"]
+        hot = make(env, "start-runkl", selector, stdin="cat /tmp/marker; echo second > /tmp/marker\n")
+        assert hot.stdout == "first\n", hot
+        # The proxy also uses 255 for transport failures. Only a real guest
+        # EXIT can turn this run into a new restartable generation.
+        normal = make(env, "start-runkl", selector, stdin="exit 255\n", expected=2)
+        assert "guest_exit=255" in normal.stderr, normal
+        make(env, "stop-manager")
+        cold = make(env, "start-runkl", selector, stdin="cat /tmp/marker\n")
+        assert cold.stdout == "second\n", cold
+        latest = json.JSONDecoder().raw_decode(make(env, "inspect-runkl", selector).stdout)[0]
+        assert latest["snapshot_generation"] == latest["attempt"] != info["attempt"]
+        make(env, "rm-runkl", selector)
+        assert not disk.exists()
+        print(f"PASS {backend} writable layer across task and manager replacement", flush=True)
+
+
 def walkthrough(work):
     env = dict(os.environ, RUNKL_WORK_DIR=str(work), RUNKL_IMAGE_CACHE_DIR=str(work / "images"))
     for variable in ("IMAGE", "DOCKERFILE", "NAME", "RUN_ID", "MANAGER", "MANAGER_DAEMON", "VERBOSE", "MAKEFLAGS"):
@@ -137,6 +163,7 @@ def walkthrough(work):
                  ["run-runkl", "IMAGE=alpine:3.22", "DOCKERFILE=foo"]):
         make(env, *args, expected=2)
     assert not (work / "manager.json").exists()
+    restart(env)
     guide_and_demos(env)
     database_examples(env)
 
@@ -159,6 +186,9 @@ def walkthrough(work):
     os.utime(file, None)
     assert make(env, "run-runkl", recipe).stdout == "version-two\n"
     old_archive = work / "images" / "archives" / (record["image_id"][7:] + ".tar")
+    assert old_archive.exists()
+    assert make(env, "start-runkl", "RUN_ID=" + record["id"]).stdout == "version-one\n"
+    make(env, "rm-runkl", "RUN_ID=" + record["id"])
     assert not old_archive.exists()
     for backend in ("podman", "containerd"):
         assert make(env, "run-runkl", recipe, f"MANAGER={backend}").stdout == "version-two\n"

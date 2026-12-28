@@ -21,6 +21,7 @@ use crate::{bundle, config, state, unix};
 
 const IMAGE: &std::ffi::CStr = c"runkl-root.ext2";
 
+/// Directory templates are also read by the developer workflow before a cold start.
 #[derive(serde::Deserialize)]
 struct Directories<'a> {
     docker: &'a str,
@@ -74,6 +75,44 @@ fn open_directory(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(dir)
+}
+
+const ATTEMPT: &str = "runkl-attempt.json";
+
+/// Only the developer workflow registers an attempt before launching the manager.
+/// Pin its directory through task deletion so a replacement cannot inherit this result.
+pub(crate) struct Attempt {
+    directory: File,
+    id: String,
+}
+
+impl Attempt {
+    pub(crate) fn open(id: &str, cfg: &Value) -> io::Result<Option<Self>> {
+        let Some(path) = owner(id, cfg)? else {
+            return Ok(None);
+        };
+        let directory = open_directory(&path)?;
+        let marker = Path::new(&bundle::handle_path(&directory)).join(ATTEMPT);
+        let file = match state::private_file(&marker) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let attempt: Value = runkl_protocol::spec::read_json(file)?;
+        if attempt["Status"] != "starting" {
+            return Ok(None);
+        }
+        let id = config::text(&attempt["Attempt"])?.to_owned();
+        Ok(Some(Self { directory, id }))
+    }
+
+    /// This record survives manager cleanup of the task-local runtime directory.
+    /// Only a decoded EXIT after guest writeback can publish it.
+    pub(crate) fn confirm(&self, raw: i32) -> io::Result<()> {
+        let result = serde_json::json!({"Attempt": self.id, "Status": "exited", "WaitStatus": raw});
+        let marker = Path::new(&bundle::handle_path(&self.directory)).join(ATTEMPT);
+        state::atomic_file(&marker, &serde_json::to_vec(&result)?)
+    }
 }
 
 enum Owner {

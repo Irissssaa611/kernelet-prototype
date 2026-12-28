@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 """Check actionable workflow errors and preservation of command diagnostics."""
+import contextlib
 import io
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import main
+import guest
 
 
 DISK_ERROR = (b"Error response from daemon: no space left on device\n"
@@ -142,6 +144,204 @@ class WorkflowErrors(unittest.TestCase):
                                                                     stderr=b"no space left on device"))
         self.assertIn("host and in the manager VM", message)
         self.assertNotIn("Remove an exited workload", message)
+
+
+class WorkflowRecovery(unittest.TestCase):
+    def setUp(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(main, WORK=work, RUNS=work / "runs", DAEMON=work / "daemon"))
+        self.enterContext(patch.dict(main.os.environ, {}, clear=True))
+        self.vm = {"name": "current"}
+        self.enterContext(patch.object(main.manager, "current", return_value=self.vm))
+        self.enterContext(patch.object(main.manager, "alive", return_value=True))
+        self.stop = self.enterContext(patch.object(main.manager, "stop"))
+        self.enterContext(patch.object(main.images, "read_index", return_value={"sources": {}, "archives": {}}))
+        self.enterContext(patch.object(main, "retire"))
+        self.enterContext(patch.object(main, "remote"))
+        self.state = self.enterContext(patch.object(main, "guest_state"))
+        self.snapshot = self.enterContext(patch.object(main, "save_snapshot"))
+        self.logs = self.enterContext(patch.object(main, "collect_logs"))
+        self.r = dict(id="a" * 32, sequence=1, name="example", container="test", container_id="test", manager="containerd",
+                      terminal="pipe", vm="current", image_id="sha256:" + "b" * 64, state="exited",
+                      guest_exit=0, attempt="old", snapshot_generation="old")
+        main.directory(self.r).mkdir(parents=True)
+        (main.directory(self.r) / "root.ext2").write_bytes(b"first")
+        main.save(self.r)
+
+    def test_interrupted_cold_start_restores_again_after_vm_replacement(self):
+        r = self.r
+        self.state.return_value = {"Status": "cancelled"}
+        with patch.object(main.images, "load"), patch.object(main, "restore_snapshot") as restore:
+            main.materialize(self.vm, r, {}, io.BytesIO())
+            main.begin_attempt(self.vm, r)
+            self.state.return_value["Attempt"] = r["attempt"]
+            with patch.object(main, "started", return_value=None):
+                main.reconcile()
+            recovered, = main.records()
+            self.assertEqual(recovered["state"], "created")
+            self.assertEqual(recovered["snapshot_generation"], "old")
+            main.materialize({"name": "next"}, recovered, {}, io.BytesIO())
+            self.assertEqual(restore.call_count, 2)
+        self.snapshot.assert_not_called()
+
+    def test_failed_ssh_cannot_reuse_a_previous_exit(self):
+        for backend in ("docker", "podman", "containerd"):
+            with self.subTest(backend=backend):
+                r = dict(self.r, manager=backend)
+                main.begin_attempt(self.vm, r)
+                self.state.return_value = dict(Status="cancelled", Attempt=r["attempt"])
+                with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                    main.finish(self.vm, r, 255)
+                recovered, = main.records()
+                self.assertNotIn("guest_exit", recovered)
+                self.assertEqual(recovered["state"], "created")
+                self.assertEqual(recovered["snapshot_generation"], "old")
+                self.snapshot.assert_not_called()
+
+    def test_only_matching_guest_exit_can_replace_the_saved_generation(self):
+        for backend in ("docker", "podman", "containerd"):
+            for evidence in (dict(Status="exited", StartedAt="now", Error="", ExitCode=255),
+                             dict(Status="exited", Attempt="old", WaitStatus=0),
+                             dict(Status="created"), dict(Status="stopped")):
+                with self.subTest(backend=backend, evidence=evidence):
+                    r = dict(self.r, manager=backend)
+                    main.begin_attempt(self.vm, r)
+                    self.state.return_value = evidence
+                    with self.assertRaisesRegex(RuntimeError, "writeback unconfirmed"):
+                        main.finish(self.vm, r, 255)
+                    saved, = main.active()
+                    self.assertEqual(saved["snapshot_generation"], "old")
+                    self.assertNotIn("guest_exit", saved)
+                    self.assertEqual((main.directory(r) / "root.ext2").read_bytes(), b"first")
+                    with self.assertRaises(ValueError):
+                        main.main("stop-manager")
+                    self.stop.assert_not_called()
+                    self.snapshot.assert_not_called()
+
+    def test_late_result_reconciles_after_launcher_disappears(self):
+        r = self.r
+        main.begin_attempt(self.vm, r)
+        self.state.return_value = dict(Status="starting", Attempt=r["attempt"])
+        with patch.object(main, "started", return_value=None):
+            main.reconcile()
+        self.assertEqual(main.active()[0]["state"], "unconfirmed")
+        self.state.return_value = dict(Status="exited", Attempt=r["attempt"], WaitStatus=7 << 8)
+        main.reconcile()
+        self.assertFalse(main.active())
+        self.assertEqual(main.records()[0]["guest_exit"], 7)
+        self.assertEqual(main.records()[0]["snapshot_generation"], r["attempt"])
+
+    def test_launcher_serializes_cancellation_and_does_not_publish_from_logs(self):
+        base = main.directory(self.r)
+        marker = base / "runkl-attempt.json"
+        def invoke(action, *args):
+            with patch.object(sys, "argv", ["guest", action, "containerd", "test", str(base), "id", *args]):
+                return guest.main()
+
+        invoke("arm")
+        with contextlib.redirect_stdout(io.StringIO()):
+            invoke("recover")
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            invoke("start", "streams")
+
+        @contextlib.contextmanager
+        def broken_log(*args):
+            yield base
+            raise OSError("log copy failed")
+
+        def start(*args):
+            self.assertEqual(json.loads(marker.read_text())["Status"], "starting")
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                invoke("recover")
+            self.assertEqual(json.loads(output.getvalue())["Status"], "running")
+            # The proxy writes its own record before the launcher returns.
+            marker.write_text(json.dumps(dict(Status="exited", Attempt="id", WaitStatus=7 << 8)))
+            return 7
+
+        invoke("arm")
+        with patch.object(guest, "sandbox_log", broken_log), patch.object(guest, "ctr_start", start):
+            with self.assertRaisesRegex(OSError, "log copy"):
+                invoke("start", "streams")
+        self.assertEqual(json.loads(marker.read_text())["WaitStatus"], 7 << 8)
+
+    def test_confirmed_exit_survives_failed_log_copy(self):
+        r = self.r
+        main.begin_attempt(self.vm, r)
+        self.state.return_value = dict(Status="exited", Attempt=r["attempt"], WaitStatus=255 << 8)
+        self.logs.side_effect = OSError("log unavailable")
+        with patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(main.finish(self.vm, r, 255), 255)
+        saved, = main.records()
+        self.assertEqual(saved["guest_exit"], 255)
+        self.assertEqual(saved["snapshot_generation"], r["attempt"])
+
+    def test_pending_save_resumes_only_the_matching_disk(self):
+        vm = dict(self.vm, inputs="identity")
+        self.r.update(snapshot_pending=True, attempt="new")
+        main.save(self.r)
+        disk = main.WORK / "manager.ext4"
+        disk.touch()
+        resumed = dict(vm, pid=42)
+        manager = main.manager
+        self.enterContext(patch.object(manager, "current", return_value=vm))
+        self.enterContext(patch.object(manager, "alive", side_effect=lambda v: v is resumed))
+        self.enterContext(patch.object(manager, "paths", return_value=(main.WORK, disk)))
+        self.enterContext(patch.object(manager, "PENDING", main.WORK / "booting.json"))
+        self.enterContext(patch.object(manager, "VM_STATE", main.WORK / "manager.json"))
+        for name in ("recover_boot", "virtiofs_program", "prepare_cache", "stop_shares"):
+            self.enterContext(patch.object(manager, name))
+        inputs = self.enterContext(patch.object(manager, "build_inputs", return_value=("identity", "cpu", "files")))
+        boot = self.enterContext(patch.object(manager, "boot", return_value=resumed))
+        with self.assertRaises(RuntimeError):
+            manager.prepare([dict(self.r, state="running")])
+        with self.assertRaises(RuntimeError):
+            manager.prepare([dict(self.r, vm="other")])
+        disk.unlink()
+        with self.assertRaises(RuntimeError):
+            main.main("stop-manager")
+        disk.touch()
+        inputs.return_value = ("changed", "cpu", "files")
+        with self.assertRaises(RuntimeError):
+            main.main("create-manager")
+        self.stop.assert_not_called()
+        boot.assert_not_called()
+        inputs.return_value = ("identity", "cpu", "files")
+        self.assertEqual(main.main("stop-manager"), 0)
+        self.assertEqual(boot.call_args.kwargs["existing"], vm)
+        self.assertIs(self.snapshot.call_args.args[0], resumed)
+        self.assertEqual(main.records()[0]["snapshot_generation"], "new")
+        self.stop.assert_called_once()
+
+    def test_failed_save_allows_inspection_and_removal_but_blocks_stale_restart(self):
+        r = self.r
+        main.begin_attempt(self.vm, r)
+        self.state.return_value = dict(Status="exited", Attempt=r["attempt"], WaitStatus=7 << 8)
+        self.snapshot.side_effect = OSError("no space left")
+        other = dict(id="c" * 32, name="other", sequence=2, state="created", vm="old")
+        main.directory(other).mkdir()
+        main.save(other)
+        with patch.object(main, "started", return_value=None), patch.object(sys, "stderr", io.StringIO()), \
+                patch.object(sys, "stdout", io.StringIO()) as output, patch.dict(main.os.environ, NAME=r["name"]):
+            self.assertEqual(main.main("inspect-runkl"), 0)
+            saved = json.loads(output.getvalue())
+            self.assertEqual(saved["state"], "exited")
+            self.assertEqual(saved["guest_exit"], 7)
+            self.assertTrue(saved["snapshot_pending"])
+            self.assertEqual(saved["snapshot_generation"], "old")
+            with self.assertRaisesRegex(RuntimeError, "Could not save"):
+                main.main("start-runkl")
+            main.os.environ["NAME"] = other["name"]
+            self.assertEqual(main.main("rm-runkl"), 0)
+        self.assertEqual(main.records()[1]["state"], "removed")
+        with self.assertRaisesRegex(RuntimeError, "Could not save"):
+            main.main("stop-manager")
+        self.stop.assert_not_called()
+        self.snapshot.side_effect = None
+        self.assertEqual(main.main("stop-manager"), 0)
+        self.stop.assert_called_once()
+        saved = main.records()[0]
+        self.assertNotIn("snapshot_pending", saved)
+        self.assertEqual(saved["snapshot_generation"], r["attempt"])
 
 
 if __name__ == "__main__":

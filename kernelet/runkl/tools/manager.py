@@ -429,10 +429,14 @@ def prepare(active):
         mount_shares(old)
         progress(f"Reusing running manager VM ({time.monotonic() - started:.2f}s).")
         return old
-    if active:
+    resume = old if (old and not alive(old) and old["inputs"] == identity
+                     and paths(old)[1].is_file()) else None
+    # An unsaved disk pins the original VM, but must not prevent reopening it.
+    # Never replace it with a blank disk, or resume underneath a live caller.
+    if active and (not resume or any(r["vm"] != resume["name"] or r["state"] == "running"
+                                    for r in active)):
         names = ", ".join(f"{r['name']} (run ID {r['id']})" for r in active)
         raise RuntimeError(f"Workloads using an outdated or unavailable manager VM: {names}")
-    resume = old if old and old["inputs"] == identity and paths(old)[1].exists() else None
     if old and not alive(old):
         stop_shares(old)
     vm = boot(archive, install, cpu, identity, existing=resume)

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Container manager operations executed inside the Linux VM."""
 import contextlib
+import fcntl
 import json
 import os
 import select
@@ -8,6 +9,7 @@ import shutil
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 
@@ -104,8 +106,11 @@ def sandbox_log(manager, name):
         stop.set()
         thread.join()
         if opened:
-            with opened[0] as source, (base / "sandbox.log").open("wb") as target:
-                shutil.copyfileobj(source, target)
+            try:
+                with opened[0] as source, (base / "sandbox.log").open("wb") as target:
+                    shutil.copyfileobj(source, target)
+            except OSError as error:
+                print(f"Warning: could not copy sandbox log: {error}", file=sys.stderr)
 
 
 def ctr_start(name, tty):
@@ -138,6 +143,20 @@ def ctr_start(name, tty):
         return proc.wait()
 
 
+def publish(marker, attempt, status):
+    """The proxy replaces this intent with the raw guest wait status after writeback."""
+    with tempfile.NamedTemporaryFile(dir=marker.parent, mode="w", delete=False) as file:
+        json.dump({"Attempt": attempt, "Status": status}, file)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(file.name, marker)
+    fd = os.open(marker.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def main():
     action, manager, name, *args = sys.argv[1:]
     if action == "create":
@@ -149,33 +168,37 @@ def main():
             flags = (["--runtime=runkl", "--network=none"] if manager == "docker" else
                      ["--security-opt=no-new-privileges"])
             call(manager, "create", "--name", name, *flags, "-it" if tty else "-i", image)
-    elif action == "start":
-        with sandbox_log(manager, name) as base:
-            if manager == "containerd":
-                code = ctr_start(name, args == ["tty"])
-            else:
-                code = subprocess.run([manager, "start", "-ai", name]).returncode
-        if manager == "containerd":
-            log = base / "sandbox.log"
-            exited = log.exists() and f"guest agent EXIT id={name} " in log.read_text(errors="replace")
-            if code and not exited:
-                (base / "start-error").write_text(f"containerd start returned {code}")
-            else:
-                (base / "exit").write_text(str(code))
-        return code
-    elif action == "status":
-        if manager == "containerd":
-            exit_file = MOUNT / name / "exit"
-            if (exit_file.parent / "start-error").exists():
-                print(json.dumps({"Status": "failed", "Error": (exit_file.parent / "start-error").read_text()}))
-            elif exit_file.exists():
-                print(json.dumps({"Status": "exited", "ExitCode": int(exit_file.read_text())}))
-            else:
-                listing = subprocess.check_output(["ctr", "tasks", "list"], text=True)
-                state = next((l.split()[-1].lower() for l in listing.splitlines() if l.split()[:1] == [name]), "created")
-                print(json.dumps({"Status": state}))
-        else:
-            print(json.dumps(json.loads(subprocess.check_output([manager, "inspect", name]))[0]["State"]))
+    elif action in ("arm", "start", "status", "recover"):
+        directory, attempt, *options = args
+        marker = Path(directory) / "runkl-attempt.json"
+        with (marker.parent / "runkl-launch.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if action not in ("status", "recover"):
+                    raise
+                print(json.dumps({"Status": "running", "Attempt": attempt}))
+                return 0
+            if action == "arm":
+                publish(marker, attempt, "armed")
+                return 0
+            result = json.loads(marker.read_text()) if marker.exists() else {}
+            if action == "start":
+                if result != {"Attempt": attempt, "Status": "armed"}:
+                    raise RuntimeError("Stale or cancelled launch")
+                terminal, = options
+                with sandbox_log(manager, name) as base:
+                    (base / "sandbox.log").unlink(missing_ok=True)
+                    publish(marker, attempt, "starting")
+                    if manager == "containerd":
+                        return ctr_start(name, terminal == "tty")
+                    return subprocess.run([manager, "start", "-ai", name]).returncode
+            # The launcher cannot race cancellation. An interrupted SSH command
+            # arriving later must not start an already abandoned attempt.
+            if action == "recover" and result == {"Attempt": attempt, "Status": "armed"}:
+                publish(marker, attempt, "cancelled")
+                result["Status"] = "cancelled"
+            print(json.dumps(result))
     elif action == "rm":
         if manager == "containerd":
             base = MOUNT / name
@@ -194,6 +217,6 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--help"]:
-        print('Usage: guest.py {create,start,status,rm} MANAGER NAME [ARGS...]\nContainer manager operations executed inside the Linux VM.')
+        print('Usage: guest.py {create,arm,start,status,recover,rm} MANAGER NAME [ARGS...]\nContainer manager operations executed inside the Linux VM.')
         sys.exit(0)
     sys.exit(main())

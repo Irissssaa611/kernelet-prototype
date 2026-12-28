@@ -33,7 +33,9 @@ make create-manager
 
 This command starts or reuses the Linux VM that hosts the container managers. Use a development image built from this revision so its manager filesystem includes the SSH server. Both `create-runkl` and `run-runkl` prepare the VM automatically.
 
-By default, after the last workload exits, the workflow saves logs and exit results to the host, then shuts down the VM and deletes its disk. An idle outdated VM is replaced automatically and carries the daemon setting forward. If a workload is using the outdated VM, the command reports its name and run ID and exits.
+By default, after the last workload exits, the workflow saves each stopped workload’s sparse root disk, logs and exit result to the host, then shuts down the VM and deletes its disk.
+An idle outdated VM is replaced automatically and carries the daemon setting forward.
+If a workload is using the outdated VM, the command reports its name and run ID and exits.
 
 - `MANAGER_DAEMON=1` keeps the VM alive between runs.
 
@@ -66,10 +68,15 @@ Start the hello container created in step 2 in the foreground:
 make start-runkl NAME=hello
 ```
 
-Start uses the container and image chosen at create time. It runs the image’s `ENTRYPOINT` and `CMD` and prints the guest exit status. Supply exactly one selector, even when only one container exists.
+Start accepts a created or exited run.
+It uses the original image and restores the saved writable layer if the manager VM has been replaced.
+Restarting keeps the run ID and writable layer but replaces the previous output and exit status.
+Keep space for the image archive and a private disk per run until removal.
+It runs the image’s `ENTRYPOINT` and `CMD` and prints the guest exit status.
+Supply exactly one selector, even when only one container exists.
 
-- `NAME=name` selects the latest attempt with that workload name.
-- `RUN_ID=id` selects a specific attempt.
+- `NAME=name` selects the most recently created run with that name.
+- `RUN_ID=id` selects a specific run.
 
 To create and start in one command, use `run-runkl` with the same required source and optional settings listed in step 2. For example, run a published image directly:
 
@@ -85,7 +92,19 @@ Inspect the workload’s image ID, logs and exit status. Saved results remain av
 make inspect-runkl
 ```
 
-Remove the stopped container, its guest caches and logs, and its host run files. The host keeps the cached image. If the workload is still running, the command reports a busy error.
+An `unconfirmed` run lacks a matching guest exit after writeback.
+The workflow keeps the previous snapshot and the manager VM, and checks for a late reply on subsequent commands.
+Restart and manager shutdown remain blocked while the result is unknown.
+Removing the run discards both copies.
+
+If inspection shows `snapshot_pending`, the manager VM still holds the latest writes.
+After fixing the storage error, use `stop-manager` to retry pending saves and shut down an idle VM, or `create-manager` to retry and leave the VM running.
+`start-runkl` retries the selected run’s save and then runs the application again.
+You can still inspect or remove workloads while a save is pending.
+
+Removing a stopped container discards its writable disk, including any unsaved writes, and its logs.
+The host keeps the image archive while a source or another workload references it.
+If the workload is still running, the command reports a busy error.
 
 ```bash
 make rm-runkl
@@ -93,8 +112,8 @@ make rm-runkl
 
 Both commands select the only remaining workload automatically. To select a workload explicitly, pass one of these options:
 
-- `NAME=name` selects the latest attempt with that name.
-- `RUN_ID=id` selects a specific attempt.
+- `NAME=name` selects the most recently created run with that name.
+- `RUN_ID=id` selects a specific run.
 
 To shut down an idle manager VM, delete its disk and clear daemon mode, run:
 

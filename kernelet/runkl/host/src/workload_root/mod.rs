@@ -22,7 +22,10 @@ use runkl_protocol::{
 };
 
 use self::source::RootWatch;
-pub(crate) use self::{imports::config_file_mount, snapshot::Publication};
+pub(crate) use self::{
+    imports::config_file_mount,
+    snapshot::{Attempt, Publication},
+};
 use crate::{bootstrap, config};
 
 const BLOCK_SIZE_BYTES: u64 = 4096;

@@ -12,7 +12,18 @@ Manager preparation delegates Rust dependency checks to Cargo. Linux and endovis
 
 Each example declares its local build inputs in a Makefile and includes `image.mk`. From an example directory, `make image` builds its workload image. The normal `create-runkl` and `run-runkl` commands use the same dependency rule. Make compares input modification times with a stamp written after successful archive publication. A standalone Dockerfile uses the Dockerfile itself as its dependency. Touch that file to rebuild after changing its other context files.
 
-The host stores verified archives under `$RUNKL_WORK_DIR/images/archives`. Set `RUNKL_IMAGE_CACHE_DIR` to relocate the cache. Each cache belongs to one work directory. Replacing the manager retains the archives, and removing the backing directory deletes them. Old archives are removed once every source and created or running workload releases them.
+The host stores verified archives under `$RUNKL_WORK_DIR/images/archives`.
+Set `RUNKL_IMAGE_CACHE_DIR` to relocate the cache.
+Each cache belongs to one work directory.
+Replacing the manager retains the archives, and removing the backing directory deletes them.
+Created, running and exited workloads retain their image archive until removal.
+Before launch, the workflow registers a unique attempt in `runkl-attempt.json` beside the writable disk.
+The launcher and recovery helper serialize on `runkl-launch.lock` so recovery can cancel a launch that has not begun.
+Only the proxy can publish the matching guest `EXIT` after writeback.
+The workflow then saves the detached disk under the run ID so a replacement VM can restore it.
+If saving fails and the VM exits, retrying with unchanged inputs reopens the original manager disk before saving again.
+The manager’s image layers remain shared.
+Each private ext2 image adds a separate storage cost.
 
 Creation and image preparation errors report the failed operation, the available diagnostic and the log path. A full manager disk names an exited workload still resident in that VM and prints a complete `make rm-runkl RUN_ID=...` command for it. If none is recorded, the error asks the developer to check disk usage. The failed attempt is identified by its log path. The workflow retains the original command and its output in the log for debugging.
 

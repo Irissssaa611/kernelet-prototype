@@ -313,6 +313,7 @@ struct Preparation {
 struct Session<'a> {
     node: &'a Container,
     record: ContainerRecord,
+    attempt: Option<crate::workload_root::Attempt>,
     publication: Option<crate::workload_root::Publication>,
     log: std::fs::File,
     events: SyncSender<Event>,
@@ -501,6 +502,11 @@ impl Session<'_> {
             ControlReply::Exit(raw) if self.record.wait_status.is_none() => {
                 self.record.status = ContainerStatus::Stopped;
                 self.record.wait_status = Some(raw);
+                if let Some(attempt) = &self.attempt
+                    && let Err(err) = attempt.confirm(raw)
+                {
+                    let _ = writeln!(&self.log, "cannot confirm workflow writeback: {err}");
+                }
                 let _ = writeln!(
                     &self.log,
                     "{} guest agent EXIT id={} wait_status={raw}",
@@ -762,6 +768,7 @@ pub(crate) fn run(raw: RawFd, disk: RawFd, directory: Option<RawFd>) -> io::Resu
 
     let record = node.record()?;
     let cfg = node.config()?;
+    let attempt = crate::workload_root::Attempt::open(&record.id, &cfg)?;
     let explicit_size = !cfg["process"]["consoleSize"].is_null();
     let terminal = cfg["process"]["terminal"].as_bool().unwrap_or(false);
     let log = OpenOptions::new()
@@ -788,6 +795,7 @@ pub(crate) fn run(raw: RawFd, disk: RawFd, directory: Option<RawFd>) -> io::Resu
     let mut session = Session {
         node: &node,
         record,
+        attempt,
         publication: directory.map(|directory| crate::workload_root::Publication {
             directory,
             file: disk,

@@ -22,6 +22,7 @@ from manager import WORK, progress, remote, write_json
 
 RUNS = WORK / "runs"
 DAEMON = WORK / "daemon"
+OWNER_DIRS = Path(__file__).resolve().parents[1] / "host/src/workload_root/owners.json"
 
 
 @contextlib.contextmanager
@@ -67,11 +68,15 @@ def select_record(items, name, run_id):
 
 
 def guest(r, action, *args):
+    if action in ("arm", "start", "status", "recover"):
+        owner = snapshot_path(r, r["container_id"]).parent
+        args = (str(owner), r["attempt"], *args)
     return ["python3", "/opt/runkl/workload.py", action, r["manager"], r["container"], *args]
 
 
 def active():
-    return [r for r in records() if r["state"] == "running"]
+    """Runs that still need the live VM, including unsaved writable layers."""
+    return [r for r in records() if r["state"] in ("running", "unconfirmed") or r.get("snapshot_pending")]
 
 
 def validate(cmd, env):
@@ -155,6 +160,47 @@ def logged_step(description, log, in_manager=False):
         raise RuntimeError(f"{description} failed: {reason}") from error
 
 
+def snapshot_path(r, container_id):
+    """Resolve the writable layer in the supplied rootful manager profiles."""
+    template = json.loads(OWNER_DIRS.read_text())[r["manager"]]
+    return Path(template.replace("{id}", container_id)) / "runkl-root.ext2"
+
+
+def save_snapshot(vm, r):
+    """Publish a complete, detached disk before the disposable manager VM can be removed."""
+    disk = snapshot_path(r, r["container_id"])
+    staging = manager.paths(vm)[0] / "stage" / (r["id"] + ".ext2")
+    staging.unlink(missing_ok=True)
+    try:
+        # Open read-only first. flock by pathname would create a missing image.
+        remote(vm, ["sh", "-ec", 'exec 9<"$1"; flock -w 15 9; cp --sparse=always /proc/self/fd/9 "$2"',
+                    "sh", disk, manager.STAGE_MOUNT / staging.name], check=True)
+        with staging.open("rb") as file:
+            os.fsync(file.fileno())
+        staging.replace(directory(r) / "root.ext2")
+        manager.sync_directory(directory(r))
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def restore_snapshot(vm, r, container_id):
+    """A replacement manager has a new container record for the same run."""
+    source = directory(r) / "root.ext2"
+    disk = snapshot_path(r, container_id)
+    staging = manager.paths(vm)[0] / "stage" / (r["id"] + ".ext2")
+    staging.unlink(missing_ok=True)
+    try:
+        subprocess.run(["cp", "--reflink=auto", "--sparse=always", source, staging], check=True)
+        remote(vm, ["cp", "--sparse=always", "--", manager.STAGE_MOUNT / staging.name, disk], check=True)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def has_snapshot(r):
+    """Older run records only identified a saved image by its presence."""
+    return bool(r.get("snapshot_generation")) or (directory(r) / "root.ext2").is_file()
+
+
 def materialize(vm, r, index, log):
     if r.get("pending_vm") == vm["name"]:
         with logged_step("Removing the incomplete container", log, in_manager=True):
@@ -173,6 +219,8 @@ def materialize(vm, r, index, log):
             result = remote(vm, [r["manager"], "inspect", "--format", "{{.Id}}", container_id],
                             check=True, stdout=subprocess.PIPE, stderr=log, text=True)
         container_id = result.stdout.strip()
+    if has_snapshot(r):
+        restore_snapshot(vm, r, container_id)
     r["vm"] = r.pop("pending_vm")
     r["resident"] = True
     r["container_id"] = container_id
@@ -181,12 +229,12 @@ def materialize(vm, r, index, log):
 
 def retire(index, vm, log):
     needed = set(index["sources"].values())
-    needed.update(r.get("image_id") for r in records() if r["state"] in ("created", "running"))
+    needed.update(r.get("image_id") for r in records() if r["state"] in ("created", "running", "exited", "unconfirmed"))
     for image_id in list(index["archives"]):
         if image_id in needed:
             continue
         if manager.alive(vm):
-            # Exited workloads are inspectable on the host. Release their obsolete VM copies.
+            # Only obsolete, non-restartable records can reach this path.
             for old in records():
                 if old.get("image_id") == image_id and old.get("vm") == vm["name"]:
                     remote(vm, guest(old, "rm"), check=True, stdout=log, stderr=log)
@@ -270,7 +318,7 @@ def stream(vm, r):
         return proc.wait()
 
 
-def record_exit(vm, r, code, status):
+def collect_logs(vm, r):
     with (directory(r) / "manager.log").open("wb") as log:
         remote(vm, ["journalctl", "-b", "--no-pager", "-u", "docker", "-u", "containerd",
                     "-u", "runkl-control"], stdout=log, check=True)
@@ -279,9 +327,41 @@ def record_exit(vm, r, code, status):
         remote(vm, ["sh", "-ec", 'if test -f "$1"; then cat "$1"; fi', "sh", path],
                check=True, stdout=log)
     shutil.copyfile(manager.paths(vm)[2], directory(r) / "serial.log")
-    r.pop("owner", None)
-    r.update(state="exited", guest_exit=code, attach_status=status)
+
+
+def complete_snapshot(vm, r):
+    """Publish a new generation only after the detached disk is durable."""
+    if vm and vm["name"] == r["vm"] and not manager.alive(vm):
+        vm = manager.prepare(active())
+    if not manager.alive(vm) or vm["name"] != r["vm"]:
+        raise RuntimeError(f"Unsaved disk for {r['name']} needs the original manager VM.")
+    try:
+        save_snapshot(vm, r)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        r["snapshot_error"] = str(error)
+        save(r)
+        raise RuntimeError(f"Could not save the writable layer for {r['name']}: {error}. "
+                           "Manager retained. After fixing the storage error, use stop-manager to save and shut down "
+                           "or create-manager to save and keep the VM running. start-runkl reruns the application.") from error
+    r["snapshot_generation"] = r["attempt"]
+    r.pop("snapshot_pending", None)
+    r.pop("snapshot_error", None)
     save(r)
+
+
+def record_exit(vm, r, code, status):
+    # Commit the observed exit before any fallible disk or log copy.
+    r.pop("owner", None)
+    r.pop("error", None)
+    r.update(state="exited", guest_exit=code, attach_status=status, snapshot_pending=True)
+    save(r)
+    try:
+        complete_snapshot(vm, r)
+    finally:
+        try:
+            collect_logs(vm, r)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"Warning: could not collect logs for {r['name']}: {error}", file=sys.stderr)
 
 
 def started(pid):
@@ -293,46 +373,76 @@ def started(pid):
 
 
 def guest_state(vm, r):
-    result = remote(vm, guest(r, "status"), capture_output=True, text=True, check=True)
+    result = remote(vm, guest(r, "recover"), capture_output=True, text=True, check=True)
     return json.loads(result.stdout)
+
+
+def begin_attempt(vm, r):
+    r["attempt"] = uuid.uuid4().hex
+    remote(vm, guest(r, "arm"), check=True)
+    r["owner"] = {"pid": os.getpid(), "start": started(os.getpid())}
+    r["state"] = "running"
+    for field in ("error", "guest_exit", "attach_status"):
+        r.pop(field, None)
+    save(r)
+
+
+def observe_attempt(vm, r, status):
+    """Resolve only this start, including recovery after the caller disappeared."""
+    state = guest_state(vm, r)
+    if state.get("Attempt") == r.get("attempt") and r.get("attempt"):
+        phase = state.get("Status")
+        if phase == "running":
+            return
+        if phase == "cancelled":
+            r.pop("owner", None)
+            r.update(state="created", error="Manager did not confirm this start", attach_status=status)
+            save(r)
+            return
+        if phase == "exited" and isinstance(state.get("WaitStatus"), int):
+            code = os.waitstatus_to_exitcode(state["WaitStatus"])
+            record_exit(vm, r, code if code >= 0 else 128 - code, status)
+            return
+    # A manager exit (including 255) is not proof of a successful guest sync.
+    # Keep the old generation and recheck for a late proxy result on recovery.
+    r.pop("owner", None)
+    r.update(state="unconfirmed", error="Guest writeback unconfirmed, manager VM retained",
+             attach_status=status)
+    save(r)
 
 
 def reconcile():
     vm = manager.current()
     recovered_exit = False
     for r in active():
+        if r.get("snapshot_pending"):
+            continue
         owner = r.get("owner")
         if owner and started(owner["pid"]) == owner["start"]:
             continue
         if not manager.alive(vm) or vm["name"] != r["vm"]:
-            r.update(state="interrupted", guest_exit=None)
+            r.update(state="unconfirmed", guest_exit=None, error="Original manager VM unavailable")
             save(r)
             continue
-        state = guest_state(vm, r)
-        if state["Status"] in ("exited", "stopped"):
-            record_exit(vm, r, state.get("ExitCode"), None)
-            recovered_exit = True
-        elif state["Status"] == "created":
-            r.update(state="created", error="Previous start did not complete.")
-            save(r)
+        try:
+            observe_attempt(vm, r, None)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            # Recovery of a single run must not prevent inspecting or removing others.
+            print(f"Warning: recovery of {r['name']} failed: {error}", file=sys.stderr)
+            continue
+        recovered_exit |= r["state"] == "exited"
     if recovered_exit and not DAEMON.exists() and not active():
         manager.stop()
 
 
 def finish(vm, r, status):
     progress("Collecting workload exit status and logs...")
-    state = guest_state(vm, r)
-    if state.get("Error"):
-        record_exit(vm, r, None, status)
-        r.update(state="failed", error=state["Error"])
-        save(r)
-        if not DAEMON.exists() and not active():
-            manager.stop()
-        raise RuntimeError(f"Workload start failed: {r['error']}. See {directory(r)}")
-    if state.get("Status") not in ("exited", "stopped") or state.get("ExitCode") is None:
+    observe_attempt(vm, r, status)
+    if r["state"] == "running":
         raise RuntimeError(f"Could not confirm guest exit for {r['name']} ({r['id']}); manager VM retained.")
-    code = state["ExitCode"]
-    record_exit(vm, r, code, status)
+    if r["state"] != "exited":
+        raise RuntimeError(f"Workload start failed: {r['error']}. See {directory(r)}")
+    code = r["guest_exit"]
     with (directory(r) / "build.log").open("ab") as log:
         retire(images.read_index(), vm, log)
     if not DAEMON.exists() and not active():
@@ -365,8 +475,10 @@ def remove(r):
     resident = manager.alive(vm) and vm["name"] in (r.get("vm"), r.get("pending_vm"))
     if r["state"] != "removed" and resident:
         remote(vm, guest(r, "rm"), check=True)
+    (directory(r) / "root.ext2").unlink(missing_ok=True)
     for path in directory(r).glob("*.log"):
         path.unlink()
+    r.pop("snapshot_pending", None)
     r["state"] = "removed"
     save(r)
     index = images.read_index()
@@ -387,11 +499,17 @@ def main(cmd):
         reconcile()
         if cmd == "create-manager":
             vm = prepare()
+            for pending in active():
+                if pending.get("snapshot_pending"):
+                    complete_snapshot(vm, pending)
             print(f"Manager VM ready: {vm['name']}")
             return 0
         if cmd == "stop-manager":
+            for pending in active():
+                if pending.get("snapshot_pending"):
+                    complete_snapshot(manager.current(), pending)
             if active():
-                raise ValueError("Manager VM is in use by a running workload.")
+                raise ValueError("Manager VM has running workloads or unconfirmed guest writeback.")
             manager.stop()
             DAEMON.unlink(missing_ok=True)
             return 0
@@ -425,15 +543,20 @@ def main(cmd):
             if cmd == "rm-runkl":
                 remove(r)
                 return 0
-            if cmd != "start-runkl" or r["state"] != "created":
+            if cmd != "start-runkl" or r["state"] not in ("created", "exited"):
                 raise ValueError(f"Workload {r['name']} ({r['id']}) is {r['state']}.")
+            if r.get("snapshot_pending"):
+                complete_snapshot(manager.current(), r)
+            if (r["state"] == "exited" or has_snapshot(r)) and not (directory(r) / "root.ext2").is_file():
+                raise RuntimeError("Cannot restart without the saved writable layer.")
             vm = prepare()
             if vm["name"] != r["vm"]:
                 with (directory(r) / "build.log").open("ab") as log:
                     materialize(vm, r, images.read_index(), log)
-        r["state"] = "running"
-        r["owner"] = {"pid": os.getpid(), "start": started(os.getpid())}
-        save(r)
+            elif has_snapshot(r):
+                # A missing resident image must not silently trigger a fresh import.
+                remote(vm, ["test", "-s", snapshot_path(r, r["container_id"])], check=True)
+        begin_attempt(vm, r)
     status = stream(vm, r)
     with locked():
         return finish(vm, r, status)
