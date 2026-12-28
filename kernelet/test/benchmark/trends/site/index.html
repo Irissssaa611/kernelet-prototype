@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Kernelet · Benchmark summary</title>
     <link rel="stylesheet" href="style.css" />
-    <link rel="stylesheet" href="summary.css?v=suite-hierarchy" />
+    <link rel="stylesheet" href="summary.css?v=result-groups" />
   </head>
   <body>
     <header>
@@ -71,8 +71,8 @@
             <input
               id="search"
               type="search"
-              placeholder="Search workloads or metrics"
-              aria-label="Search workloads or metrics"
+              placeholder="Search groups, workloads or metrics"
+              aria-label="Search groups, workloads or metrics"
             />
           </div>
           <nav id="jumps" aria-label="Jump to a suite"></nav>
@@ -130,7 +130,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js?v=suite-hierarchy");
+        await import("./summary.js?v=result-groups");
       }
     </script>
   </body>

@@ -257,6 +257,56 @@ details summary small {
   float: right;
   font-weight: 400;
 }
+#tables table {
+  table-layout: fixed;
+}
+#tables thead th:first-child {
+  width: 50%;
+}
+#tables td:first-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#tables th[scope="rowgroup"] {
+  padding: 0;
+  background: #f5f9f7;
+}
+.result-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 22px;
+  border: 0;
+  background: transparent;
+  color: #195b42;
+  font-size: 13px;
+  font-weight: 650;
+}
+.result-group:hover {
+  background: #eaf1ed;
+}
+.result-group:focus-visible {
+  outline-offset: -3px;
+}
+.result-group::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+}
+.result-group[aria-expanded="true"]::before {
+  transform: translateY(-2px) rotate(45deg);
+}
+.result-group small {
+  font-size: 12px;
+  font-weight: 400;
+}
+#tables tbody:has(.result-group) td:first-child {
+  padding-left: 40px;
+}
 .metric small {
   display: block;
   font: 11px var(--mono);
@@ -320,6 +370,10 @@ td:not(:first-child) {
   }
 }
 @media (max-width: 960px) {
+  #tables th:not(:first-child),
+  #tables td:not(:first-child) {
+    padding-inline: 6px;
+  }
   .overview {
     grid-template-columns: 1fr;
   }
@@ -337,6 +391,41 @@ td:not(:first-child) {
   .results > .titleRow {
     align-items: stretch;
     flex-direction: column;
+  }
+  #tables tr:not([hidden]) {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  #tables thead th:first-child {
+    display: none;
+  }
+  #tables thead th:not(:first-child),
+  #tables td:not(:first-child) {
+    padding-inline: 0;
+    text-align: center;
+  }
+  #tables td:not(:first-child) {
+    border: 0;
+    padding-block: 0 9px;
+  }
+  #tables .badge {
+    min-width: 0;
+    text-align: center;
+    font-size: 12px;
+  }
+  #tables th[scope="rowgroup"],
+  #tables td:first-child {
+    grid-column: 1 / -1;
+  }
+  #tables tbody:has(.result-group) td:first-child {
+    padding-left: 14px;
+  }
+  .result-group {
+    padding-inline: 14px;
+  }
+  .result-group small {
+    margin-left: auto;
+    font-size: 11px;
   }
   .suites .titleRow {
     flex-wrap: wrap;
