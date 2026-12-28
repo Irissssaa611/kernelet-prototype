@@ -223,8 +223,10 @@ static void klet_on_resume(struct pt_regs *regs)
 			klet_enter(c, KLET_RUN_KERNEL_EVENT);
 			continue;
 		}
-		if (c->state == KLET_USER && !c->exc_pending && klet_drain_signals(c) && c->user_live)
+		if (c->state == KLET_USER && !c->exc_pending && klet_drain_signals(c) && c->user_live) {
 			klet_regs_snapshot(c, regs, false);
+			klet_unpublish_user(c);
+		}
 		if (c->exc_pending) {                                    /* from a signal, or from the endovisor's own fault handler, later */
 			c->exc_pending = false;
 			if (c->state == KLET_USER && c->user_live) {
@@ -232,6 +234,7 @@ static void klet_on_resume(struct pt_regs *regs)
 						 klet_can_defer_tls(c, regs, false);
 
 				klet_regs_snapshot(c, regs, defer_tls);
+				klet_unpublish_user(c);
 			}
 			klet_ctx_set_exception(c);                           /* trap, error code, address -> ctx */
 			klet_enter(c, KLET_RUN_EXCEPTION);                   /* user_run returns 1 */
@@ -239,8 +242,10 @@ static void klet_on_resume(struct pt_regs *regs)
 		}
 		if (atomic_read(&c->vrec.pending)) {                     /* a virtual interrupt: the next chapter but one */
 			bool from_user = c->state == KLET_USER && c->user_live;
-			if (from_user)
+			if (from_user) {
 				klet_regs_snapshot(c, regs, false);
+				klet_unpublish_user(c);
+			}
 			klet_enter(c, from_user ? KLET_RUN_USER_EVENT : KLET_RUN_KERNEL_EVENT);
 			continue;
 		}
@@ -261,7 +266,8 @@ The loop shape matters: each `klet_enter` returns when the kernelet calls `user_
 
 Before reporting a user exception, the resume hook needs the registers at the faulting instruction.
 When `user_live` is set in `KLET_USER`, it can take them from `pt_regs`.
-The snapshot copies them into the context and clears `user_live`, so the hook cannot overwrite the snapshot on a second pass.
+After copying the registers into the context, the resume hook calls `klet_unpublish_user` to clear `user_live` and withdraw the flat entry.
+This prevents a second pass from overwriting the snapshot.
 Installing the selected user context sets the flag again.
 
 A [flat syscall](two-stacks.md#a-syscall-with-no-suspended-c-caller) can borrow the published frame across the entire call.

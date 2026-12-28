@@ -991,7 +991,6 @@ static void klet_regs_snapshot(struct klet_carrier *c, struct pt_regs *regs,
 	x->trap_num = 0;
 	x->error_code = 0;
 	x->fault_addr = 0;
-	klet_unpublish_user(c);
 }
 
 static void klet_ctx_set_exception(struct klet_carrier *c)
@@ -1405,18 +1404,14 @@ static __always_inline bool klet_tls_live(struct klet_carrier *c)
 	return c->can_defer_tls && READ_ONCE(c->vrec.tls_live);
 }
 
-// A direct flat return keeps the frame published across the syscall.
-// If the guest imported TLS, validate the selected context again.
+// A return through the ordinary hook must publish the selected frame again.
 static __always_inline void klet_finish_syscall_regs(struct klet_carrier *c,
-						     struct pt_regs *regs,
-						     bool direct)
+						     struct pt_regs *regs)
 {
-	if (unlikely(!READ_ONCE(c->vrec.tls_live)))
-		klet_install_user_context(c, regs, NULL);
-	else if (direct)
-		klet_apply_user_regs(c, regs);
-	else
+	if (likely(READ_ONCE(c->vrec.tls_live)))
 		klet_publish_user_regs(c, regs);
+	else
+		klet_install_user_context(c, regs, NULL);
 }
 
 static __always_inline bool klet_finish_syscall(struct klet_carrier *c,
@@ -1428,7 +1423,7 @@ static __always_inline bool klet_finish_syscall(struct klet_carrier *c,
 	}
 	if (!klet_adopt_user_space_or_die(c))
 		return true;
-	klet_finish_syscall_regs(c, regs, false);
+	klet_finish_syscall_regs(c, regs);
 	return true;
 }
 
@@ -1505,7 +1500,13 @@ bool klet_flat_end(struct klet_carrier *c, struct klet_user_ctx *ctx, void *sp,
 	if (unlikely(READ_ONCE(c->adopted_epoch) !=
 		     READ_ONCE(c->inst->space_epoch)))
 		return klet_finish_flat_slow(c, regs, false);
-	klet_finish_syscall_regs(c, regs, true);
+
+	// A direct flat return keeps the frame published across the syscall.
+	// If the guest imported TLS, validate the selected context again.
+	if (likely(READ_ONCE(c->vrec.tls_live)))
+		klet_apply_user_regs(c, regs);
+	else
+		klet_install_user_context(c, regs, NULL);
 	return true;
 }
 
@@ -1561,8 +1562,10 @@ static void klet_on_resume(struct pt_regs *regs)
 		 * hook runs before arch_do_signal_or_restart().
 		 */
 		if (c->state == KLET_USER && c->ctx && !c->exc_pending) {
-			if (klet_drain_signals(c) && c->user_live)
+			if (klet_drain_signals(c) && c->user_live) {
 				klet_regs_snapshot(c, regs, false);
+				klet_unpublish_user(c);
+			}
 		}
 
 		if (c->exc_pending) {
@@ -1582,6 +1585,7 @@ static void klet_on_resume(struct pt_regs *regs)
 					klet_can_defer_tls(c, regs, false);
 
 				klet_regs_snapshot(c, regs, defer_tls);
+				klet_unpublish_user(c);
 			}
 			klet_ctx_set_exception(c);
 			klet_enter(c, KLET_RUN_EXCEPTION);
@@ -1603,8 +1607,10 @@ static void klet_on_resume(struct pt_regs *regs)
 			 * registers of its last system call, and a tenant in a long loop
 			 * would restart it at every tick.
 			 */
-			if (c->state == KLET_USER && c->ctx && from_user)
+			if (c->state == KLET_USER && c->ctx && c->user_live) {
 				klet_regs_snapshot(c, regs, false);
+				klet_unpublish_user(c);
+			}
 			klet_enter(c, from_user ? KLET_RUN_USER_EVENT :
 						  KLET_RUN_KERNEL_EVENT);
 			continue;
