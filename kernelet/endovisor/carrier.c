@@ -889,15 +889,11 @@ static_assert(offsetof(struct pt_regs, sp) == 19 * sizeof(u64));
 static_assert(offsetof(struct klet_user_ctx, gp_regs) == 22 * sizeof(u64));
 static_assert(sizeof(struct klet_user_ctx) == 224);
 
-// Enforce the host return constraints even when the guest borrowed pt_regs.
-static __always_inline void klet_finalize_user_regs(struct pt_regs *regs)
+// The guest can change flags even while borrowing the syscall frame.
+static __always_inline void klet_sanitize_user_flags(struct pt_regs *regs)
 {
 	regs->flags = (regs->flags & KLET_RFLAGS_USER) | X86_EFLAGS_IF |
 		      X86_EFLAGS_FIXED;
-	regs->cs = __USER_CS;
-	regs->ss = __USER_DS;
-	/* Never let Linux's system-call restart logic fire on a carrier. */
-	regs->orig_ax = -1;
 }
 
 // Apply the selected registers even if the guest stopped borrowing `pt_regs`.
@@ -910,7 +906,11 @@ static __always_inline void klet_apply_user_regs(struct klet_user_ctx *x,
 		regs->sp = x->rsp;
 		regs->flags = x->rflags;
 	}
-	klet_finalize_user_regs(regs);
+	klet_sanitize_user_flags(regs);
+	regs->cs = __USER_CS;
+	regs->ss = __USER_DS;
+	// Prevent Linux from restarting a carrier syscall.
+	regs->orig_ax = -1;
 }
 
 // Allow flat entry only after installing a live user frame with guest TLS.
@@ -1501,10 +1501,15 @@ bool klet_flat_end(struct klet_carrier *c, struct klet_user_ctx *ctx, void *sp,
 
 	// A direct flat return keeps the frame published across the syscall.
 	// If the guest imported TLS, validate the selected context again.
-	if (likely(READ_ONCE(c->vrec.tls_live)))
-		klet_apply_user_regs(ctx, regs);
-	else
+	if (unlikely(!READ_ONCE(c->vrec.tls_live))) {
 		klet_install_user_context(c, regs, NULL);
+	} else if (likely(ctx->gp_regs == (struct klet_general_regs *)regs)) {
+		// The guest cannot change the native syscall frame's user
+		// selectors or the `orig_ax` set by `klet_begin_syscall`.
+		klet_sanitize_user_flags(regs);
+	} else {
+		klet_apply_user_regs(ctx, regs);
+	}
 	return true;
 }
 
