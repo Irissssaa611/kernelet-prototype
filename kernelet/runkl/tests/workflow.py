@@ -116,7 +116,9 @@ def storage_sharing(env):
                 assert "[runkl] Collecting workload exit status" in result.stderr
             else:
                 assert "[runkl]" not in result.stderr, result
-            sizes.append(int(manager_output(env, "du", "-sx", "--block-size=1", storage).split()[0]))
+            # Account for the private writable disk separately from the manager's shared image layers.
+            sizes.append(int(manager_output(env, "du", "-sx", "--block-size=1",
+                                            "--exclude=runkl-root.ext2", storage).split()[0]))
         # Retain all three containers: their unchanged rootfs must share layers.
         assert sizes[-1] - sizes[0] < 8 * 1024**2, (backend, sizes)
     for path in (work / "runs").glob("*/record.json"):

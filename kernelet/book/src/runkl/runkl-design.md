@@ -186,11 +186,16 @@ The bridge records a fresh 16-byte random key before requesting any retained san
 
 `bridge: ioctl(sandbox_fd, KLET_SET_INITRAMFS, &archive_fd)`
 
-**Temporary filesystem interface.** The host supplies the agent, a copy of the workload root, and the accepted process configuration in the boot archive. A future filesystem backend needs its own attachment interface. Live host bind mounts require that backend.
+The bootstrap archive contains the agent, its configuration, the console node and empty directories.
+Its size is independent of the workload's files.
 
-`bridge: ioctl(sandbox_fd, KLET_ATTACH_DEVICE, &vsock)`
+`bridge: ioctl(sandbox_fd, KLET_ATTACH_DEVICE, &block); ioctl(sandbox_fd, KLET_ATTACH_DEVICE, &vsock)`
 
-The bridge attaches the assigned Vsock CID before carrier launch.
+The CLI passes a locked root image through the proxy to the bridge.
+The bridge attaches it as `/dev/vda` and adds `/dev/vdb` for any configuration file imports.
+A separate attachment gives the sandbox its Vsock CID.
+The endovisor retains the disk file after the bridge closes its copy.
+Any attachment failure aborts creation.
 
 `bridge: ioctl(sandbox_fd, KLET_MANAGE, &manage)`
 
@@ -212,7 +217,14 @@ All processes in the sandbox share that CID, so the agent establishes both strea
 
 `agent: read_boot_configuration(); prepare_waiting_child(); send(READY)`
 
-PID 1 unshares any requested mount, UTS, IPC and cgroup namespaces before preparing the root and forking the workload. It saves namespace descriptors so it can return to its own view and enter the child's view for guest hooks. The child applies its process settings and waits on a private start gate. Each managed sandbox currently serves a single OCI process. Its private control socket identifies that instance. The proxy receives `READY` before the CLI reports successful creation. A bundle without a process can reach `created`, and its subsequent start fails.
+PID 1 unshares any requested mount, UTS, IPC and cgroup namespaces.
+It mounts the disk at `/disk`, binds `/disk/rootfs` onto `/rootfs` and prepares the requested mounts before forking the workload.
+It saves namespace descriptors so it can return to its own view and enter the child's view for guest hooks.
+The child applies its process settings and waits on a private start gate.
+Each managed sandbox currently serves a single OCI process.
+Its private control socket identifies that instance.
+The proxy receives `READY` before the CLI reports successful creation.
+A bundle without a process can reach `created`, and its subsequent start fails.
 
 `CLI: publish_created(container_record, host_proxy_pid); write_pidfile_if_requested(host_proxy_pid)`
 
@@ -288,9 +300,9 @@ The proxy cannot forward a direct `SIGKILL` because Linux terminates the proxy i
 
 #### Exit and delete: retain the result, then reclaim resources
 
-`agent: wait4(guest_process_pid, &guest_exit_status, ...); send(exited(guest_process_handle, guest_exit_status))`
+`agent: wait4(guest_process_pid, &guest_exit_status, ...); reap_descendants(); if (flush_succeeded) send(exited(guest_process_handle, guest_exit_status)); else send(error)`
 
-The agent waits for the guest child and reports its exit code or terminating signal to the proxy asynchronously, even without an active CLI invocation.
+The agent retains the workload’s exit status while it terminates and reaps the remaining descendants. With TypedIO Block, a child calls `syncfs` on the workload mount while PID 1 continues to answer keepalives. After a successful flush, PID 1 sends `EXIT` to the proxy even without an active CLI invocation. If the flush fails, PID 1 sends `ERROR` and withholds the exit status.
 
 `proxy: runtime.record_exit(guest_process_handle, guest_exit_status, guest_exit_time); wake_waiters(); publish_stopped()`
 
@@ -439,7 +451,8 @@ kernelet/runkl/
 │   │   ├── proxy/streams.rs  Stdin, separate outputs and terminal resize
 │   │   ├── state.rs          Instance records and recovery
 │   │   ├── config.rs         Validate the supported OCI configuration
-│   │   ├── snapshot.rs       Build the temporary initramfs
+│   │   ├── bootstrap.rs      Build the PID 1 initramfs
+│   │   ├── workload_root/    Import the bundle into a private ext2 disk
 │   │   ├── hooks.rs          Host-side hooks
 │   │   └── unix.rs           Host descriptor and Unix socket operations
 │   └── sandbox/src/
@@ -453,7 +466,7 @@ kernelet/runkl/
 │   ├── filesystem.rs         Mount the workload filesystems and prepare /dev
 │   ├── workload.rs           Credentials, guest hooks and exec
 │   ├── spec.rs               Read the trusted guest boot configuration
-│   └── root_metadata.rs      Restore metadata in the private root snapshot
+│   └── workload_root.rs      Mount the disk and apply file import flags
 ├── protocol/src/
 │   ├── lib.rs                Typed lifecycle and I/O frames
 │   ├── memory.rs             Bounds on the per-instance grant
@@ -491,7 +504,10 @@ With `podman run -it`, the driver starts a shell, checks that it has a controlli
 
 ### Filesystem access
 
-With an initramfs snapshot, `create` rejects the example bundle's live bind mount. With a sharing backend, the same bundle starts, writes under its read-only root fail, and writing `/data/result` updates `/srv/demo/data/result` on the host. The host file survives deletion. The driver also checks that creation rejects a requested access mode the selected backend cannot enforce.
+With TypedIO Block, `create` rejects the example bundle's live bind mount.
+With a sharing backend, the same bundle starts, writes under its read-only root fail, and writing `/data/result` updates `/srv/demo/data/result` on the host.
+The host file survives deletion.
+The driver also checks that creation rejects a requested access mode the selected backend cannot enforce.
 
 ### Native containerd shim, if implemented
 

@@ -1,0 +1,5 @@
+{
+    "docker": "/var/lib/docker/containers/{id}",
+    "podman": "/var/lib/containers/storage/overlay-containers/{id}/userdata",
+    "containerd": "/var/lib/runkl-workloads/{id}"
+}

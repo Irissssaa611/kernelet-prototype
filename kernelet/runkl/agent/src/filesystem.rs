@@ -382,15 +382,12 @@ fn mounted_at(mounts: &[Mount], path: &str) -> bool {
         .any(|mount| Path::new(&mount.dest) == Path::new(path))
 }
 
-/// Restores snapshot metadata, enters `/rootfs` and applies guest mounts in OCI order.
+/// Mounts the workload disk, enters `/rootfs` and applies guest mounts in OCI order.
 /// Applies the read-only root remount after creating mountpoints.
 /// Any error aborts startup of this sandbox, whose filesystem may already be partially
 /// initialized.
 pub(crate) fn prepare_root(spec: &Spec) -> io::Result<()> {
-    crate::workload_root::prepare()?;
-    if spec.readonly || !spec.readonly_paths.is_empty() {
-        mount("/rootfs", "/rootfs", "", libc::MS_BIND | libc::MS_REC, "")?;
-    }
+    crate::workload_root::prepare(&spec.mounts, spec.readonly)?;
     // The bootstrap devtmpfs supplies a trusted null device even when the workload
     // covers /dev, or mounts it with the nodev flag.
     let mask_source = if spec.masked_paths.is_empty() {
@@ -426,7 +423,7 @@ pub(crate) fn prepare_root(spec: &Spec) -> io::Result<()> {
         ) {
             return Err(invalid("unsupported guest mount"));
         }
-        if crate::workload_root::imported(m)? {
+        if ty == "bind" {
             continue;
         }
         ensure_directory(Path::new(&m.dest))?;

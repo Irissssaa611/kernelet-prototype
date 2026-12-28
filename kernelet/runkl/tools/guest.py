@@ -61,6 +61,7 @@ def ctr_create(name, image, tty):
             raise ValueError("Image Volumes require an unsupported guest mount")
         args = (config.get("Entrypoint") or []) + (config.get("Cmd") or [])
         spec = {"ociVersion": "1.1.0", "root": {"path": str(root)},
+                "annotations": {"org.asterinas.runkl.snapshot": "managed"},
                 "process": {"cwd": config.get("WorkingDir") or "/", "terminal": tty,
                             "env": config.get("Env") or [], "args": args,
                             "user": user_ids(root, config.get("User"))},

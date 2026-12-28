@@ -2,7 +2,7 @@
 
 //! Implements host-side OCI lifecycle operations.
 //!
-//! Creation reserves the ID, snapshots the bundle, and waits for the PID proxy
+//! Creation reserves the ID, imports the bundle, and waits for the PID proxy
 //! to prepare the guest. An instance lock protects create and delete.
 //! Start holds a separate reservation during hook execution so a forced delete
 //! can cancel startup. Hooks can query public state throughout each operation.
@@ -115,7 +115,7 @@ fn reclaim(node: &Container, root: &Path, id: &str, mode: DeleteMode) -> io::Res
     }
     // Reentrant poststop state queries must also see termination when the
     // proxy died before it could publish a final record.
-    // Free the large snapshot before publishing stopped state. Even if state
+    // Free task-local disks before publishing stopped state. Even if state
     // storage filled while the workload ran, deletion can now make progress.
     workload_root::release(node.path())?;
     let mut final_record = node.record()?;
@@ -177,16 +177,24 @@ pub(crate) enum ConsolePolicy {
 /// bootstrap connection. A detached terminal needs a caller-owned console socket.
 fn create_proxy(
     node: &Container,
+    root: &workload_root::PreparedRoot,
     console_size: Option<[u16; 2]>,
     console: Option<&Path>,
     console_policy: ConsolePolicy,
 ) -> io::Result<(Child, UnixStream)> {
+    let disk = root.disk().as_raw_fd();
     let (caller, child_socket) = UnixStream::pair()?;
     caller.set_read_timeout(Some(proxy::PREPARATION_TIMEOUT + Duration::from_secs(10)))?;
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.current_dir(node.path())
         .arg("--internal-proxy")
-        .arg(child_socket.as_raw_fd().to_string());
+        .arg(child_socket.as_raw_fd().to_string())
+        .arg(disk.to_string());
+    let mut inherited = vec![child_socket.as_raw_fd(), disk];
+    if let Some(dir) = root.publication_directory() {
+        cmd.arg(dir.as_raw_fd().to_string());
+        inherited.push(dir.as_raw_fd());
+    }
     match (console, console_size) {
         (Some(path), Some([rows, cols])) => {
             let slave = unix::console(path, rows, cols)?;
@@ -200,11 +208,7 @@ fn create_proxy(
         (Some(_), None) => return fail("--console-socket requires process.terminal=true"),
         _ => (),
     }
-    proxy::inherit(
-        &mut cmd,
-        vec![child_socket.as_raw_fd()],
-        proxy::HostSession::New,
-    );
+    proxy::inherit(&mut cmd, inherited, proxy::HostSession::New);
     Ok((cmd.spawn()?, caller))
 }
 
@@ -237,7 +241,7 @@ fn preparation_reply(sock: &mut UnixStream, node: &Container) -> io::Result<Valu
     }
 }
 
-/// Reserves an instance, snapshots its bundle and prepares its initial process.
+/// Reserves an instance, imports its bundle and prepares its initial process.
 /// Returns the instance and proxy child after create hooks and PID-file publication.
 /// Failures during preparation trigger reclamation while the reservation is locked.
 pub(crate) fn create(
@@ -263,7 +267,7 @@ pub(crate) fn create(
             flags.log(
                 "warning",
                 &format!(
-                    "copying {} into initramfs: no host synchronization or independent mount flags",
+                    "importing {} into the private block image without host synchronization",
                     mount.dest
                 ),
             );
@@ -283,8 +287,21 @@ pub(crate) fn create(
     hooks::validate(&cfg)?;
     let (node, _guard) = Container::reserve(root, id, &bundle, &bundle_dir, &cfg)?;
     let create = (|| -> io::Result<Child> {
+        let mut prepared = node.public()?;
+        prepared["status"] = json!("created");
+        guest.state = prepared;
+        let stages = [
+            hooks::HookStage::Prestart,
+            hooks::HookStage::CreateRuntime,
+            hooks::HookStage::CreateContainer,
+        ];
+        guest.wait_for_create_hooks = stages
+            .iter()
+            .any(|stage| !hooks::configured(&cfg, *stage).is_empty());
+        let prepared_root = workload_root::prepare(&rootfs, node.path(), &guest, id, &cfg)?;
         let (mut proxy, mut sock) = create_proxy(
             &node,
+            &prepared_root,
             guest.console_size,
             opt.console.as_deref(),
             console_policy,
@@ -297,18 +314,6 @@ pub(crate) fn create(
             let _ = proxy.wait();
             return Err(err);
         }
-        let mut prepared = node.public()?;
-        prepared["status"] = json!("created");
-        guest.state = prepared;
-        let stages = [
-            hooks::HookStage::Prestart,
-            hooks::HookStage::CreateRuntime,
-            hooks::HookStage::CreateContainer,
-        ];
-        guest.wait_for_create_hooks = stages
-            .iter()
-            .any(|stage| !hooks::configured(&cfg, *stage).is_empty());
-        let prepared_root = workload_root::prepare(&rootfs, node.path(), &guest)?;
         let pidfile = opt.pidfile.as_ref().map(std::path::absolute).transpose()?;
         ipc::send(
             &mut sock,
@@ -331,12 +336,7 @@ pub(crate) fn create(
                     },
                 )?;
             }
-            workload_root::verify_after_hooks(
-                &bundle::open_root(&bundle_dir, configured_root)?,
-                node.path(),
-                &guest,
-                &prepared_root,
-            )?;
+            prepared_root.verify_after_hooks(&bundle::open_root(&bundle_dir, configured_root)?)?;
             node.request(Action::ContinueCreate)?;
         }
         let ready = preparation_reply(&mut sock, &node)?;

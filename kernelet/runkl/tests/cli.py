@@ -5,7 +5,7 @@
 import argparse
 import array
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import ctypes
 import errno
 import fcntl
@@ -491,7 +491,288 @@ def seccomp_policy(fixture):
     fixture.report("OCI seccomp warned, guest directory creation succeeded, other bundle errors preserved")
 
 
-def copied_manager_files(fixture):
+def bootstrap_names(path):
+    data = path.read_bytes()
+    offset = 0
+    names = []
+    while offset < len(data):
+        header = data[offset:offset + 110]
+        assert header[:6] == b"070701"
+        size = int(header[54:62], 16)
+        length = int(header[94:102], 16)
+        offset += 110
+        names.append(data[offset:offset + length - 1].decode())
+        offset = (offset + length + 3) & ~3
+        offset = (offset + size + 3) & ~3
+    assert offset == len(data)
+    return names
+
+
+def block_root(fixture):
+    """Read the backing image only after the last carrier has exited."""
+    root = fixture.work / "source"
+    shutil.copytree(fixture.rootfs, root, symlinks=True)
+    (root / "marker").write_text("before")
+    os.link(root / "marker", root / "alias")
+    cfg = fixture.config("""
+        set -eu
+        test "$(cat /marker)" = before
+        test "$(stat -c %Y /epoch)" = 0
+        test "$(stat -c %Y /marker)" = 4294967295
+        test ! -e /lost+found
+        printf written > /alias
+        test "$(cat /marker)" = written
+    """)
+    cfg["root"]["path"] = str(root)
+    cfg["annotations"]["org.asterinas.runkl.rootfs"] = "typedio-blk"
+    fixture.put(cfg)
+    for seconds in (-1, 1 << 32):
+        os.utime(root / "marker", (0, seconds))
+        result = fixture.cmd("create", "-b", fixture.bundle, fixture.name, ok=False, capture_output=True)
+        assert result.returncode and b"outside guest ext2 range" in result.stderr, result
+    (root / "epoch").touch()
+    os.utime(root / "epoch", (0, 0))
+    os.utime(root / "marker", (0, (1 << 32) - 1))
+    pid = fixture.create(cfg, "block")
+    state = fixture.root / fixture.name
+    disk = state / "root.ext2"
+    assert not (state / "stage").exists()
+    assert bootstrap_names(state / "bootstrap.cpio") == [
+        "dev", "run", "rootfs", "disk", "dev/console", "init", "runkl.spec", "TRAILER!!!"
+    ]
+    (root / "marker").write_text("later")
+    fixture.cmd("start", fixture.name)
+    assert reaped(pid) == 0, (fixture.work / "block.err").read_text()
+    with os.fdopen(reopen((state / "instance").read_bytes()), "rb", buffering=0) as sandbox:
+        assert len(sandbox.read(144)) == 144
+    assert subprocess.check_output(["debugfs", "-R", "cat /rootfs/marker", disk]) == b"written"
+    assert (root / "marker").read_text() == "later"
+    fixture.cmd("delete", fixture.name)
+    assert not disk.exists()
+
+    cfg["process"]["args"][2] = 'test "$(cat /marker)" = later'
+    pid = fixture.create(cfg, "recreated")
+    fixture.cmd("start", fixture.name)
+    assert reaped(pid) == 0
+    fixture.cmd("delete", fixture.name)
+    cfg["annotations"]["org.asterinas.runkl.rootfs"] = "typedio-fs"
+    fixture.put(cfg)
+    result = fixture.cmd("create", "-b", fixture.bundle, fixture.name, ok=False, capture_output=True)
+    assert result.returncode and b"unsupported rootfs backend" in result.stderr
+    assert not state.exists()
+    fixture.report("TypedIO Block writeback, hardlinks, bootstrap contents, deletion and fresh import")
+
+
+def sync_after_last_close(fixture):
+    """Reaping a descendant releases the blocks of its still-open unlinked file."""
+    cfg = fixture.config("""
+        set -e
+        (exec 3>/tmp/transient
+         dd if=/dev/zero bs=4096 count=256 >&3 2>/dev/null
+         rm /tmp/transient
+         touch /tmp/ready
+         exec sleep 30) &
+        while [ ! -f /tmp/ready ]; do sleep 0.01; done
+        exit 7
+    """)
+    pid = fixture.create(cfg, "last-close")
+    state = fixture.root / fixture.name
+    fixture.cmd("start", fixture.name)
+    assert reaped(pid) == 7
+    with os.fdopen(reopen((state / "instance").read_bytes()), "rb", buffering=0) as sandbox:
+        assert len(sandbox.read(144)) == 144
+    subprocess.run(["e2fsck", "-fn", state / "root.ext2"], check=True, capture_output=True)
+    fixture.cmd("delete", fixture.name)
+    fixture.report("final sync follows the last close of an unlinked file")
+
+
+def managed_snapshot(fixture):
+    """Task retirement detaches the root. The manager owns its lifetime."""
+    base = Path("/var/lib/runkl-workloads") / fixture.name
+    base.mkdir(mode=0o700, parents=True)
+    image = base / "runkl-root.ext2"
+    source = fixture.work / "hosts"
+    source.write_text("first")
+    cfg = fixture.config("""
+        set -eu
+        test "$(cat /etc/hosts)" = first
+        echo private > /etc/hosts
+        echo retained > /tmp/marker
+    """)
+    cfg["annotations"]["org.asterinas.runkl.snapshot"] = "managed"
+    cfg["mounts"] = [{"type": "bind", "source": str(source), "destination": "/etc/hosts"}]
+    with ExitStack() as cleanup:
+        cleanup.callback(shutil.rmtree, base)
+        cfg["hooks"] = {"createRuntime": [fixture.host_hook("createRuntime", "exit 1")]}
+        fixture.put(cfg)
+        result = fixture.cmd("create", "-b", fixture.bundle, fixture.name,
+                             ok=False, capture_output=True)
+        assert result.returncode and not image.exists()
+        cfg.pop("hooks")
+        pid = fixture.create(cfg, "first-task")
+        inode = image.stat().st_ino
+        other = Fixture(fixture.rootfs, fixture.work / "other")
+
+        def cleanup_other():
+            record = other.root / other.name / "state.json"
+            pid = json.loads(record.read_text())["proxy"] if record.exists() else 0
+            other.cleanup()
+            if pid:
+                with suppress(ChildProcessError):
+                    reaped(pid)
+
+        cleanup.callback(cleanup_other)
+        other.put(cfg)
+
+        def reject_second_writer():
+            result = other.cmd("create", "-b", other.bundle, other.name, ok=False, stderr=subprocess.DEVNULL)
+            assert result.returncode and not (other.root / other.name).exists(), result
+            assert image.stat().st_ino == inode
+
+        reject_second_writer()
+        fixture.cmd("start", fixture.name)
+        assert reaped(pid) == 0
+        fixture.cmd("delete", fixture.name)
+        assert source.read_text() == "first" and image.stat().st_ino == inode
+        source.write_text("second")
+        cfg["process"]["args"][2] = """
+            set -eu
+            test "$(cat /etc/hosts)" = second
+            test "$(cat /tmp/marker)" = retained
+        """
+        # Failure after reopening an existing managed disk must preserve it.
+        fixture.put(cfg)
+        result = fixture.cmd("create", "-b", fixture.bundle, "--pid-file",
+                             fixture.work / "missing/proxy.pid", fixture.name, ok=False, capture_output=True)
+        assert result.returncode and image.stat().st_ino == inode
+        pid = fixture.create(cfg, "second-task")
+        reject_second_writer()
+        fixture.cmd("start", fixture.name)
+        assert reaped(pid) == 0
+        fixture.cmd("delete", fixture.name)
+        pid = other.create(cfg, "other-task")
+        other.cmd("start", other.name)
+        assert reaped(pid) == 0
+        other.cmd("delete", other.name)
+        image.unlink()
+        cfg["process"]["args"][2] = "test ! -e /tmp/marker"
+        pid = fixture.create(cfg, "new-container")
+        fixture.cmd("start", fixture.name)
+        assert reaped(pid) == 0
+        fixture.cmd("delete", fixture.name)
+    fixture.report("manager snapshot survives task deletion, refreshes imports and excludes concurrent writers")
+
+
+def interrupt_publication(fixture, cfg):
+    """Hold the final create request outside the proxy, then kill the creator."""
+    path = fixture.root / fixture.name / "proxy.sock"
+    original = fixture.work / "original.sock"
+    gate = fixture.work / "gate.sock"
+
+    def message(sock):
+        header = sock.recv(4, socket.MSG_WAITALL)
+        length, = struct.unpack(">I", header)
+        return header + sock.recv(length, socket.MSG_WAITALL)
+
+    # Interpose after the proxy has bound its socket. Forward ContinueCreate
+    # so the creator reaches the point where it used to link the image.
+    hook = {"path": "/bin/sh", "args": ["sh", "-ec", 'mv "$1" "$2"; mv "$3" "$1"',
+                                        "gate", str(path), str(original), str(gate)]}
+    fixture.put(dict(cfg, hooks={"createRuntime": [hook]}))
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(gate))
+        listener.listen()
+        listener.settimeout(25)
+        with subprocess.Popen(fixture.cli + ["create", "-b", fixture.bundle, fixture.name],
+                              stdin=subprocess.DEVNULL) as creator:
+            try:
+                with listener.accept()[0] as caller, socket.socket(socket.AF_UNIX) as proxy:
+                    proxy.connect(str(original))
+                    proxy.sendall(message(caller))
+                    caller.sendall(message(proxy))
+                with listener.accept()[0] as caller:
+                    assert json.loads(message(caller)[4:])["action"] == "created"
+                    pid = fixture.state()["pid"]
+                    creator.kill()
+                    creator.wait(timeout=5)
+            finally:
+                if creator.poll() is None:
+                    creator.kill()
+    assert reaped(pid) == 255
+    fixture.cmd("delete", "--force", fixture.name)
+
+
+def managed_import_changes(fixture):
+    """A failed first publication and temporary imports must not replace image files."""
+    owner = Path("/var/lib/runkl-workloads") / fixture.name
+    owner.mkdir(mode=0o700, parents=True)
+    root = fixture.work / "image"
+    shutil.copytree(fixture.rootfs, root, symlinks=True)
+    etc = root / "etc"
+    names = ("hosts", "hostname", "resolv.conf")
+    for name in names:
+        (etc / name).unlink(missing_ok=True)
+    (etc / "hosts").write_text("before")
+    os.link(etc / "hosts", etc / "alias")
+    (etc / "resolv.conf").symlink_to("/missing")
+    os.utime(etc, (1700000000, 1700000000))
+    source = fixture.work / "config"
+    source.write_text("import")
+    cfg = fixture.config()
+    cfg["root"]["path"] = str(root)
+    cfg["annotations"]["org.asterinas.runkl.snapshot"] = "managed"
+
+    def run(tag, script):
+        cfg["process"]["args"][2] = 'set -e; test "$(stat -c %Y /etc)" = 1700000000; ' + script
+        pid = fixture.create(cfg, tag)
+        fixture.cmd("start", fixture.name)
+        assert reaped(pid) == 0, (fixture.work / (tag + ".err")).read_text()
+        fixture.cmd("delete", fixture.name)
+
+    try:
+        fixture.put(cfg)
+        result = fixture.cmd("create", "-b", fixture.bundle, "--pid-file",
+                             fixture.work / "missing/proxy.pid", fixture.name, ok=False, capture_output=True)
+        assert result.returncode and not (owner / "runkl-root.ext2").exists(), result
+        interrupt_publication(fixture, cfg)
+        assert not (owner / "runkl-root.ext2").exists()
+        (etc / "hosts").write_text("after")
+        original = ('test "$(cat /etc/hosts)" = after; test /etc/hosts -ef /etc/alias; '
+                    'test ! -e /etc/hostname; test "$(readlink /etc/resolv.conf)" = /missing')
+        run("retry", original)
+        cfg["mounts"] = [{"type": "bind", "source": str(source), "destination": "/etc/" + n}
+                         for n in names]
+        run("added", 'for f in hosts hostname resolv.conf; do test "$(cat /etc/$f)" = import; done; '
+                     'if mv /etc /old-etc 2>/dev/null; then exit 1; fi; test ! -e /old-etc')
+        cfg["mounts"] = []
+        run("removed", original)
+    finally:
+        shutil.rmtree(owner)
+    fixture.report("failed publication rolls back and added or removed imports preserve underlying entries")
+
+
+def unsupported_symlinks(fixture):
+    root = fixture.work / "image"
+    root.mkdir()
+    cfg = fixture.config()
+    cfg["root"]["path"] = str(root)
+    fixture.put(cfg)
+
+    def rejected(reason):
+        result = fixture.cmd("create", "-b", fixture.bundle, fixture.name, ok=False, capture_output=True)
+        assert result.returncode and reason in result.stderr, result.stderr
+
+    for length in (1, 100):
+        os.symlink(b"a" * length + b"\xff", root / "bad")
+        rejected(b"non-UTF-8 symlink target at rootfs/bad")
+        (root / "bad").unlink()
+    (root / "link").symlink_to("file")
+    os.link(root / "link", root / "alias", follow_symlinks=False)
+    rejected(b"hardlinked symlinks")
+    fixture.report("block imports reject unreadable link targets and unsupported symlink aliases")
+
+
+def imported_manager_files(fixture):
     """Manager files are fixed create-time copies, including over image symlinks/hardlinks."""
     root = fixture.work / "image"
     shutil.copytree(fixture.rootfs, root, symlinks=True)
@@ -513,20 +794,22 @@ def copied_manager_files(fixture):
         test "$(cat /etc/hostname)" = 'copied hostname'
         test "$(cat /etc/hosts)" = 'copied hosts'
         test "$(cat /etc/original-hosts)" = 'image hosts'
+        if echo forbidden > /etc/hostname 2>/dev/null; then exit 1; fi
         echo guest-change > /etc/hosts
         test "$(cat /etc/original-hosts)" = 'image hosts'
     """)
     cfg["root"]["path"] = str(root)
+    cfg["root"]["readonly"] = True
     cfg["mounts"] = [
         {"type": "bind", "source": str(source), "destination": "/etc/" + name,
-         "options": ["rbind", "rprivate", "ro"]}
+         "options": ["rbind", "rprivate", "rw" if name == "hosts" else "ro"]}
         for name, source in sources.items()
     ]
     # Copy inputs are intentionally frozen even across host creation hooks.
     cfg["hooks"] = {"createRuntime": [fixture.host_hook(
         "createRuntime", f"echo hook-change > {sources['resolv.conf']}")]}
     pid = fixture.create(cfg, "copied-files")
-    assert "warning: copying /etc/resolv.conf into initramfs" in (fixture.work / "copied-files.err").read_text()
+    assert "warning: importing /etc/resolv.conf into the private block image" in (fixture.work / "copied-files.err").read_text()
     for source in sources.values():
         source.write_text("host-change\n")
     fixture.cmd("start", fixture.name)
@@ -553,7 +836,7 @@ def copied_manager_files(fixture):
                          ok=False, capture_output=True, text=True)
     assert result.returncode, result.stderr
     assert not (fixture.root / fixture.name).exists()
-    fixture.report("manager configuration copies replace image entries without host synchronization or mutation")
+    fixture.report("read-only and writable block imports on a read-only root preserve host files")
 
 
 def mqueue_mount_noop(fixture):
@@ -561,6 +844,7 @@ def mqueue_mount_noop(fixture):
     cfg = fixture.config("""
         set -eu
         test ! -e /dev/mqueue
+        test "$(cat /etc/hosts)" = copied
         test ! -e /missing-mqueue
         test -c /dev/null
         awk '$5 == "/dev/pts" && / - devpts / {found=1} END {exit !found}' /proc/self/mountinfo
@@ -575,6 +859,8 @@ def mqueue_mount_noop(fixture):
         {"type": "mqueue", "source": "mqueue", "destination": "/dev/mqueue",
          "options": ["nosuid", "noexec", "nodev"]},
         {"type": "mqueue", "destination": "/missing-mqueue"},
+        {"type": "mqueue", "destination": "/etc"},
+        {"type": "bind", "source": str(fixture.work / "hosts"), "destination": "/etc/hosts"},
         # Skipped entries must not suppress the runtime's default device setup.
         {"type": "mqueue", "destination": "/dev"},
         {"type": "mqueue", "destination": "/dev/pts"},
@@ -582,6 +868,7 @@ def mqueue_mount_noop(fixture):
         {"type": "mqueue", "destination": "/etc/apk", "options": ["ro"]},
         {"type": "tmpfs", "destination": "/after-mqueue"},
     ]
+    (fixture.work / "hosts").write_text("copied")
     pid = fixture.create(cfg, "mqueue")
     warnings = (fixture.work / "mqueue.err").read_text()
     for destination in ("/dev/mqueue", "/missing-mqueue", "/etc/alpine-release", "/etc/apk"):
@@ -1277,7 +1564,7 @@ def create_mount_boundary(fixture):
     assert marker.read_text().strip() == "changed"
     assert not (fixture.root / fixture.name).exists()
     # A tool can restore the file's bytes and mtime before returning. The
-    # archive comparison alone would accept those restored bytes.
+    # content comparison alone would accept those restored bytes.
     restore = """
         file="$2/bundle/tiny-root/from-host-hook"
         cp -p "$file" "$2/before-hook"
@@ -1583,7 +1870,7 @@ def vsock_setup_failure(fixture):
     helper = fixture.work / "bad-port"
     helper.write_text("""#!/bin/bash
 if [[ $1 == run ]]; then
-    set -- "${@:1:6}" 4294967294 "${@:8}"
+    set -- "${@:1:7}" 4294967294 "${@:9}"
 fi
 exec /usr/libexec/runkl/runkl-sandbox "$@"
 """)
@@ -1666,7 +1953,12 @@ SCENARIOS = {
         bind_mount,
         device_rules,
         seccomp_policy,
-        copied_manager_files,
+        block_root,
+        sync_after_last_close,
+        managed_snapshot,
+        managed_import_changes,
+        unsupported_symlinks,
+        imported_manager_files,
         mqueue_mount_noop,
         masked_paths,
         sysctl_policy,

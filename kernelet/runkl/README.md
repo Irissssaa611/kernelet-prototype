@@ -11,7 +11,7 @@ The [`tools/`](tools/README.md) directory contains the development Make command 
 ## Following a lifecycle request
 
 1. On `create`, the host saves the bundle configuration and starts the PID proxy.
-   The sandbox helper attaches a boot snapshot containing the agent and workload root.
+   The helper supplies a PID 1 bootstrap, attaches a private ext2 disk through TypedIO Block and assigns the sandbox a TypedIO Vsock CID.
    The agent prepares the child and reports readiness while the child waits for `start`.
    [Host lifecycle](host/src/lifecycle.rs) · [Sandbox helper](host/sandbox/src/main.rs) · [Guest supervision](agent/src/main.rs)
 2. On `start`, the proxy sends a control frame and waits for the guest's reply.
@@ -47,17 +47,32 @@ The Linux host needs its matching endovisor module, a mounted procfs and a unifi
 Sandbox management requires `CAP_SYS_ADMIN` in the initial user namespace.
 Registering the guest image for the first time also requires `CAP_SYS_MODULE` there.
 
-On each create, the CLI snapshots the manager's unpacked root into an initramfs.
-Live host bind mounts require a sharing backend. The temporary exception copies `/etc/resolv.conf`, `/etc/hostname` and `/etc/hosts` into the archive without synchronization or separate mount flags.
-The snapshot builder rejects extended attributes (including file capabilities) and source mounts marked `nosuid`, `nodev` or `noexec`, whose access rules the copy cannot preserve.
-Nested source mounts and inode flags such as immutable or append-only also fail validation.
-The complete archive must fit within 1 GiB.
-[Snapshot writer](host/src/snapshot.rs)
+The host needs `/dev/klet-vsock` and `/usr/sbin/mke2fs` from e2fsprogs.
+On first use the CLI imports the manager's unpacked root into a private ext2 image.
+New tasks of a managed container reuse its writable layer.
+The bootstrap contains the agent and configuration.
+PID 1 mounts the disk and enters its workload subtree.
+The default and only supported value of the OCI annotation `org.asterinas.runkl.rootfs` is `typedio-blk`.
+Other values fail creation.
+
+The importer accepts regular files for `/etc/resolv.conf`, `/etc/hostname` and `/etc/hosts` and applies separate guest bind mount flags.
+Other host binds require filesystem sharing and fail creation.
+The importer rejects visible extended attributes, restricted source mounts and nested mounts.
+The 1 GiB data limit counts each distinct regular file rounded to 4 KiB.
+Reserve space on the state filesystem for staging, the bootstrap and any configuration import disk.
+The root disk uses the manager’s container storage for managed containers and the state filesystem for standalone tasks.
+Guest writes reach the private image.
+They never update the manager's directory.
+Task deletion releases the attachment.
+The manager removes the disk with its container.
+Standalone tasks without a manager store own their disk until delete.
+See [writable layer ownership](host/src/workload_root/README.md#writable-layer-ownership).
+[Block importer](host/src/workload_root/mod.rs) · [Storage contract](../book/src/runkl/host-bind-mounts.md)
 
 The agent reports that the guest namespaces and mounts are ready.
 The host then runs the creation hooks before the agent enters the workload root.
 A hook that changes the host bundle root requires live filesystem sharing.
-For bundles with creation hooks, the CLI watches the source tree with Linux inotify and compares archive bytes, inode identities and change times after the hooks return.
+For bundles with creation hooks, the CLI watches the source tree with Linux inotify and compares a digest of source paths, regular-file contents, inode identities, sizes and change times after the hooks return.
 Creation requires enough inotify watches for the tree and fails on a detected change or queue overflow.
 A host hook sees live host paths. An integrity check that depends on an immutable host view requires the operator to provide that view, including for filesystems with changes invisible to local inotify.
 The temporary implementation requires the string annotation `"org.asterinas.runkl.host-create-container": "true"` for bundles with `createContainer` hooks.

@@ -8,7 +8,10 @@ The modes provide different host access semantics. Virtio-fs shares selected hos
 
 ## User selection and common mount preparation
 
-The runtime must expose a user-selectable backend setting and preserve the resolved choice in the instance configuration. The choice is fixed at `create`. A missing selected backend fails creation rather than switching to another mode. **TODO:** define the configuration field, default and manager integration for Docker, Podman and containerd; this chapter does not introduce an implemented CLI option or annotation.
+The runtime must expose a user-selectable backend setting and preserve the resolved choice in the instance configuration.
+The choice is fixed at `create`.
+A missing selected backend fails creation rather than switching to another mode.
+See [current implementation](#current-implementation) for the available settings.
 
 For either mode, the host resolves OCI sources in the caller’s host mount environment and pins the selected objects before preparing exports, devices or copies. It records ownership against the sandbox instance rather than the reusable container ID. The agent receives stable source identities, destinations and mount options, then applies mounts in OCI order. It preserves file-versus-directory type and the requested access restrictions; a read-only root may contain an independently writable volume. Required preparation failures abort `create` before the workload executes. [OCI mounts](https://github.com/opencontainers/runtime-spec/blob/v1.3.0/config.md#mounts)
 
@@ -112,7 +115,13 @@ The private-mount baseline covers Docker’s regular-file `rbind,rprivate` entri
 
 The endovisor must support both selected paths. The filesystem backend receives scoped, pinned host sources and serves guest filesystem operations. The block backend receives authorized open devices/images with access flags and serves block I/O, including flush and error reporting. Each attachment needs a stable guest identity and sandbox ownership. The agent control protocol describes exports, devices and copied sources separately so it can perform the appropriate guest mount operations.
 
-TypedIO can provide corresponding filesystem or block transports/backends; it does not remove this distinction. Backend and driver implementations are outside this runkl design. **TODO:** define the concrete sandbox-fd ioctls and guest discovery protocol with the endovisor and Asterinas designs. `KLET_ATTACH_DEVICE` attaches TypedIO Block, RAM-disk, and Vsock devices. This supplies block I/O, but runkl still needs to integrate attachment discovery and mount setup; a filesystem-sharing backend is a separate requirement. [Endovisor UAPI](../design/the-endovisor-uapi.md#klet_attach_device)
+TypedIO can provide corresponding filesystem or block transports/backends; it does not remove this distinction.
+Backend and driver implementations are outside this runkl design.
+**TODO:** define the concrete sandbox-fd ioctls and guest discovery protocol with the endovisor and Asterinas designs.
+`KLET_ATTACH_DEVICE` attaches TypedIO Block, RAM-disk, and Vsock devices.
+The current block path uses this interface.
+Filesystem sharing still needs a backend and guest driver.
+[Endovisor UAPI](../design/the-endovisor-uapi.md#klet_attach_device)
 
 References, backend services and owned images outlive the short-lived `create` CLI and belong to the managed sandbox’s resource lifetime. The PID proxy is not their sole owner. On failed creation or deletion, stop guest access, resolve outstanding I/O, then release attachments and runtime-owned staging resources. Preserve caller-owned files and volumes. Writes already made to shared files or persistent volumes are not rolled back. Record ownership so cleanup can be retried without reopening replacement sources or deleting another sandbox’s resources.
 
@@ -124,9 +133,14 @@ The virtio-fs export and guest-bind path follows Kata 4.4.0. Kata also supports 
 
 The differences are the endovisor/Asterinas integration and runkl’s explicit two-mode selection. Kata configurations can combine block devices with filesystem sharing; that does not make virtio-fs a dependency of runkl’s blk mode. The proposed conservative policy for copied user directories is not a claim that Kata rejects all such copies.
 
-## Current implementation and possible temporary copying
+## Current implementation
 
-**TODO — implementation:** see [root snapshots and live sharing](limitation.md#root-snapshots-and-live-sharing) and [temporary configuration-file copies](limitation.md#docker-configuration-file-copies).
+The OCI annotation `org.asterinas.runkl.rootfs` defaults to `typedio-blk`.
+Only the directory-to-image path is implemented.
+Requests for `typedio-fs`, unknown values and live host binds fail at `create`.
+The agent mounts the private ext2 root through [TypedIO Block](../typedio/block.md).
+The three Docker files use the auxiliary image option described above.
+See [root lifetime and limits](limitation.md#root-snapshots-and-live-sharing) and [configuration-file imports](limitation.md#docker-configuration-file-copies).
 
 ## Acceptance criteria
 

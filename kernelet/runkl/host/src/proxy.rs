@@ -313,6 +313,7 @@ struct Preparation {
 struct Session<'a> {
     node: &'a Container,
     record: ContainerRecord,
+    publication: Option<crate::workload_root::Publication>,
     log: std::fs::File,
     events: SyncSender<Event>,
     control: File,
@@ -361,6 +362,18 @@ impl Session<'_> {
         }
     }
 
+    fn commit_create(&mut self) -> io::Result<()> {
+        self.record.status = ContainerStatus::Created;
+        self.node.save(&self.record)?;
+        if let Some(path) = self.pidfile.as_ref() {
+            crate::state::atomic_file(path, self.record.proxy.to_string().as_bytes())?;
+        }
+        if let Some(publication) = self.publication.take() {
+            publication.publish()?;
+        }
+        Ok(())
+    }
+
     /// Allows one start and one signal to await replies concurrently.
     /// Further signals wait for the pending signal reply, preserving delivery order.
     fn dispatch(&mut self) -> io::Result<()> {
@@ -382,14 +395,7 @@ impl Session<'_> {
                 Action::CommitCreate
                     if status == ContainerStatus::Creating && self.preparation.is_none() =>
                 {
-                    self.record.status = ContainerStatus::Created;
-                    self.node.save(&self.record)?;
-                    if let Some(path) = self.pidfile.as_ref()
-                        && let Err(err) = crate::state::atomic_file(
-                            path,
-                            self.record.proxy.to_string().as_bytes(),
-                        )
-                    {
+                    if let Err(err) = self.commit_create() {
                         req.answer(Some(err.to_string()));
                         return Err(err);
                     }
@@ -659,6 +665,7 @@ fn read_control(control: File, events: &SyncSender<Event>) -> Receiver<String> {
 fn start_bridge(
     events: &SyncSender<Event>,
     log: &std::fs::File,
+    disk: &File,
     memory_bytes: u64,
     cgroup_path: &str,
 ) -> io::Result<(UnixListener, File, File, std::process::Child)> {
@@ -682,7 +689,9 @@ fn start_bridge(
             std::env::var_os("RUNKL_IMAGE")
                 .unwrap_or_else(|| "/usr/libexec/runkl/asterinas.image".into()),
         )
-        .args([crate::workload_root::BOOT_INPUT, "instance"])
+        .arg(crate::workload_root::BOOT_INPUT)
+        .arg(disk.as_raw_fd().to_string())
+        .arg("instance")
         .arg(cid.to_string())
         .arg(control.port().to_string())
         .arg(io.port().to_string())
@@ -693,7 +702,11 @@ fn start_bridge(
         .stdout(log.try_clone()?)
         .stderr(log.try_clone()?)
         .process_group(0);
-    inherit(&mut cmd, vec![setup.as_raw_fd()], HostSession::Inherit);
+    inherit(
+        &mut cmd,
+        vec![setup.as_raw_fd(), disk.as_raw_fd()],
+        HostSession::Inherit,
+    );
     let mut bridge = cmd.spawn()?;
     drop(setup);
     let deadline = Instant::now() + PREPARATION_TIMEOUT;
@@ -707,14 +720,23 @@ fn start_bridge(
     Ok((listener, control, io, bridge))
 }
 
+fn inherited_file(fd: RawFd) -> io::Result<File> {
+    // SAFETY: Check that the descriptor is open and keep it out of future execs.
+    unix::check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    // SAFETY: The CLI transferred exclusive ownership of each distinct descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 /// Takes ownership of the bootstrap socket inherited from `create` and serves
 /// one container in its instance directory. The bridge owns the sandbox connection.
 /// A recorded guest wait status takes precedence over a subsequent transport error.
-pub(crate) fn run(raw: RawFd) -> io::Result<i32> {
+pub(crate) fn run(raw: RawFd, disk: RawFd, directory: Option<RawFd>) -> io::Result<i32> {
     // A monitor may expect signal termination; keep that wait status without
     // publishing a host core file containing proxy memory or guest I/O.
     unix::check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
     unix::check(unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    let disk = inherited_file(disk)?;
+    let directory = directory.map(inherited_file).transpose()?;
     // The CLI passed sole ownership of this open bootstrap descriptor.
     let mut bootstrap = unsafe { UnixStream::from_raw_fd(raw) };
     let (tx, rx) = mpsc::sync_channel(64);
@@ -750,6 +772,7 @@ pub(crate) fn run(raw: RawFd) -> io::Result<i32> {
     let (listener, control, io, mut bridge) = match start_bridge(
         &tx,
         &log,
+        &disk,
         memory_bytes,
         cfg["linux"]["cgroupsPath"].as_str().unwrap_or(""),
     ) {
@@ -765,6 +788,10 @@ pub(crate) fn run(raw: RawFd) -> io::Result<i32> {
     let mut session = Session {
         node: &node,
         record,
+        publication: directory.map(|directory| crate::workload_root::Publication {
+            directory,
+            file: disk,
+        }),
         log: log.try_clone()?,
         events: tx.clone(),
         control,

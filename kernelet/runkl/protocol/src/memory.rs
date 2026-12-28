@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Limits used by the host snapshot packer and sandbox launch interface.
+//! Limits used by the bootstrap builder and sandbox launch interface.
 
 /// Minimum grant for booting the kernel and guest agent.
 pub const MIN_GUEST_MEMORY_BYTES: u64 = 256 << 20;

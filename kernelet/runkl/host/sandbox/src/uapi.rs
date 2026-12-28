@@ -31,6 +31,7 @@ const SET_INITRAMFS: u32 = 0x18;
 const MANAGE: u32 = 0x19;
 const RETIRE: u32 = 0x1a;
 
+const KLET_DEVICE_BLOCK: u32 = 1;
 const KLET_DEVICE_VSOCK: u32 = 4;
 
 /// A registered image and its current number of referenced sandboxes.
@@ -85,6 +86,18 @@ struct Device {
     fd: i32,
     flags: u32,
     value: u32,
+}
+
+/// The guest creates mountpoints before applying the OCI read-only policy.
+pub(super) fn attach_block(sandbox: &OwnedFd, disk: &File) -> io::Result<()> {
+    let mut device = Device {
+        kind: KLET_DEVICE_BLOCK,
+        fd: disk.as_raw_fd(),
+        flags: 0,
+        value: 0,
+    };
+    // SAFETY: Device matches klet_device and disk stays open until the kernel pins it.
+    unsafe { call(sandbox.as_raw_fd(), WRITE, ATTACH_DEVICE, &mut device) }.map(drop)
 }
 
 /// Attach a unique guest CID before the first carrier starts.

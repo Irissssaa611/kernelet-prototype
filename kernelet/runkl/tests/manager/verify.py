@@ -161,6 +161,30 @@ def docker_default_bundle():
         raise AssertionError(f"Docker printed {output!r}")
 
 
+def restart(manager):
+    """Two tasks share one writable layer. Removal retires it with the container."""
+    name = "restart-" + manager
+    script = ('if test -f /tmp/persist; then cat /tmp/persist; else echo first; '
+              'echo retained > /tmp/persist; fi')
+    if manager == "docker":
+        create = ["docker", "create", "--runtime=runkl", "--network=none"]
+    else:
+        create = [*PODMAN, "create", "--security-opt=no-new-privileges"]
+    for expected in (("first", "retained"), ("first",)):
+        ident = run([*create, "--name", name, IMAGE, "/bin/sh", "-ec", script]).strip()
+        owner = (Path("/var/lib/docker/containers") / ident if manager == "docker" else
+                 Path("/var/lib/containers/storage/overlay-containers") / ident / "userdata")
+        try:
+            for value in expected:
+                output = run([manager, "start", "-a", name])
+                assert output.strip() == value, (manager, output, value)
+                assert (owner / "runkl-root.ext2").is_file(), owner
+        finally:
+            run([manager, "rm", "-f", name])
+        assert not (owner / "runkl-root.ext2").exists(), owner
+    print(f"PASS {manager}/restart and removal", flush=True)
+
+
 def podman_rejections():
     # The profile affects only opted-in containers. It must never turn an
     # unrelated user bind into an independent guest copy.
@@ -446,6 +470,7 @@ def main():
         run(["docker", "version"])
         run(["docker", "load", "-i", IMAGE_ARCHIVE], timeout=180)
         docker_default_bundle()
+        restart("docker")
         print("PASS docker/default-bundle", flush=True)
     except Exception:
         failures["docker/default-bundle"] = traceback.format_exc()
@@ -466,6 +491,7 @@ def main():
         cases = [("short", lambda: short(manager)), ("term", lambda: longer(manager))]
         cases.append(("cli", cli) if manager == "ctr" else ("terminal", terminal))
         if manager == "podman":
+            cases.append(("restart", lambda: restart("podman")))
             cases.append(("rejections", podman_rejections))
         for name, check in cases:
             try:

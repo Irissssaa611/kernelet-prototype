@@ -3,8 +3,7 @@
 //! Trusted boot configuration prepared by the host for guest PID 1.
 //!
 //! The host serializes [`Spec`] into `/runkl.spec` in the per-instance initramfs.
-//! A separate stream of [`RootEntry`] records describes the root filesystem
-//! before PID 1 mounts the workload's filesystems and changes root.
+//! Workload files and their inode attributes live on a separate TypedIO Block disk.
 
 use std::{
     collections::BTreeMap,
@@ -12,6 +11,16 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+/// Files that can be imported for one task and restored on the next attachment.
+pub const CONFIG_IMPORTS: [&str; 3] = ["hosts", "hostname", "resolv.conf"];
+
+/// Accept only the exact paths supported on both sides of the boot protocol.
+pub fn import_name(destination: &str) -> Option<&str> {
+    destination
+        .strip_prefix("/etc/")
+        .filter(|name| CONFIG_IMPORTS.contains(name))
+}
 
 /// Maximum encoded size of the process configuration, in bytes.
 pub const MAX_SPEC_BYTES: usize = 1 << 20;
@@ -214,23 +223,4 @@ pub struct Hook {
     pub args: Vec<String>,
     /// Hook environment in `KEY=value` form.
     pub env: Vec<String>,
-}
-
-/// Attributes installed by guest PID 1 after Asterinas unpacks the newc archive.
-#[derive(Deserialize, Serialize)]
-pub struct RootEntry {
-    /// Snapshot path relative to the archive root, starting with `rootfs`.
-    pub path: String,
-    /// Path of the first occurrence of the same inode, if this entry is a hard link.
-    pub hardlink: Option<String>,
-    /// Inode type and Unix permission bits from the host.
-    pub mode: u32,
-    /// Numeric owner to restore.
-    pub uid: u32,
-    /// Numeric group to restore.
-    pub gid: u32,
-    /// Modification time in seconds since the Unix epoch.
-    pub mtime: i64,
-    /// Nanosecond component of the modification time.
-    pub mtime_nsec: i64,
 }

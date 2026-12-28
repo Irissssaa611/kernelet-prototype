@@ -27,7 +27,7 @@ pub(super) fn unchanged(file: &File, before: &Metadata) -> io::Result<()> {
         )
     {
         return Err(config::invalid(
-            "bundle changed while packing the root filesystem",
+            "bundle changed while importing the root filesystem",
         ));
     }
     Ok(())
@@ -56,7 +56,7 @@ pub(super) fn check_inode_flags(file: &File) -> io::Result<()> {
         != 0
     {
         return Err(config::invalid(
-            "snapshot cannot preserve immutable, append-only, or verity-protected filesystem entries",
+            "block import cannot preserve immutable, append-only, or verity-protected filesystem entries",
         ));
     }
     Ok(())
@@ -102,7 +102,7 @@ fn require_no_xattrs(mut list: impl FnMut(*mut libc::c_char, usize) -> isize) ->
         }
     } else if list_size_bytes > 0 {
         return Err(config::invalid(
-            "snapshot cannot preserve extended attributes on a filesystem entry",
+            "block import cannot preserve extended attributes on a filesystem entry",
         ));
     }
     Ok(())
@@ -192,7 +192,7 @@ pub(super) fn check_root(rootfs: &File) -> io::Result<()> {
     let flags = unsafe { statfs.assume_init() }.f_flag;
     if flags & (libc::ST_NOEXEC | libc::ST_NODEV | libc::ST_NOSUID) != 0 {
         return Err(config::invalid(
-            "initramfs cannot preserve nosuid/nodev/noexec flags of the source mount",
+            "block import cannot preserve nosuid/nodev/noexec flags of the source mount",
         ));
     }
     Ok(())

@@ -753,12 +753,112 @@ impl StartGate {
     }
 }
 
+/// Run the final flush in a child so PID 1 can still respond to keepalives.
+/// The worker inherits the pinned root even after PID 1 restores its namespace.
+fn spawn_sync(root: &File) -> io::Result<i32> {
+    // SAFETY: PID 1 is single-threaded. The child only syncs the inherited fd and exits.
+    let worker = check(unsafe { libc::fork() })?;
+    if worker == 0 {
+        // SAFETY: the open file pins the workload mount through the call.
+        let result = check(unsafe { libc::syncfs(root.as_raw_fd()) });
+        let code = match result {
+            Ok(_) => 0,
+            Err(err) => err.raw_os_error().unwrap_or(libc::EIO),
+        };
+        // SAFETY: the worker must not return into the supervisor.
+        unsafe { libc::_exit(code) }
+    }
+    Ok(worker)
+}
+
+/// Keep the workload result until all descendants have closed their files
+/// and the sync worker has confirmed writeback.
+enum Shutdown {
+    Running,
+    Draining { status: i32 },
+    Syncing { status: i32, worker: i32 },
+    Reported,
+}
+
+impl Shutdown {
+    fn exited(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
+
+    fn reap(
+        &mut self,
+        pid: i32,
+        root: &File,
+        gate: &mut StartGate,
+        control: &mut Channel,
+    ) -> io::Result<()> {
+        while !matches!(self, Self::Reported) {
+            let mut raw = 0;
+            // SAFETY: raw is writable status storage for one child.
+            let waited = unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) };
+            if waited < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                // Only ECHILD proves the last close of an unlinked file has run.
+                if err.raw_os_error() != Some(libc::ECHILD) {
+                    return Err(err);
+                }
+                if let Self::Draining { status } = *self {
+                    if matches!(gate.state, GateState::Closed) {
+                        *self = Self::Syncing {
+                            status,
+                            worker: spawn_sync(root)?,
+                        };
+                    }
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            if waited == 0 {
+                if matches!(self, Self::Draining { .. }) {
+                    // Descendants may have forked while their parents were exiting.
+                    // SAFETY: PID 1 owns all remaining processes in this sandbox.
+                    check(unsafe { libc::kill(-1, libc::SIGKILL) })?;
+                }
+                return Ok(());
+            }
+            match *self {
+                Self::Running => {
+                    gate.reaped(waited, raw, pid, control)?;
+                    if waited == pid {
+                        *self = Self::Draining { status: raw };
+                    }
+                }
+                Self::Draining { .. } => (),
+                Self::Syncing { status, worker } => {
+                    if worker != waited || !libc::WIFEXITED(raw) {
+                        return Err(io::Error::other("workload sync worker terminated"));
+                    }
+                    let errno = libc::WEXITSTATUS(raw);
+                    if errno != 0 {
+                        return Err(io::Error::other(format!(
+                            "workload sync failed: {}",
+                            io::Error::from_raw_os_error(errno)
+                        )));
+                    }
+                    control.queue(wire::EXIT, &status.to_be_bytes())?;
+                    *self = Self::Reported;
+                }
+                Self::Reported => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Forks the workload and restores a saved view if the guest unshared namespaces.
 /// PID 1 services host commands while a separate child runs start hooks.
 /// It releases the workload after the hooks succeed and reports any exec error before exit.
 ///
-/// When the workload exits, PID 1 kills remaining descendants, sends the raw wait status on the
-/// control stream and drains output on the I/O stream before sending its EOF.
+/// PID 1 reaps the remaining descendants and waits for the sync worker before queuing EXIT.
+/// It continues to answer control requests and drain output until the final frames are sent.
 /// Both outbound queues must be empty before shutdown.
 fn supervise(
     spec: &spec::Spec,
@@ -773,6 +873,8 @@ fn supervise(
         outputs,
         terminal,
     } = streams;
+    // Keep the workload filesystem reachable after PID 1 restores its original namespace.
+    let root = File::open("/")?;
     let (gate, child_gate) = UnixStream::pair()?;
     // These byte streams use ordinary read/write, including the child's
     // close-on-exec notification on the private gate.
@@ -786,6 +888,7 @@ fn supervise(
         drop(outputs);
         drop(namespaces);
         drop(io_channel);
+        drop(root);
         // The control socket is close-on-exec. Close it before running child setup too.
         // SAFETY: The child never returns to the supervisor or drops its borrowed Channel.
         unsafe {
@@ -807,8 +910,7 @@ fn supervise(
         input: Vec::new(),
     };
 
-    let mut status = None;
-    let mut exit_sent = false;
+    let mut shutdown = Shutdown::Running;
     let mut eof_sent = false;
     let mut stdin = Stdin {
         file: input,
@@ -827,7 +929,7 @@ fn supervise(
                     return Err(spec::invalid("guest creation already continued"));
                 }
                 ControlRequest::Signal(sig) => {
-                    let result = if status.is_some() {
+                    let result = if shutdown.exited() {
                         Err(io::Error::from_raw_os_error(libc::ESRCH))
                     } else {
                         check(unsafe { libc::kill(pid, sig) })
@@ -855,45 +957,25 @@ fn supervise(
         if had_reader && stdin.file.is_none() && !stdin.eof {
             control.queue(wire::STDIN_CLOSED, &[])?;
         }
-        stdout.pump(&mut io_channel, status.is_some())?;
-        stderr.pump(&mut io_channel, status.is_some())?;
-        // Reap promptly. The gate orders the start reply before EXIT even
-        // when the program has already exited.
-        loop {
-            let mut raw = 0;
-            // SAFETY: raw is writable status storage for one child.
-            let waited = unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) };
-            if waited <= 0 {
-                break;
-            }
-            if status.is_none() {
-                gate.reaped(waited, raw, pid, control)?;
-            }
-            if waited == pid {
-                status = Some(raw);
-                stdin.file.take();
-                // PID 1 owns all descendants. Close inherited pipe writers even
-                // when a background child outlives the configured process.
-                unsafe {
-                    libc::kill(-1, libc::SIGKILL);
-                }
-            }
+        stdout.pump(&mut io_channel, shutdown.exited())?;
+        stderr.pump(&mut io_channel, shutdown.exited())?;
+        shutdown.reap(pid, &root, &mut gate, control)?;
+        if shutdown.exited() {
+            stdin.file.take();
         }
 
-        if let Some(raw) = status {
-            if matches!(gate.state, GateState::Closed) && !exit_sent {
-                control.queue(wire::EXIT, &raw.to_be_bytes())?;
-                exit_sent = true;
-            }
-            if stdout.file.is_none() && stderr.file.is_none() && !eof_sent {
-                io_channel.queue(wire::OUTPUT_EOF, &[])?;
-                eof_sent = true;
-            }
+        if shutdown.exited() && stdout.file.is_none() && stderr.file.is_none() && !eof_sent {
+            io_channel.queue(wire::OUTPUT_EOF, &[])?;
+            eof_sent = true;
         }
 
         control.flush()?;
         io_channel.flush()?;
-        if exit_sent && eof_sent && control.outgoing.is_empty() && io_channel.outgoing.is_empty() {
+        if matches!(shutdown, Shutdown::Reported)
+            && eof_sent
+            && control.outgoing.is_empty()
+            && io_channel.outgoing.is_empty()
+        {
             control.await_shutdown();
             return Ok(());
         }

@@ -229,6 +229,7 @@ fn number(s: &str) -> io::Result<i32> {
 struct RunArgs<'a> {
     image: &'a Path,
     archive: &'a Path,
+    disk: File,
     instance: &'a Path,
     cgroup_path: &'a str,
     cid: u32,
@@ -245,6 +246,7 @@ impl<'a> RunArgs<'a> {
         let [
             image,
             archive,
+            disk,
             instance,
             cid,
             control,
@@ -272,6 +274,19 @@ impl<'a> RunArgs<'a> {
         {
             return Err(io::Error::other("invalid memory grant or proxy PID"));
         }
+        let disk = number(disk)?;
+        if disk < 3 || disk == setup {
+            return Err(io::Error::other("invalid disk descriptor"));
+        }
+        // SAFETY: the proxy transfers one distinct descriptor across exec.
+        if unsafe { libc::fcntl(disk, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fcntl validated this distinct fd transferred by the proxy to its sole owner.
+        let disk = unsafe { File::from_raw_fd(disk) };
+        if !disk.metadata()?.is_file() {
+            return Err(io::Error::other("expected a private ext2 image"));
+        }
         if setup < 3 {
             return Err(io::Error::other("invalid setup lock"));
         }
@@ -280,6 +295,7 @@ impl<'a> RunArgs<'a> {
         if unsafe { libc::fcntl(setup, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: fcntl validated this distinct fd transferred by the proxy to its sole owner.
         let setup = unsafe { File::from_raw_fd(setup) };
         if !setup.metadata()?.is_file() {
             return Err(io::Error::other("expected a regular setup lock file"));
@@ -287,6 +303,7 @@ impl<'a> RunArgs<'a> {
         Ok(Self {
             image: Path::new(image),
             archive: Path::new(archive),
+            disk,
             instance: Path::new(instance),
             cgroup_path,
             setup: setup.into(),
@@ -416,6 +433,18 @@ fn run(args: RunArgs<'_>) -> io::Result<()> {
     let sandbox = uapi::create(&system, kind, args.memory_bytes, cmdline.as_bytes())?;
     drop(system);
     uapi::initramfs(&sandbox, &archive)?;
+    uapi::attach_block(&sandbox, &args.disk)?;
+    drop(args.disk);
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open("imports.ext2")
+    {
+        Ok(imports) => uapi::attach_block(&sandbox, &imports)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
     uapi::attach_vsock(&sandbox, args.cid)?;
     uapi::manage(&sandbox, key, &proxy)?;
 
@@ -436,7 +465,7 @@ fn main() {
         Some("run") => RunArgs::parse(&args[1..]).and_then(run),
         Some("delete") if args.len() == 2 => destroy(&args[1]),
         _ => Err(io::Error::other(
-            "expected run IMAGE ARCHIVE INSTANCE CID CONTROL_PORT IO_PORT PROXY_PID MEMORY_BYTES [CGROUP_PATH] or delete INSTANCE",
+            "expected run IMAGE ARCHIVE DISK_FD INSTANCE CID CONTROL_PORT IO_PORT PROXY_PID MEMORY_BYTES [CGROUP_PATH] or delete INSTANCE",
         )),
     };
     if let Err(e) = result {

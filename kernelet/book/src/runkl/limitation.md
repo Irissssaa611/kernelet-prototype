@@ -20,15 +20,36 @@ The agent does not create a placeholder directory, cover existing files, or appl
 
 ### Docker configuration-file copies
 
-**Temporary compatibility path.** Bind requests targeting exactly `/etc/resolv.conf`, `/etc/hostname` or `/etc/hosts` copy a regular host file into the corresponding workload path in initramfs at `create`. Existing image files or symlinks at those destinations are replaced in the archive; the caller's root tree is unchanged. Each source is limited to 1 MiB, and source symlinks, unsupported attributes and a symlinked `/etc` parent are rejected. Creation warns about the copy policy. Other bind destinations remain unsupported.
+At `create`, the runtime imports regular files for `/etc/resolv.conf`, `/etc/hostname` and `/etc/hosts` into a separate, task-local disk.
+Each source is limited to 1 MiB.
+Source symlinks, unsupported attributes and duplicate destinations are rejected.
+A mount covering the destination, such as `tmpfs` on `/etc`, also fails creation.
+Skipped `mqueue` entries do not count as covering mounts.
+The guest accepts a regular file, a symlink or a missing entry under a real `/etc` directory.
+It creates the directory if absent and rejects a symlinked parent.
+Creation warns about the copy policy.
+Other bind destinations remain unsupported.
 
-The copies do not synchronize in either direction, including changes made by subsequent host creation hooks. Guest writes are lost with the sandbox. These are ordinary files, not guest bind mounts: they inherit the root filesystem's access restrictions, and per-entry `ro`, `nosuid`, `nodev`, `noexec` and propagation options do not establish separate mount properties. An additional mount over `/etc` can hide the copies. A read-only root makes them read-only too. This deliberately simple path must be replaced by the selected backend's file sharing/import design. [Filesystem backends](host-bind-mounts.md#current-implementation-and-possible-temporary-copying)
+The copies do not synchronize in either direction, including changes made by subsequent host creation hooks.
+The agent bind-mounts each copy with its own `ro` or `rw`, `nosuid`, `nodev` and `noexec` flags.
+A read-only root can contain a writable copy.
+The next task imports fresh files.
+Omitting an import exposes the original entry again.
 
 ### Root snapshots and live sharing
 
-**Temporary backend.** Each container boots from a private initramfs snapshot; writes do not propagate to the caller's root tree, and live host bind mounts are rejected even when read-only; the three configuration-file copies above are the explicit exception. The user-selectable virtio-fs and virtio-blk modes, their TypedIO counterparts, and blk-mode host-file import remain to be implemented. [Long-term filesystem backend design](host-bind-mounts.md) · [Temporary configuration-file copying](host-bind-mounts.md#current-implementation-and-possible-temporary-copying)
+[TypedIO Block](host-bind-mounts.md#current-implementation) imports a directory into a private ext2 image on first use.
+Guest writes change that image and leave the caller’s tree unchanged.
+The supplied manager profiles retain the disk across tasks of the same container and remove it with the container.
+Standalone OCI tasks without a manager store lose the disk at `delete`.
+Caller-supplied block volumes and live filesystem sharing remain unsupported.
 
-**Mount and snapshot compatibility.** The runtime supports a subset of mount options; operations such as per-mount `rprivate` and `rbind` are not generally accepted. The snapshot rejects extended attributes (including file capabilities), nested source mounts, immutable/append-only inode flags, and source mounts marked `nosuid`, `nodev` or `noexec`; the archive must fit within 1 GiB. On the dedicated manager VM, `make install-profile` installs the runkl Podman profile and precreate hook to prepare compatible mounts.
+**Mount and snapshot compatibility.** The runtime supports a subset of mount options; operations such as per-mount `rprivate` and `rbind` are not generally accepted.
+The snapshot rejects extended attributes (including file capabilities), nested source mounts, immutable/append-only inode flags, and source mounts marked `nosuid`, `nodev` or `noexec`.
+The importer rejects non-UTF-8 symlink targets and multiple names for the same symlink inode.
+Imported timestamps have one-second resolution.
+The 1 GiB data limit counts each distinct regular file rounded up to 4 KiB.
+On the dedicated manager VM, `make install-profile` installs the runkl Podman profile and precreate hook to prepare compatible mounts.
 
 ## Namespaces, resources and devices
 
@@ -42,7 +63,13 @@ The copies do not synchronize in either direction, including changes made by sub
 
 - **Invalid thread TLS — Asterinas limitation.** On x86-64, `clone(CLONE_SETTLS)` lacks the FS-base range validation needed to reject invalid arguments with `EPERM` at process creation. The endovisor checks the register values when installing them, which does not provide equivalent syscall error behavior.
 
-- **Host hook effects — limited by the snapshot.** Host hooks cannot directly modify the guest filesystem through the proxy PID, and creation rejects edits to the packed source tree. The agent reports `MOUNTS_READY` before its root switch; the CLI runs creation hooks and rechecks the snapshot before releasing it. Live filesystem sharing is required to preserve host edits through this path. `createContainer` is rejected unless `org.asterinas.runkl.host-create-container="true"` opts into host execution. The implementation does not yet enter the sandbox-specific host network namespace required by the target adaptation, and `features` omits this hook. Replace this opt-in path once host namespace placement is available; host execution will still be a deliberate difference from OCI, not guest execution. [Hook compatibility](oci-compatibility.md#lifecycle-hooks)
+- **Host hook effects — limited by the snapshot.** Host hooks cannot directly modify the guest filesystem through the proxy PID, and creation rejects edits to the imported source tree.
+  The agent reports `MOUNTS_READY` before its root switch; the CLI runs creation hooks and rechecks the source tree before releasing it.
+  Live filesystem sharing is required to preserve host edits through this path.
+  `createContainer` is rejected unless `org.asterinas.runkl.host-create-container="true"` opts into host execution.
+  The implementation does not yet enter the sandbox-specific host network namespace required by the target adaptation, and `features` omits this hook.
+  Replace this opt-in path once host namespace placement is available; host execution will still be a deliberate difference from OCI, not guest execution.
+  [Hook compatibility](oci-compatibility.md#lifecycle-hooks)
 - **Additional processes — deferred.** Runc-compatible `exec` and independently observable process identities/exit results are not implemented. [CLI scope](runkl-design.md#command-line)
 - **Native containerd shim — deferred.** The `io.containerd.runkl.v2` launcher uses the upstream runc shim; a dedicated Task API implementation is still an alternative design. [Manager integration](runkl-design.md#integration-and-code-organization)
 - **Start acknowledgement.** If a fatal signal arrives after the child acknowledges release but before `execve` succeeds, the [start gate](runkl-design.md#runtime-operation-flow) closes just as it would on successful exec.

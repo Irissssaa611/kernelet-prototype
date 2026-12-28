@@ -17,7 +17,6 @@ mod lifecycle;
 mod proxy;
 mod state;
 mod unix;
-#[path = "snapshot.rs"]
 mod workload_root;
 
 use std::{
@@ -456,7 +455,25 @@ fn main() {
             .filter(|&v| v >= 3);
         let result = raw
             .ok_or_else(|| io::Error::other("missing proxy descriptor"))
-            .and_then(proxy::run);
+            .and_then(|socket| {
+                let disk = args
+                    .get(2)
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .filter(|&fd| fd >= 3 && fd != socket)
+                    .ok_or_else(|| io::Error::other("missing disk descriptor"))?;
+                let directory = args
+                    .get(3)
+                    .map(|arg| {
+                        arg.parse::<i32>()
+                            .ok()
+                            .filter(|&fd| fd >= 3 && fd != socket && fd != disk)
+                            .ok_or_else(|| {
+                                io::Error::other("invalid publication directory descriptor")
+                            })
+                    })
+                    .transpose()?;
+                proxy::run(socket, disk, directory)
+            });
         proxy::finish(result.unwrap_or(255 << 8));
     }
     let mut flags = Flags {
