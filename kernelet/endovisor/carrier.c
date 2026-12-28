@@ -901,11 +901,9 @@ static __always_inline void klet_finalize_user_regs(struct pt_regs *regs)
 }
 
 // Apply the selected registers even if the guest stopped borrowing `pt_regs`.
-static __always_inline void klet_apply_user_regs(struct klet_carrier *c,
+static __always_inline void klet_apply_user_regs(struct klet_user_ctx *x,
 						 struct pt_regs *regs)
 {
-	struct klet_user_ctx *x = c->ctx;
-
 	if (x->gp_regs == &x->general) {
 		memcpy(regs, &x->general, sizeof(x->general));
 		regs->ip = x->rip;
@@ -920,7 +918,7 @@ static __always_inline void klet_apply_user_regs(struct klet_carrier *c,
 static __always_inline void klet_publish_user_regs(struct klet_carrier *c,
 						   struct pt_regs *regs)
 {
-	klet_apply_user_regs(c, regs);
+	klet_apply_user_regs(c->ctx, regs);
 	c->user_live = true;
 	WRITE_ONCE(c->hooks.flat_entry,
 		   c->can_defer_tls ? klet_flat_entry : NULL);
@@ -1504,7 +1502,7 @@ bool klet_flat_end(struct klet_carrier *c, struct klet_user_ctx *ctx, void *sp,
 	// A direct flat return keeps the frame published across the syscall.
 	// If the guest imported TLS, validate the selected context again.
 	if (likely(READ_ONCE(c->vrec.tls_live)))
-		klet_apply_user_regs(c, regs);
+		klet_apply_user_regs(ctx, regs);
 	else
 		klet_install_user_context(c, regs, NULL);
 	return true;
