@@ -43,7 +43,6 @@ impl GrantKind {
 
 const KLET_BOOT_STABLE_TSC: u32 = 1 << 0;
 const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;
-const KLET_BOOT_AGENT_XFER: u32 = 1 << 2;
 const KLET_BOOT_FLUSH_CURRENT: u32 = 1 << 3;
 const KLET_BOOT_IRQ_STACK: u32 = 1 << 4;
 const KLET_BOOT_DEFER_TLS: u32 = 1 << 5;
@@ -54,6 +53,7 @@ const KLET_BOOT_DIRECT_FPU: u32 = 1 << 14;
 const KLET_BOOT_BALLOON: u32 = 1 << 15;
 const KLET_BOOT_NO_VMA: u32 = 1 << 16;
 const KLET_BOOT_KERNEL_PAGE_FAULT: u32 = 1 << 18;
+const KLET_BOOT_TYPED_IO: u32 = 1 << 19;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -233,8 +233,6 @@ pub struct Services {
     pub console_write: unsafe extern "C" fn(ptr: *const u8, len: u64),
     /// Takes one console input byte, or returns `-EAGAIN` if none is queued.
     pub console_read_byte: unsafe extern "C" fn() -> i64,
-    /// Transfers bytes on one of the managed sandbox's nonblocking agent sockets.
-    pub agent_xfer: unsafe extern "C" fn(u64, u64, *mut u8, u64) -> i64,
     /// Ends a matching carrier grant.
     ///
     /// A stale identifier has no effect.
@@ -364,7 +362,7 @@ pub struct VcpuRec {
 unsafe impl Sync for VcpuRec {}
 
 const _: () = {
-    assert!(core::mem::offset_of!(Services, typed_io) == 200);
+    assert!(core::mem::offset_of!(Services, typed_io) == 192);
     assert!(core::mem::offset_of!(BootArgs, typed_io_irq_lines) == 256);
     assert!(core::mem::offset_of!(VcpuRec, grant) == 48);
     assert!(core::mem::offset_of!(VcpuRec, pending) == 64);
@@ -401,7 +399,6 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     cpu_local_start: core::ptr::addr_of!(crate::cpu::local::__cpu_local_start),
     cpu_local_end: core::ptr::addr_of!(crate::cpu::local::__cpu_local_end),
     boot_requirements: KLET_BOOT_FOUR_LEVEL_PT
-        | KLET_BOOT_AGENT_XFER
         | KLET_BOOT_FLUSH_CURRENT
         | KLET_BOOT_IRQ_STACK
         | KLET_BOOT_DEFER_TLS
@@ -412,6 +409,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_BALLOON
         | KLET_BOOT_NO_VMA
         | KLET_BOOT_KERNEL_PAGE_FAULT
+        | KLET_BOOT_TYPED_IO
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

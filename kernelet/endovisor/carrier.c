@@ -1953,10 +1953,6 @@ void klet_svc_body(struct klet_svc_args *args)
 						 args->a1, args->a2, args->a3,
 						 args->a4);
 		break;
-	case KLET_SVC_AGENT_XFER:
-		args->ret = klet_agent_xfer(c->inst, args->a0, args->a1,
-					    (void *)args->a2, args->a3);
-		break;
 	case KLET_SVC_CONSOLE_READ_BYTE:
 		args->ret = klet_do_console_read_byte(c->inst);
 		break;
@@ -2140,12 +2136,6 @@ static void klet_svc_console_write(const char *ptr, u64 len)
 	klet_svc_enter(KLET_SVC_CONSOLE_WRITE, (u64)ptr, len, 0);
 }
 
-static s64 klet_svc_agent_xfer(u64 channel, u64 send, void *buf, u64 size)
-{
-	return (s64)klet_svc_enter4(KLET_SVC_AGENT_XFER, channel, send,
-				    (u64)buf, size);
-}
-
 static s64 klet_svc_console_read_byte(void)
 {
 	return (s64)klet_svc_enter(KLET_SVC_CONSOLE_READ_BYTE, 0, 0, 0);
@@ -2312,7 +2302,6 @@ const struct klet_services klet_services = {
 	.stop = klet_svc_stop,
 	.console_write = klet_svc_console_write,
 	.console_read_byte = klet_svc_console_read_byte,
-	.agent_xfer = klet_svc_agent_xfer,
 	.slice_yield = klet_svc_slice_yield,
 	.tls_base = klet_svc_tls_base,
 	.mem_assign = klet_svc_mem_assign,

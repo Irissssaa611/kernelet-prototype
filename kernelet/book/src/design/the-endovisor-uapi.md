@@ -121,7 +121,13 @@ In summary, the whole life of a sandbox is, in order:
 
 ### Reopening a managed sandbox
 
-A runtime can give the endovisor a reference to a sandbox so that later CLI invocations can reopen it. Before requesting any vCPU exec descriptor, the runtime persists a random 16-byte instance key and calls `KLET_MANAGE` on the sandbox descriptor. The request contains the key, a pidfd for the host PID proxy, and two connected Unix stream sockets for the guest agent. The endovisor takes its own references. A duplicate key returns `EEXIST`. A runtime that reuses a container name generates a fresh key for the new instance.
+A runtime can give the endovisor a reference to a sandbox so that later CLI invocations can reopen it.
+Before requesting any vCPU exec descriptor, the runtime persists a random 16-byte instance key and calls `KLET_MANAGE` on the sandbox descriptor.
+The request contains the key, a process pidfd for the host PID proxy and a zero reserved field.
+The endovisor retains the sandbox and pidfd.
+Device attachment uses `KLET_ATTACH_DEVICE` independently.
+A duplicate key returns `EEXIST`.
+A runtime that reuses a container name generates a fresh key for the new instance.
 
 The endovisor watches the pidfd and stops the sandbox if the proxy exits. The exit record remains readable through a descriptor returned by `KLET_REOPEN` on `/dev/endovisor`. To delete an instance, the runtime reads the final exit record, calls `KLET_RETIRE` on the sandbox descriptor, and closes it. Retirement removes the key immediately and releases the endovisor’s retained reference. Other open descriptors keep their references until close. Managing, reopening, and retiring an instance require `CAP_SYS_ADMIN` in the initial user namespace.
 
@@ -443,7 +449,18 @@ struct klet_create {
 
 ##### Per-image vCPU limit
 
-The image declares its vCPU limit and boot requirements in the entry table. Registration rejects a zero CPU limit, unknown requirement bits or a missing mandatory bit. Every image must set `KLET_BOOT_IRQ_STACK`, `KLET_BOOT_SYSCALL_FRAME`, `KLET_BOOT_FIXED_GRANT`, `KLET_BOOT_DIRECT_FPU`, `KLET_BOOT_BALLOON`, `KLET_BOOT_NO_VMA` and `KLET_BOOT_KERNEL_PAGE_FAULT`. The [image ABI](the-kernelet-abi.md#the-three-tables) lists the boot requirements and their meanings. For an image declaring eight vCPUs, `KLET_CREATE` accepts eight and rejects nine with `EINVAL`. vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT` and `KLET_BOOT_NO_PKU`. The endovisor checks the host paging mode before entering the image. It refuses to load with `EOPNOTSUPP` if Linux has enabled user protection keys. Boot Linux with `nopku` to disable them on a dedicated host. Images using the extended service table set `KLET_BOOT_AGENT_XFER`. Images using `KLET_SPACE_CURRENT` with `vm_flush` set `KLET_BOOT_FLUSH_CURRENT`. Asterinas also sets `KLET_BOOT_STABLE_TSC`. The first carrier’s exec requires a calibrated, constant-rate, nonstop TSC that Linux considers stable, and reports `EOPNOTSUPP` if any check fails.
+The image declares its vCPU limit and boot requirements in the entry table.
+Registration rejects a zero CPU limit, unknown requirement bits or a missing mandatory bit.
+Every image must set `KLET_BOOT_IRQ_STACK`, `KLET_BOOT_SYSCALL_FRAME`, `KLET_BOOT_FIXED_GRANT`, `KLET_BOOT_DIRECT_FPU`, `KLET_BOOT_BALLOON`, `KLET_BOOT_NO_VMA`, `KLET_BOOT_KERNEL_PAGE_FAULT` and `KLET_BOOT_TYPED_IO`.
+The [image ABI](the-kernelet-abi.md#the-three-tables) lists the boot requirements and their meanings.
+For an image declaring eight vCPUs, `KLET_CREATE` accepts eight and rejects nine with `EINVAL`.
+vOSTD images set `KLET_BOOT_FOUR_LEVEL_PT` and `KLET_BOOT_NO_PKU`.
+The endovisor checks the host paging mode before entering the image.
+It refuses to load with `EOPNOTSUPP` if Linux has enabled user protection keys.
+Boot Linux with `nopku` to disable them on a dedicated host.
+Images using `KLET_SPACE_CURRENT` with `vm_flush` set `KLET_BOOT_FLUSH_CURRENT`.
+Asterinas also sets `KLET_BOOT_STABLE_TSC`.
+The first carrier’s exec requires a calibrated, constant-rate, nonstop TSC that Linux considers stable, and reports `EOPNOTSUPP` if any check fails.
 
 ### On the sandbox descriptor
 

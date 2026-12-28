@@ -7,7 +7,6 @@
 //!
 //! The `uapi` module binds each x86-64 endovisor request to its argument type.
 
-mod agent_transport;
 mod placement;
 mod uapi;
 
@@ -232,20 +231,22 @@ struct RunArgs<'a> {
     archive: &'a Path,
     instance: &'a Path,
     cgroup_path: &'a str,
-    control: OwnedFd,
-    io: OwnedFd,
+    cid: u32,
+    control: u32,
+    io: u32,
     setup: OwnedFd,
     proxy_pid: i32,
     memory_bytes: u64,
 }
 
 impl<'a> RunArgs<'a> {
-    /// Takes ownership of the inherited descriptors after checking their types and uniqueness.
+    /// Validates the inherited setup lock and parses the Vsock addressing parameters.
     fn parse(args: &'a [String]) -> io::Result<Self> {
         let [
             image,
             archive,
             instance,
+            cid,
             control,
             io,
             proxy,
@@ -263,7 +264,7 @@ impl<'a> RunArgs<'a> {
         let setup = number(
             &env::var("RUNKL_SETUP_FD").map_err(|_| io::Error::other("missing setup lock"))?,
         )?;
-        let (control, io, proxy_pid) = (number(control)?, number(io)?, number(proxy)?);
+        let proxy_pid = number(proxy)?;
         let memory_bytes = memory.parse::<u64>().map_err(io::Error::other)?;
         if !(MIN_GUEST_MEMORY_BYTES..=MAX_GUEST_MEMORY_BYTES).contains(&memory_bytes)
             || memory_bytes % PAGE_BYTES != 0
@@ -271,55 +272,27 @@ impl<'a> RunArgs<'a> {
         {
             return Err(io::Error::other("invalid memory grant or proxy PID"));
         }
-        if [setup, control, io].iter().any(|fd| *fd < 3)
-            || setup == control
-            || setup == io
-            || control == io
-        {
-            return Err(io::Error::other(
-                "expected three distinct inherited descriptors",
-            ));
+        if setup < 3 {
+            return Err(io::Error::other("invalid setup lock"));
         }
-        for (fd, expected) in [
-            (setup, libc::S_IFREG),
-            (control, libc::S_IFSOCK),
-            (io, libc::S_IFSOCK),
-        ] {
-            let mut stat = std::mem::MaybeUninit::uninit();
-            // SAFETY: fstat initializes stat on success. No descriptor has been allocated yet.
-            if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: fstat succeeded and initialized the complete stat buffer.
-            if unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != expected {
-                return Err(io::Error::other("invalid inherited descriptor type"));
-            }
-            if expected == libc::S_IFSOCK {
-                agent_transport::check_socket(fd)?;
-            }
-            // SAFETY: fd is a valid inherited descriptor and F_SETFD takes an integer.
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
+        // SAFETY: The proxy transfers the setup lock across exec. Check the descriptor
+        // before constructing its sole Rust owner.
+        if unsafe { libc::fcntl(setup, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
         }
-        // SAFETY: The proxy transferred these three distinct inherited descriptors
-        // on exec. No files were opened during parsing; they are valid and no
-        // Rust owner has been constructed for any of them.
-        let (setup, control, io) = unsafe {
-            (
-                OwnedFd::from_raw_fd(setup),
-                OwnedFd::from_raw_fd(control),
-                OwnedFd::from_raw_fd(io),
-            )
-        };
+        let setup = unsafe { File::from_raw_fd(setup) };
+        if !setup.metadata()?.is_file() {
+            return Err(io::Error::other("expected a regular setup lock file"));
+        }
         Ok(Self {
             image: Path::new(image),
             archive: Path::new(archive),
             instance: Path::new(instance),
             cgroup_path,
-            setup,
-            control,
-            io,
+            setup: setup.into(),
+            cid: cid.parse().map_err(io::Error::other)?,
+            control: control.parse().map_err(io::Error::other)?,
+            io: io.parse().map_err(io::Error::other)?,
             proxy_pid,
             memory_bytes,
         })
@@ -436,13 +409,15 @@ fn run(args: RunArgs<'_>) -> io::Result<()> {
     };
     let original = placement::enter(membership, &target, args.instance, &key)?;
 
-    let cmdline = b"rdinit=/init console=ttyS0 loglevel=warn";
-    let sandbox = uapi::create(&system, kind, args.memory_bytes, cmdline)?;
+    let cmdline = format!(
+        "rdinit=/init console=ttyS0 loglevel=warn RUNKL_CONTROL_PORT={} RUNKL_IO_PORT={}",
+        args.control, args.io
+    );
+    let sandbox = uapi::create(&system, kind, args.memory_bytes, cmdline.as_bytes())?;
     drop(system);
     uapi::initramfs(&sandbox, &archive)?;
-    uapi::manage(&sandbox, key, &args.control, &args.io, &proxy)?;
-    drop(args.control);
-    drop(args.io);
+    uapi::attach_vsock(&sandbox, args.cid)?;
+    uapi::manage(&sandbox, key, &proxy)?;
 
     let pid = launch_carrier(&sandbox)?;
     placement::join(&original)?;
@@ -461,7 +436,7 @@ fn main() {
         Some("run") => RunArgs::parse(&args[1..]).and_then(run),
         Some("delete") if args.len() == 2 => destroy(&args[1]),
         _ => Err(io::Error::other(
-            "expected run IMAGE ARCHIVE INSTANCE CONTROL_FD IO_FD PROXY_PID MEMORY_BYTES [CGROUP_PATH] or delete INSTANCE",
+            "expected run IMAGE ARCHIVE INSTANCE CID CONTROL_PORT IO_PORT PROXY_PID MEMORY_BYTES [CGROUP_PATH] or delete INSTANCE",
         )),
     };
     if let Err(e) = result {

@@ -3,7 +3,7 @@
 //! PID 1 inside an Asterinas kernelet.
 //! The agent prepares the workload and reports its readiness, start result and wait status to the
 //! host PID proxy.
-//! Control messages and workload streams use separate guest devices so blocked output can be
+//! Control messages and workload streams use separate Vsock streams so blocked output can be
 //! drained independently of a signal or shutdown request.
 
 mod agent_transport;
@@ -56,15 +56,14 @@ fn main() {
 
 /// Opens the host channels before entering the workload root.
 /// Allocates a terminal inside the configured devpts mount when one exists.
-/// Once the control device is available, give the host a bounded opportunity to receive any setup
-/// error.
+/// Once connected, let the proxy consume any setup error before powering down.
 fn run() -> io::Result<()> {
     filesystem::mount("devtmpfs", "/dev", "devtmpfs", 0, "")?;
-    let mut control = Channel::new(agent_transport::open_control()?);
+    let mut control = Channel::new(agent_transport::connect("RUNKL_CONTROL_PORT")?);
     let result = (|| {
         // SAFETY: This option takes a scalar flag, and all unused arguments are zero.
         check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
-        let io_channel = Channel::new(agent_transport::open_io()?);
+        let io_channel = Channel::new(agent_transport::connect("RUNKL_IO_PORT")?);
         let spec = spec::load()?;
         let mut namespaces = namespaces::Namespaces::unshare(spec.namespace_flags)?;
         prepare_mounts(&spec, &mut control)?;
@@ -83,13 +82,7 @@ fn run() -> io::Result<()> {
             wire::ERROR,
             &message.as_bytes()[..message.len().min(wire::MAX_PAYLOAD)],
         )?;
-        // A disconnected host cannot prevent the guest from powering down.
-        for _ in 0..50 {
-            if control.flush().is_err() || control.outgoing.is_empty() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
+        control.await_shutdown();
     }
     result
 }
@@ -224,6 +217,31 @@ impl Channel {
             received: Vec::new(),
             outgoing: Vec::new(),
             progressed: false,
+        }
+    }
+
+    /// The proxy shuts down its write side after consuming the final frames.
+    /// A suspended proxy can resume.
+    /// If it dies, the endovisor observes its pidfd.
+    fn await_shutdown(&mut self) {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(2);
+        let mut pending = [0; 4096];
+        loop {
+            if let Err(err) = self.flush() {
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            match self.file.read(&mut pending) {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(RETRY_INTERVAL)
+                }
+                Err(_) => return,
+            }
         }
     }
 
@@ -740,7 +758,7 @@ impl StartGate {
 /// It releases the workload after the hooks succeed and reports any exec error before exit.
 ///
 /// When the workload exits, PID 1 kills remaining descendants, sends the raw wait status on the
-/// control device and drains output on the I/O device before sending its EOF.
+/// control stream and drains output on the I/O stream before sending its EOF.
 /// Both outbound queues must be empty before shutdown.
 fn supervise(
     spec: &spec::Spec,
@@ -768,8 +786,11 @@ fn supervise(
         drop(outputs);
         drop(namespaces);
         drop(io_channel);
-        // The inherited channel descriptors are close-on-exec. The guest
-        // kernel authorizes each operation by PID even before exec.
+        // The control socket is close-on-exec. Close it before running child setup too.
+        // SAFETY: The child never returns to the supervisor or drops its borrowed Channel.
+        unsafe {
+            libc::close(control.file.as_raw_fd());
+        }
         child(child_gate, child_files, spec)
     }
 
@@ -873,6 +894,7 @@ fn supervise(
         control.flush()?;
         io_channel.flush()?;
         if exit_sent && eof_sent && control.outgoing.is_empty() && io_channel.outgoing.is_empty() {
+            control.await_shutdown();
             return Ok(());
         }
         if !(control.progressed || io_channel.progressed) {

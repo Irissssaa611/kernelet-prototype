@@ -19,7 +19,6 @@ PAGE_SIZE = 4096
 CPU_LOCAL_MAX = 1024 * 1024
 KLET_BOOT_STABLE_TSC = 1 << 0
 KLET_BOOT_FOUR_LEVEL_PT = 1 << 1
-KLET_BOOT_AGENT_XFER = 1 << 2
 KLET_BOOT_FLUSH_CURRENT = 1 << 3
 KLET_BOOT_IRQ_STACK = 1 << 4
 KLET_BOOT_DEFER_TLS = 1 << 5
@@ -30,10 +29,10 @@ KLET_BOOT_DIRECT_FPU = 1 << 14
 KLET_BOOT_BALLOON = 1 << 15
 KLET_BOOT_NO_VMA = 1 << 16
 KLET_BOOT_KERNEL_PAGE_FAULT = 1 << 18
+KLET_BOOT_TYPED_IO = 1 << 19
 SUPPORTED_BOOT_REQUIREMENTS = (
     KLET_BOOT_STABLE_TSC
     | KLET_BOOT_FOUR_LEVEL_PT
-    | KLET_BOOT_AGENT_XFER
     | KLET_BOOT_FLUSH_CURRENT
     | KLET_BOOT_IRQ_STACK
     | KLET_BOOT_DEFER_TLS
@@ -44,6 +43,7 @@ SUPPORTED_BOOT_REQUIREMENTS = (
     | KLET_BOOT_BALLOON
     | KLET_BOOT_NO_VMA
     | KLET_BOOT_KERNEL_PAGE_FAULT
+    | KLET_BOOT_TYPED_IO
 )
 
 
@@ -178,6 +178,8 @@ def check(path, check_access=False):
         raise ValueError('image lacks the VMA-free page table contract')
     if not requirements & KLET_BOOT_KERNEL_PAGE_FAULT:
         raise ValueError('image lacks the kernel page fault upcall contract')
+    if not requirements & KLET_BOOT_TYPED_IO:
+        raise ValueError('image lacks the TypedIO service table contract')
     if not max_vcpus:
         raise ValueError('zero vCPU limit')
     if len(dynamic) != 1:

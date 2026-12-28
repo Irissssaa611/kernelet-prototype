@@ -959,9 +959,6 @@ void klet_sandbox_exited(struct klet_inst *inst)
 	bool armed, released;
 
 	klet_sandbox_gone(inst);
-	// All guest writers have stopped. Wake both host readers even when the
-	// runtime retains the exit record until a later delete operation.
-	klet_agent_shutdown(inst);
 
 	spin_lock(&inst->lock);
 	armed = inst->sweep_armed;
@@ -1031,7 +1028,6 @@ static long klet_sandbox_destroy(struct klet_inst *inst)
 
 	/* The console and the log: what is in the rings goes out first. */
 	flush_work(&inst->out_work);
-	klet_agent_put(inst->agent_sockets);
 	klet_out_free(&inst->console);
 	klet_out_free(&inst->log);
 	klet_balloon_drain(inst);
@@ -1196,7 +1192,6 @@ static long klet_manage(struct file *file, void __user *arg)
 {
 	struct klet_inst *inst = file->private_data;
 	struct klet_manage req;
-	struct socket *socks[KLET_AGENT_CHANNELS] = {};
 	struct file *proxy;
 	int err = -EINVAL;
 
@@ -1216,13 +1211,8 @@ static long klet_manage(struct file *file, void __user *arg)
 		err = -ESRCH;
 		goto out;
 	}
-	err = klet_agent_get(req.control_fd, req.io_fd, socks);
-	if (err)
-		goto out;
 	mutex_lock(&inst->mutex);
 	mutex_lock(&klet_table_lock);
-	// A simultaneous kill must either observe both sockets or prevent their
-	// publication. Its last-carrier exit path shuts them down together.
 	spin_lock(&inst->lock);
 	if (inst->managed_file || inst->exec_issued || inst->dying)
 		err = -EBUSY;
@@ -1232,7 +1222,6 @@ static long klet_manage(struct file *file, void __user *arg)
 		inst->instance_id = req.id;
 		inst->managed_file = get_file(file);
 		inst->proxy_pidfd = proxy;
-		memcpy(inst->agent_sockets, socks, sizeof(socks));
 		schedule_delayed_work(&inst->proxy_watch, 0);
 		err = 0;
 	}
@@ -1242,7 +1231,6 @@ static long klet_manage(struct file *file, void __user *arg)
 	if (!err)
 		return 0;
 out:
-	klet_agent_put(socks);
 	fput(proxy);
 	return err;
 }

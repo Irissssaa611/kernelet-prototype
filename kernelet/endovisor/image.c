@@ -397,10 +397,9 @@ static int klet_image_entry(struct klet_kind *kind)
 	const u32 required = KLET_BOOT_IRQ_STACK | KLET_BOOT_SYSCALL_FRAME |
 			     KLET_BOOT_FIXED_GRANT | KLET_BOOT_DIRECT_FPU |
 			     KLET_BOOT_BALLOON | KLET_BOOT_NO_VMA |
-			     KLET_BOOT_KERNEL_PAGE_FAULT;
+			     KLET_BOOT_KERNEL_PAGE_FAULT | KLET_BOOT_TYPED_IO;
 	const u32 supported = required | KLET_BOOT_PLATFORM_REQUIREMENTS |
-			      KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT |
-			      KLET_BOOT_DEFER_TLS;
+			      KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_DEFER_TLS;
 	const struct klet_image_segment *seg;
 	const struct klet_entry_table *entry;
 	const size_t offsets[] = {

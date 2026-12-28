@@ -74,7 +74,7 @@ pub struct Services {
     pub vcpu_idle: unsafe extern "C" fn(deadline_ns: u64),
     // ... vcpu_on_spin
     pub stop: unsafe extern "C" fn(code: u64) -> !,
-    // ... console_write, console_read_byte, agent_xfer
+    // ... console_write, console_read_byte
     pub slice_yield: unsafe extern "C" fn(u64),
     pub(crate) tls_base: unsafe extern "C" fn() -> u64,
     pub(crate) mem_assign: unsafe extern "C" fn(*const MemoryRange, usize) -> i64,
@@ -102,7 +102,8 @@ Service arguments include space numbers, addresses, lengths and pointers to buff
 
 `user_run` is a jump target. The guest supplies the context in RDI, a continuation address in RSI and a 16-byte aligned stack pointer. The endovisor jumps to the continuation with the original stack pointer, the callee-saved registers restored and a [return reason](into-user-mode-and-back.md) in RAX. The other caller-saved registers may change. A normal C call to this entry is invalid.
 
-Two services write to buffers supplied by vOSTD. `user_run` updates the user context and `agent_xfer` receives data into a caller-provided buffer. vOSTD must keep each buffer valid and writable for the duration of the call.
+The `user_run` service updates the user context.
+vOSTD must keep that buffer valid and writable for the duration of the call.
 
 vOSTD defines the entry table under the symbol `kernelet_entry_table`; the final linker records its address in ELF's `e_entry` field:
 
@@ -118,11 +119,11 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     max_vcpus: crate::cpu::MAX_CPUS as u32,
     cpu_local_start: core::ptr::addr_of!(crate::cpu::local::__cpu_local_start),
     cpu_local_end: core::ptr::addr_of!(crate::cpu::local::__cpu_local_end),
-    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER
+    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT
         | KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS
         | KLET_BOOT_NO_PKU | KLET_BOOT_SYSCALL_FRAME | KLET_BOOT_FIXED_GRANT
         | KLET_BOOT_DIRECT_FPU | KLET_BOOT_BALLOON | KLET_BOOT_NO_VMA
-        | KLET_BOOT_KERNEL_PAGE_FAULT
+        | KLET_BOOT_KERNEL_PAGE_FAULT | KLET_BOOT_TYPED_IO
         | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
@@ -161,7 +162,8 @@ A user thread can change access permissions with `WRPKRU` without making a sysca
 The guest context has no field for these permissions, so the endovisor refuses to load when Linux enables them.
 Older endovisors reject the unknown bit at image registration.
 
-Registration also requires the following six bits. If any is missing, registration returns `ENOEXEC`.
+Registration also requires the following seven bits.
+If any is missing, registration returns `ENOEXEC`.
 
 - Bit 7, `KLET_BOOT_SYSCALL_FRAME`, selects the syscall frame layout.
 - Bit 8, `KLET_BOOT_FIXED_GRANT`, identifies the [slot layout](#the-grant-and-the-direct-map).
@@ -169,6 +171,9 @@ Registration also requires the following six bits. If any is missing, registrati
 - Bit 15, `KLET_BOOT_BALLOON`, requires the additional boot fields and [memory services](#resizing-the-grant).
 - Bit 16, `KLET_BOOT_NO_VMA`, selects [tenant address spaces without VMAs](tenant-memory-on-linux-page-tables.md) and the page-table services.
 - Bit 18, `KLET_BOOT_KERNEL_PAGE_FAULT`, requires the service layout without a copy operation and [synchronous fault delivery](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant) through `virq_entry` when there is room for the handler. The loader applies the [SMAP alternatives and records copy recovery addresses](the-endovisor-uapi.md#the-image-format-and-its-requirements) before sharing code.
+- Bit 19, `KLET_BOOT_TYPED_IO`, selects the service layout with `typed_io` at byte offset 192.
+  Bit 2 is retired.
+  Older images and hosts reject the incompatible layout at registration.
 
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.
@@ -332,14 +337,8 @@ vOSTD sends diagnostic records, including panic messages, to `log_write`, which 
 The endovisor queues both streams for a host worker so that a call made under a guest spin lock can return without blocking on the destination.
 When the holder omits an output file, the endovisor uses Linux's kernel log for that stream.
 
-**Temporary guest agent channels.** vOSTD sets bit 2 (`KLET_BOOT_AGENT_XFER`) in `boot_requirements` to require the `agent_xfer(channel, send, buf, size)` service.
-The endovisor connects channel 0 to the runtime's control stream and channel 1 to its stdio stream.
-The call transfers up to 4096 bytes and returns the number transferred.
-A receive returns zero at EOF.
-Either direction can return `-EAGAIN`, and an unconfigured channel returns `-ENODEV`.
-Asterinas checks that the caller is PID 1 each time it opens, reads, or writes its guest device.
-The separate control stream lets PID 1 service keepalive and signal requests while workload output is blocked.
-The temporary guest devices support nonblocking transfers and report `POLLERR` for polling.
+**TypedIO.** The `typed_io` service dispatches operations for attached devices, including [Vsock](../typedio/vsock.md) and [Block](../typedio/block.md).
+The service table is independent of the runtime's framing and process supervision protocol.
 
 **Power-off.** `poweroff` is the service `stop`, which never returns. The endovisor ends the sandbox with it, never the host.
 

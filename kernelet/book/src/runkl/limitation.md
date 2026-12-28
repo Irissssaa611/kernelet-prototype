@@ -47,7 +47,8 @@ The copies do not synchronize in either direction, including changes made by sub
 - **Native containerd shim — deferred.** The `io.containerd.runkl.v2` launcher uses the upstream runc shim; a dedicated Task API implementation is still an alternative design. [Manager integration](runkl-design.md#integration-and-code-organization)
 - **Start acknowledgement.** If a fatal signal arrives after the child acknowledges release but before `execve` succeeds, the [start gate](runkl-design.md#runtime-operation-flow) closes just as it would on successful exec.
   The caller can see a successful start, `poststart` and a signal exit even if the application never ran.
-- **Control and I/O transport — temporary ABI.** The implementation uses endovisor sockets and guest agent device endpoints. [TypedIO Vsock](../typedio/vsock.md) now exists, but runkl has not been moved to it, and the final stream backend is not settled. [Temporary transport](runkl-design.md#create-establish-the-sandbox-and-prepare-the-workload) · [Stream backend choices](runkl-design.md#standard-streams-and-terminals)
+- **Control and I/O transport.** The implementation uses [TypedIO Vsock](../typedio/vsock.md).
+  The final [stream backend](runkl-design.md#standard-streams-and-terminals) remains open.
 - **Failure recovery — incomplete exit evidence.** A sandbox exit record cannot reconstruct an application exit status lost with the control channel; recovering a lost reply requires further per-process state design. [Failure handling](runkl-design.md#control-transport-and-failure-handling)
 
 ## Deliberate compatibility policies

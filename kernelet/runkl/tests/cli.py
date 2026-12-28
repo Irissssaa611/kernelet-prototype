@@ -1196,6 +1196,20 @@ def proxy_death(fixture):
     )
 
 
+def suspended_proxy_exit(fixture):
+    """A silent workload can exit while the host proxy is stopped."""
+    pid = fixture.create(fixture.config("sleep 1; exit 7"), "suspended")
+    fixture.cmd("start", fixture.name)
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        time.sleep(4)
+    finally:
+        os.kill(pid, signal.SIGCONT)
+    assert reaped(pid) == 7
+    fixture.cmd("delete", fixture.name)
+    fixture.report("a suspended proxy receives the original exit status after resuming")
+
+
 def keepalive(fixture):
     pid = fixture.create(fixture.config(), "keepalive")
     key = (fixture.root / fixture.name / "instance").read_bytes()
@@ -1564,6 +1578,37 @@ def guest_closes_stdin(fixture):
     )
 
 
+def vsock_setup_failure(fixture):
+    """Keep the control port and direct only the second connection to an unused port."""
+    helper = fixture.work / "bad-port"
+    helper.write_text("""#!/bin/bash
+if [[ $1 == run ]]; then
+    set -- "${@:1:6}" 4294967294 "${@:8}"
+fi
+exec /usr/libexec/runkl/runkl-sandbox "$@"
+""")
+    helper.chmod(0o700)
+    fixture.put(fixture.config())
+    started = time.monotonic()
+    result = fixture.cmd("create", "-b", fixture.bundle, fixture.name, ok=False,
+                         env=dict(os.environ, RUNKL_SANDBOX=str(helper)), capture_output=True)
+    assert result.returncode and b"Connection refused" in result.stderr, result
+    assert time.monotonic() - started < 20
+    fixture.report("second Vsock connection failure reaches the creator without a setup timeout")
+
+
+def vsock_transfer(fixture):
+    """Exercise framing across many pipe capacities, including a short final frame."""
+    data = bytes(range(256)) * 2048 + b"end"
+    (fixture.work / "input").write_bytes(data)
+    pid = fixture.create(fixture.config("cat"), "vsock")
+    fixture.cmd("start", fixture.name)
+    assert reaped(pid) == 0
+    assert (fixture.work / "vsock.out").read_bytes() == data
+    fixture.cmd("delete", fixture.name)
+    fixture.report("Vsock preserves binary stdin, stdout and final partial frame across backpressure")
+
+
 def blocked_output(fixture):
     # The child only writes stdout. The parent waits for the driver to fill
     # that pipe before writing stderr, then stays alive for the signal check.
@@ -1584,6 +1629,9 @@ def blocked_output(fixture):
             return available[0] == capacity
 
         wait_until(full, "the manager stdout pipe never filled")
+        # Hold the pipe full beyond a complete ping and its 12-second timeout.
+        time.sleep(15)
+        assert fixture.state()["status"] == "running"
         stdin.write(b"independent-stderr\n")
         assert read_eof(stderr) == b"independent-stderr\n"
         fixture.cmd("kill", fixture.name, "KILL")
@@ -1631,6 +1679,8 @@ SCENARIOS = {
         delegated_cgroup,
         explicit_cgroup,
         guest_closes_stdin,
+        vsock_setup_failure,
+        vsock_transfer,
         blocked_output,
         signals,
         terminal,
@@ -1639,6 +1689,7 @@ SCENARIOS = {
         foreground,
         failed_sink,
         proxy_death,
+        suspended_proxy_exit,
         keepalive,
     )
 }

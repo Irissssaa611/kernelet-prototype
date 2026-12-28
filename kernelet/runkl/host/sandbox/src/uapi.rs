@@ -25,10 +25,13 @@ const KIND_UNREGISTER: u32 = 0x03;
 const CREATE: u32 = 0x04;
 const REOPEN: u32 = 0x05;
 const GET_VCPU_EXEC_FD: u32 = 0x10;
+const ATTACH_DEVICE: u32 = 0x11;
 const KILL: u32 = 0x15;
 const SET_INITRAMFS: u32 = 0x18;
 const MANAGE: u32 = 0x19;
 const RETIRE: u32 = 0x1a;
+
+const KLET_DEVICE_VSOCK: u32 = 4;
 
 /// A registered image and its current number of referenced sandboxes.
 pub(super) struct Kind {
@@ -76,12 +79,30 @@ struct Create {
     flags: u32,
 }
 
-/// Bind the instance key, control and I/O sockets, and the proxy's pidfd to the sandbox.
+#[repr(C)]
+struct Device {
+    kind: u32,
+    fd: i32,
+    flags: u32,
+    value: u32,
+}
+
+/// Attach a unique guest CID before the first carrier starts.
+pub(super) fn attach_vsock(sandbox: &OwnedFd, cid: u32) -> io::Result<()> {
+    let mut device = Device {
+        kind: KLET_DEVICE_VSOCK,
+        fd: -1,
+        flags: 0,
+        value: cid,
+    };
+    // SAFETY: Device matches klet_device with the vsock_cid union member.
+    unsafe { call(sandbox.as_raw_fd(), WRITE, ATTACH_DEVICE, &mut device) }.map(drop)
+}
+
+/// Bind the instance key and the proxy's pidfd to the sandbox.
 #[repr(C)]
 struct Manage {
     key: Key,
-    control: i32,
-    io: i32,
     proxy: i32,
     reserved: u32,
 }
@@ -213,18 +234,10 @@ pub(super) fn initramfs(sandbox: &OwnedFd, archive: &File) -> io::Result<()> {
     .map(drop)
 }
 
-/// Publishes the key and attaches the stream descriptors and proxy pidfd.
-pub(super) fn manage(
-    sandbox: &OwnedFd,
-    key: Key,
-    control: &OwnedFd,
-    io: &OwnedFd,
-    proxy: &OwnedFd,
-) -> io::Result<()> {
+/// Publishes the key and attaches the proxy pidfd.
+pub(super) fn manage(sandbox: &OwnedFd, key: Key, proxy: &OwnedFd) -> io::Result<()> {
     let mut req = Manage {
         key,
-        control: control.as_raw_fd(),
-        io: io.as_raw_fd(),
         proxy: proxy.as_raw_fd(),
         reserved: 0,
     };

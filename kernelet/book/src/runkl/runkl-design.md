@@ -168,7 +168,9 @@ During `create`, `runkl` checks that it can honor the requested configuration. A
 
 `CLI: host_proxy_pid = launch_proxy(host_io)`
 
-The CLI records the proxy PID and its process start time. The proxy opens its command socket and creates two Unix stream socket pairs. It retains one end of each pair and passes the peer descriptors to its bridge child.
+The CLI records the proxy PID and its process start time.
+The proxy opens its local command socket, chooses a random guest context ID (CID) and listens on two ephemeral host ports using `/dev/klet-vsock`.
+It passes the CID and port numbers to the bridge.
 
 `bridge: host_proxy_pidfd = pidfd_open(host_proxy_pid, 0)`
 
@@ -186,11 +188,15 @@ The bridge records a fresh 16-byte random key before requesting any retained san
 
 **Temporary filesystem interface.** The host supplies the agent, a copy of the workload root, and the accepted process configuration in the boot archive. A future filesystem backend needs its own attachment interface. Live host bind mounts require that backend.
 
+`bridge: ioctl(sandbox_fd, KLET_ATTACH_DEVICE, &vsock)`
+
+The bridge attaches the assigned Vsock CID before carrier launch.
+
 `bridge: ioctl(sandbox_fd, KLET_MANAGE, &manage)`
 
-The bridge supplies the saved key, the process pidfd, and the two peer sockets. The control socket carries lifecycle requests and replies, keepalives, terminal resizes and per-stream output acknowledgements. The data socket carries workload input, output and EOF notifications. The guest sends at most one unacknowledged data frame per output so a slow stdout reader leaves stderr and the control socket usable. The endovisor retains its own references and watches the pidfd. Later CLI invocations can reopen the same sandbox by key even after the proxy or the bridge exits.
-
-**Temporary transport ABI.** The guest image requires `KLET_BOOT_AGENT_XFER` to access the two sockets through the nonblocking `agent_xfer` service. Inside Asterinas, PID 1 uses `/dev/runkl-control` and `/dev/runkl-io`. These endpoints and the two socket fields of `KLET_MANAGE` can be replaced when vsock becomes available. [Kernelet ABI](../design/the-kernelet-abi.md)
+The bridge supplies the saved key and the process pidfd.
+The endovisor retains its own references and watches the pidfd.
+Later CLI invocations can reopen the same sandbox by key even after the proxy or the bridge exits.
 
 `bridge: vcpu_exec_fd = ioctl(sandbox_fd, KLET_GET_VCPU_EXEC_FD, &vcpu_index); carrier_host_pid = fork()`
 
@@ -199,6 +205,10 @@ The endovisor returns a close-on-exec `O_PATH` descriptor identifying the sandbo
 `carrier[vcpu_index]: prctl(PR_SET_NO_NEW_PRIVS, 1); execveat(vcpu_exec_fd, "", argv, envp, AT_EMPTY_PATH)`
 
 The Linux child becomes the carrier when `execveat` succeeds. The bridge waits for it and holds its sandbox descriptor during execution. Asterinas boots the guest agent as PID 1.
+
+Before preparing the workload, PID 1 connects to both proxy ports over [TypedIO Vsock](../typedio/vsock.md).
+The proxy accepts one connection per port from the assigned guest CID and closes its listeners.
+All processes in the sandbox share that CID, so the agent establishes both streams before any workload code runs.
 
 `agent: read_boot_configuration(); prepare_waiting_child(); send(READY)`
 
@@ -319,7 +329,13 @@ The delete CLI runs the remaining `poststop` hooks and removes the container rec
 
 #### Control transport and failure handling
 
-The target design carries lifecycle messages and workload I/O over TypedIO vsock or VirtIO vsock, through a host backend and matching Asterinas frontend. The proxy and agent must continue processing lifecycle requests and keepalive while standard-stream forwarding is blocked. Both frame their messages to handle partial reads and writes, identify each stream and its EOF, and forward data using bounded chunks, buffering, and readiness notification. The proxy and agent use the two host Unix stream sockets installed by `KLET_MANAGE` and the PID 1 character devices described above.
+The target design carries lifecycle messages and workload I/O over TypedIO vsock or VirtIO vsock, through a host backend and matching Asterinas frontend.
+The proxy and agent must continue processing lifecycle requests and keepalive while standard-stream forwarding is blocked.
+Both frame their messages to handle partial reads and writes, identify each stream and its EOF, and forward data using bounded chunks, buffering, and readiness notification.
+The current implementation uses two TypedIO Vsock streams.
+The control stream carries lifecycle requests and replies, keepalives, terminal resizes and per-stream output acknowledgements.
+The data stream carries workload input, output and EOF notifications.
+The guest sends at most one unacknowledged data frame per output so a slow stdout reader leaves stderr and the control stream usable.
 
 The proxy periodically sends `ping`, and the agent responds with a matching `pong`.
 The agent must answer while lifecycle operations are pending, including while waiting for the child's start acknowledgement.
@@ -418,6 +434,7 @@ kernelet/runkl/
 │   │   ├── main.rs           CLI and PID proxy entry points
 │   │   ├── lifecycle.rs      Create, start, state, signal and delete
 │   │   ├── ipc.rs            CLI-to-proxy requests and replies
+│   │   ├── agent_transport.rs  TypedIO Vsock listeners and stream writes
 │   │   ├── proxy.rs          Lifecycle requests, signals and guest exit reports
 │   │   ├── proxy/streams.rs  Stdin, separate outputs and terminal resize
 │   │   ├── state.rs          Instance records and recovery
@@ -431,6 +448,7 @@ kernelet/runkl/
 │       └── uapi.rs           Typed endovisor ioctl wrappers
 ├── agent/src/
 │   ├── main.rs               Guest PID 1, start gate and stream forwarding
+│   ├── agent_transport.rs    Connect PID 1 to the proxy
 │   ├── namespaces.rs         Prepare workload namespaces and enter them for hooks
 │   ├── filesystem.rs         Mount the workload filesystems and prepare /dev
 │   ├── workload.rs           Credentials, guest hooks and exec

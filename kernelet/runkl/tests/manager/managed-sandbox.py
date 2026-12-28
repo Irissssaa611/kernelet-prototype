@@ -9,7 +9,6 @@ import fcntl
 import os
 from pathlib import Path
 import resource
-import socket
 import struct
 
 
@@ -53,15 +52,10 @@ def main():
             finally:
                 resource.setrlimit(resource.RLIMIT_NOFILE, limit)
 
-            control, host_control = socket.socketpair()
-            stream, host_stream = socket.socketpair()
-            for endpoint in (control, host_control, stream, host_stream):
-                files.enter_context(endpoint)
             token = os.urandom(16)
 
             def manage(pidfd):
-                return request(sandbox, 0x19, struct.pack("=16siiiI", token, control.fileno(),
-                                                          stream.fileno(), pidfd, 0))
+                return request(sandbox, 0x19, struct.pack("=16siI", token, pidfd, 0))
 
             # PIDFD_THREAD uses O_EXCL in Linux's pidfd_open ABI.
             thread = os.pidfd_open(os.getpid(), os.O_EXCL)

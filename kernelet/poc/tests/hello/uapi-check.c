@@ -85,6 +85,7 @@ enum {
 	KLET_BOOT_BALLOON = 1U << 15,
 	KLET_BOOT_NO_VMA = 1U << 16,
 	KLET_BOOT_KERNEL_PAGE_FAULT = 1U << 18,
+	KLET_BOOT_TYPED_IO = 1U << 19,
 };
 
 enum {
@@ -150,6 +151,7 @@ static void malformed_images(int sys_fd, const char *path)
 		OLD_BALLOON_ABI,
 		OLD_VM_ABI,
 		OLD_KERNEL_FAULT_ABI,
+		OLD_TYPED_IO_ABI,
 		MISSING_SMAP_TABLE,
 		SHORT_SMAP_RECORD,
 		SMAP_SITE_IN_DATA,
@@ -192,6 +194,7 @@ static void malformed_images(int sys_fd, const char *path)
 		"image without balloon services",
 		"image without the VMA-free page table contract",
 		"image without the kernel page fault upcall contract",
+		"image without the TypedIO service table contract",
 		"missing SMAP program header",
 		"partial SMAP record",
 		"SMAP site in read-only data",
@@ -399,7 +402,8 @@ static void malformed_images(int sys_fd, const char *path)
 		case OLD_FPU_ABI:
 		case OLD_BALLOON_ABI:
 		case OLD_VM_ABI:
-		case OLD_KERNEL_FAULT_ABI: {
+		case OLD_KERNEL_FAULT_ABI:
+		case OLD_TYPED_IO_ABI: {
 			// Clear one mandatory bit in the entry's boot requirements.
 			static const Elf64_Word masks[] = {
 				[OLD_STACK_ABI] = KLET_BOOT_IRQ_STACK,
@@ -411,6 +415,7 @@ static void malformed_images(int sys_fd, const char *path)
 				[OLD_VM_ABI] = KLET_BOOT_NO_VMA,
 				[OLD_KERNEL_FAULT_ABI] =
 					KLET_BOOT_KERNEL_PAGE_FAULT,
+				[OLD_TYPED_IO_ABI] = KLET_BOOT_TYPED_IO,
 			};
 			size_t entry = ph[writable].p_offset + eh->e_entry -
 				       ph[writable].p_vaddr;

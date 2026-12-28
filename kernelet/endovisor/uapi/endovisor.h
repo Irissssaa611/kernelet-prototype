@@ -473,25 +473,21 @@ struct klet_instance_id {
 };
 struct klet_manage {
 	struct klet_instance_id id;
-	__s32 control_fd; // connected Unix stream socket for lifecycle and keepalive
-	__s32 io_fd; // distinct connected Unix stream socket for stdio and terminal changes
 	__s32 proxy_pidfd; // process pidfd for the runtime's host PID proxy
 	__u32 reserved; // must be zero
 };
 
 // Retains a sandbox under a persisted instance key before any vCPU exec descriptor is issued.
 //
-// The runtime provides two connected Unix stream sockets for the temporary guest transport.
-// After success, it may close both descriptors and its proxy pidfd.
+// The caller may close the proxy pidfd after success.
 // The endovisor monitors that process and stops the sandbox when it exits.
 // Call this before `KLET_GET_VCPU_EXEC_FD`.
 // The ioctl returns zero on success.
 // It returns `EBUSY` if a vCPU exec descriptor has been issued,
 // the sandbox is already managed, or shutdown has started.
 // It returns `EEXIST` for a key collision and `ESRCH` for an already terminated proxy.
-// A closed descriptor yields `EBADF` and a non-socket stream descriptor yields `ENOTSOCK`.
-// A zero key, nonzero `reserved`, invalid or thread-only pidfd, unsupported socket type or state,
-// or two descriptors referring to the same socket yields `EINVAL`.
+// A closed descriptor yields `EBADF`.
+// A zero key, nonzero `reserved`, or invalid or thread-only pidfd yields `EINVAL`.
 //
 // # Security
 //
