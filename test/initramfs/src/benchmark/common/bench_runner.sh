@@ -53,6 +53,14 @@ prepare_system() {
             fio/raw_*) ;; # The first disk is unformatted.
             *) mount -t ext2 /dev/vda /ext2 ;;
         esac
+        case "$BENCHMARK_NAME" in
+            fio/ext2_seq_read_bw|fio/ext2_seq_write_bw)
+                # Keep the 1 GiB buffered fio file below both dirty limits.
+                # Linux halves the background limit if the two limits are equal.
+                echo 100 > /proc/sys/vm/dirty_ratio
+                echo 99 > /proc/sys/vm/dirty_background_ratio
+                ;;
+        esac
     elif [ "$SYSTEM" = "asterinas" ]; then
         # Asterinas-specific preparation (if any)
         :

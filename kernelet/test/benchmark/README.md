@@ -133,6 +133,10 @@ The fio suite runs sequential reads and writes with both buffered and
 direct I/O on the ext2 volume.
 Each case uses 1 MiB operations on a 1 GiB
 file, with a 60-second warmup and 100 seconds of measurement.
+For the two buffered cases, the Linux guest sets `vm.dirty_ratio=100` and
+`vm.dirty_background_ratio=99` so the 1 GiB file fits below both dirty
+page thresholds. Linux halves the background threshold if the two limits
+are equal. Periodic writeback and fio's final `fsync` remain enabled.
 The twelve ext2 VM runs take at least 32 minutes in total.
 
 The four `fio/raw_*` cases use a disposable, unmounted `/dev/vda` in each VM.
