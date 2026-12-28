@@ -225,12 +225,11 @@ pub(crate) fn run_hooks(spec: &Spec, workload_pid: i32) -> io::Result<()> {
     Ok(())
 }
 
-/// Replaces the prepared child with the configured program.
-/// Returns only on error.
-pub(crate) fn start(spec: &Spec) -> io::Result<()> {
+/// Builds the command before the child acknowledges the start request.
+pub(crate) fn program(spec: &Spec) -> io::Result<Command> {
     let exe = spec
         .args
         .first()
         .ok_or_else(|| invalid("no configured process"))?;
-    Err(command(exe, &spec.args, &spec.env)?.exec())
+    command(exe, &spec.args, &spec.env)
 }

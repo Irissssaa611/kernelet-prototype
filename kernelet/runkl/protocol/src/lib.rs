@@ -22,7 +22,9 @@ pub const PING: u8 = 3;
 
 /// Agent notification that the prepared child is waiting for start. Empty payload.
 pub const READY: u8 = 4;
-/// Agent acknowledgement of the child's transition through exec. Empty payload.
+/// Start acknowledgement with an empty payload.
+/// The child sends it before exec.
+/// PID 1 forwards it on clean gate EOF.
 pub const STARTED: u8 = 5;
 /// Agent report carrying the child's raw wait status as a big-endian `i32`.
 pub const EXIT: u8 = 6;
@@ -249,7 +251,8 @@ pub enum ControlReply {
     Ready,
     /// Mount setup completed with PID 1 still outside the workload root.
     MountsReady,
-    /// The guest kernel confirmed that the configured process committed exec.
+    /// The child accepted the start request.
+    /// PID 1 also waits for the gate to close without an error.
     Started,
     /// The agent completed the pending signal request.
     Signalled,

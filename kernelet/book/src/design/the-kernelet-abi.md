@@ -340,8 +340,6 @@ Either direction can return `-EAGAIN`, and an unconfigured channel returns `-ENO
 Asterinas checks that the caller is PID 1 each time it opens, reads, or writes its guest device.
 The separate control stream lets PID 1 service keepalive and signal requests while workload output is blocked.
 The temporary guest devices support nonblocking transfers and report `POLLERR` for polling.
-A guest-local control ioctl lets PID 1 distinguish a child that committed exec from a child that died before exec.
-Asterinas answers that query without a new endovisor service.
 
 **Power-off.** `poweroff` is the service `stop`, which never returns. The endovisor ends the sandbox with it, never the host.
 

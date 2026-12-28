@@ -4,7 +4,7 @@ With the `kernelet` Cargo feature enabled, the Asterinas kernel and the [Kernele
 
 [`aster-core`](../../kernel/core/src/vm/mod.rs) registers the OSDK frame and heap allocators. [`memory.rs`](memory.rs) reports the sandbox capacity after reserving frame metadata. Current and peak usage include heap pages. The `Slab` field in `/proc/meminfo` counts the pages committed to slab caches. [`cpu_local_allocator.rs`](cpu_local_allocator.rs) supplies dynamically allocated per-vCPU storage.
 
-The other modules handle guest wall-clock calibration, initramfs unpacking and devpts mount permissions. The guest agent uses the devices implemented in `agent_channels.rs` to exchange data with the host and query whether a workload has executed its program.
+The other modules handle guest wall-clock calibration, initramfs unpacking and devpts mount permissions. The guest agent uses the devices implemented in `agent_channels.rs` to exchange data with the host.
 
 For build and boot commands, see the [Kernelet README](../README.md#running-directly-on-the-host).
 

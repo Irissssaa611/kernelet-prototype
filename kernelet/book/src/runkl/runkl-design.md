@@ -109,7 +109,10 @@ The endovisor owns each sandbox and Linux schedules its *carriers*, one host tas
 
 Each host CLI invocation is short-lived. It contacts a persistent PID proxy through a Unix socket; the proxy and guest agent exchange lifecycle messages and workload I/O. Their target transport is TypedIO vsock or VirtIO vsock. A separate filesystem backend exposes the root and mount sources to Asterinas. The operation flow below describes these control and data paths.
 
-**Isolation boundary.** The kernelet provides a VM-like boundary between the guest and the host or other sandboxes. The guest agent and workload are inside that same boundary. The runtime does not add a special process marker to protect the agent from a workload with sufficient guest credentials, and it does not reject `CAP_SYS_PTRACE` solely for agent isolation. Ordinary Asterinas process and procfs permission checks still apply. Exec completion is tracked separately so a child killed before exec cannot be reported as successfully started.
+**Isolation boundary.** The kernelet provides a VM-like boundary between the guest and the host or other sandboxes.
+The guest agent and workload are inside that same boundary.
+The runtime does not add a special process marker to protect the agent from a workload with sufficient guest credentials, and it does not reject `CAP_SYS_PTRACE` solely for agent isolation.
+Ordinary Asterinas process and procfs permission checks still apply.
 
 [![The CLI launches the PID proxy, which forwards start, signal, and I/O requests to the guest agent. The agent reports workload exit, and the shared host runtime records the result and wakes waiters.](../images/runkl-guest-protocol.svg)](../images/runkl-guest-protocol.svg)
 
@@ -233,15 +236,23 @@ The agent runs the guest-side start hooks before releasing the child. If a hook 
 
 `guest_child: execve(program, args, env)`
 
-The prepared guest child calls `execve` to execute the configured application. The child reports setup or exec errors on a close-on-exec descriptor. After EOF, PID 1 queries its unreaped child through a temporary, guest-only ioctl on the control device. Asterinas records whether the child committed exec, so a fatal signal before exec and an immediate exit after exec produce distinct start outcomes.
+The prepared guest child acknowledges release on its private socket immediately before calling `execve`.
+It reports setup or exec errors on that socket.
+PID 1 waits for the acknowledgement and close-on-exec EOF without an intervening error before reporting success.
+[A fatal signal in this interval can look like an immediate exit.](limitation.md#hooks-process-management-and-transport)
 
 `agent: reply(started_or_start_failed)`
 
-The agent reports exec failure to the proxy and preserves or restores the prepared state when OCI requires rollback. On success, the agent sends `started` before any exit notification for this child, buffering an immediate exit until then. The proxy retains the exec result through the shared runtime library so an interrupted caller can query the outcome.
+The agent forwards setup or exec errors to the proxy.
+Once the child acknowledges release and the socket closes without an error,
+the agent sends `STARTED` before any exit notification for this child.
+The proxy records the transition to `running` before replying to the start CLI.
 
-`CLI: on_exec_success: run_hooks(poststart); return_start_result()`
+`CLI: on_started: run_hooks(poststart); return_start_result()`
 
-The start CLI runs `poststart` before returning success. If a hook fails, the CLI initiates OCI cleanup even though the application has already executed.
+The start CLI runs `poststart` after the proxy acknowledges `STARTED` and before returning success.
+If a hook fails, the CLI initiates OCI cleanup.
+The application may already have exited, and the acknowledgement alone cannot prove that it executed.
 
 `runkl` follows OCI hook ordering; runc v1.3.0 differs by invoking `poststart` during its split `create` path. [runc poststart handling](https://github.com/opencontainers/runc/blob/v1.3.0/libcontainer/container_linux.go#L344-L375)
 
@@ -310,7 +321,10 @@ The delete CLI runs the remaining `poststop` hooks and removes the container rec
 
 The target design carries lifecycle messages and workload I/O over TypedIO vsock or VirtIO vsock, through a host backend and matching Asterinas frontend. The proxy and agent must continue processing lifecycle requests and keepalive while standard-stream forwarding is blocked. Both frame their messages to handle partial reads and writes, identify each stream and its EOF, and forward data using bounded chunks, buffering, and readiness notification. The proxy and agent use the two host Unix stream sockets installed by `KLET_MANAGE` and the PID 1 character devices described above.
 
-The proxy periodically sends `ping`, and the agent responds with a matching `pong`. The agent must answer while lifecycle operations are pending, including while waiting for the child's exec result. After consecutive missed probes reach a threshold, the proxy requests sandbox termination through `KLET_KILL` and waits for the sandbox exit record before releasing workload resources. Probe timing remains an implementation parameter; a pending `start` can still complete normally while the agent continues to answer probes.
+The proxy periodically sends `ping`, and the agent responds with a matching `pong`.
+The agent must answer while lifecycle operations are pending, including while waiting for the child's start acknowledgement.
+After consecutive missed probes reach a threshold, the proxy requests sandbox termination through `KLET_KILL` and waits for the sandbox exit record before releasing workload resources.
+Probe timing remains an implementation parameter; a pending `start` can still complete normally while the agent continues to answer probes.
 
 When the control channel closes, the proxy immediately wakes pending callers with a channel failure. If the channel is lost before a process exit report arrives, the sandbox exit record can establish whether the sandbox stopped, but cannot replace the application's exit status. Recovering that status requires a surviving per-process record; recovery after a lost reply on an otherwise healthy channel remains to be designed.
 

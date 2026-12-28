@@ -258,7 +258,8 @@ def id_reuse(fixture):
     fixture.cmd("start", fixture.name)
     assert reaped(first) == 0
     fixture.cmd("delete", fixture.name)
-    pid = fixture.create(fixture.config(), "immediate")
+    hooks = {"poststart": [fixture.host_hook("poststart")]}
+    pid = fixture.create(fixture.config(hooks=hooks), "immediate")
     token = json.loads((fixture.root / fixture.name / "state.json").read_text())[
         "instance"
     ]
@@ -274,6 +275,7 @@ def id_reuse(fixture):
                 assert "error" in json.loads(reply.read(size))
     fixture.cmd("start", fixture.name)
     assert reaped(pid) == 7
+    assert (fixture.work / "poststart.input").exists()
     fixture.capture("immediate")
     fixture.cmd("delete", fixture.name)
     fixture.report("ID reuse, stale instance request rejection and immediate exit")
@@ -345,6 +347,19 @@ def missing_process(fixture):
     fixture.report("create without process, error on start")
 
 
+def missing_executable(fixture):
+    """An exec error after release must reach start before the child exit."""
+    cfg = fixture.config(hooks={"poststart": [fixture.host_hook("poststart")]})
+    cfg["process"]["args"] = ["/bin/runkl-missing"]
+    pid = fixture.create(cfg, "missing-executable")
+    result = fixture.cmd("start", fixture.name, ok=False, capture_output=True)
+    assert result.returncode and b"No such file" in result.stderr, result.stderr
+    reaped(pid)
+    assert not (fixture.work / "poststart.input").exists()
+    assert not (fixture.root / fixture.name).exists()
+    fixture.report("exec error fails start and skips poststart")
+
+
 def killed_before_exec(fixture):
     """A guest hook kills the prepared child while its exec gate is still closed."""
     # The guest hook gets the guest PID in its OCI state on stdin.
@@ -369,7 +384,7 @@ def killed_before_exec(fixture):
     reaped(pid)
     assert not (fixture.work / "poststart.input").exists()
     assert not (fixture.work / "killed-before-exec.out").read_bytes()
-    fixture.report("fatal signal before exec fails start and skips poststart")
+    fixture.report("fatal signal before gate release fails start and skips poststart")
 
 
 def agent_proc_access(fixture):
@@ -1596,6 +1611,7 @@ SCENARIOS = {
         before_start,
         hook_rollback,
         missing_process,
+        missing_executable,
         killed_before_exec,
         agent_proc_access,
         network_namespace_noop,

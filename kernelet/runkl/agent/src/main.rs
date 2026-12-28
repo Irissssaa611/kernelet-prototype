@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! PID 1 inside an Asterinas kernelet.
-//! The agent prepares the workload and reports its readiness, exec outcome and wait status to the
+//! The agent prepares the workload and reports its readiness, start result and wait status to the
 //! host PID proxy.
 //! Control messages and workload streams use separate guest devices so blocked output can be
 //! drained independently of a signal or shutdown request.
 
 mod agent_transport;
 mod console_mount;
-mod exec_observation;
 mod filesystem;
 mod namespaces;
 mod spec;
@@ -20,7 +19,7 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{fs::OpenOptionsExt, net::UnixStream},
+        unix::{fs::OpenOptionsExt, net::UnixStream, process::CommandExt},
     },
     thread,
     time::Duration,
@@ -383,7 +382,11 @@ fn child(mut gate: File, files: [File; 3], spec: &spec::Spec) -> ! {
         if start[0] != wire::START {
             return Err(spec::invalid("invalid start gate"));
         }
-        workload::start(spec)
+        let mut command = workload::program(spec)?;
+        // A child killed while waiting for START also closes the gate.
+        // Acknowledge receipt before exec so PID 1 can reject that early EOF.
+        gate.write_all(&wire::encode(wire::STARTED, &[])?)?;
+        Err(command.exec())
     })();
 
     if let Err(e) = result {
@@ -616,7 +619,7 @@ enum GateState {
     Ready,
     RunningHooks { worker: i32, errors: File },
     Released,
-    ConfirmingExec,
+    Executing,
     Failed,
     Closed,
 }
@@ -630,12 +633,9 @@ struct StartGate {
 
 impl StartGate {
     /// Processes a child message or the close-on-exec notification.
-    fn poll(&mut self, control: &mut Channel, pid: i32) -> io::Result<()> {
+    fn poll(&mut self, control: &mut Channel) -> io::Result<()> {
         if matches!(self.state, GateState::Closed) {
             return Ok(());
-        }
-        if matches!(self.state, GateState::ConfirmingExec) {
-            return self.confirm_exec(control, pid);
         }
 
         let mut bytes = [0; 512];
@@ -644,9 +644,10 @@ impl StartGate {
                 if !self.input.is_empty() {
                     return Err(spec::invalid("truncated child message"));
                 }
-                if matches!(self.state, GateState::Released) {
-                    self.state = GateState::ConfirmingExec;
-                    return self.confirm_exec(control, pid);
+                // An exec error arrives before EOF. A fatal signal after the
+                // acknowledgement is indistinguishable from immediate exit.
+                if matches!(self.state, GateState::Executing) {
+                    control.queue(wire::STARTED, &[])?;
                 }
                 self.state = GateState::Closed;
             }
@@ -657,6 +658,9 @@ impl StartGate {
                         ControlReply::Ready if matches!(self.state, GateState::Preparing) => {
                             self.state = GateState::Ready;
                             control.queue(wire::READY, &[])?;
+                        }
+                        ControlReply::Started if matches!(self.state, GateState::Released) => {
+                            self.state = GateState::Executing;
                         }
                         ControlReply::Error(payload) => {
                             self.state = GateState::Failed;
@@ -733,7 +737,7 @@ impl StartGate {
 
 /// Forks the workload and restores a saved view if the guest unshared namespaces.
 /// PID 1 services host commands while a separate child runs start hooks.
-/// It releases the workload after the hooks succeed and confirms exec through the guest control device.
+/// It releases the workload after the hooks succeed and reports any exec error before exit.
 ///
 /// When the workload exits, PID 1 kills remaining descendants, sends the raw wait status on the
 /// control device and drains output on the I/O device before sending its EOF.
@@ -792,7 +796,7 @@ fn supervise(
     };
 
     loop {
-        gate.poll(control, pid)?;
+        gate.poll(control)?;
         if control.outgoing.len() < wire::MAX_PAYLOAD
             && let Some((tag, payload)) = control.receive()?
         {
@@ -832,9 +836,9 @@ fn supervise(
         }
         stdout.pump(&mut io_channel, status.is_some())?;
         stderr.pump(&mut io_channel, status.is_some())?;
-        // Keep the PID allocated through the kernel exec observation, even for an
-        // immediately exiting program. Hook workers finish before gate release.
-        while !matches!(gate.state, GateState::Released | GateState::ConfirmingExec) {
+        // Reap promptly. The gate orders the start reply before EXIT even
+        // when the program has already exited.
+        loop {
             let mut raw = 0;
             // SAFETY: raw is writable status storage for one child.
             let waited = unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) };
@@ -898,6 +902,38 @@ mod tests {
             },
             host,
         )
+    }
+
+    #[test]
+    fn gate_eof_only_reports_start_after_the_child_acknowledges_release() {
+        for acknowledged in [false, true] {
+            let (mut control, _host) = channel();
+            let (socket, mut child) = UnixStream::pair().unwrap();
+            let mut gate = StartGate {
+                socket: File::from(OwnedFd::from(socket)),
+                input: Vec::new(),
+                state: GateState::Ready,
+            };
+            gate.release().unwrap();
+            let mut start = [0];
+            child.read_exact(&mut start).unwrap();
+            assert_eq!(start, [wire::START]);
+            if acknowledged {
+                child
+                    .write_all(&wire::encode(wire::STARTED, &[]).unwrap())
+                    .unwrap();
+                gate.poll(&mut control).unwrap();
+                assert!(control.outgoing.is_empty());
+            }
+            // A fatal signal closes the socket on either side of the acknowledgement.
+            drop(child);
+            gate.poll(&mut control).unwrap();
+            assert!(matches!(gate.state, GateState::Closed));
+            assert_eq!(
+                wire::decode(&mut control.outgoing).unwrap(),
+                acknowledged.then_some((wire::STARTED, Vec::new()))
+            );
+        }
     }
 
     #[test]
