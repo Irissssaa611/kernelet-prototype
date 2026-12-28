@@ -9,7 +9,7 @@ export const systems = [
 
 const ext2 = ["ext2", "ext2"];
 const lmbenchGroups = [
-  ["ext2", "ext2 only"],
+  ["ext2", "ext2-related"],
   ["no-ext2", "excluding ext2"],
 ];
 export const suiteNames = new Map();

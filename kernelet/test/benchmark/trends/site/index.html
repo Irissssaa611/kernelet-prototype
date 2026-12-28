@@ -105,9 +105,10 @@
         separately; there is no combined score across suites.
       </p>
       <p>
-        LMbench groups workloads by whether they use files on /ext2. The
-        ext2 group includes memory mapping, page faults, signal protection
-        and page-cache reads that use an ext2 file.
+        The LMbench ext2-related group includes every workload that uses
+        files on /ext2. For example, the page fault test maps an ext2 file
+        to measure page fault latency. The group also includes memory mapping,
+        signal protection and page-cache reads.
       </p>
       <p>
         SQLite runs the same tests with the database on /ext2 (ext2) and
@@ -134,7 +135,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js?v=storage-labels");
+        await import("./summary.js?v=lmbench-label");
       }
     </script>
   </body>

@@ -8,7 +8,7 @@ import {
   read,
   relativeScore,
   ratio,
-} from "./shared.js?v=storage-labels";
+} from "./shared.js?v=lmbench-label";
 const query = new URLSearchParams(location.search);
 const visible = new Set(
   systems

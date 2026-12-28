@@ -9,7 +9,7 @@ import {
   read,
   relativeScore,
   ratio,
-} from "./shared.js?v=storage-labels";
+} from "./shared.js?v=lmbench-label";
 
 const linux = systems.findIndex(([key]) => key === "linux");
 const labels = systems.map(([key, label]) =>
