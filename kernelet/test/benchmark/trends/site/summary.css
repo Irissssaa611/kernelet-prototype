@@ -42,8 +42,7 @@ h1 {
 .suite-scores th,
 .suite-scores td {
   padding: 10px 6px;
-  border-top: 0;
-  border-bottom: 1px solid #ffffff38;
+  border: 0;
   white-space: nowrap;
 }
 .suite-scores th {
@@ -54,17 +53,61 @@ h1 {
   color: #d6ebe3;
   font-size: 11px;
 }
+.suite-scores tbody {
+  border-block: 1px solid #ffffff38;
+}
+.suite-scores tbody tr:first-child {
+  background: #ffffff0d;
+}
+.suite-scores tbody tr + tr > * {
+  padding-block: 6px;
+  font-weight: 400;
+  color: #d6ebe3;
+}
+.suite-scores .subgroup,
+.suite-name.subgroup {
+  position: relative;
+  padding-left: 26px;
+}
+.subgroup::before {
+  content: "";
+  position: absolute;
+  left: var(--branch-left, 9px);
+  top: 0;
+  width: 10px;
+  height: 16px;
+  border: solid currentColor;
+  border-width: 0 0 1px 1px;
+  border-bottom-left-radius: 4px;
+  opacity: 0.5;
+}
+.suite-scores tr:not(:last-child) .subgroup::after {
+  content: "";
+  position: absolute;
+  left: var(--branch-left, 9px);
+  inset-block: 0;
+  border-left: 1px solid #d6ebe380;
+}
+.suite-scores .subgroup button {
+  font-weight: 400;
+}
 .suite-scores a {
-  color: inherit;
-  font-size: 12px;
+  display: inline-block;
+  margin-left: 12px;
+  color: #a6ebd0;
+  font-size: 11px;
+  font-weight: 400;
   text-underline-offset: 3px;
 }
 .suite-scores small {
   display: block;
   color: #c9dfd8;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 400;
   margin-top: 3px;
+}
+.suite-scores small span + span::before {
+  content: " · ";
 }
 .suite-scores td {
   font: 600 14px var(--mono);
@@ -109,6 +152,14 @@ h1 {
   font-weight: 600;
   font-size: 13px;
 }
+.suite-name.subgroup {
+  font-weight: 400;
+  color: var(--muted);
+  align-self: stretch;
+}
+.suite-name.subgroup::before {
+  height: 50%;
+}
 .suite-name:hover,
 .metric:hover {
   text-decoration: underline;
@@ -116,7 +167,12 @@ h1 {
 .track,
 .axis {
   position: relative;
-  height: 25px;
+}
+.track {
+  display: grid;
+  align-items: center;
+  align-self: stretch;
+  min-height: 32px;
 }
 .tick,
 .point {
@@ -132,6 +188,7 @@ h1 {
 }
 .point {
   margin-left: -4px;
+  top: 50%;
 }
 .track .no-overlap {
   position: relative;
@@ -249,7 +306,20 @@ td:not(:first-child) {
 #content a {
   color: var(--green);
 }
-@media (max-width: 850px) {
+@media (min-width: 961px) {
+  .legend {
+    margin: 27px 0 29px;
+  }
+  .suite-scores tbody tr,
+  #plot .suite-name {
+    height: 60px;
+  }
+  .suite-scores tbody tr + tr,
+  #plot .subgroup {
+    height: 51px;
+  }
+}
+@media (max-width: 960px) {
   .overview {
     grid-template-columns: 1fr;
   }
@@ -279,13 +349,46 @@ td:not(:first-child) {
   }
   .suite-scores th,
   .suite-scores td {
-    padding: 10px 3px;
+    padding: 7px 3px;
+  }
+  .suite-scores a {
+    display: block;
+    margin-left: 0;
+    width: fit-content;
   }
   .suite-scores small {
-    max-width: 100px;
-    white-space: normal;
+    font-size: 10px;
+  }
+  .suite-scores small span {
+    display: block;
+  }
+  .suite-scores small span + span::before {
+    content: none;
   }
   .suite-scores td {
     font-size: 12px;
+  }
+}
+@media (max-width: 380px) {
+  .overview .score {
+    padding-inline: 8px;
+  }
+  .score .titleRow {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .suite-scores th,
+  .suite-scores td {
+    padding-inline: 2px;
+  }
+  .suite-scores .subgroup {
+    --branch-left: 4px;
+    padding-left: 18px;
+  }
+  .suite-scores button {
+    font-size: 12px;
+  }
+  .suite-scores thead th {
+    font-size: 10px;
   }
 }

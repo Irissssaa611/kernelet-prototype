@@ -3,12 +3,13 @@ import {
   $,
   systems,
   suiteNames,
+  subgroupNames,
   fmt,
   symbol,
   read,
   relativeScore,
   ratio,
-} from "./shared.js?v=fio-raw";
+} from "./shared.js?v=suite-hierarchy";
 
 const linux = systems.findIndex(([key]) => key === "linux");
 const labels = systems.map(([key, label]) =>
@@ -156,6 +157,18 @@ function coverageDetails(group) {
   );
 }
 
+function scoreButton(group) {
+  const label = subgroupNames.get(group) || suiteLabel(group);
+  const button = element("button", label, "suite-name");
+  button.setAttribute("aria-label", suiteLabel(group));
+  return button;
+}
+
+function coverageCount(included, total, unit) {
+  const label = total === 1 ? unit : unit + "s";
+  return element("span", included + "/" + total + " " + label);
+}
+
 function drawScores() {
   const table = element("table", undefined, "suite-scores");
   table.setAttribute("aria-label", "Geometric mean performance by suite");
@@ -165,34 +178,36 @@ function drawScores() {
     th.scope = "col";
     header.append(th);
   });
-  const body = table.createTBody();
+  let body;
   for (const [group, metrics] of scoreGroups) {
+    const heading = element("th");
+    if (subgroupNames.has(group)) {
+      heading.className = "subgroup";
+    } else {
+      body = table.createTBody();
+      body.setAttribute("aria-label", suiteLabel(group));
+    }
     const total = suiteScores[group];
     const row = body.insertRow();
-    const heading = element("th");
     heading.scope = "row";
-    const coverage = element("button", suiteLabel(group));
+    const coverage = scoreButton(group);
     coverage.title =
       "View included and excluded " + suiteLabel(group) + " metrics";
     coverage.onclick = () => coverageDetails(group);
-    heading.append(
-      coverage,
-      element(
-        "small",
-        total.workloadCount +
-          " / " +
-          new Set(metrics.map((metric) => metric.workload)).size +
-          " workloads · " +
-          total.shared +
-          " / " +
-          metrics.length +
-          " metrics",
-      ),
-    );
+    heading.append(coverage);
     if (suiteNames.has(group)) {
       const params = new URLSearchParams({ workload: group, run: run.id });
-      heading.append(link("Mean trend →", "trends/?" + params));
+      const trend = link("Mean trend →", "trends/?" + params);
+      trend.setAttribute("aria-label", "Mean trend for " + suiteLabel(group));
+      heading.append(trend);
     }
+    const workloads = new Set(metrics.map((metric) => metric.workload)).size;
+    const counts = element("small");
+    counts.append(
+      coverageCount(total.workloadCount, workloads, "workload"),
+      coverageCount(total.shared, metrics.length, "metric"),
+    );
+    heading.append(counts);
     row.append(heading);
     for (const [key] of systems) {
       const score = total.scores[key];
@@ -242,7 +257,8 @@ function drawPlot() {
   }
   $("plot").replaceChildren();
   for (const suite of totals) {
-    const button = element("button", suiteLabel(suite.group), "suite-name");
+    const button = scoreButton(suite.group);
+    if (subgroupNames.has(suite.group)) button.classList.add("subgroup");
     button.onclick = () => {
       if (!suites.has(suite.group)) return coverageDetails(suite.group);
       if ($("search").value) {
@@ -269,7 +285,7 @@ function drawPlot() {
       const point = symbol(i);
       point.classList.add("point");
       point.style.left = position(Math.log2(score));
-      point.style.top = 2 + i * 4 + "px";
+      point.style.marginTop = i * 4 - 10 + "px";
       point.removeAttribute("aria-hidden");
       point.setAttribute("role", "img");
       point.title = labels[i] + " · " + ratio(score);

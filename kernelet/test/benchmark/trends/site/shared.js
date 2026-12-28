@@ -7,18 +7,23 @@ export const systems = [
   ["gvisor", "gVisor", "#945b9f"],
 ];
 
-export const suiteNames = new Map([
-  ["lmbench", "LMbench"],
-  ["lmbench-ext2", "LMbench · ext2 only"],
-  ["lmbench-no-ext2", "LMbench · excluding ext2"],
-  ["sqlite", "SQLite"],
-  ["sqlite-ext2", "SQLite · ext2 only"],
-  ["sqlite-no-ext2", "SQLite · excluding ext2"],
+const ext2 = ["ext2", "ext2 only"];
+const fileGroups = [ext2, ["no-ext2", "excluding ext2"]];
+export const suiteNames = new Map();
+export const subgroupNames = new Map();
+for (const [key, name, groups = []] of [
+  ["lmbench", "LMbench", fileGroups],
+  ["sqlite", "SQLite", fileGroups],
   ["vsock", "Vsock"],
-  ["fio", "fio"],
-  ["fio-ext2", "fio · ext2 only"],
-  ["fio-raw", "fio · raw block"],
-]);
+  ["fio", "fio", [ext2, ["raw", "raw block"]]],
+]) {
+  suiteNames.set(key, name);
+  for (const [suffix, label] of groups) {
+    const group = key + "-" + suffix;
+    suiteNames.set(group, name + " · " + label);
+    subgroupNames.set(group, label);
+  }
+}
 
 export const fmt = (n) =>
   new Intl.NumberFormat("en-US", { maximumSignificantDigits: 5 }).format(n);

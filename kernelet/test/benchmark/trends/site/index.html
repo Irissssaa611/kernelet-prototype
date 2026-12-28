@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Kernelet · Benchmark summary</title>
     <link rel="stylesheet" href="style.css" />
-    <link rel="stylesheet" href="summary.css?v=mean" />
+    <link rel="stylesheet" href="summary.css?v=suite-hierarchy" />
   </head>
   <body>
     <header>
@@ -45,7 +45,7 @@
             <p>Separate geometric means · Linux VM = 1.00×</p>
             <div id="scores" class="scroll"></div>
             <p class="coverage-hint">
-              Select a suite name to inspect its score coverage.
+              Select a suite or subgroup to inspect its score coverage.
             </p>
           </div>
           <div class="card suites">
@@ -130,7 +130,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js?v=fio-raw");
+        await import("./summary.js?v=suite-hierarchy");
       }
     </script>
   </body>
