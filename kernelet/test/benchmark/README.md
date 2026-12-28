@@ -163,10 +163,10 @@ gh workflow run kernelet-benchmark-trends.yml --ref main -f branch=my-branch
 The book deployment workflow also accepts `operation=measure` and the same
 `branch` input. With no `branch` input, CI benchmarks the workflow branch.
 Each run uses the code and benchmark inventory from the tested revision.
-The dashboard shows the overall LMbench mean and two additional means.
-One covers workloads that use files on `/ext2`, including memory mapping,
-page faults, signal protection and page-cache reads.
-The other covers the remaining LMbench workloads.
+For both LMbench and SQLite, the dashboard shows the overall mean and
+separate means for workloads that use files on `/ext2` and those that do not.
+The LMbench ext2 group includes memory mapping, page faults, signal protection
+and page-cache reads. SQLite runs the same tests on ext2 and RAMFS.
 Each mean weights its workloads equally.
 The split leaves the overall score and the number of measurements unchanged.
 

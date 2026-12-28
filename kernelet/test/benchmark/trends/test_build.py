@@ -174,7 +174,28 @@ class BuildTests(unittest.TestCase):
         other = scores["lmbench-no-ext2"]
         self.assertEqual((other["workloadCount"], other["scores"]["kernelet"]), (1, 1))
         self.assertEqual(index["workloads"]["lmbench/signal_prot_lat"]["group"], "lmbench-ext2")
-        self.assertNotIn("group", index["workloads"]["sqlite/ext2_benchmarks"])
+        self.assertEqual(scores["sqlite"], scores["sqlite-ext2"])
+        self.assertEqual(scores["sqlite-no-ext2"]["scores"], dict.fromkeys(SYSTEMS))
+
+    def test_sqlite_groups_split_ext2_and_ramfs_without_double_counting(self):
+        self.record(1, "main", "sqlite/ramfs_benchmarks")
+        path = self.history / "runs/1.json"
+        run = json.loads(path.read_text())
+        jobs = run["workloads"]
+        ext2 = jobs["sqlite/ext2_benchmarks"] = copy.deepcopy(jobs["sqlite/ramfs_benchmarks"])
+        ext2["systems"]["linux"]["metrics"]["latency"]["value"] = 4
+        path.write_text(json.dumps(run))
+
+        build(self.history, self.site)
+        index = self.index(self.site)
+        entry = index["runs"][0]
+        self.assertEqual((entry["measured"], entry["expected"]), (8, 8))
+        self.assertEqual(index["workloads"]["sqlite/ext2_benchmarks"]["group"], "sqlite-ext2")
+        self.assertEqual(index["workloads"]["sqlite/ramfs_benchmarks"]["group"], "sqlite-no-ext2")
+        scores = entry["suites"]
+        self.assertAlmostEqual(scores["sqlite"]["scores"]["kernelet"], 2)
+        self.assertAlmostEqual(scores["sqlite-ext2"]["scores"]["kernelet"], 4)
+        self.assertEqual(scores["sqlite-no-ext2"]["scores"]["kernelet"], 1)
 
     def test_lmbench_history_without_ext2_keeps_the_original_mean(self):
         self.record(1, "main")

@@ -78,11 +78,6 @@ EXT2_FILE_WORKLOADS = {
 }
 
 
-def lmbench_group(name):
-    uses_ext2 = name.startswith("lmbench/ext2_") or name in EXT2_FILE_WORKLOADS
-    return "lmbench-ext2" if uses_ext2 else "lmbench-no-ext2"
-
-
 def suite_systems(suite):
     # Vsock and fio compare the VM transports and block devices.
     return ("kernelet", "asterinas", "linux") if suite in ("vsock", "fio") else SYSTEMS
@@ -169,14 +164,18 @@ def build_branch(branch, records, site):
                 prior = item["metrics"].get(metric)
                 if prior is None or prior["time"] < run["time"]:
                     item["metrics"][metric] = {**definition, "time": run["time"]}
-        if "lmbench" in suites:
-            # Keep all three means available even when an older run has no ext2 samples.
-            suites["lmbench-ext2"] = []
-            suites["lmbench-no-ext2"] = []
-            for item in suites["lmbench"]:
-                group = lmbench_group(item[0])
+        for suite in ("lmbench", "sqlite"):
+            if suite not in suites:
+                continue
+            # Older runs may have samples for only one filesystem group.
+            suites[f"{suite}-ext2"] = []
+            suites[f"{suite}-no-ext2"] = []
+            for item in suites[suite]:
+                name = item[0]
+                uses_ext2 = name.startswith(f"{suite}/ext2_") or name in EXT2_FILE_WORKLOADS
+                group = f"{suite}-ext2" if uses_ext2 else f"{suite}-no-ext2"
                 suites[group].append(item)
-                catalog[item[0]]["group"] = group
+                catalog[name]["group"] = group
         runs[-1]["suites"] = {name: suite_score(metrics, suite_systems(name)) for name, metrics in suites.items()}
     for file, series in timelines.items():
         write(site / "workloads" / file, series)

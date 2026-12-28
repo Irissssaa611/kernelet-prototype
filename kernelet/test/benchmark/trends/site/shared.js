@@ -12,6 +12,8 @@ export const suiteNames = new Map([
   ["lmbench-ext2", "LMbench · ext2 only"],
   ["lmbench-no-ext2", "LMbench · excluding ext2"],
   ["sqlite", "SQLite"],
+  ["sqlite-ext2", "SQLite · ext2 only"],
+  ["sqlite-no-ext2", "SQLite · excluding ext2"],
   ["vsock", "Vsock"],
   ["fio", "fio"],
 ]);

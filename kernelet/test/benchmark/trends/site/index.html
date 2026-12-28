@@ -105,10 +105,10 @@
         separately; there is no combined score across suites.
       </p>
       <p>
-        The LMbench overall score includes all qualifying workloads. The two
-        additional means split them by whether the test uses files on /ext2.
-        This includes memory mapping, page faults, signal protection and
-        page-cache reads that use an ext2 file.
+        LMbench and SQLite each show an overall mean and two means split by
+        whether the workload uses files on /ext2. SQLite runs the same tests
+        on ext2 and RAMFS. The LMbench ext2 group includes memory mapping,
+        page faults, signal protection and page-cache reads that use an ext2 file.
       </p>
       <p>
         Vsock and fio compare Kernelet, standalone Asterinas and Linux. Other suites
@@ -129,7 +129,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js?v=5");
+        await import("./summary.js?v=storage-groups");
       }
     </script>
   </body>
