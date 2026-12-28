@@ -21,7 +21,10 @@ Run `make -C kernelet benchmark-linux-host benchmark-linux-baseline` to build bo
 
 The local comparison and CI collectors use the same QEMU CPU for the
 Asterinas kernelet, standalone Asterinas and Linux.
-The default is `Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku`.
+The default is `Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku,-smap`.
+Standalone Asterinas leaves SMAP disabled. The default hides SMAP from all
+three VMs so Linux and the kernelet also omit `STAC` and `CLAC` around
+user memory accesses.
 All three VMs hide user protection keys (PKU) because the endovisor requires
 Linux to leave them disabled.
 Disabling LA57 keeps Linux on four-level page tables.
@@ -29,6 +32,7 @@ The invariant TSC provides the stable counter that vOSTD requires.
 The collectors pass the CPU selected by the Kernelet Makefile to both
 baselines through `BENCHMARK_QEMU_CPU`.
 An explicit `QEMU_CPU` override applies to all three VMs.
+To expose SMAP again, set `QEMU_CPU=Icelake-Server,-pcid,+x2apic,+smap`.
 Running the standalone benchmark script directly retains its original defaults.
 
 Except for the Vsock configuration below, the three benchmark VMs use `q35,kernel-irqchip=split`, 8 GiB of RAM and the

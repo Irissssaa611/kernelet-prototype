@@ -51,7 +51,7 @@ ifneq ($(filter-out none,$(BENCHMARK)),)
 # Both collectors pass this CPU to all three VMs. Ice Lake has no AMX,
 # and vOSTD needs four-level paging and a stable TSC.
 ifndef QEMU_CPU
-ASTER_QEMU_CPU := Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku
+ASTER_QEMU_CPU := Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku,-smap
 endif
 ASTER_QEMU_MACHINE := q35,kernel-irqchip=split
 ASTER_HOST_CPUS := $(or $(SMP),1)

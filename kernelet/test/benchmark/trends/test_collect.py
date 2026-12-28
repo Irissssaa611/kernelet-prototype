@@ -38,7 +38,7 @@ class VmSettingsTests(unittest.TestCase):
                            ("hackbench/group8_smp8", 8)):
             with self.subTest(name=name):
                 settings = NATIVE["benchmark_settings"](name, cpus)
-                self.assertEqual(settings["outer_cpu"], "Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku")
+                self.assertEqual(settings["outer_cpu"], "Icelake-Server,-pcid,+x2apic,-la57,+invtsc,-pku,-smap")
                 self.assertEqual(settings["outer_machine"], "q35,kernel-irqchip=split")
                 self.assertEqual(settings["outer_vcpus"], cpus)
                 self.assertEqual(settings["outer_memory_mib"], 8192)
@@ -58,12 +58,15 @@ class VmSettingsTests(unittest.TestCase):
             return args[args.index("-cpu") + 1]
 
         self.assertEqual(cpu(), "Icelake-Server,+x2apic,+vmx")
-        for model in (None, "host"):
+        for model in (None, "host", "host,+smap"):
             with self.subTest(model=model):
                 if model:
                     os.environ["QEMU_CPU"] = model
                 selected = NATIVE["benchmark_settings"]("lmbench/mem_copy_bw", 1)["outer_cpu"]
                 self.assertIn("-pku", selected.split(","))
+                if model:
+                    self.assertTrue(selected.startswith(model + ","))
+                    self.assertNotIn("-smap", selected.split(","))
                 self.assertEqual(cpu(BENCHMARK_QEMU_CPU=selected), selected)
 
     def test_tmpfs_disks_do_not_need_an_outer_virtio_drive(self):
