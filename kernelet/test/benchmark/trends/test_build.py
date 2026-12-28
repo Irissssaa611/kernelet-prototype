@@ -197,6 +197,16 @@ class BuildTests(unittest.TestCase):
         self.assertAlmostEqual(scores["sqlite-ext2"]["scores"]["kernelet"], 4)
         self.assertEqual(scores["sqlite-no-ext2"]["scores"]["kernelet"], 1)
 
+    def test_sqlite_other_storage_only_counts_toward_the_suite_mean(self):
+        self.record(1, "main", "sqlite/other_benchmarks")
+        build(self.history, self.site)
+        index = self.index(self.site)
+        scores = index["runs"][0]["suites"]
+        self.assertNotIn("group", index["workloads"]["sqlite/other_benchmarks"])
+        self.assertEqual(scores["sqlite"]["workloadCount"], 1)
+        self.assertEqual(scores["sqlite-ext2"]["metricCount"], 0)
+        self.assertEqual(scores["sqlite-no-ext2"]["metricCount"], 0)
+
     def test_lmbench_history_without_ext2_keeps_the_original_mean(self):
         self.record(1, "main")
         build(self.history, self.site)

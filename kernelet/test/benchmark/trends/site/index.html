@@ -105,10 +105,14 @@
         separately; there is no combined score across suites.
       </p>
       <p>
-        LMbench and SQLite each show an overall mean and two means split by
-        whether the workload uses files on /ext2. SQLite runs the same tests
-        on ext2 and RAMFS. The LMbench ext2 group includes memory mapping,
-        page faults, signal protection and page-cache reads that use an ext2 file.
+        LMbench groups workloads by whether they use files on /ext2. The
+        ext2 group includes memory mapping, page faults, signal protection
+        and page-cache reads that use an ext2 file.
+      </p>
+      <p>
+        SQLite runs the same tests with the database on /ext2 (ext2) and
+        /tmp (ramfs). The ramfs label follows the benchmark name. gVisor
+        mounts /tmp as tmpfs.
       </p>
       <p>
         The fio rows split file I/O on ext2 from direct I/O on a raw block device.
@@ -130,7 +134,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js?v=result-groups");
+        await import("./summary.js?v=storage-labels");
       }
     </script>
   </body>

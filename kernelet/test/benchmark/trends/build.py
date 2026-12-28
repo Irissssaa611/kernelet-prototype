@@ -164,7 +164,12 @@ def build_branch(branch, records, site):
                 prior = item["metrics"].get(metric)
                 if prior is None or prior["time"] < run["time"]:
                     item["metrics"][metric] = {**definition, "time": run["time"]}
-        for suite, other in (("lmbench", "lmbench-no-ext2"), ("sqlite", "sqlite-no-ext2"), ("fio", "fio-raw")):
+        # Keep the SQLite group ID stable for existing trend links.
+        for suite, other, prefix in (
+            ("lmbench", "lmbench-no-ext2", None),
+            ("sqlite", "sqlite-no-ext2", "sqlite/ramfs_"),
+            ("fio", "fio-raw", "fio/raw_"),
+        ):
             if suite not in suites:
                 continue
             # Older runs may have samples for only one filesystem group.
@@ -172,10 +177,12 @@ def build_branch(branch, records, site):
             suites[other] = []
             for item in suites[suite]:
                 name = item[0]
-                uses_ext2 = name.startswith(f"{suite}/ext2_") or name in EXT2_FILE_WORKLOADS
-                if suite == "fio" and not (uses_ext2 or name.startswith("fio/raw_")):
+                if name.startswith(f"{suite}/ext2_") or name in EXT2_FILE_WORKLOADS:
+                    group = f"{suite}-ext2"
+                elif prefix is None or name.startswith(prefix):
+                    group = other
+                else:
                     continue
-                group = f"{suite}-ext2" if uses_ext2 else other
                 suites[group].append(item)
                 catalog[name]["group"] = group
         runs[-1]["suites"] = {name: suite_score(metrics, suite_systems(name)) for name, metrics in suites.items()}

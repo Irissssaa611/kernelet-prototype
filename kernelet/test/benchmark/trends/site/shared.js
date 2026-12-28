@@ -7,13 +7,16 @@ export const systems = [
   ["gvisor", "gVisor", "#945b9f"],
 ];
 
-const ext2 = ["ext2", "ext2 only"];
-const fileGroups = [ext2, ["no-ext2", "excluding ext2"]];
+const ext2 = ["ext2", "ext2"];
+const lmbenchGroups = [
+  ["ext2", "ext2 only"],
+  ["no-ext2", "excluding ext2"],
+];
 export const suiteNames = new Map();
 export const subgroupNames = new Map();
 for (const [key, name, groups = []] of [
-  ["lmbench", "LMbench", fileGroups],
-  ["sqlite", "SQLite", fileGroups],
+  ["lmbench", "LMbench", lmbenchGroups],
+  ["sqlite", "SQLite", [ext2, ["no-ext2", "ramfs"]]],
   ["vsock", "Vsock"],
   ["fio", "fio", [ext2, ["raw", "raw block"]]],
 ]) {

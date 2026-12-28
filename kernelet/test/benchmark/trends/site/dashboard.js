@@ -8,7 +8,7 @@ import {
   read,
   relativeScore,
   ratio,
-} from "./shared.js?v=fio-raw";
+} from "./shared.js?v=storage-labels";
 const query = new URLSearchParams(location.search);
 const visible = new Set(
   systems
@@ -376,7 +376,7 @@ $("metric").onchange = render;
 $("work").onchange = () => loadWorkload();
 new ResizeObserver(draw).observe($("chart"));
 try {
-  const index = await read("../index.json?v=fio-raw");
+  const index = await read("../index.json?v=storage-labels");
   history = index.runs;
   catalog = index.workloads;
   const names = Object.keys(catalog).sort();
