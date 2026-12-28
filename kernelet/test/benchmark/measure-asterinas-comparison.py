@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tomllib
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 
 
@@ -98,6 +99,18 @@ def capture_environment(source, revision, started, guest_sample):
     }
 
 
+@cache
+def load_runner(source):
+    return runpy.run_path(str(benchmark_runner(source)))
+
+
+def disk_environment(source, workload):
+    runner = load_runner(source)
+    if "disk_kind" in runner and (kind := runner["disk_kind"](workload)):
+        return {"KERNELET_DISK_TEMPLATE": str(runner["disk_template"](kind))}
+    return {}
+
+
 def collect_baselines(source, output, workload, revision):
     import yaml
 
@@ -119,7 +132,7 @@ def collect_baselines(source, output, workload, revision):
         (run / "result.json").unlink(missing_ok=True)
     if workload == "vsock/stream":
         linux_baseline(source)
-        runner = runpy.run_path(str(benchmark_runner(source)))
+        runner = load_runner(source)
         for system in systems:
             run = output / system / workload
             result = runner["run_benchmark"](workload, bench / workload, run, system)
@@ -129,10 +142,13 @@ def collect_baselines(source, output, workload, revision):
                 raise subprocess.CalledProcessError(result.get("exit_code", 1), system)
         return
     _, _, _, cpu = kernelet_build(source, workload)
+    runner = load_runner(source)
+    storage = disk_environment(source, workload)
     with combined.open("wb") as log:
         subprocess.run(
             ["timeout", "-k", "15", "1800", "bash", bench / "bench_linux_and_aster.sh", workload],
-            env={**os.environ, "BENCHMARK_QEMU_CPU": cpu, "BENCHMARK_LINUX_KERNEL": str(linux_baseline(source))},
+            env={**os.environ, **storage, "BENCHMARK_QEMU_CPU": cpu,
+                 "BENCHMARK_LINUX_KERNEL": str(linux_baseline(source))},
             stdout=log,
             stderr=subprocess.STDOUT,
             cwd=source,
@@ -191,6 +207,7 @@ def collect_baselines(source, output, workload, revision):
             "vcpus": int(config.get("smp", 1)),
             "memory_mib": int(memory[:-1]) * (1024 if memory.endswith("G") else 1),
             **({"qemu_cpu": cpu} if cpu else {}),
+            **(runner["disk_settings"](system, runner["disk_kind"](workload)) if storage else {}),
             "metrics": metrics[system],
         })
 
@@ -229,7 +246,7 @@ def collect_workload(source, output, repetition, workload, revision):
     passed = True
     if not successful(guest_sample, revision):
         command = [sys.executable, guest_runner, batch / "kernelet", workload]
-        run = subprocess.run(command, cwd=source)
+        run = subprocess.run(command, cwd=source, env={**os.environ, **disk_environment(source, workload)})
         if run.returncode:
             archive_failure(output, guest_sample, f"{workload}: kernelet exit {run.returncode}")
             passed = False

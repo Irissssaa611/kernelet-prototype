@@ -21,6 +21,7 @@ BENCHMARK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 source "${BENCHMARK_ROOT}/common/prepare_host.sh"
 RESULT_TEMPLATE="${BENCHMARK_ROOT}/result_template.json"
 BENCH_LINUX_VIRTIOFS_WORK_DIR=""
+BENCHMARK_DISK_DIR=""
 BENCH_LINUX_VIRTIOFSD_PID=""
 BENCH_LINUX_VIRTIOFS_SOCKET=""
 BENCH_VIRTIOFS_CACHE="auto"
@@ -130,13 +131,28 @@ start_linux_virtiofsd() {
     fi
 }
 
-# Stop the Linux-side virtiofsd and remove its work directory.
-cleanup_linux_virtiofs() {
+cleanup_benchmark() {
+    if [[ -n ${BENCHMARK_DISK_DIR:-} ]]; then
+        if mountpoint -q "$BENCHMARK_DISK_DIR"; then
+            umount "$BENCHMARK_DISK_DIR"
+        fi
+        rmdir "$BENCHMARK_DISK_DIR"
+    fi
     if [[ -n "$BENCH_LINUX_VIRTIOFSD_PID" ]]; then
         kill "$BENCH_LINUX_VIRTIOFSD_PID" 2>/dev/null || true
         wait "$BENCH_LINUX_VIRTIOFSD_PID" 2>/dev/null || true
     fi
     rm -rf "$BENCH_LINUX_VIRTIOFS_WORK_DIR"
+}
+
+# Each boot gets a fresh image, including the second VM in a paired run.
+restore_benchmark_disk() {
+    if [[ -n ${KERNELET_DISK_TEMPLATE:-} ]]; then
+        gzip -dc "$KERNELET_DISK_TEMPLATE" > "${BENCHMARK_DISK_IMAGE:?}"
+    else
+        # A standalone raw fio run can also start without the Kernelet collector.
+        sh "$BENCHMARK_ROOT/fio/common/prepare_raw_disk.sh" > "${BENCHMARK_DISK_IMAGE:?}"
+    fi
 }
 
 # Run the specified benchmark with runtime configurations.
@@ -184,6 +200,10 @@ run_benchmark() {
      done <<< "$runtime_configs_str"
 
     # Prepare commands for Asterinas and Linux using arrays
+    if [[ -n ${KERNELET_DISK_TEMPLATE:-} ]]; then
+        # Match the Linux VM and Kernelet, both without a virtual IOMMU.
+        aster_scheme_cmd_part=""
+    fi
     local asterinas_cmd_arr=(make run_kernel "BENCHMARK=${benchmark}")
     # Add scheme part only if it's not empty and the platform is not TDX (OSDK doesn't support multiple SCHEME)
     [[ -n "$aster_scheme_cmd_part" && "$platform" != "tdx" ]] && asterinas_cmd_arr+=("$aster_scheme_cmd_part")
@@ -210,20 +230,20 @@ run_benchmark() {
         BENCH_LINUX_VIRTIOFS_WORK_DIR=$(mktemp -d -p /tmp asterinas-bench-linux-virtiofs-XXXXXX)
         # run_virtiofsd.sh uses vfs.sock under its work directory.
         BENCH_LINUX_VIRTIOFS_SOCKET="${BENCH_LINUX_VIRTIOFS_WORK_DIR}/vfs.sock"
-        trap cleanup_linux_virtiofs EXIT
+        trap cleanup_benchmark EXIT
         asterinas_cmd_arr+=(
             VIRTIOFS=on
             "VIRTIOFS_CACHE=${BENCH_VIRTIOFS_CACHE}"
         )
     fi
 
-    local first_disk="${BENCHMARK_ROOT}/../../build/ext2.img"
-    if [[ "$benchmark" == fio/raw_* ]]; then
-        BENCHMARK_RAW_DISK=$(mktemp /tmp/fio-raw.XXXXXXXX)
-        export BENCHMARK_RAW_DISK
-        trap 'rm -f "$BENCHMARK_RAW_DISK"' EXIT
-        first_disk=$BENCHMARK_RAW_DISK
-        sh "$BENCHMARK_ROOT/fio/common/prepare_raw_disk.sh" > "$first_disk"
+    local first_drive="file=${BENCHMARK_ROOT}/../../build/ext2.img"
+    if [[ -n ${KERNELET_DISK_TEMPLATE:-} || "$benchmark" == fio/raw_* ]]; then
+        BENCHMARK_DISK_DIR=$(mktemp -d /tmp/bench-disk.XXXXXXXX)
+        trap cleanup_benchmark EXIT
+        mount -t tmpfs -o size=2304m,noswap tmpfs "$BENCHMARK_DISK_DIR"
+        export BENCHMARK_DISK_IMAGE="$BENCHMARK_DISK_DIR/disk.img"
+        first_drive="file=$BENCHMARK_DISK_IMAGE,cache=writeback"
     fi
 
     local linux_cmd_arr=(
@@ -235,7 +255,7 @@ run_benchmark() {
         --enable-kvm
         -kernel "${BENCHMARK_LINUX_KERNEL:-$LINUX_KERNEL}"
         -initrd "${BENCHMARK_ROOT}/../../build/initramfs.cpio.gz"
-        -drive "if=none,format=raw,id=x0,file=$first_disk"
+        -drive "if=none,format=raw,id=x0,$first_drive"
         -device "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vext2,disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,request-merging=off,backend_defaults=off,discard=off,write-zeroes=off,event_idx=off,indirect_desc=off,queue_reset=off"
         -drive "if=none,format=raw,id=nvme0n1,file=${BENCHMARK_ROOT}/../../build/nvme0n1.img"
         -device "nvme,drive=nvme0n1,serial=nvme0n1"
@@ -274,7 +294,9 @@ run_benchmark() {
         "guest_only")
             # Linux can leave a 1 GiB fio file on the shared 2 GiB image.
             # Reformat before any standalone workload that writes to /ext2.
-            if [[ "$single_system" != linux ]] && grep -q '/ext2' "$BENCHMARK_ROOT/$benchmark/run.sh"; then
+            if [[ "$single_system" != linux && -n "$BENCHMARK_DISK_DIR" ]]; then
+                restore_benchmark_disk
+            elif [[ "$single_system" != linux ]] && grep -q '/ext2' "$BENCHMARK_ROOT/$benchmark/run.sh"; then
                 make -C test/initramfs data-disk-images
                 format_ext2_image
             fi
@@ -289,10 +311,8 @@ run_benchmark() {
             if [[ "$single_system" == linux ]]; then
                 make -C test/initramfs data-disk-images
             fi
-            if [[ "$benchmark" == fio/raw_* ]]; then
-                if [[ -z "$single_system" ]]; then
-                    sh "$BENCHMARK_ROOT/fio/common/prepare_raw_disk.sh" > "$first_disk"
-                fi
+            if [[ -n "$BENCHMARK_DISK_DIR" ]]; then
+                restore_benchmark_disk
                 make initramfs BENCHMARK="$benchmark"
             else
                 prepare_fs "$benchmark"

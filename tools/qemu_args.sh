@@ -21,7 +21,7 @@
 #  - VIRTIOFS_SCRATCH_TAG: mount tag for the scratch virtio-fs device;
 #  - INITRAMFS: "on" or "off"; when "off", attach `rootfs.img` as an extra block device.
 #  - CONSOLE: "hvc0" to enable virtio console;
-#  - BENCHMARK_RAW_DISK: disposable image for raw fio on x86-64;
+#  - BENCHMARK_DISK_IMAGE: private benchmark disk on x86-64;
 #  - BENCHMARK_QEMU_CPU: optional x86-64 CPU model and features for comparisons;
 #  - SMP: number of CPUs;
 #  - MEM: amount of memory, e.g. "8G";
@@ -230,6 +230,10 @@ if [ "$1" = "tdx" ]; then
     exit 0
 fi
 
+FIRST_DRIVE="file=./test/initramfs/build/ext2.img"
+if [ -n "${BENCHMARK_DISK_IMAGE:-}" ]; then
+    FIRST_DRIVE="file=$BENCHMARK_DISK_IMAGE,cache=writeback"
+fi
 COMMON_QEMU_ARGS="\
     -cpu ${BENCHMARK_QEMU_CPU:-Icelake-Server,+x2apic,+vmx} \
     -smp ${SMP:-1} \
@@ -242,7 +246,7 @@ COMMON_QEMU_ARGS="\
     $NETDEV_ARGS \
     $QEMU_OPT_ARG_DUMP_PACKETS \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-    -drive if=none,format=raw,id=x0,file=${BENCHMARK_RAW_DISK:-./test/initramfs/build/ext2.img} \
+    -drive if=none,format=raw,id=x0,$FIRST_DRIVE \
     -drive if=none,format=raw,id=x1,file=./test/initramfs/build/exfat.img \
     -drive if=none,format=raw,id=x2,file=./test/initramfs/build/ltp_dev.img \
     -drive if=none,format=raw,id=x3,file=./test/initramfs/build/ext4.img \

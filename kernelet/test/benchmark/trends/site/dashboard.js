@@ -157,6 +157,7 @@ function render() {
             point.runtime,
             config.vcpus + " vCPU",
             config.memory_mib + " MiB",
+            config.disk_backend || config.ext2,
             config.outer_vcpus &&
               "outer VM: " +
                 config.outer_vcpus +

@@ -3,9 +3,11 @@
 """Run or resume one pass through the native Asterinas benchmark inventory."""
 
 import argparse
+import atexit
 import fcntl
 import json
 import math
+import os
 import re
 import shlex
 import shutil
@@ -132,13 +134,55 @@ def linux_baseline(source):
     return (source / "kernelet" / image).resolve(strict=True)
 
 
+def disk_kind(name):
+    if name.startswith("fio/raw_"):
+        return "raw"
+    script = BENCHMARKS / name / "run.sh"
+    if script.is_file() and "/ext2" in script.read_text():
+        return "ext2"
+    return None
+
+
+def disk_settings(system, kind):
+    backends = {
+        "kernelet": "TypedIO Block on outer Linux tmpfs",
+        "asterinas": "VirtIO on host tmpfs",
+        "linux": "VirtIO on host tmpfs",
+        "gvisor": "host loopback on tmpfs",
+    }
+    settings = {"disk_backend": backends[system], "disk_kind": kind,
+                "disk_mib": 1025 if kind == "raw" else 2048, "tmpfs_noswap": True}
+    if system in ("linux", "asterinas"):
+        settings.update(iommu=False, qemu_cache="writeback")
+    return settings
+
+
+@cache
+def disk_template(kind):
+    """Expand the same pristine image into a private tmpfs for each VM boot."""
+    if template := os.getenv("KERNELET_DISK_TEMPLATE"):
+        return Path(template).resolve(strict=True)
+    temp = tempfile.TemporaryDirectory(prefix="kernelet-disk-", dir="/tmp")
+    atexit.register(temp.cleanup)
+    image = Path(temp.name) / "disk.img"
+    if kind == "raw":
+        with image.open("wb") as file:
+            subprocess.run(["sh", BENCHMARKS / "fio/common/prepare_raw_disk.sh"], stdout=file, check=True)
+    else:
+        make_test_disk(image)
+    subprocess.run(["gzip", "-1", "-n", image], check=True)
+    return image.with_suffix(".img.gz")
+
+
 def benchmark_settings(name, cpus):
     cpu, machine, outer_cpus, memory, grant = subprocess.check_output(
         ["make", "-s", "--no-print-directory", "-C", KERNELET,
          f"BENCHMARK={name}", f"SMP={cpus}", "print-asterinas-config"],
         text=True,
     ).splitlines()
+    kind = disk_kind(name)
     return {
+        **(disk_settings("kernelet", kind) if kind else {}),
         "vcpus": cpus, "memory_mib": int(grant),
         "outer_cpu": cpu, "outer_machine": machine, "outer_vcpus": int(outer_cpus),
         "outer_memory_mib": int(memory[:-1]) * 1024 if memory.endswith("G") else int(memory.removesuffix("M")),
@@ -167,20 +211,16 @@ def make_test_disk(image):
     with image.open("wb") as file:
         file.truncate(TEST_DISK_SIZE_BYTES)
     subprocess.run(
-        ["mke2fs", "-q", "-F", "-O", "^ext_attr", "-O", "^resize_inode", "-O", "^dir_index", image],
+        ["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-i", "16384",
+         "-m", "5", "-O", "^ext_attr,^resize_inode,^dir_index", image],
         check=True, stdout=subprocess.DEVNULL,
     )
 
 
 @contextmanager
-def test_disk(run, raw=False):
+def test_disk(run):
     """Creates a fresh workload volume and removes it even if setup fails."""
     run.mkdir(parents=True, exist_ok=True)
-    if raw:
-        with tempfile.NamedTemporaryFile(prefix="fio-raw-", dir=run, suffix=".img") as image:
-            subprocess.run(["sh", BENCHMARKS / "fio/common/prepare_raw_disk.sh"], stdout=image, check=True)
-            yield Path(image.name)
-        return
     disk = run / "ext2.img"
     try:
         make_test_disk(disk)
@@ -204,15 +244,15 @@ def validate_make_path(path):
 def benchmark_command(name, cpus, run, serial, disk):
     for path in (run, serial, disk):
         validate_make_path(path)
-    # The outer Linux kernel sees the disk as /dev/vda. The holder attaches it
-    # as a TypedIO Block device, which the kernelet also names /dev/vda.
-    return [
+    command = [
         "make", "-s", "-C", str(KERNELET), "asterinas",
         "AUTO_TEST=none", "ASTER_COMMAND=", f"BENCHMARK={name}", f"SMP={cpus}",
         f"ASTER_NATIVE_RUN={run}", f"ASTER_NATIVE_SERIAL={serial}",
-        "ASTER_BLOCK=/dev/vda",
-        f"QEMU_EXTRA={test_disk_qemu_args(disk)}",
     ]
+    if disk_kind(name):
+        return command + [f"ASTER_DISK_TEMPLATE={disk}", "ASTER_BLOCK=/bench/disk.img",
+                          "ASTER_BLOCK_RO=0", "ASTER_RAMDISK_MIB=0", "QEMU_EXTRA="]
+    return command + ["ASTER_BLOCK=/dev/vda", f"QEMU_EXTRA={test_disk_qemu_args(disk)}"]
 
 
 @contextmanager
@@ -236,7 +276,10 @@ def benchmark_invocation(name, cpus, run, serial):
                         if (run / filename).exists():
                             shutil.copyfile(run / filename, serial.parent / filename)
             return
-        with test_disk(work / "run", raw=name.startswith("fio/raw_")) as disk:
+        if kind := disk_kind(name):
+            yield benchmark_command(name, cpus, work / "run", work / "logs" / serial.name, disk_template(kind))
+            return
+        with test_disk(work / "run") as disk:
             yield benchmark_command(name, cpus, work / "run", work / "logs" / serial.name, disk)
 
 

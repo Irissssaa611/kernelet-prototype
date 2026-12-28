@@ -41,16 +41,26 @@ kernelet, the maximum supported grant.
 The remaining memory is available to Linux and the endovisor.
 Each Kernelet result records both the grant and the outer VM settings.
 
-The disk workloads (`fio/ext2_*`, `sqlite/ext2_benchmarks`, `lmbench/ext2_*` and
-the others whose init script mounts `/ext2`) use a 2 GiB ext2 volume.
-The Kernelet runner formats it as the comparators' runner does, gives it to
-the outer Linux kernel as the same VirtIO disk (`/dev/vda`) that the standalone
-VMs get, and attaches that device to the kernelet as a
-[TypedIO Block](../../book/src/typedio/block.md) device.
-The comparators reach the disk through their own VirtIO block drivers.
-The `fio/ext2_*_no_iommu` workloads differ only in removing the standalone
-VM's IOMMU, which a kernelet does not have, so the Kernelet runner skips them.
-Each sample starts from a freshly formatted volume, which is deleted afterwards.
+The collectors prepare a 2 GiB ext2 volume for workloads using `/ext2` and
+a 1025 MiB unformatted disk for raw fio. For each workload, all systems start
+from the same compressed template. The runner expands it into a private tmpfs mounted with
+`noswap` before the workload starts.
+
+| System | How the workload reaches the image | Where the image consumes memory |
+| --- | --- | --- |
+| Kernelet | Asterinas ext2 or raw device → [TypedIO Block](../../book/src/typedio/block.md) → regular file at `/bench/disk.img` | Outer Linux, inside the 8 GiB VM |
+| Standalone Asterinas and Linux | Guest ext2 or raw device → VirtIO-blk → QEMU raw file with writeback caching | Host, outside the 8 GiB VM |
+| gVisor (ext2 only) | Bind mount of host ext2 → loop device | Host, outside the sandbox |
+
+Outer Linux stays in QEMU. Its test volume uses neither a VirtIO drive nor
+the experimental TypedIO RAM disk. The standalone VMs run these workloads
+without a virtual IOMMU. The four unsuffixed fio jobs cover this configuration,
+so the collectors skip the duplicate `_no_iommu` jobs.
+
+This configuration compares application performance with memory-backed
+storage. Guest direct I/O can still access memory in the backing system.
+Flushes provide no persistence across a host reboot. The host must support
+tmpfs with `noswap`, and the runner needs permission to mount it.
 
 Run the three-system comparison from the repository root on a quiet x86-64 KVM
 host in the project development container. The collection tool needs Python
@@ -132,8 +142,9 @@ Each raw case uses synchronous direct I/O with one job and one outstanding
 request, a 5-second warmup and a 20-second measurement. Sequential reads
 and writes report MB/s for 1 MiB requests. Random reads and writes report
 IOPS and mean total latency in microseconds for 4 KiB requests.
-The dashboard shows overall, ext2 and raw fio means. The raw results include
-the outer Linux block layer and VirtIO driver on the Kernelet path.
+The dashboard shows overall, ext2 and raw fio means. Raw fio still exercises
+the guest device file and block layer. Kernelet uses the same TypedIO Block
+file backend as the ext2 cases.
 
 ## Balloon benchmarks
 
@@ -209,9 +220,8 @@ core, SMT and NUMA topology, memory, disk characteristics and hashed boot ID are
 stored in the run JSON on `benchmark-data`. Identical hardware profiles across
 runs can come from different runner boots. The dashboard identifies each boot.
 For LMbench and SQLite workloads that use `/ext2`, runsc receives a writable
-bind mount of a fresh 2 GiB ext2 image on a host loop device.
-The runner must support loop devices and ext2 mounts.
-The sandbox root remains read-only.
+directory from the host. The runner must support loop devices and ext2
+mounts. The sandbox root remains read-only.
 Guest-uptime boot metrics have no comparable start event on gVisor.
 
 The workflow appends `runs/<run_id>.json` and the dashboard to the

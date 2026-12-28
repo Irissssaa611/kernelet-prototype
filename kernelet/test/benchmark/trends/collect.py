@@ -55,7 +55,13 @@ def specs(name):
     paths = sorted(base.glob("bench_result.yaml")) or sorted((base / "bench_results").glob("*.yaml"))
     if not paths:
         raise ValueError(f"No metric definitions for {name}")
-    return {p.stem: yaml.safe_load(p.read_text()) for p in paths}
+    definitions = {p.stem: yaml.safe_load(p.read_text()) for p in paths}
+    if name.startswith("fio/ext2_"):
+        # The shared descriptions assume the standalone runner's default IOMMU.
+        for spec in definitions.values():
+            chart = spec["chart"]
+            chart["title"] = chart["title"].replace("w/t IOMMU", "w/o IOMMU")
+    return definitions
 
 
 def plan(destination, selection):
@@ -153,6 +159,7 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
         return {"status": "unsupported", "reason": "Guest uptime has no equivalent start event in runsc."}
     if system == "gvisor" and name.startswith("fio/"):
         return {"status": "unsupported", "reason": "fio compares the block devices of the three VMs."}
+    kind = NATIVE["disk_kind"](name)
     env = None
     completion = None
     if name == "vsock/stream" and system != "kernelet":
@@ -173,9 +180,8 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
             return {"status": "unsupported", "settings": settings,
                     "reason": f"Requires {cpus} CPUs, more than the runner permits."}
         cmd = [HERE / "run-gvisor.sh", name, str(cpus), str(mib)]
-        if "/ext2" in (BENCH / name / "run.sh").read_text():
+        if kind == "ext2":
             cmd.append("--ext2")
-            settings["ext2"] = "host loopback bind mount"
     else:
         settings["qemu_cpu"] = NATIVE["benchmark_settings"](name, cpus)["outer_cpu"]
         env = {**os.environ, "BENCHMARK_QEMU_CPU": settings["qemu_cpu"]}
@@ -184,6 +190,9 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
         cmd = ["bash", BENCH / "bench_linux_and_aster.sh", name, "x86-64", system]
         completion = f"Benchmark finished: {name} on {system}"
     try:
+        if system != "kernelet" and kind:
+            settings.update(NATIVE["disk_settings"](system, kind))
+            env = {**(env or os.environ), "KERNELET_DISK_TEMPLATE": str(NATIVE["disk_template"](kind))}
         with (NATIVE["benchmark_invocation"](name, cpus, scratch, serial)
               if system == "kernelet" else nullcontext(cmd)) as command, log.open("wb") as transcript:
             mask = ",".join(map(str, host_cpus))
@@ -206,7 +215,7 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
         metrics = values(definitions, serial)
         status = "ok" if all("value" in m for m in metrics.values()) else "partial"
         return {"status": status, "settings": settings, "metrics": metrics}
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
         return {"status": "failed", "settings": settings, "reason": str(e)}
 
 

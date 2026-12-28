@@ -66,6 +66,35 @@ class VmSettingsTests(unittest.TestCase):
                 self.assertIn("-pku", selected.split(","))
                 self.assertEqual(cpu(BENCHMARK_QEMU_CPU=selected), selected)
 
+    def test_tmpfs_disks_do_not_need_an_outer_virtio_drive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            globals_ = NATIVE["benchmark_invocation"].__wrapped__.__globals__
+            with patch.dict(globals_, disk_template=lambda kind: run / f"{kind}.img.gz"):
+                for name in ("lmbench/mem_mmap_bw", "sqlite/ext2_benchmarks", "fio/ext2_seq_read_bw_direct",
+                             "fio/raw_seq_read", "fio/raw_seq_write", "fio/raw_rand_read", "fio/raw_rand_write"):
+                    kind = "raw" if name.startswith("fio/raw_") else "ext2"
+                    template = run / f"{kind}.img.gz"
+                    with self.subTest(name=name), NATIVE["benchmark_invocation"](name, 1, run, run / "serial.log") as cmd:
+                        self.assertIn(f"ASTER_DISK_TEMPLATE={template}", cmd)
+                        self.assertIn("ASTER_BLOCK=/bench/disk.img", cmd)
+                        self.assertIn("ASTER_RAMDISK_MIB=0", cmd)
+                        self.assertIn("QEMU_EXTRA=", cmd)
+                        self.assertFalse((run / "ext2.img").exists())
+                        settings = NATIVE["benchmark_settings"](name, 1)
+                        self.assertIn("tmpfs", settings["disk_backend"])
+                        self.assertEqual(settings["disk_kind"], kind)
+                        self.assertEqual(settings["disk_mib"], 1025 if kind == "raw" else 2048)
+            self.assertNotIn("disk_backend", NATIVE["benchmark_settings"]("lmbench/mem_copy_bw", 1))
+
+    def test_standalone_disk_image(self):
+        args = shlex.split(subprocess.check_output(
+            ["bash", "tools/qemu_args.sh", "normal"], cwd=NATIVE["KERNELET"].parent,
+            env={**os.environ, "NETDEV": "tap", "BENCHMARK_DISK_IMAGE": "/tmp/volume/disk.img"}, text=True,
+        ))
+        self.assertIn("if=none,format=raw,id=x0,file=/tmp/volume/disk.img,cache=writeback", args)
+        self.assertFalse(any("intel-iommu" in option for option in args))
+
     def test_non_benchmark_vm(self):
         args = self.launch_args("BENCHMARK=none", "SMP=1")
         self.assertNotIn("-machine", args)
@@ -131,13 +160,32 @@ class DeviceSuiteTests(unittest.TestCase):
 
     def test_gvisor_ext2_mount_follows_the_workload(self):
         with tempfile.TemporaryDirectory() as directory, patch("collect.subprocess.run") as launch, \
+             patch.dict(NATIVE, disk_template=lambda kind: Path(directory) / "template.gz"), \
              patch.dict(os.environ, RUNSC_PROBE_OUTCOME="success"):
             launch.return_value.returncode = 0
             for name, uses_ext2 in (("lmbench/ext2_copy_files_bw", True), ("lmbench/mem_mmap_bw", True),
                                     ("sqlite/ext2_benchmarks", True), ("lmbench/ramfs_copy_files_bw", False)):
                 result = measure("gvisor", name, {}, None, Path(directory), [0, 1])
                 self.assertEqual("--ext2" in launch.call_args.args[0], uses_ext2)
-                self.assertEqual("ext2" in result["settings"], uses_ext2)
+                self.assertEqual("disk_backend" in result["settings"], uses_ext2)
+                self.assertEqual("KERNELET_DISK_TEMPLATE" in (launch.call_args.kwargs["env"] or {}), uses_ext2)
+
+    def test_standalone_disk_template(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            NATIVE, disk_template=lambda kind: Path(directory) / f"{kind}.gz",
+            linux_baseline=lambda root: root / "linux",
+            benchmark_settings=lambda name, cpus: {"outer_cpu": "test"},
+        ):
+            for system in ("asterinas", "linux"):
+                for name, kind in (("fio/raw_rand_write", "raw"), ("lmbench/ext2_copy_files_bw", "ext2")):
+                    definitions = specs(name)
+                    with patch("collect.subprocess.run") as launch:
+                        launch.return_value.returncode = 0
+                        result = measure(system, name, definitions, None, Path(directory), [2, 4])
+                    env = launch.call_args.kwargs["env"]
+                    self.assertEqual(env["KERNELET_DISK_TEMPLATE"], str(Path(directory) / f"{kind}.gz"))
+                    self.assertEqual(result["settings"]["disk_backend"], "VirtIO on host tmpfs")
+                    self.assertFalse(result["settings"]["iommu"])
 
     def test_raw_fio_metrics(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -169,6 +217,7 @@ class DeviceSuiteTests(unittest.TestCase):
             self.assertEqual(set(jobs), set(selection))
             for name, job in jobs.items():
                 self.assertEqual(job["metrics"]["bench_result"]["unit"], "MB/s")
+                self.assertIn("w/o IOMMU", job["metrics"]["bench_result"]["title"])
                 with patch("collect.subprocess.run") as launch:
                     result = measure("gvisor", name, specs(name), None, Path(directory), [2, 4])
                     launch.assert_not_called()

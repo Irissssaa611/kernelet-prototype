@@ -68,6 +68,13 @@ main() {
 
     # Prepare the system
     prepare_system
+    # A failed mount must never turn an ext2 result into an initramfs result.
+    if grep -q /ext2 "${BENCHMARK_ROOT}/${BENCHMARK_NAME}/run.sh"; then
+        grep ' /ext2 ext2 ' /proc/mounts || {
+            echo "Missing ext2 benchmark volume" >&2
+            exit 1
+        }
+    fi
 
     # Message to notify the host script. It must align with the READY_MESSAGE in host_guest_bench_runner.sh.
     # DO NOT REMOVE THIS LINE!!!

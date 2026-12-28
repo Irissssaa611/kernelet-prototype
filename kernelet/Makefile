@@ -617,7 +617,14 @@ stage-asterinas-workload:
 	+@flock "$(BUILD)/.native-components.lock" $(MAKE) \
 	  IMAGE="$(ASTER_NATIVE_STAGE)/asterinas.image" endovisor-module $(BUILD)/launch-asterinas image
 	cp $(ENDOVISOR_KO) "$(ASTER_NATIVE_STAGE)/modules/"
+ifneq ($(strip $(ASTER_DISK_TEMPLATE)),)
+	cp test/benchmark/launch-bench-disk.sh "$(ASTER_NATIVE_STAGE)/tests/10-native"
+	cp $(BUILD)/launch-asterinas "$(ASTER_NATIVE_STAGE)/launch-asterinas"
+	cp "$$(tools/find-busybox.sh)" "$(ASTER_NATIVE_STAGE)/busybox"
+	cp "$(ASTER_DISK_TEMPLATE)" "$(ASTER_NATIVE_STAGE)/disk.img.gz"
+else
 	cp "$(or $(ASTER_HOST_TEST),$(BUILD)/launch-asterinas)" "$(ASTER_NATIVE_STAGE)/tests/10-native"
+endif
 	$(if $(ASTER_HOST_TEST),cp $(BUILD)/launch-asterinas "$(ASTER_NATIVE_STAGE)/vsock-launch")
 	$(if $(ASTER_HOST_BENCH),cp "$(ASTER_HOST_BENCH)" "$(ASTER_NATIVE_STAGE)/klet-vsock-bench")
 	$(if $(ASTER_BLOCK_IMAGE),cp --sparse=always "$(ASTER_BLOCK_IMAGE)" "$(ASTER_NATIVE_STAGE)/typedio-block.img")
@@ -628,7 +635,7 @@ stage-asterinas-workload:
 	python3 tools/asterinas/run-asterinas.py configure "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_ARCHIVE)"
 	$(MAKE) initramfs STAGE="$(ASTER_NATIVE_STAGE)" INIT="$(ASTER_NATIVE_RUN)/init" INITRAMFS="$(ASTER_NATIVE_RUN)/host.cpio.gz" \
 	  INITRAMFS_LIST="$(ASTER_NATIVE_RUN)/host.list" \
-	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image native.cpio asterinas.conf tests/10-native $(if $(ASTER_HOST_TEST),vsock-launch) $(if $(ASTER_HOST_BENCH),klet-vsock-bench) $(if $(ASTER_BLOCK_IMAGE),typedio-block.img)'
+	  INITRAMFS_FILES='init modules/endovisor.ko modules/order asterinas.image native.cpio asterinas.conf tests/10-native $(if $(ASTER_DISK_TEMPLATE),busybox launch-asterinas disk.img.gz) $(if $(ASTER_HOST_TEST),vsock-launch) $(if $(ASTER_HOST_BENCH),klet-vsock-bench) $(if $(ASTER_BLOCK_IMAGE),typedio-block.img)'
 
 asterinas:
 	@mkdir -p "$(ASTER_NATIVE_RUN)"
