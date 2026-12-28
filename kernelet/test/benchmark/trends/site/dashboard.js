@@ -8,7 +8,7 @@ import {
   read,
   relativeScore,
   ratio,
-} from "./shared.js?v=storage-groups";
+} from "./shared.js?v=fio-raw";
 const query = new URLSearchParams(location.search);
 const visible = new Set(
   systems
@@ -375,7 +375,7 @@ $("metric").onchange = render;
 $("work").onchange = () => loadWorkload();
 new ResizeObserver(draw).observe($("chart"));
 try {
-  const index = await read("../index.json?v=storage-groups");
+  const index = await read("../index.json?v=fio-raw");
   history = index.runs;
   catalog = index.workloads;
   const names = Object.keys(catalog).sort();

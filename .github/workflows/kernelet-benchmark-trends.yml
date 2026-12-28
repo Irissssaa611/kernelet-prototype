@@ -55,7 +55,7 @@ jobs:
             .branch = $branch
             | .workloads |= with_entries(
                 select(.key | startswith("lmbench/") or startswith("sqlite/")
-                  or . == "vsock/stream" or startswith("fio/ext2_seq_"))
+                  or . == "vsock/stream" or startswith("fio/ext2_seq_") or startswith("fio/raw_"))
               )
             | if (.workloads | length) == 0 then error("No dashboard workloads to measure") else . end
           ' evidence/run.json > evidence/run.tmp

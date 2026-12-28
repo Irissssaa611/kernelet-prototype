@@ -79,6 +79,9 @@ def plan(destination, selection):
                 inputs += (BENCH / "vsock" / file).read_bytes()
         elif name.startswith("fio/"):
             inputs += (BENCH / "fio/common/run_fio.sh").read_bytes()
+            if name.startswith("fio/raw_"):
+                inputs += (BENCH / "fio/common/prepare_raw_disk.sh").read_bytes()
+                inputs += (BENCH / "fio/common/run_raw.sh").read_bytes()
         vcpus = max(s.get("runtime_config", {}).get("smp", 1) for s in definitions.values())
         budget = max(2, vcpus)
         cpus = host["core_cpus"][:budget]
@@ -148,7 +151,7 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
     settings = {"vcpus": cpus, "memory_mib": mib, "host_cpus": host_cpus}
     if system == "gvisor" and name.startswith("boot/"):
         return {"status": "unsupported", "reason": "Guest uptime has no equivalent start event in runsc."}
-    if system == "gvisor" and name.startswith("fio/ext2_"):
+    if system == "gvisor" and name.startswith("fio/"):
         return {"status": "unsupported", "reason": "fio compares the block devices of the three VMs."}
     env = None
     completion = None

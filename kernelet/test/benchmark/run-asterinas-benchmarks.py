@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections import Counter
 from contextlib import contextmanager
@@ -27,13 +28,13 @@ NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 
 
 def fio_measurement(rule, serial):
-    """Reads one successful single-job FIO result as decimal MB/s.
+    """Read a metric from one successful single-job FIO result.
 
     This applies the checks of test/initramfs/src/benchmark/fio/common/parse_result.sh.
     Keep a native Python parser so trend analysis needs neither jq nor temporary files.
     """
     direction = rule["direction"]
-    if direction not in ("read", "write"):
+    if direction not in ("read", "write", "randread", "randwrite"):
         raise ValueError(f"invalid FIO result direction {direction!r}")
     lines = [line.rstrip("\r") for line in serial.splitlines()]
     if lines.count(FIO_RESULT_BEGIN) != 1 or lines.count(FIO_RESULT_END) != 1:
@@ -53,20 +54,30 @@ def fio_measurement(rule, serial):
     job = jobs[0]
     if job.get("error") != 0:
         raise ValueError("FIO job failed")
-    options, global_options, result = job.get("job options", {}), report.get("global options", {}), job.get(direction, {})
+    options = job.get("job options", {})
+    global_options = report.get("global options", {})
+    result = job.get(direction.removeprefix("rand"), {})
     if not all(isinstance(value, dict) for value in (options, global_options, result)):
         raise ValueError("malformed FIO job result")
     configured = options.get("rw", global_options.get("rw"))
     if configured != direction:
         raise ValueError("FIO job direction does not match the result configuration")
-    rate = result.get("bw_bytes")
-    try:
-        finite = isinstance(rate, (int, float)) and math.isfinite(rate)
-    except OverflowError:
-        finite = False
-    if isinstance(rate, bool) or not finite or rate <= 0:
-        raise ValueError("FIO bandwidth must be a positive finite number")
-    return rate / 1000000, f"{direction} bw_bytes={rate}"
+    metric = rule.get("metric", "bandwidth")
+    if metric == "bandwidth":
+        value, scale = result.get("bw_bytes"), 1_000_000
+    elif metric == "iops":
+        value, scale = result.get("iops"), 1
+    elif metric == "latency":
+        latency = result.get("lat_ns")
+        value = latency.get("mean") if isinstance(latency, dict) else None
+        scale = 1000
+    else:
+        raise ValueError(f"unknown FIO metric {metric!r}")
+    if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
+        raise ValueError(f"FIO {metric} must be a positive finite number")
+    if metric == "bandwidth":
+        return value / scale, f"{direction} bw_bytes={value}"
+    return value / scale, f"{direction} {metric}={value / scale}"
 
 
 def measurement(spec, serial):
@@ -162,9 +173,14 @@ def make_test_disk(image):
 
 
 @contextmanager
-def test_disk(run):
+def test_disk(run, raw=False):
     """Creates a fresh workload volume and removes it even if setup fails."""
     run.mkdir(parents=True, exist_ok=True)
+    if raw:
+        with tempfile.NamedTemporaryFile(prefix="fio-raw-", dir=run, suffix=".img") as image:
+            subprocess.run(["sh", BENCHMARKS / "fio/common/prepare_raw_disk.sh"], stdout=image, check=True)
+            yield Path(image.name)
+        return
     disk = run / "ext2.img"
     try:
         make_test_disk(disk)
@@ -220,7 +236,7 @@ def benchmark_invocation(name, cpus, run, serial):
                         if (run / filename).exists():
                             shutil.copyfile(run / filename, serial.parent / filename)
             return
-        with test_disk(work / "run") as disk:
+        with test_disk(work / "run", raw=name.startswith("fio/raw_")) as disk:
             yield benchmark_command(name, cpus, work / "run", work / "logs" / serial.name, disk)
 
 

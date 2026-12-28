@@ -119,7 +119,21 @@ The fio suite runs sequential reads and writes with both buffered and
 direct I/O on the ext2 volume.
 Each case uses 1 MiB operations on a 1 GiB
 file, with a 60-second warmup and 100 seconds of measurement.
-The twelve VM runs take at least 32 minutes in total.
+The twelve ext2 VM runs take at least 32 minutes in total.
+
+The four `fio/raw_*` cases use a disposable, unmounted `/dev/vda` in each VM.
+The host writes a marker in the first MiB and fills the next GiB before boot
+so reads cannot be served from sparse holes. The guest checks the marker
+and mount state before accessing that GiB. Raw writes destroy its contents.
+Standalone Asterinas runs these cases without a virtual IOMMU to match the
+other two VMs.
+
+Each raw case uses synchronous direct I/O with one job and one outstanding
+request, a 5-second warmup and a 20-second measurement. Sequential reads
+and writes report MB/s for 1 MiB requests. Random reads and writes report
+IOPS and mean total latency in microseconds for 4 KiB requests.
+The dashboard shows overall, ext2 and raw fio means. The raw results include
+the outer Linux block layer and VirtIO driver on the Kernelet path.
 
 ## Balloon benchmarks
 
@@ -170,7 +184,7 @@ and page-cache reads. SQLite runs the same tests on ext2 and RAMFS.
 Each mean weights its workloads equally.
 The split leaves the overall score and the number of measurements unchanged.
 
-CI measures Vsock, the four ext2 fio workloads and all eligible LMbench and SQLite workloads, including
+CI measures Vsock, the four ext2 and four raw fio workloads, and all eligible LMbench and SQLite workloads, including
 `lmbench/tcp_loopback_connect_lat`, which the dashboard hides.
 To resume all eligible suites, remove the workload filter in
 the `plan` step of `kernelet-benchmark-trends.yml`.

@@ -1,0 +1,14 @@
+alert:
+  bigger_is_better: true
+  threshold: 125%
+chart:
+  description: Direct synchronous sequential reads from a disposable block device, queue depth 1
+  legend: 1 MiB sequential read bandwidth on {system}
+  title: '[Raw block] 1 MiB sequential read bandwidth'
+  unit: MB/s
+result_extraction:
+  parser: fio_json
+  direction: read
+  metric: bandwidth
+runtime_config:
+  aster_scheme: 'null'

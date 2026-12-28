@@ -111,6 +111,7 @@
         page faults, signal protection and page-cache reads that use an ext2 file.
       </p>
       <p>
+        The fio rows split file I/O on ext2 from direct I/O on a raw block device.
         Vsock and fio compare Kernelet, standalone Asterinas and Linux. Other suites
         also include gVisor. A metric counts when every participating system
         has a positive, finite result. The table includes partial results. Search and legend selections
@@ -129,7 +130,7 @@
       if (trendOptions.some((key) => query.has(key))) {
         location.replace("trends/" + location.search + location.hash);
       } else {
-        await import("./summary.js?v=storage-groups");
+        await import("./summary.js?v=fio-raw");
       }
     </script>
   </body>

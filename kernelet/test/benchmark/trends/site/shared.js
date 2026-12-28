@@ -16,6 +16,8 @@ export const suiteNames = new Map([
   ["sqlite-no-ext2", "SQLite · excluding ext2"],
   ["vsock", "Vsock"],
   ["fio", "fio"],
+  ["fio-ext2", "fio · ext2 only"],
+  ["fio-raw", "fio · raw block"],
 ]);
 
 export const fmt = (n) =>

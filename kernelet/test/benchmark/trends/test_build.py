@@ -205,6 +205,26 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(scores["lmbench-ext2"]["metricCount"], 0)
         self.assertEqual(scores["lmbench-ext2"]["scores"], dict.fromkeys(SYSTEMS))
 
+    def test_fio_splits_raw_and_ext2_for_the_three_vms(self):
+        self.record(1, "main", "fio/ext2_seq_read_bw")
+        path = self.history / "runs/1.json"
+        run = json.loads(path.read_text())
+        jobs = run["workloads"]
+        ext2 = jobs["fio/ext2_seq_read_bw"]
+        del ext2["systems"]["gvisor"]
+        raw = jobs["fio/raw_rand_read"] = copy.deepcopy(ext2)
+        raw["systems"]["linux"]["metrics"]["latency"]["value"] = 4
+        path.write_text(json.dumps(run))
+        build(self.history, self.site)
+        index = self.index(self.site)
+        entry = index["runs"][0]
+        self.assertEqual((entry["measured"], entry["expected"]), (6, 6))
+        for group, score in (("fio", 2), ("fio-ext2", 1), ("fio-raw", 4)):
+            scores = entry["suites"][group]["scores"]
+            self.assertAlmostEqual(scores["kernelet"], score)
+            self.assertIsNone(scores["gvisor"])
+        self.assertEqual(index["workloads"]["fio/raw_rand_read"]["group"], "fio-raw")
+
     def test_device_suites_require_three_vms_and_do_not_change_other_suites(self):
         self.record(1, "main")
         path = self.history / "runs/1.json"

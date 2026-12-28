@@ -49,8 +49,10 @@ prepare_system() {
         ip link set lo up
         ip link set eth0 up
         ifconfig eth0 10.0.2.15
-        # Mount ext2
-        mount -t ext2 /dev/vda /ext2
+        case "$BENCHMARK_NAME" in
+            fio/raw_*) ;; # The first disk is unformatted.
+            *) mount -t ext2 /dev/vda /ext2 ;;
+        esac
     elif [ "$SYSTEM" = "asterinas" ]; then
         # Asterinas-specific preparation (if any)
         :

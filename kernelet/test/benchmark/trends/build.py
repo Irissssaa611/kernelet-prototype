@@ -80,7 +80,7 @@ EXT2_FILE_WORKLOADS = {
 
 def suite_systems(suite):
     # Vsock and fio compare the VM transports and block devices.
-    return ("kernelet", "asterinas", "linux") if suite in ("vsock", "fio") else SYSTEMS
+    return ("kernelet", "asterinas", "linux") if suite in ("vsock", "fio", "fio-ext2", "fio-raw") else SYSTEMS
 
 
 def suite_score(metrics, participants=SYSTEMS):
@@ -164,16 +164,18 @@ def build_branch(branch, records, site):
                 prior = item["metrics"].get(metric)
                 if prior is None or prior["time"] < run["time"]:
                     item["metrics"][metric] = {**definition, "time": run["time"]}
-        for suite in ("lmbench", "sqlite"):
+        for suite, other in (("lmbench", "lmbench-no-ext2"), ("sqlite", "sqlite-no-ext2"), ("fio", "fio-raw")):
             if suite not in suites:
                 continue
             # Older runs may have samples for only one filesystem group.
             suites[f"{suite}-ext2"] = []
-            suites[f"{suite}-no-ext2"] = []
+            suites[other] = []
             for item in suites[suite]:
                 name = item[0]
                 uses_ext2 = name.startswith(f"{suite}/ext2_") or name in EXT2_FILE_WORKLOADS
-                group = f"{suite}-ext2" if uses_ext2 else f"{suite}-no-ext2"
+                if suite == "fio" and not (uses_ext2 or name.startswith("fio/raw_")):
+                    continue
+                group = f"{suite}-ext2" if uses_ext2 else other
                 suites[group].append(item)
                 catalog[name]["group"] = group
         runs[-1]["suites"] = {name: suite_score(metrics, suite_systems(name)) for name, metrics in suites.items()}

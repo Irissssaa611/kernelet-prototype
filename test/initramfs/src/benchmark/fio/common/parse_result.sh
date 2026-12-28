@@ -2,13 +2,13 @@
 
 # SPDX-License-Identifier: MPL-2.0
 
-# Extract one successful, single-job FIO result as decimal MB/s.
+# Extract one successful, single-job FIO result as decimal MB/s, IOPS or mean latency in us.
 extract_fio_result() (
     set -o pipefail
-    local output="$1" result_direction="$2"
+    local output="$1" result_direction="$2" metric="${3:-bandwidth}"
 
     case "$result_direction" in
-        read|write) ;;
+        read|write|randread|randwrite) ;;
         *)
             echo "Error: Invalid FIO result direction '$result_direction'" >&2
             return 1
@@ -17,7 +17,7 @@ extract_fio_result() (
 
     # Reject incomplete or duplicate blocks instead of parsing a partial run.
     awk '
-        { sub(/\r$/, "") }
+        { sub(/\r+$/, "") }
         $0 == "FIO_RESULT_BEGIN" {
             if (started || finished) { invalid = 1; exit 1 }
             started = 1
@@ -35,7 +35,7 @@ extract_fio_result() (
                 exit 1
             }
         }
-    ' "$output" | jq -es --arg direction "$result_direction" '
+    ' "$output" | jq -es --arg direction "$result_direction" --arg metric "$metric" '
         if length != 1 then
             error("expected one FIO JSON object")
         else
@@ -52,16 +52,21 @@ extract_fio_result() (
         elif (."job options".rw // $global_direction) != $direction then
             error("FIO job direction does not match the result configuration")
         else
-            .[$direction].bw_bytes
+            .[$direction | ltrimstr("rand")]
+            | if $metric == "bandwidth" then .bw_bytes / 1000000
+              elif $metric == "iops" then .iops
+              elif $metric == "latency" then .lat_ns.mean / 1000
+              else error("unknown FIO metric")
+              end
         end
         | if type != "number" then
-            error("missing numeric FIO bw_bytes")
+            error("missing numeric FIO metric")
         elif isfinite | not then
-            error("FIO bandwidth must be finite")
+            error("FIO metric must be finite")
         elif . <= 0 then
-            error("FIO bandwidth must be positive")
+            error("FIO metric must be positive")
         else
-            . / 1000000
+            .
         end
     '
 )

@@ -8,7 +8,7 @@ import {
   read,
   relativeScore,
   ratio,
-} from "./shared.js?v=storage-groups";
+} from "./shared.js?v=fio-raw";
 
 const linux = systems.findIndex(([key]) => key === "linux");
 const labels = systems.map(([key, label]) =>
@@ -417,7 +417,7 @@ $("method").onclick = () =>
 $("run").onchange = loadRun;
 $("search").oninput = drawTables;
 try {
-  const { branch, runs, workloads } = await read("index.json?v=storage-groups");
+  const { branch, runs, workloads } = await read("index.json?v=fio-raw");
   catalog = workloads;
   runIndex = new Map(runs.map((entry) => [String(entry.id), entry]));
   $("branch").textContent = branch;

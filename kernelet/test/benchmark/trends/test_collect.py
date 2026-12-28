@@ -139,6 +139,25 @@ class DeviceSuiteTests(unittest.TestCase):
                 self.assertEqual("--ext2" in launch.call_args.args[0], uses_ext2)
                 self.assertEqual("ext2" in result["settings"], uses_ext2)
 
+    def test_raw_fio_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "run.log"
+            for direction in ("read", "write"):
+                for mode in ("seq", "rand"):
+                    name = f"fio/raw_{mode}_{direction}"
+                    op = "rand" + direction if mode == "rand" else direction
+                    job = {"error": 0, "job options": {"rw": op},
+                           direction: {"bw_bytes": 125000000, "iops": 2500, "lat_ns": {"mean": 400000}}}
+                    log.write_text("FIO_RESULT_BEGIN\n" + json.dumps({"jobs": [job]}) + "\nFIO_RESULT_END\n")
+                    definitions = specs(name)
+                    metrics = values(definitions, log)
+                    expected = {"iops": 2500, "latency": 400} if mode == "rand" else {"bench_result": 125}
+                    self.assertEqual({key: point["value"] for key, point in metrics.items()}, expected)
+                    if mode == "rand":
+                        self.assertFalse(definitions["latency"]["alert"]["bigger_is_better"])
+                    result = measure("gvisor", name, definitions, None, Path(directory), [2, 4])
+                    self.assertEqual(result["status"], "unsupported")
+
     def test_fio_ext2_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             record = Path(directory) / "plan.json"

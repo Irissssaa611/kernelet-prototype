@@ -45,6 +45,7 @@ parse_raw_results() {
     local result_file="$4"
     local parser="$5"
     local direction="$6"
+    local metric="$7"
 
     # Extract and sanitize numeric results
     local linux_result aster_result
@@ -55,8 +56,8 @@ parse_raw_results() {
             ;;
         fio_json)
             source "${BENCHMARK_ROOT}/fio/common/parse_result.sh"
-            linux_result=$(extract_fio_result "$LINUX_OUTPUT" "$direction")
-            aster_result=$(extract_fio_result "$ASTER_OUTPUT" "$direction")
+            linux_result=$(extract_fio_result "$LINUX_OUTPUT" "$direction" "$metric")
+            aster_result=$(extract_fio_result "$ASTER_OUTPUT" "$direction" "$metric")
             ;;
         *)
             echo "Error: Unknown result parser '$parser'" >&2
@@ -216,6 +217,15 @@ run_benchmark() {
         )
     fi
 
+    local first_disk="${BENCHMARK_ROOT}/../../build/ext2.img"
+    if [[ "$benchmark" == fio/raw_* ]]; then
+        BENCHMARK_RAW_DISK=$(mktemp /tmp/fio-raw.XXXXXXXX)
+        export BENCHMARK_RAW_DISK
+        trap 'rm -f "$BENCHMARK_RAW_DISK"' EXIT
+        first_disk=$BENCHMARK_RAW_DISK
+        sh "$BENCHMARK_ROOT/fio/common/prepare_raw_disk.sh" > "$first_disk"
+    fi
+
     local linux_cmd_arr=(
         qemu-system-x86_64
         --no-reboot
@@ -225,7 +235,7 @@ run_benchmark() {
         --enable-kvm
         -kernel "${BENCHMARK_LINUX_KERNEL:-$LINUX_KERNEL}"
         -initrd "${BENCHMARK_ROOT}/../../build/initramfs.cpio.gz"
-        -drive "if=none,format=raw,id=x0,file=${BENCHMARK_ROOT}/../../build/ext2.img"
+        -drive "if=none,format=raw,id=x0,file=$first_disk"
         -device "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vext2,disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,request-merging=off,backend_defaults=off,discard=off,write-zeroes=off,event_idx=off,indirect_desc=off,queue_reset=off"
         -drive "if=none,format=raw,id=nvme0n1,file=${BENCHMARK_ROOT}/../../build/nvme0n1.img"
         -device "nvme,drive=nvme0n1,serial=nvme0n1"
@@ -279,7 +289,14 @@ run_benchmark() {
             if [[ "$single_system" == linux ]]; then
                 make -C test/initramfs data-disk-images
             fi
-            prepare_fs "$benchmark"
+            if [[ "$benchmark" == fio/raw_* ]]; then
+                if [[ -z "$single_system" ]]; then
+                    sh "$BENCHMARK_ROOT/fio/common/prepare_raw_disk.sh" > "$first_disk"
+                fi
+                make initramfs BENCHMARK="$benchmark"
+            else
+                prepare_fs "$benchmark"
+            fi
             if [[ "$virtiofs" == "on" ]]; then
                 start_linux_virtiofsd
             fi
@@ -332,13 +349,17 @@ parse_results() {
     parser=$(yq -r '.result_extraction.parser // "text"' "$bench_result")
     direction=$(yq -r '.result_extraction.direction // empty' "$bench_result")
 
-    if [[ "$parser" == "fio_json" && "$unit" != "MB/s" ]]; then
-        echo "Error: The fio_json parser produces results in MB/s." >&2
-        return 1
+    local metric=bandwidth
+    if [[ "$parser" == "fio_json" ]]; then
+        metric=$(yq -r '.result_extraction.metric // "bandwidth"' "$bench_result")
+        case "$metric:$unit" in
+            bandwidth:MB/s|iops:IOPS|latency:µs) ;;
+            *) echo "Invalid fio metric or unit: $metric ($unit)" >&2; return 1 ;;
+        esac
     fi
 
     generate_template "$unit" "$legend"
-    parse_raw_results "$search_pattern" "$nth_occurrence" "$result_index" "$(extract_result_file "$bench_result")" "$parser" "$direction"
+    parse_raw_results "$search_pattern" "$nth_occurrence" "$result_index" "$(extract_result_file "$bench_result")" "$parser" "$direction" "$metric"
 }
 
 # Clean up temporary files

@@ -1,0 +1,14 @@
+alert:
+  bigger_is_better: true
+  threshold: 125%
+chart:
+  description: Direct synchronous random writes to a disposable block device, queue depth 1
+  legend: 4 KiB random write IOPS on {system}
+  title: '[Raw block] 4 KiB random write IOPS'
+  unit: IOPS
+result_extraction:
+  parser: fio_json
+  direction: randwrite
+  metric: iops
+runtime_config:
+  aster_scheme: 'null'
