@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="616" viewBox="0 0 760 616" role="img" aria-labelledby="title desc">
+  <title id="title">Receiving an ARP request in buffer R</title>
+  <desc id="desc">The frontend posts 4096 bytes. The backend discards a 2000-byte frame because the limit is 1514 bytes and keeps the request pending. The framework checks write access and copies a 42-byte ARP request. The frontend synchronizes all 4096 bytes but exposes only 42. R returns to the pool when Asterinas releases the packet.</desc>
+  <style>
+    text { font: 16px Arial, sans-serif; fill: #19344c }
+    .heading { font-weight: bold; font-size: 18px }
+    .note { font-size: 14px; fill: #506377 }
+    .num { font-weight: bold; fill: white; text-anchor: middle }
+    .ok { fill: #096457; font-weight: bold }
+    .drop { fill: #923d24; font-weight: bold }
+    .mid { text-anchor: middle }
+  </style>
+  <rect width="760" height="616" rx="12" fill="#f7fafc"/>
+  <path d="M43 46V555" stroke="#b6ccdb" stroke-width="3"/>
+  <g fill="#244969">
+    <circle cx="43" cy="39" r="17"/><circle cx="43" cy="117" r="17"/>
+    <circle cx="43" cy="283" r="17"/><circle cx="43" cy="381" r="17"/>
+    <circle cx="43" cy="554" r="17"/>
+  </g>
+  <text class="num" x="43" y="45">1</text>
+  <text class="heading" x="78" y="45">Frontend posts buffer R</text>
+  <text x="78" y="71">Record the request tag, then submit a writable range of 4096 bytes.</text>
+
+  <text class="num" x="43" y="123">2</text>
+  <text class="heading" x="78" y="123">Backend checks each frame read from TAP</text>
+  <text x="78" y="149">Accept complete frames of 14–1514 bytes (14-byte header + 1500-byte MTU).</text>
+  <rect x="78" y="165" width="310" height="76" rx="8" fill="#cef0e8"/>
+  <text class="ok" x="94" y="194">42-byte ARP request</text>
+  <text x="94" y="219">Pass the frame to the framework.</text>
+  <rect x="400" y="165" width="336" height="76" rx="8" fill="#fce6da"/>
+  <text class="drop" x="416" y="194">2000-byte frame exceeds the limit</text>
+  <text x="416" y="219">Drop it. Keep the request pending.</text>
+  <path d="M101 241V258" stroke="#096457" stroke-width="2"/>
+  <path d="M95 256h12l-6 8Z" fill="#096457"/>
+
+  <text class="num" x="43" y="289">3</text>
+  <text class="heading" x="78" y="289">Framework checks write permission and bounds</text>
+  <text x="78" y="315">Copy 42 bytes into R. Once backend access ends, publish the completion</text>
+  <text x="78" y="337">with the request tag and a frame length of 42 bytes.</text>
+
+  <text class="num" x="43" y="387">4</text>
+  <text class="heading" x="78" y="387">Frontend validates the completion and delivers the packet</text>
+  <text x="78" y="412">Find R by tag, check the reported length, then synchronize all 4096 bytes.</text>
+  <rect x="78" y="430" width="658" height="45" rx="6" fill="#dde8f1"/>
+  <path d="M84 430H260V475H84Q78 475 78 469V436Q78 430 84 430" fill="#cef0e8"/>
+  <text class="ok mid" x="169" y="458">42 bytes readable</text>
+  <text class="mid" x="498" y="458">4054 bytes outside the packet</text>
+  <path d="M78 482v8H736v-8" fill="none" stroke="#506377" stroke-width="1.5"/>
+  <text class="note mid" x="407" y="511">Buffer R · 4096 bytes synchronized · widths not to scale</text>
+
+  <text class="num" x="43" y="560">5</text>
+  <text class="heading" x="78" y="560">Asterinas releases the packet</text>
+  <text x="78" y="586">R returns to the free pool. The frontend can now post it again.</text>
+</svg>

@@ -64,13 +64,17 @@ The stream checks direction and wraps the result in the fallible trait interface
 
 ```rust
 impl<D: DmaDirection> DmaStream<D> {
-    /// Publish CPU writes in this stream-relative byte range before
-    /// submitting a write. Sleepable. Return InvalidArgs for a reversed
-    /// or out-of-bounds range and AccessDenied for FromDevice.
+    /// Make CPU writes visible to the device. Call after the last CPU
+    /// write and before submitting the same stream-relative byte range.
+    /// Non-sleeping. May run in softirq context.
+    /// Return InvalidArgs for a reversed or out-of-bounds range and
+    /// AccessDenied for FromDevice.
     pub fn sync_to_device(&self, range: Range<usize>) -> Result<(), Error>;
 
-    /// Make a successful read visible before CPU consumption. Use the
-    /// same stream-relative range submitted to the queue. Sleepable.
+    /// Make device writes visible to the CPU. Call after successful
+    /// read completion and before CPU access, using the entire
+    /// stream-relative byte range submitted to the queue.
+    /// Non-sleeping. May run in softirq context.
     /// Return InvalidArgs for a reversed or out-of-bounds range and
     /// AccessDenied for ToDevice.
     pub fn sync_from_device(&self, range: Range<usize>) -> Result<(), Error>;

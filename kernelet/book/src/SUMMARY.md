@@ -32,6 +32,7 @@
     - [2026-11-09 FPU state management](design/proposals/2026-11-09-fpu-state-management.md)
     - [2026-12-18 TypedIO Vsock](design/proposals/2026-12-18-typed-io-vsock.md)
     - [2026-12-18 TypedIO Block](design/proposals/2026-12-18-typed-io-block.md)
+    - [2026-12-25 TypedIO Net](design/proposals/2026-12-25-typed-io-net.md)
 
 - [TypedIO API Reference](typedio/README.md)
     - [Shared protocols](typedio/protocols/common.md)

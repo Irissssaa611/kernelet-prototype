@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="462" viewBox="0 0 760 462" role="img" aria-labelledby="title desc">
+  <title id="title">TypedIO-net on a Linux host</title>
+  <desc id="desc">The isolated Kernelet runs a web service, Asterinas network stack, frontend driver and vOSTD interface. Requests cross to the Linux kernel's TypedIO framework and completions return. The backend connects the framework to the Linux network stack through TAP.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M0 0 8 4 0 8Z" fill="#425c70"/>
+    </marker>
+  </defs>
+  <style>
+    text { font: 16px Arial, sans-serif; text-anchor: middle; fill: #19344c }
+    .heading { font-size: 18px; font-weight: bold }
+    .label { font-size: 14px; fill: #40586e }
+    .light { fill: white; font-weight: bold }
+    .pair { stroke: #425c70; stroke-width: 1.8; fill: none; marker-start: url(#arrow); marker-end: url(#arrow) }
+  </style>
+  <rect x="1" y="1" width="758" height="460" rx="14" fill="#f7fafc" stroke="#90a6b8" stroke-width="2"/>
+  <text class="heading" x="380" y="32">Linux host</text>
+  <rect x="18" y="52" width="282" height="391" rx="10" fill="#e4effb" stroke="#a8c4dc"/>
+  <rect x="460" y="52" width="282" height="391" rx="10" fill="#e0f3ef" stroke="#9ac8be"/>
+  <text class="heading" x="159" y="83">Isolated Kernelet</text>
+  <text class="heading" x="601" y="83">Linux kernel</text>
+  <path d="M380 54V155 M380 203V343 M380 397V401" stroke="#8496a6" stroke-dasharray="5 5" stroke-width="1.5"/>
+  <text class="label" x="380" y="175">Isolation</text>
+  <text class="label" x="380" y="192">boundary</text>
+  <g fill="white" stroke="#a8c4dc">
+    <rect x="33" y="103" width="252" height="50" rx="6"/>
+    <rect x="33" y="193" width="252" height="50" rx="6"/>
+    <rect x="33" y="283" width="252" height="50" rx="6"/>
+  </g>
+  <g fill="white" stroke="#9ac8be">
+    <rect x="475" y="103" width="252" height="50" rx="6"/>
+    <rect x="475" y="193" width="252" height="50" rx="6"/>
+    <rect x="475" y="283" width="252" height="50" rx="6"/>
+  </g>
+  <rect x="33" y="373" width="252" height="50" rx="6" fill="#244969"/>
+  <rect x="475" y="373" width="252" height="50" rx="6" fill="#136962"/>
+  <text x="159" y="134">Web service</text>
+  <text x="159" y="224">Asterinas network stack</text>
+  <text x="159" y="314">TypedIO-net frontend</text>
+  <text class="light" x="159" y="404">vOSTD TypedIO API</text>
+  <text x="601" y="134">Linux network stack</text>
+  <text x="601" y="224">TAP interface</text>
+  <text x="601" y="314">TypedIO-net backend</text>
+  <text class="light" x="601" y="404">TypedIO host framework</text>
+  <g class="pair">
+    <path d="M159 158V188"/><path d="M159 248V278"/><path d="M159 338V368"/>
+    <path d="M601 158V188"/><path d="M601 248V278"/><path d="M601 338V368"/>
+  </g>
+  <text class="label" x="380" y="373">Requests</text>
+  <text class="label" x="380" y="435">Completions</text>
+  <g stroke="#425c70" stroke-width="2" marker-end="url(#arrow)">
+    <path d="M285 387H473"/><path d="M475 408H287"/>
+  </g>
+</svg>
