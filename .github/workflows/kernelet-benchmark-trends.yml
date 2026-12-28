@@ -123,6 +123,7 @@ jobs:
 
       - name: Remove this run's benchmark image tag
         if: always() && steps.image.outcome == 'success'
+        continue-on-error: true
         run: docker image rm "kernelet-bench:$GITHUB_RUN_ID"
 
   publish:
