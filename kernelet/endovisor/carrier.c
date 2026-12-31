@@ -27,47 +27,24 @@
  *                          syscall hook: -> coroutine
  *   read(sandbox_fd, &exit, sizeof(exit)) ...
  *
- * Three rules the code exists to keep:
+ * A carrier switches stacks at the host boundary. Service wrappers save the
+ * guest stack, run klet_svc_body on the Linux stack and check for eviction
+ * before returning. Guest guards stay with the vCPU across these calls and
+ * across Linux context switches.
  *
- *  - no kernelet code runs on a carrier's Linux stack;
- *  - no Linux function runs on a kernelet stack. What the endovisor runs there
- *    is the stub of each service: the C wrapper the service table points at
- *    (klet_svc_log_write, klet_svc_vm_map, ..., and klet_svc_enter or
- *    klet_svc_enter5 behind it), which finds the carrier through `current`,
- *    packs the arguments and calls klet_run_on_linux_stack, the few
- *    instructions that move to the Linux stack and call klet_svc_body there;
- *    on the way back, every stub looks at the carrier's `doomed` mark (a fatal
- *    signal the body found pending) and leaves the kernelet for good if it is
- *    set, and the wrappers of vm_wait, vcpu_yield and stop also leave for
- *    good if the sandbox is stopping or dying, or (stop) always; user_run and
- *    klet_leave, which take the mirror off Linux's
- *    preemption count and switch to the Linux stack; klet_yield_body and
- *    klet_evict_leave, the same for the yield and exit stubs; klet_coro_main,
- *    which calls the kernelet's entry point on a vCPU's first coroutine and
- *    leaves if it ever returns; and, once, on the first log line,
- *    klet_measure_switch's timing loop. None of it calls a function of the
- *    Linux kernel: what it uses of Linux are the header helpers compiled into
- *    the module itself (`current`, the preemption count, the interrupt flag,
- *    the time-stamp counter, the signal bits), and a warning it would print
- *    waits for the Linux stack (see mirror_fault_pc); and
- *  - nothing the kernelet writes decides how much the endovisor changes Linux's
- *    own state. The mirrored preemption count is un-mirrored by measuring
- *    Linux's count, not by believing the kernelet's `masked`.
- *
- * Also here, because they belong to the sandbox and end with its carriers: the
- * kernelet-stack pool, and the kernelet's heap, kmalloc with a table of every
- * block mem_alloc handed out and mem_free has not taken back. When the last
- * carrier's lifeline closes, klet_sandbox_gone() frees the sandbox's address
- * spaces, every block still in the table and the whole stack pool, so that
- * nothing the kernelet held outlives the sandbox's carriers.
+ * When the last carrier's lifeline closes, klet_sandbox_gone() releases
+ * the sandbox's address spaces and kernelet-stack pool.
  */
 
+#include <linux/cgroup.h>
 #include <linux/compat.h>
+#include <linux/delay.h>
 #include <linux/entry-common.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/kernel.h>
 #include <linux/kernelet.h>
+#include <linux/memcontrol.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/preempt.h>
@@ -84,14 +61,12 @@
 #include <linux/freezer.h>
 #include <linux/hrtimer.h>
 
-#include <asm/asm.h>
 #include <asm/cpufeature.h>
-#include <asm/fpu/api.h>
+#include <asm/cpuid/types.h>
 #include <asm/fpu/xstate.h>
 #include <asm/fsgsbase.h>
 #include <asm/gsseg.h>
 #include <asm/msr.h>
-#include <asm/pkru.h>
 #include <asm/processor.h>
 #include <asm/ptrace.h>
 #include <asm/segment.h>
@@ -99,10 +74,13 @@
 
 #include <linux/net.h>
 #include "kernelet.h"
+#include "typedio.h"
 
 /* ------------------------------------------------------------------ */
 /* Carrier records                                                    */
 /* ------------------------------------------------------------------ */
+
+static u64 klet_kstack_alloc(struct klet_inst *inst, size_t size);
 
 struct klet_carrier *klet_carrier_get(struct klet_carrier *c)
 {
@@ -125,21 +103,21 @@ void klet_carrier_put(struct klet_carrier *c)
 		return;
 	if (c->task)
 		put_task_struct(c->task);
-	kfree(c);
+	kvfree(c->allocation);
 	atomic_inc(&klet_totals.carriers_freed);
 	klet_inst_put(inst);
 }
 
 /*
- * Builds the bootstrap coroutine stack so that the first klet_switch() into it
+ * Builds the bootstrap coroutine stack so that the first klet_resume_user() into it
  * lands in klet_coro_trampoline with the carrier in %r12.
  */
 static void klet_coro_prepare(struct klet_carrier *c)
 {
-	u64 *sp = (u64 *)((char *)c->stack + KLET_STACK_SIZE);
+	u64 *sp = (u64 *)((char *)c->stack + KLET_VCPU_STACK_SIZE);
 
 	*--sp = 0; /* fake return address */
-	*--sp = (u64)klet_coro_trampoline; /* klet_switch's `ret` target */
+	*--sp = (u64)klet_coro_trampoline; // Initial jump target.
 	*--sp = 0; /* rbp */
 	*--sp = 0; /* rbx */
 	*--sp = (u64)c; /* r12: the carrier */
@@ -150,37 +128,100 @@ static void klet_coro_prepare(struct klet_carrier *c)
 	c->state = KLET_NEW;
 }
 
+static bool klet_test_fail_carrier;
+module_param(klet_test_fail_carrier, bool, 0600);
+MODULE_PARM_DESC(klet_test_fail_carrier,
+		 "fail carrier allocation when test hooks are enabled");
+
+static bool klet_test_pause_carrier;
+module_param(klet_test_pause_carrier, bool, 0600);
+MODULE_PARM_DESC(klet_test_pause_carrier,
+		 "pause carrier allocation after admission for the cgroup test");
+
+// Allocate the record and its static cells in the sandbox's memory cgroup.
+static struct klet_carrier *klet_carrier_alloc(struct klet_inst *inst)
+{
+	const size_t header = offsetof(struct klet_carrier, cpu_local);
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *previous;
+	struct klet_carrier *c;
+	size_t align, size, prefix;
+	u8 *raw;
+
+	if (klet_test_hooks) {
+		// Bound the wait even if the test process exits early.
+		for (int i = 0; READ_ONCE(klet_test_pause_carrier); i++) {
+			if (i == 1000)
+				return NULL;
+			msleep(5);
+		}
+		if (READ_ONCE(klet_test_fail_carrier))
+			return NULL;
+	}
+
+	// The carrier is not counted yet.
+	// Pin the effective memory controller and snapshot the layout before
+	// teardown can drop `inst->cgrp` and release the image kind.
+	spin_lock(&inst->lock);
+	if (inst->dying) {
+		spin_unlock(&inst->lock);
+		return NULL;
+	}
+	css = cgroup_get_e_css(inst->cgrp, &memory_cgrp_subsys);
+	align = max_t(size_t, __alignof__(struct klet_carrier),
+		      inst->kind->cpu_local_align);
+	size = struct_size(c, cpu_local, inst->kind->cpu_local_size);
+	spin_unlock(&inst->lock);
+
+	// Put the padding before the carrier so the cells immediately follow
+	// the vCPU record. A multiple of `align` also gives `kmalloc` the
+	// required alignment for small allocations.
+	prefix = ALIGN(header, align) - header;
+	size = ALIGN(size + prefix, align);
+	previous = set_active_memcg(mem_cgroup_from_css(css));
+	raw = size <= PAGE_SIZE ?
+		      kzalloc(size, GFP_KERNEL_ACCOUNT) :
+		      __vmalloc(size, GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+	set_active_memcg(previous);
+	css_put(css);
+	if (!raw)
+		return NULL;
+	c = (void *)(raw + prefix);
+	c->allocation = raw;
+	return c;
+}
+
+static bool klet_on_syscall(struct pt_regs *regs);
+
 struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 {
-	struct klet_carrier *c;
+	struct klet_carrier *c = klet_carrier_alloc(inst);
 
-	c = kzalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return NULL;
-
 	c->hooks = klet_carrier_hooks;
 	c->inst = inst;
 	c->vcpu = vcpu;
-	c->mirror_fault_pc = -1;
 	refcount_set(&c->refs, 1);
 	INIT_LIST_HEAD(&c->link);
 	init_waitqueue_head(&c->idle_wq);
 
 	/* The kernelet's own view of this virtual CPU. */
 	c->vrec.vcpu_id = vcpu;
+	c->vrec.upcall = &c->upcall;
 	c->vrec.nr_vcpus = inst->nr_vcpus;
 	atomic_set(&c->vrec.pending, 0);
 	/*
 	 * Masked, as a processor comes out of reset with IF clear: vOSTD unmasks
 	 * once it can take a virtual interrupt, vCPU 0 right after kernelet_entry
-	 * has published the host offsets and the others first thing in
-	 * vcpu_entry. Unmasked from the start, the watch timer could redirect a
+	 * has published the GS displacement and the others first thing in
+	 * vcpu_entry. Unmasked from the start, the return hook could redirect a
 	 * carrier preempted in the first instructions of kernelet_entry into the
 	 * upcall stub before vOSTD can find its own record (the upcall then
 	 * reads the per-processor area at offset 0): seen once, with two
 	 * sandboxes booting at the same time.
 	 */
-	c->vrec.irq_off = 1;
+	c->vrec.irq_off = KLET_IRQ_EXPLICIT;
 	/* OSTD's preemption word starts at "no guards, no preemption wanted". */
 	c->vrec.preempt_info = 0x80000000u;
 	c->state = KLET_NEW;
@@ -199,9 +240,13 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 	if (inst->dying) {
 		spin_unlock(&inst->lock);
 		put_task_struct(c->task);
-		kfree(c);
+		kvfree(c->allocation);
 		return NULL;
 	}
+	// Old images never import live TLS. They always use the full snapshot.
+	if ((inst->kind->boot_requirements & KLET_BOOT_DEFER_TLS) &&
+	    boot_cpu_has(X86_FEATURE_FSGSBASE))
+		c->hooks.on_syscall = klet_on_syscall;
 	klet_inst_get(inst); /* the record's, dropped when it is freed */
 	list_add_tail(&c->link, &inst->carriers);
 	atomic_inc(&inst->nr_carriers);
@@ -215,20 +260,20 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 	 * it, ends the sandbox if it is live, and frees the sandbox's holdings if
 	 * this was its last carrier.
 	 */
-	c->stack = (void *)(unsigned long)klet_kstack_alloc(inst);
-	if (c->stack)
-		c->fpu_stage = (void *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
-	if (!c->stack || !c->fpu_stage) {
-		pr_info("kernelet: sandbox %d: vcpu %d carrier (pid %d): no %s for it\n",
-			inst->slot, vcpu, current->pid,
-			c->stack ? "FPU staging page" : "kernelet stack");
+	c->stack = (void *)(unsigned long)klet_kstack_alloc(
+		inst, KLET_VCPU_STACK_SIZE);
+	if (!c->stack) {
+		pr_info("kernelet: sandbox %d: vcpu %d carrier (pid %d): no kernelet stack\n",
+			inst->slot, vcpu, current->pid);
 		klet_carrier_lifeline_closed(c);
 		return NULL;
 	}
 	klet_coro_prepare(c);
-	/* Until the kernelet runs its first task, the stack an upcall may be
-	 * pushed onto is this vCPU's bootstrap stack. */
+	// This stack stays with the vCPU across guest task switches.
 	c->vrec.stack_limit = (u64)(unsigned long)c->stack;
+	c->vrec.irq_stack_top = c->vrec.stack_limit + KLET_VCPU_STACK_SIZE;
+	c->vrec.irq_stack_size = KLET_VCPU_STACK_SIZE;
+	c->vrec.task_stack_size = KLET_TASK_STACK_SIZE;
 	return c;
 }
 
@@ -280,7 +325,8 @@ static struct klet_tls klet_read_tls(void)
 // Install user TLS in hardware and in Linux's context-switch state.
 // With null selectors on FSGSBASE machines only the bases can differ.
 // Teardown passes no live snapshot and performs a full restore.
-static void klet_set_tls(const struct klet_tls *from, const struct klet_tls *to)
+static __always_inline void klet_set_tls(const struct klet_tls *from,
+					 const struct klet_tls *to)
 {
 	if (from && boot_cpu_has(X86_FEATURE_FSGSBASE) && !from->fsindex &&
 	    !from->gsindex && !to->fsindex && !to->gsindex) {
@@ -300,13 +346,34 @@ static void klet_set_tls(const struct klet_tls *from, const struct klet_tls *to)
 	current->thread.gsbase = to->gs;
 }
 
+// The fast syscall hook requires FSGSBASE and guest support for live TLS.
+// Cache these checks and the host selectors, but read user selectors on entry.
+static void klet_set_tls_owner(struct klet_carrier *c, bool guest)
+{
+	c->guest_tls_installed = guest;
+	c->can_defer_tls = guest && c->hooks.on_syscall == klet_on_syscall &&
+			   !c->host_tls.fsindex && !c->host_tls.gsindex;
+}
+
+// Withdraw the user frame before entering the guest through a C caller.
+//
+// Only the carrier itself may change `flat_entry`, on the Linux stack.
+// While the guest runs, `switch.S` uses the hook to identify the parked
+// Linux frame, even if a different guest task returns on this carrier.
+static void klet_unpublish_user(struct klet_carrier *c)
+{
+	c->user_live = false;
+	WRITE_ONCE(c->hooks.flat_entry, NULL);
+}
+
 static void klet_exit_user_tls(struct klet_carrier *c)
 {
 	preempt_disable();
+	WRITE_ONCE(c->vrec.tls_live, 0);
 	klet_set_tls(NULL, &c->host_tls);
-	write_pkru(c->host_pkru);
+	klet_set_tls_owner(c, false);
 	preempt_enable();
-	c->user_live = false;
+	klet_unpublish_user(c);
 }
 
 /*
@@ -315,7 +382,7 @@ static void klet_exit_user_tls(struct klet_carrier *c)
  */
 static void klet_detach(struct klet_carrier *c)
 {
-	if (c->user_live)
+	if (c->guest_tls_installed)
 		klet_exit_user_tls(c);
 	clear_syscall_work(KERNELET);
 	current->carrier_hooks = NULL;
@@ -325,7 +392,6 @@ static void klet_detach(struct klet_carrier *c)
 
 	{
 		void *stack = xchg(&c->stack, NULL);
-		void *stage = xchg(&c->fpu_stage, NULL);
 		struct mm_struct *mm = xchg(&c->blank_mm, NULL);
 
 		if (stack) {
@@ -333,33 +399,23 @@ static void klet_detach(struct klet_carrier *c)
 			c->state = KLET_DEAD;
 			klet_kstack_put(c->inst, (u64)(unsigned long)stack);
 		}
-		if (stage)
-			free_page((unsigned long)stage);
 		if (mm)
 			mmput(mm);
 	}
 }
 
-/*
- * The sandbox's last carrier is gone: everything the kernelet held goes back to
- * Linux now. Its address spaces; whatever the kernelet still held on its heap,
- * which is all of it for a kernelet that was stopped or evicted in mid-flight;
- * and the whole kernelet-stack pool, the stacks of the tasks it never ended
- * included. No kernelet code can be running, since every carrier that could
- * run it has died, and nothing of the endovisor's still points into any of
- * it. The rest (the grant, the exec files, the console and log, the control
- * group) goes when the sandbox is destroyed (sandbox.c).
- */
+// Remove all tenant mappings once the last carrier has gone.
+// The grant, including the guest heap, survives until the last descriptor
+// closes and `klet_sandbox_destroy()` releases the backing pages.
 void klet_sandbox_gone(struct klet_inst *inst)
 {
-	unsigned long blocks, bytes;
 	unsigned int stacks, busy;
 
+	klet_typedio_detach(inst);
 	klet_spaces_destroy(inst);
-	blocks = klet_heap_destroy(inst, &bytes);
 	stacks = klet_kstack_pool_destroy(inst, &busy);
-	pr_info("kernelet: sandbox %d is gone: %lu heap block(s) the kernelet still held freed (%lu bytes), %u kernelet stack(s) returned to vmalloc (%u still in use)\n",
-		inst->slot, blocks, bytes, stacks, busy);
+	pr_info("kernelet: sandbox %d is gone: %u kernelet stack(s) returned to vmalloc (%u still in use)\n",
+		inst->slot, stacks, busy);
 }
 
 /* The lifeline was closed: this is the death notice. */
@@ -376,19 +432,16 @@ void klet_carrier_lifeline_closed(struct klet_carrier *c)
 	 * however the carrier died (the lifeline's last fput() in exit_files()
 	 * defers its release to task work, so it runs from exit_task_work(), in
 	 * the dying task's context): the blank mm's reference, and with it the module
-	 * reference its binfmt holds, the kernelet stack and the FPU staging page.
+	 * reference its binfmt holds, and the kernelet stack.
 	 * Before the carrier is uncounted: once the count is 0, the sandbox may
 	 * exit, and its exit gives the whole stack pool back.
 	 */
 	{
 		struct mm_struct *mm = xchg(&c->blank_mm, NULL);
 		void *stack = xchg(&c->stack, NULL);
-		void *stage = xchg(&c->fpu_stage, NULL);
 
 		if (stack)
 			klet_kstack_put(inst, (u64)(unsigned long)stack);
-		if (stage)
-			free_page((unsigned long)stage);
 		if (mm) {
 			pr_info("kernelet: sandbox %d: vcpu %d carrier died without detaching; its records released\n",
 				inst->slot, c->vcpu);
@@ -398,6 +451,7 @@ void klet_carrier_lifeline_closed(struct klet_carrier *c)
 
 	spin_lock(&inst->lock);
 	list_del_init(&c->link);
+	klet_typedio_carrier_offline(c);
 	if (inst->vcpus[c->vcpu] == c)
 		inst->vcpus[c->vcpu] = NULL;
 	if (vs->pid == c->task->pid) {
@@ -480,6 +534,11 @@ void klet_carrier_lifeline_closed(struct klet_carrier *c)
  */
 void klet_carrier_die(struct klet_carrier *c)
 {
+	// A guest fault can evict the first carrier before teardown starts.
+	// Stop its peers even if another task still holds the lifeline.
+	if (c->evicted && !READ_ONCE(c->inst->dying))
+		klet_end(c->inst, KLET_END_KILLED, 0, KLET_KILLED_CARRIER_LOST);
+
 	pr_info("kernelet: sandbox %d: vcpu %d carrier (pid %d) dying%s%s\n",
 		c->inst->slot, c->vcpu, current->pid,
 		c->killed_in ? ", killed in " :
@@ -496,7 +555,7 @@ void klet_carrier_die(struct klet_carrier *c)
 /* ------------------------------------------------------------------ */
 
 /*
- * Every kernelet stack is KLET_STACK_SIZE and comes from a per-sandbox pool that
+ * Task and vCPU stacks come from a per-sandbox pool that
  * is not given back to vmalloc until the sandbox is destroyed, and then whole:
  * when its last carrier is gone (klet_sandbox_gone), the stacks the kernelet
  * still had in use with the rest.
@@ -509,11 +568,60 @@ void klet_carrier_die(struct klet_carrier *c)
  */
 struct klet_kstack {
 	struct list_head link;
+	struct rb_node address_node;
 	void *base;
+	size_t size;
 	bool busy;
 };
 
-u64 klet_kstack_alloc(struct klet_inst *inst)
+// Validate a metadata copy against this instance's retained stack pool.
+bool klet_kstack_contains(struct klet_inst *inst, u64 ptr, size_t len)
+{
+	struct rb_node *node;
+	unsigned long flags;
+	bool found = false;
+
+	spin_lock_irqsave(&inst->lock, flags);
+	node = inst->kstack_by_address.rb_node;
+	while (node) {
+		struct klet_kstack *stack =
+			rb_entry(node, struct klet_kstack, address_node);
+		u64 base = (unsigned long)stack->base;
+
+		if (ptr < base)
+			node = node->rb_left;
+		else if (ptr - base >= stack->size)
+			node = node->rb_right;
+		else {
+			found = len <= stack->size - (ptr - base);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&inst->lock, flags);
+	return found;
+}
+
+// Maintain a bounded lookup for metadata copies from arbitrary guest task stacks.
+static void klet_kstack_insert_by_address(struct klet_inst *inst,
+					  struct klet_kstack *stack)
+{
+	struct rb_node **link = &inst->kstack_by_address.rb_node,
+		       *parent = NULL;
+
+	lockdep_assert_held(&inst->lock);
+	while (*link) {
+		struct klet_kstack *other =
+			rb_entry(*link, struct klet_kstack, address_node);
+
+		parent = *link;
+		link = stack->base < other->base ? &parent->rb_left :
+						   &parent->rb_right;
+	}
+	rb_link_node(&stack->address_node, parent, link);
+	rb_insert_color(&stack->address_node, &inst->kstack_by_address);
+}
+
+static u64 klet_kstack_alloc(struct klet_inst *inst, size_t size)
 {
 	struct klet_kstack *k;
 	void *base;
@@ -521,7 +629,7 @@ u64 klet_kstack_alloc(struct klet_inst *inst)
 	spin_lock(&inst->lock);
 	list_for_each_entry(k, &inst->kstack_all, link)
 	{
-		if (!k->busy) {
+		if (!k->busy && k->size == size) {
 			k->busy = true;
 			spin_unlock(&inst->lock);
 			return (u64)(unsigned long)k->base;
@@ -545,7 +653,7 @@ u64 klet_kstack_alloc(struct klet_inst *inst)
 	 * charged to the memory cgroup of the carrier that asked, which is the
 	 * sandbox's.
 	 */
-	base = __vmalloc(KLET_STACK_SIZE, GFP_KERNEL_ACCOUNT);
+	base = __vmalloc(size, GFP_KERNEL_ACCOUNT);
 	k = base ? kzalloc(sizeof(*k), GFP_KERNEL) : NULL;
 	if (!k) {
 		vfree(base);
@@ -556,9 +664,11 @@ u64 klet_kstack_alloc(struct klet_inst *inst)
 		return 0;
 	}
 	k->base = base;
+	k->size = size;
 	k->busy = true;
 	spin_lock(&inst->lock);
 	list_add_tail(&k->link, &inst->kstack_all);
+	klet_kstack_insert_by_address(inst, k);
 	spin_unlock(&inst->lock);
 	return (u64)(unsigned long)base;
 }
@@ -597,6 +707,7 @@ unsigned int klet_kstack_pool_destroy(struct klet_inst *inst,
 
 	spin_lock(&inst->lock);
 	list_splice_init(&inst->kstack_all, &dead);
+	inst->kstack_by_address = RB_ROOT;
 	inst->kstack_made = 0;
 	spin_unlock(&inst->lock);
 
@@ -618,102 +729,23 @@ unsigned int klet_kstack_pool_destroy(struct klet_inst *inst,
 }
 
 /* ------------------------------------------------------------------ */
-/* The mirror                                                         */
-/* ------------------------------------------------------------------ */
-
-/*
- * On the way into kernelet code: remember what Linux's preemption count is now,
- * and put back whatever the kernelet had raised it by when it last left.
- */
-static void klet_mirror_in(struct klet_carrier *c)
-{
-	c->pc_base = preempt_count();
-	if (c->excess > 0) {
-		preempt_count_add(c->excess);
-		c->excess = 0;
-	}
-}
-
-/*
- * On the way out of kernelet code, in task context: whatever Linux's count is
- * above what it was on the way in is the kernelet's, so take it off. Remember it
- * unless the carrier is leaving the kernelet for good.
- *
- * Measuring Linux's count rather than reading the kernelet's `masked` is
- * deliberate: a kernelet that wrote a wrong depth could otherwise make the
- * endovisor corrupt Linux's per-processor state.
- */
-static void klet_mirror_out(struct klet_carrier *c, bool forever)
-{
-	int now = preempt_count();
-	int excess = now - c->pc_base;
-
-	/*
-	 * The mirror is boolean: the kernelet raises Linux's count by exactly one
-	 * when it enters a critical section and lowers it when it leaves, however
-	 * deeply its own guards nest, because Linux has only eight bits for the
-	 * count and 256 nested guards would spill into its soft-interrupt field.
-	 * So the only legal values here are 0 and 1, and anything else means the
-	 * kernelet has corrupted host state: stop it rather than guess.
-	 */
-	if (excess < 0 || excess > 1) {
-		/*
-		 * Re-normalise rather than guess. Linux's count is the endovisor's
-		 * business: whatever the kernelet did to it, what leaves here must be
-		 * exactly what came in, or the next sleep in this service is a
-		 * "scheduling while atomic" and the processor's count is wrong for
-		 * every task that follows.
-		 */
-		atomic_inc(&c->inst->n.mirror_faults);
-		c->mirror_fault_pc = now;
-		preempt_count_set(c->pc_base);
-		c->excess = 0;
-		return;
-	}
-	if (excess > 0)
-		preempt_count_sub(excess);
-	c->excess = forever ? 0 : excess;
-}
-
-/* ------------------------------------------------------------------ */
 /* The coroutine                                                      */
 /* ------------------------------------------------------------------ */
 
 /* Runs on the Linux stack: gives control to the vCPU's kernelet code. */
 static void klet_enter(struct klet_carrier *c, u64 run_ret)
 {
-	c->run_ret = run_ret;
+	klet_unpublish_user(c);
 	c->state = KLET_RUNNING;
 	c->depth = 0;
-	c->strike1_ns = 0;
-	/*
-	 * The invariant the whole mirror rests on: when a carrier passes from
-	 * endovisor code into kernelet code, none of Linux's preemption count is the
-	 * kernelet's.
-	 */
-	if (c->excess != 0)
-		pr_warn_once(
-			"kernelet: entering the kernelet with %d borrowed from Linux's preempt count\n",
-			c->excess);
-	klet_mirror_in(c);
-	klet_watch_arm(c);
-	klet_switch(&c->linux_sp, c->coro_sp);
-
-	/* Back on the Linux stack, where a warning may be printed. */
-	if (unlikely(c->mirror_fault_pc >= 0)) {
-		pr_warn_once(
-			"kernelet: Linux's preempt count was %d, expected %d or %d; re-normalised\n",
-			c->mirror_fault_pc, c->pc_base, c->pc_base + 1);
-		c->mirror_fault_pc = -1;
-	}
+	klet_resume_user(&c->linux_sp, c->coro_sp, run_ret);
 }
 
 /* Runs on a kernelet stack: gives control back to the Linux stack. */
 static void klet_leave(struct klet_carrier *c, enum klet_cstate state)
 {
-	klet_mirror_out(c, state == KLET_DEAD);
 	c->state = state;
-	klet_switch(&c->coro_sp, c->linux_sp);
+	klet_switch(c, c->linux_sp);
 }
 
 /* The body of a vCPU's bootstrap coroutine. Entered from klet_coro_trampoline. */
@@ -721,6 +753,10 @@ void klet_coro_main(struct klet_carrier *c)
 {
 	struct klet_inst *inst = c->inst;
 
+	// The sandbox maps and relocates its image after carriers are created.
+	// Initialize this copy once, before the vCPU can run guest code.
+	memcpy(c->cpu_local, inst->image_base + inst->kind->cpu_local_offset,
+	       inst->kind->cpu_local_size);
 	if (c->vcpu == 0)
 		inst->entry->kernelet_entry(&inst->boot, &klet_services);
 	else
@@ -732,35 +768,11 @@ void klet_coro_main(struct klet_carrier *c)
 }
 
 /*
- * Called from klet_yield_stub, on the current kernelet stack, with every register
- * of the interrupted kernelet code saved above us. All it does is leave the
- * kernelet stack, exactly as a service stub does, so that Linux's scheduler runs
- * where Linux expects to be.
- *
- * Returns the instruction pointer to go back to, or zero if the kernelet died
- * while we were away, in which case the stub must not resume it.
- */
-unsigned long klet_yield_body(void)
-{
-	struct klet_carrier *c = klet_current_carrier();
-	struct klet_svc_args args = { .op = KLET_SVC_VCPU_YIELD };
-	unsigned long ip = c->yield_ip;
-
-	klet_run_on_linux_stack(c->linux_sp, &args);
-	if (args.ret || READ_ONCE(c->doomed))
-		return 0;
-	return ip;
-}
-
-/*
- * Called from klet_exit_stub, on a kernelet stack, after the eviction sweep
+ * Called from klet_exit_stub, on a kernelet stack, after the return hook or sweep
  * pointed the interrupted instruction pointer at the stub. The only thing left to
  * do is the ordinary switch back, with a flag that says "do not come back".
  *
- * Note that the evicted kernelet may have been holding guards, so Linux's
- * preemption count may be above what it was when the carrier entered. klet_leave
- * takes the whole difference off and does not remember it, which is what makes
- * eviction safe from a critical section.
+ * Guest guards belong to the abandoned vCPU and require no host cleanup.
  */
 void klet_evict_leave(void)
 {
@@ -800,9 +812,26 @@ static bool klet_user_selector(u16 selector)
 	}
 }
 
-static bool klet_install_guest_tls(struct klet_carrier *c)
+// Remember the hardware TLS only for the lifetime of one syscall hook.
+// The guest can switch threads, so the next context may request different bases.
+struct klet_syscall_tls {
+	struct klet_tls live;
+	unsigned long switches;
+};
+
+// Count both voluntary and involuntary switches of the carrier.
+// The caller disables preemption while sampling the count and TLS together.
+static unsigned long klet_switch_count(void)
+{
+	return READ_ONCE(current->nvcsw) + READ_ONCE(current->nivcsw);
+}
+
+static __always_inline bool
+klet_install_guest_tls(struct klet_carrier *c,
+		       const struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
+	struct klet_tls from;
 	struct klet_tls guest = {
 		.fs = READ_ONCE(x->fs_base),
 		.gs = READ_ONCE(x->gs_base),
@@ -832,92 +861,134 @@ static bool klet_install_guest_tls(struct klet_carrier *c)
 	}
 
 	preempt_disable();
-	c->host_tls = klet_read_tls();
-	c->host_pkru = read_pkru();
-	klet_set_tls(&c->host_tls, &guest);
-	write_pkru(READ_ONCE(x->pkru));
+	// The syscall hook keeps the user bases installed only with FSGSBASE
+	// and null selectors. Guest kernel code and host services leave those
+	// bases alone. Reread them if Linux switched the carrier out.
+	if (saved && c->guest_tls_installed &&
+	    saved->switches == klet_switch_count())
+		from = saved->live;
+	else
+		from = klet_read_tls();
+
+	if (!c->guest_tls_installed)
+		c->host_tls = from;
+	klet_set_tls(&from, &guest);
+	klet_set_tls_owner(c, true);
 	preempt_enable();
 	return true;
 }
 
-static void klet_install_user_context(struct klet_carrier *c,
-				      struct pt_regs *regs)
+// vOSTD also accesses the return frame in place. Keep its offsets in sync.
+static_assert(offsetof(struct pt_regs, orig_ax) ==
+	      sizeof_field(struct klet_user_ctx, general));
+static_assert(offsetof(struct pt_regs, ax) ==
+	      offsetof(struct klet_general_regs, ax));
+static_assert(offsetof(struct pt_regs, ip) == 16 * sizeof(u64));
+static_assert(offsetof(struct pt_regs, flags) == 18 * sizeof(u64));
+static_assert(offsetof(struct pt_regs, sp) == 19 * sizeof(u64));
+static_assert(offsetof(struct klet_user_ctx, gp_regs) == 22 * sizeof(u64));
+static_assert(sizeof(struct klet_user_ctx) == 224);
+
+// The guest can change flags even while borrowing the syscall frame.
+static __always_inline void klet_sanitize_user_flags(struct pt_regs *regs)
 {
-	struct klet_user_ctx *x = c->ctx;
-
-	if (!klet_install_guest_tls(c))
-		return;
-
-	regs->ax = x->rax;
-	regs->bx = x->rbx;
-	regs->cx = x->rcx;
-	regs->dx = x->rdx;
-	regs->si = x->rsi;
-	regs->di = x->rdi;
-	regs->bp = x->rbp;
-	regs->sp = x->rsp;
-	regs->r8 = x->r8;
-	regs->r9 = x->r9;
-	regs->r10 = x->r10;
-	regs->r11 = x->r11;
-	regs->r12 = x->r12;
-	regs->r13 = x->r13;
-	regs->r14 = x->r14;
-	regs->r15 = x->r15;
-	regs->ip = x->rip;
-	regs->flags = (x->rflags & KLET_RFLAGS_USER) | X86_EFLAGS_IF |
+	regs->flags = (regs->flags & KLET_RFLAGS_USER) | X86_EFLAGS_IF |
 		      X86_EFLAGS_FIXED;
-	regs->cs = __USER_CS;
-	regs->ss = __USER_DS;
-	/* Never let Linux's system-call restart logic fire on a carrier. */
-	regs->orig_ax = -1;
-	c->user_live = true;
 }
 
-static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
+// Apply the selected registers even if the guest stopped borrowing `pt_regs`.
+static __always_inline void klet_apply_user_regs(struct klet_user_ctx *x,
+						 struct pt_regs *regs)
+{
+	if (x->gp_regs == &x->general) {
+		memcpy(regs, &x->general, sizeof(x->general));
+		regs->ip = x->rip;
+		regs->sp = x->rsp;
+		regs->flags = x->rflags;
+	}
+	klet_sanitize_user_flags(regs);
+	regs->cs = __USER_CS;
+	regs->ss = __USER_DS;
+	// Prevent Linux from restarting a carrier syscall.
+	regs->orig_ax = -1;
+}
+
+// Allow flat entry only after installing a live user frame with guest TLS.
+// A direct syscall return can keep that permission across calls.
+static __always_inline void klet_publish_user_regs(struct klet_carrier *c,
+						   struct pt_regs *regs)
+{
+	klet_apply_user_regs(c->ctx, regs);
+	c->user_live = true;
+	WRITE_ONCE(c->hooks.flat_entry,
+		   c->can_defer_tls ? klet_flat_entry : NULL);
+}
+
+static noinline void
+klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
+			  const struct klet_syscall_tls *saved)
+{
+	if (!klet_install_guest_tls(c, saved)) {
+		klet_unpublish_user(c);
+		return;
+	}
+	klet_publish_user_regs(c, regs);
+}
+
+// Lend the syscall frame to the context until the carrier needs it back.
+// Linux saved the syscall number in `orig_ax` and put `-ENOSYS` in `ax`.
+static __always_inline void klet_regs_to_ctx(struct klet_user_ctx *x,
+					     struct pt_regs *regs)
+{
+	regs->ax = regs->orig_ax;
+	x->gp_regs = (struct klet_general_regs *)regs;
+}
+
+static __always_inline void klet_save_guest_tls(struct klet_carrier *c,
+						struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
 	struct klet_tls guest;
 
-	/* The system call number as issued; ax itself holds -ENOSYS by now. */
 	preempt_disable();
+	WRITE_ONCE(c->vrec.tls_live, 0);
 	guest = klet_read_tls();
+	if (saved) {
+		saved->live = guest;
+		saved->switches = klet_switch_count();
+	}
 	x->fsindex = guest.fsindex;
 	x->gsindex = guest.gsindex;
-	x->pkru = read_pkru();
 	x->fs_base = guest.fs;
 	x->gs_base = guest.gs;
-	klet_set_tls(&guest, &c->host_tls);
-	write_pkru(c->host_pkru);
+	// With FSGSBASE, Linux preserves both user bases across scheduling.
+	// Keep them installed until the next validated context or detach.
+	if (!boot_cpu_has(X86_FEATURE_FSGSBASE) || guest.fsindex ||
+	    guest.gsindex || c->host_tls.fsindex || c->host_tls.gsindex) {
+		klet_set_tls(&guest, &c->host_tls);
+		klet_set_tls_owner(c, false);
+	}
 	preempt_enable();
-	x->rax = regs->orig_ax;
-	x->rbx = regs->bx;
-	x->rcx = regs->cx;
-	x->rdx = regs->dx;
-	x->rsi = regs->si;
-	x->rdi = regs->di;
-	x->rbp = regs->bp;
-	x->rsp = regs->sp;
-	x->r8 = regs->r8;
-	x->r9 = regs->r9;
-	x->r10 = regs->r10;
-	x->r11 = regs->r11;
-	x->r12 = regs->r12;
-	x->r13 = regs->r13;
-	x->r14 = regs->r14;
-	x->r15 = regs->r15;
+}
+
+// Copy the general registers even when a page fault leaves TLS live.
+static void klet_regs_snapshot(struct klet_carrier *c, struct pt_regs *regs,
+			       bool defer_tls)
+{
+	struct klet_user_ctx *x = c->ctx;
+
+	if (defer_tls)
+		WRITE_ONCE(c->vrec.tls_live, 1);
+	else
+		klet_save_guest_tls(c, NULL);
+	x->gp_regs = &x->general;
+	memcpy(&x->general, regs, sizeof(x->general));
 	x->rip = regs->ip;
+	x->rsp = regs->sp;
 	x->rflags = regs->flags;
 	x->trap_num = 0;
 	x->error_code = 0;
 	x->fault_addr = 0;
-}
-
-/* Copies the user's registers out without treating this as a system call. */
-static void klet_regs_snapshot(struct klet_carrier *c, struct pt_regs *regs)
-{
-	klet_regs_to_ctx(c, regs);
-	c->ctx->rax = regs->ax;
 }
 
 static void klet_ctx_set_exception(struct klet_carrier *c)
@@ -933,21 +1004,13 @@ static void klet_ctx_set_exception(struct klet_carrier *c)
 /* Virtual interrupts                                                 */
 /* ------------------------------------------------------------------ */
 
-/*
- * Raises a virtual interrupt on a vCPU.
- *
- * The ordering closes the window in which the kernelet is on its way out to user
- * mode: user_run marks the carrier KLET_USER *before* it looks at the pending
- * word, and this sets the pending word before it looks at the state, so at least
- * one of the two sees the other and the interrupt is never lost.
- *
- * Nor is the set_notify_resume(): the patched exit loop clears TIF_NOTIFY_RESUME *before* it
- * runs the resume hook, in the same pass of the exit loop, so a request made
- * while the hook runs, after its last look at the pending word, is still set
- * when the loop reads the flags again, and the loop runs the hook once more.
- * Cleared after the hook, it would be swallowed, and the carrier would enter
- * user mode with the interrupt pending until the next watch tick.
- */
+// Post a virtual interrupt before requesting a Linux resume pass.
+//
+// A remote producer cannot rely on observing the transition to KLET_USER.
+// Linux clears TIF_NOTIFY_RESUME before our hook reads the pending word.
+// A later notification remains set for the next pass through the exit loop.
+// A local interrupt runs on the interrupted carrier itself, so it can test
+// its state before deciding whether to request a resume pass.
 void klet_virq_raise(struct klet_carrier *c, u32 bit)
 {
 	atomic_or(bit, &c->vrec.pending);
@@ -957,7 +1020,7 @@ void klet_virq_raise(struct klet_carrier *c, u32 bit)
 	if (READ_ONCE(c->idle) && c->task)
 		wake_up_process(c->task);
 
-	if (READ_ONCE(c->state) == KLET_USER && c->task)
+	if (c->task && (c->task != current || READ_ONCE(c->state) == KLET_USER))
 		set_notify_resume(c->task);
 }
 
@@ -1195,14 +1258,6 @@ void klet_kill_carriers(struct klet_inst *inst)
  */
 void klet_stop_instance(struct klet_inst *inst, u64 code)
 {
-	bool first;
-
-	spin_lock(&inst->lock);
-	first = !inst->stopped;
-	WRITE_ONCE(inst->stopped, true);
-	spin_unlock(&inst->lock);
-	if (first)
-		pr_info("kernelet: stopped, exit code %llu\n", code);
 	klet_end(inst, KLET_END_EXITED, (s32)code, 0);
 }
 
@@ -1224,7 +1279,7 @@ static void klet_carrier_doom(struct klet_carrier *c, u64 op)
 	if (c->doomed)
 		return;
 	c->doomed = true;
-	if (READ_ONCE(inst->stopped) || READ_ONCE(inst->dying))
+	if (READ_ONCE(inst->dying))
 		return;
 	c->killed_in = "a service";
 	atomic_inc(&inst->n.kills_in_service);
@@ -1237,9 +1292,33 @@ static void klet_carrier_doom(struct klet_carrier *c, u64 op)
 /* The carrier hooks                                                  */
 /* ------------------------------------------------------------------ */
 
-static bool klet_on_syscall(struct pt_regs *regs)
+// Adopt the selected thread's address space before returning to user mode.
+// On failure, stop the instance and terminate the carrier.
+// The caller must return immediately on `false`.
+static __always_inline bool klet_adopt_user_space_or_die(struct klet_carrier *c)
+{
+	// Sample before validating the slot. A concurrent teardown then
+	// either makes adoption fail or leaves the cached epoch stale.
+	u64 epoch = smp_load_acquire(&c->inst->space_epoch);
+	u64 id = READ_ONCE(c->vrec.space);
+	int err = klet_space_adopt(c, id);
+
+	if (likely(!err)) {
+		WRITE_ONCE(c->adopted_epoch,
+			   id && epoch != U64_MAX ? epoch : 0);
+		return true;
+	}
+	pr_err("kernelet: pid %d cannot adopt address space %#llx: %d\n",
+	       current->pid, id, err);
+	klet_stop_instance(c->inst, 1);
+	klet_carrier_die(c);
+	return false;
+}
+
+static noinline bool klet_on_syscall_slow(struct pt_regs *regs)
 {
 	struct klet_carrier *c = klet_current_carrier();
+	struct klet_syscall_tls saved;
 
 	if (c->state != KLET_USER || !c->ctx)
 		return false;
@@ -1257,8 +1336,8 @@ static bool klet_on_syscall(struct pt_regs *regs)
 		return true;
 	}
 
-	klet_regs_to_ctx(c, regs);
-	c->user_live = false;
+	klet_save_guest_tls(c, &saved);
+	klet_regs_to_ctx(c->ctx, regs);
 	regs->orig_ax = -1;
 
 	klet_enter(c, KLET_RUN_SYSCALL);
@@ -1271,17 +1350,166 @@ static bool klet_on_syscall(struct pt_regs *regs)
 		 * without passing the resume hook, so it adopts too. Without this the
 		 * tenant would resume in the previous address space.
 		 */
-		if (klet_space_adopt(c, READ_ONCE(c->vrec.space))) {
-			pr_err("kernelet: pid %d cannot adopt the address space %#llx\n",
-			       current->pid, c->vrec.space);
-			klet_stop_instance(c->inst, 1);
-			klet_carrier_die(c);
+		if (!klet_adopt_user_space_or_die(c))
 			return true;
-		}
-		klet_install_user_context(c, regs);
+		klet_install_user_context(c, regs, &saved);
 	} else
 		klet_carrier_die(c);
 
+	return true;
+}
+
+// Both syscall entry paths and user page faults can leave TLS in hardware.
+// Linux selects the flat hook only for a published user frame.
+// An x32 syscall can still use that entry.
+static __always_inline bool klet_can_defer_tls(struct klet_carrier *c,
+					       struct pt_regs *regs, bool flat)
+{
+	u16 fs, gs;
+
+	if (unlikely(!flat && (c->state != KLET_USER || !c->user_live ||
+			       !c->can_defer_tls || !c->ctx ||
+			       regs->cs != __USER_CS || !c->pnotifier_on)))
+		return false;
+	if (unlikely((flat ? in_x32_syscall() : in_compat_syscall()) ||
+		     current->ptrace))
+		return false;
+
+	// Userspace can change selectors without a context switch.
+	savesegment(fs, fs);
+	savesegment(gs, gs);
+	return !fs && !gs;
+}
+
+static __always_inline bool klet_begin_syscall(struct klet_carrier *c,
+					       struct pt_regs *regs, bool flat)
+{
+	if (unlikely(!klet_can_defer_tls(c, regs, flat)))
+		return false;
+
+	// Linux preserves FS and inactive GS across carrier switches.
+	// The guest imports the pair only on access or a guest task switch.
+	WRITE_ONCE(c->vrec.tls_live, 1);
+	klet_regs_to_ctx(c->ctx, regs);
+	regs->orig_ax = -1;
+	return true;
+}
+
+// Only the carrier knows whether guest TLS is installed.
+// The guest clears `tls_live` when it imports the pair.
+static __always_inline bool klet_tls_live(struct klet_carrier *c)
+{
+	return c->can_defer_tls && READ_ONCE(c->vrec.tls_live);
+}
+
+// A return through the ordinary hook must publish the selected frame again.
+static __always_inline void klet_finish_syscall_regs(struct klet_carrier *c,
+						     struct pt_regs *regs)
+{
+	if (likely(READ_ONCE(c->vrec.tls_live)))
+		klet_publish_user_regs(c, regs);
+	else
+		klet_install_user_context(c, regs, NULL);
+}
+
+static __always_inline bool klet_finish_syscall(struct klet_carrier *c,
+						struct pt_regs *regs)
+{
+	if (unlikely(c->state != KLET_USER)) {
+		klet_carrier_die(c);
+		return true;
+	}
+	if (!klet_adopt_user_space_or_die(c))
+		return true;
+	klet_finish_syscall_regs(c, regs);
+	return true;
+}
+
+static bool klet_on_syscall(struct pt_regs *regs)
+{
+	struct klet_carrier *c = klet_current_carrier();
+
+	if (!klet_begin_syscall(c, regs, false))
+		return klet_on_syscall_slow(regs);
+	klet_enter(c, KLET_RUN_SYSCALL);
+	return klet_finish_syscall(c, regs);
+}
+
+// The slow path returns to Linux. The fast path transfers control to
+// the suspended guest, which returns to Linux through `klet_flat_end`.
+// Keep the original return address out of function graph tracing.
+notrace bool klet_flat_begin(struct pt_regs *regs, struct klet_vcpu_rec *vrec)
+{
+	struct klet_carrier *c;
+
+	if (unlikely(!vrec))
+		return klet_on_syscall_slow(regs);
+	c = container_of(vrec, struct klet_carrier, vrec);
+	if (!klet_begin_syscall(c, regs, true))
+		return klet_on_syscall_slow(regs);
+
+	// The guest parks outside host services, so `depth` is already zero.
+	WRITE_ONCE(c->state, KLET_RUNNING);
+
+	// Linux placed the return address immediately below `regs`.
+	// Let the switch recover it independently of the compiler's frame.
+	asm volatile("jmp klet_flat_resume" : : "a"(c), "D"(regs) : "memory");
+	unreachable();
+}
+
+// Publish before polling so a local IRQ sees us leaving the guest.
+// A remote sender always requests a Linux resume pass.
+static __always_inline bool klet_park_user(struct klet_carrier *c,
+					   struct klet_user_ctx *ctx)
+{
+	c->ctx = ctx;
+	WRITE_ONCE(c->state, KLET_USER);
+	barrier();
+	if (unlikely(atomic_read(&c->vrec.pending))) {
+		WRITE_ONCE(c->state, KLET_RUNNING);
+		return false;
+	}
+	return true;
+}
+
+// A pending event resumes the guest with an ordinary Linux frame. Finish
+// with the context the guest selected, without repeating the syscall.
+static noinline bool klet_finish_flat_slow(struct klet_carrier *c,
+					   struct pt_regs *regs, bool pending)
+{
+	if (pending)
+		klet_enter(c, KLET_RUN_KERNEL_EVENT);
+	return klet_finish_syscall(c, regs);
+}
+
+// A null context means the guest already parked or exited. Otherwise
+// park first, then try to finish without calling into the scheduler or
+// adopting a new mm. Keep those calls off the borrowed-frame path.
+bool klet_flat_end(struct klet_carrier *c, struct klet_user_ctx *ctx, void *sp,
+		   struct pt_regs *regs)
+{
+	if (unlikely(!ctx))
+		return klet_finish_flat_slow(c, regs, false);
+	c->coro_sp = sp;
+	if (unlikely(!klet_park_user(c, ctx)))
+		return klet_finish_flat_slow(c, regs, true);
+	// Local activation clears the cached epoch.
+	// Teardown on any vCPU advances the instance's epoch.
+	if (unlikely(READ_ONCE(c->adopted_epoch) !=
+		     READ_ONCE(c->inst->space_epoch)))
+		return klet_finish_flat_slow(c, regs, false);
+
+	// A direct flat return keeps the frame published across the syscall.
+	// If the guest imported TLS, validate the selected context again.
+	if (unlikely(!READ_ONCE(c->vrec.tls_live))) {
+		klet_install_user_context(c, regs, NULL);
+	} else if (likely(ctx->gp_regs == (struct klet_general_regs *)regs)) {
+		// The guest cannot change the native syscall frame's user
+		// selectors or the `orig_ax` set by `klet_begin_syscall`.
+		klet_sanitize_user_flags(regs);
+	} else {
+		klet_apply_user_regs(ctx, regs);
+	}
 	return true;
 }
 
@@ -1292,8 +1520,7 @@ static void klet_on_resume(struct pt_regs *regs)
 	for (;;) {
 		int fatal;
 
-		if (c->state == KLET_DEAD || c->inst->stopped ||
-		    c->inst->dying) {
+		if (c->state == KLET_DEAD || c->inst->dying) {
 			klet_carrier_die(c);
 			return;
 		}
@@ -1310,7 +1537,7 @@ static void klet_on_resume(struct pt_regs *regs)
 			if (c->forced_fatal_seen)
 				return;
 			c->forced_fatal_seen = true;
-			if (c->user_live)
+			if (c->guest_tls_installed)
 				klet_exit_user_tls(c);
 			pr_info("kernelet: sandbox %d: vcpu %d carrier (pid %d) has signal %d pending that Linux made fatal%s; left for Linux to deliver\n",
 				c->inst->slot, c->vcpu, current->pid, fatal,
@@ -1323,6 +1550,7 @@ static void klet_on_resume(struct pt_regs *regs)
 		 * made it: wait until this virtual CPU may enter the image.
 		 */
 		if (c->state == KLET_NEW) {
+			kernelet_rseq_after_exec();
 			if (!klet_vcpu_await(c)) {
 				klet_carrier_die(c);
 				return;
@@ -1338,8 +1566,8 @@ static void klet_on_resume(struct pt_regs *regs)
 		 */
 		if (c->state == KLET_USER && c->ctx && !c->exc_pending) {
 			if (klet_drain_signals(c) && c->user_live) {
-				klet_regs_snapshot(c, regs);
-				c->user_live = false;
+				klet_regs_snapshot(c, regs, false);
+				klet_unpublish_user(c);
 			}
 		}
 
@@ -1353,8 +1581,14 @@ static void klet_on_resume(struct pt_regs *regs)
 			 * faulting instruction, not at its last system call's return.
 			 */
 			if (c->state == KLET_USER && c->ctx && c->user_live) {
-				klet_regs_snapshot(c, regs);
-				c->user_live = false;
+				// Keep a full register snapshot for exceptions. Only
+				// the TLS bases can stay live through the fault.
+				bool defer_tls =
+					c->exc_trap == X86_TRAP_PF &&
+					klet_can_defer_tls(c, regs, false);
+
+				klet_regs_snapshot(c, regs, defer_tls);
+				klet_unpublish_user(c);
 			}
 			klet_ctx_set_exception(c);
 			klet_enter(c, KLET_RUN_EXCEPTION);
@@ -1377,8 +1611,8 @@ static void klet_on_resume(struct pt_regs *regs)
 			 * would restart it at every tick.
 			 */
 			if (c->state == KLET_USER && c->ctx && c->user_live) {
-				klet_regs_snapshot(c, regs);
-				c->user_live = false;
+				klet_regs_snapshot(c, regs, false);
+				klet_unpublish_user(c);
 			}
 			klet_enter(c, from_user ? KLET_RUN_USER_EVENT :
 						  KLET_RUN_KERNEL_EVENT);
@@ -1402,21 +1636,45 @@ static void klet_on_resume(struct pt_regs *regs)
 		 * user_run: the kernelet wants this carrier in user mode, in the
 		 * address space its vCPU has activated.
 		 */
-		if (klet_space_adopt(c, READ_ONCE(c->vrec.space))) {
-			pr_err("kernelet: pid %d cannot adopt the address space %#llx\n",
-			       current->pid, c->vrec.space);
-			klet_stop_instance(c->inst, 1);
-			klet_carrier_die(c);
+		if (!klet_adopt_user_space_or_die(c))
 			return;
-		}
-		klet_install_user_context(c, regs);
+		if (klet_tls_live(c))
+			klet_publish_user_regs(c, regs);
+		else
+			klet_install_user_context(c, regs, NULL);
 		return;
 	}
 }
 
+// The Linux exception handler resets the carrier's FPU before returning
+// to the exit stub. Finish teardown on the parked Linux stack.
+static bool klet_on_kernel_fault(struct pt_regs *regs, int trapnr)
+{
+	struct klet_carrier *c = klet_current_carrier();
+
+	if (c->task != current || !klet_in_kernelet(c) ||
+	    !klet_in_image_text(c->inst, regs->ip))
+		return false;
+
+	pr_err("kernelet: sandbox %d: vcpu %d: guest kernel trap %d at image offset %#lx\n",
+	       c->inst->slot, c->vcpu, trapnr, regs->ip - c->inst->text_lo);
+	scoped_guard(irqsave)
+	{
+		klet_slice_end(c, KLET_SLICE_EXIT);
+	}
+	c->killed_in = "a guest kernel fault";
+	c->evicted = true;
+	klet_redirect_to_exit(regs);
+	return true;
+}
+
 const struct carrier_event_hooks klet_carrier_hooks = {
-	.on_syscall = klet_on_syscall,
+	.on_kernel_fault = klet_on_kernel_fault,
+	.on_syscall = klet_on_syscall_slow,
 	.on_resume = klet_on_resume,
+	.on_user_fault = klet_on_user_fault,
+	.on_kernel_page_fault = klet_on_kernel_page_fault,
+	.on_kernel_return = klet_on_kernel_return,
 };
 
 /* ------------------------------------------------------------------ */
@@ -1447,228 +1705,6 @@ static void klet_do_out_write(struct klet_inst *inst, struct klet_out *out,
 		printk(KERN_INFO "kernelet: %.*s%s",
 		       (int)min_t(u64, len, KLET_OUT_RING), ptr,
 		       out == &inst->log ? "\n" : "");
-}
-
-/*
- * The kernelet's heap uses kvmalloc, and it is the sandbox's: every block is
- * recorded in inst->heap from mem_alloc to mem_free, so that whatever the
- * kernelet still holds when the sandbox ends (its tasks, its address spaces,
- * its run queues, everything a Box, Vec or Arc kept alive at the stop or the
- * eviction) is freed then, and uncharged from the sandbox's memory cgroup,
- * rather than leaked for good.
- *
- * The record is the endovisor's, outside the blocks: a table of the blocks
- * kvmalloc returned, indexed by a small number, with a stack of the numbers
- * not in use, so that recording a block and forgetting it are each a few
- * instructions under a spin lock. A block's number is written in the eight
- * bytes below the address the kernelet is given, and mem_free trusts it no
- * further than as a guess: it frees only if the table holds a block under that
- * number and that block's address for the kernelet, computed again, is the
- * pointer being freed. A pointer mem_alloc did not hand out, or one whose
- * number the kernelet overwrote, is refused instead of passed to kvfree, and
- * the endovisor never writes through anything it read from a block.
- *
- * The table doubles when it is full, allocated outside the lock; it never
- * shrinks while the sandbox lives, and it stops at KLET_HEAP_MAX blocks live
- * at once, beyond which mem_alloc fails: 2^24 blocks, a 256 MiB table of
- * addresses and sizes and a 64 MiB stack of numbers, far more than any kernel proper
- * here holds, and well short of the sizes at which kvmalloc() itself would
- * refuse with a warning.
- *
- * Every allocation the kernelet causes here is __GFP_NOWARN: what it asks for
- * is the kernelet's business, often the tenant's (the hello kernel allocates
- * a buffer of whatever length a tenant passes to write), and a failure is an
- * answer the kernelet gets, as NULL, not a fault of the host to warn about.
- */
-#define KLET_HEAP_FIRST 256
-#define KLET_HEAP_MAX (1u << 24)
-#define KLET_HEAP_GFP (GFP_KERNEL_ACCOUNT | __GFP_NOWARN)
-
-void klet_heap_init(struct klet_inst *inst)
-{
-	spin_lock_init(&inst->heap.lock);
-}
-
-/*
- * Where in a block the kernelet's address is: past the block's number, and
- * aligned. kmalloc aligns every block to 8 at least, so that is at most
- * `align` bytes in, and a block of size + align bytes always has room.
- */
-static void *klet_heap_ptr(void *base, u64 align)
-{
-	return PTR_ALIGN((char *)base + sizeof(u64), align);
-}
-
-static u64 klet_heap_align(u64 align)
-{
-	return align < sizeof(u64) ? sizeof(u64) : align;
-}
-
-/* Called with the heap's lock held, and returns with it held. */
-static int klet_heap_grow(struct klet_heap *h)
-{
-	while (!h->nr_free) {
-		u32 old = h->size, size = old ? old * 2 : KLET_HEAP_FIRST, n;
-		struct klet_heap_block *block, *old_block;
-		u32 *free, *old_free;
-
-		if (old >= KLET_HEAP_MAX)
-			return -ENOMEM;
-		spin_unlock(&h->lock);
-		block = kvcalloc(size, sizeof(*block), KLET_HEAP_GFP);
-		free = kvmalloc_array(size, sizeof(*free), KLET_HEAP_GFP);
-		spin_lock(&h->lock);
-		if (!block || !free || h->size != old) {
-			/* No memory, or another carrier grew it meanwhile. */
-			spin_unlock(&h->lock);
-			kvfree(block);
-			kvfree(free);
-			spin_lock(&h->lock);
-			if (h->size == old)
-				return -ENOMEM;
-			continue;
-		}
-		if (old) {
-			memcpy(block, h->block, old * sizeof(*block));
-			/* Other carriers may have freed slots while we allocated. */
-			memcpy(free, h->free, h->nr_free * sizeof(*free));
-		}
-		/* The new numbers, lowest on top. */
-		for (n = size; n > old; n--)
-			free[h->nr_free++] = n - 1;
-		old_block = h->block;
-		old_free = h->free;
-		h->block = block;
-		h->free = free;
-		h->size = size;
-		spin_unlock(&h->lock);
-		kvfree(old_block);
-		kvfree(old_free);
-		spin_lock(&h->lock);
-	}
-	return 0;
-}
-
-static void *klet_do_mem_alloc(struct klet_inst *inst, u64 size, u64 align)
-{
-	struct klet_heap *h = &inst->heap;
-	void *base, *ptr;
-	u32 n;
-
-	// kvmalloc accepts at most INT_MAX bytes. Include the header and
-	// alignment padding before passing the caller's request to Linux.
-	align = klet_heap_align(align);
-	if (!is_power_of_2(align) || align > INT_MAX || size > INT_MAX - align)
-		return NULL;
-
-	/*
-	 * Charged to the memory cgroup of the calling carrier, the sandbox's,
-	 * and so is the table.
-	 */
-	base = kvmalloc(size + align, KLET_HEAP_GFP);
-	if (!base)
-		return NULL;
-
-	spin_lock(&h->lock);
-	if (unlikely(!h->nr_free) && klet_heap_grow(h)) {
-		spin_unlock(&h->lock);
-		kvfree(base);
-		return NULL;
-	}
-	n = h->free[--h->nr_free];
-	h->block[n].base = base;
-	h->block[n].bytes = size + align;
-	spin_unlock(&h->lock);
-
-	ptr = klet_heap_ptr(base, align);
-	((u64 *)ptr)[-1] = n;
-	atomic64_inc(&inst->heap_allocs);
-	return ptr;
-}
-
-static void klet_do_mem_free(struct klet_inst *inst, void *ptr, u64 align)
-{
-	struct klet_heap *h = &inst->heap;
-	void *base = NULL;
-	u64 n;
-
-	if (!ptr)
-		return;
-	/*
-	 * The number is read without trusting the pointer: one that is not a
-	 * block's, say a kernelet stack's base just past vmalloc's guard page,
-	 * may have nothing mapped below it, and a plain load would oops the
-	 * host. get_kernel_nofault() refuses user addresses as well.
-	 *
-	 * What the table cannot catch is a double free after kmalloc has handed
-	 * the same address out again for a later block: the number and the
-	 * address then match the new block, and the second free frees it, so
-	 * that the kernelet goes on using memory kmalloc may give to Linux.
-	 * Safe Rust cannot free twice; only a bug in vOSTD's unsafe code can,
-	 * and such a bug can corrupt the host whatever this function does. The
-	 * table guards against a pointer that was never a block, not against
-	 * that.
-	 */
-	if (get_kernel_nofault(n, (u64 *)ptr - 1))
-		n = U64_MAX;
-
-	spin_lock(&h->lock);
-	if (n < h->size && h->block[n].base &&
-	    klet_heap_ptr(h->block[n].base, klet_heap_align(align)) == ptr) {
-		base = h->block[n].base;
-		h->block[n].base = NULL;
-		h->free[h->nr_free++] = n;
-	}
-	spin_unlock(&h->lock);
-
-	if (!base) {
-		atomic64_inc(&inst->heap_bad_frees);
-		pr_warn_ratelimited(
-			"kernelet: mem_free of %px, which mem_alloc did not hand out\n",
-			ptr);
-		return;
-	}
-	kvfree(base);
-	atomic64_inc(&inst->heap_frees);
-}
-
-/*
- * Frees every block the kernelet did not, when the sandbox ends: no carrier is
- * left, so no kernelet code can run, and nothing the endovisor still holds
- * points into the heap (a carrier's register context, the one pointer it
- * keeps there between calls, went with the carrier). Returns how many blocks
- * it freed, and their size in *bytes. The heap is left empty and usable.
- */
-unsigned long klet_heap_destroy(struct klet_inst *inst, unsigned long *bytes)
-{
-	struct klet_heap *h = &inst->heap;
-	unsigned long count = 0, sum = 0;
-	struct klet_heap_block *block;
-	u32 *free, size, n;
-
-	spin_lock(&h->lock);
-	block = h->block;
-	free = h->free;
-	size = h->size;
-	h->block = NULL;
-	h->free = NULL;
-	h->size = 0;
-	h->nr_free = 0;
-	spin_unlock(&h->lock);
-
-	for (n = 0; n < size; n++) {
-		if (!block[n].base)
-			continue;
-		sum += block[n].bytes;
-		kvfree(block[n].base);
-		count++;
-	}
-	kvfree(block);
-	kvfree(free);
-	atomic64_add(count, &inst->heap_reaped);
-	if (bytes)
-		*bytes = sum;
-	return count;
 }
 
 static s64 klet_do_console_read_byte(struct klet_inst *inst)
@@ -1729,14 +1765,15 @@ static void klet_do_vcpu_kick(struct klet_inst *inst, u64 id)
 	smp_mb();
 	if (READ_ONCE(target->idle) && target->task)
 		wake_up_process(target->task);
-	if (READ_ONCE(target->state) == KLET_USER && target->task)
-		set_notify_resume(target->task);
-	/*
-	 * If the target is running kernelet code right now, an inter-processor
-	 * interrupt gets the upcall in within microseconds instead of waiting for
-	 * that processor's next watch tick. This is the reschedule IPI.
-	 */
-	klet_kick_remote(target);
+	// Publish the flag even for a carrier still running guest code.
+	// The same IPI prompts a running guest to check pending interrupts.
+	// A previous notification may have already sent its IPI, so send
+	// another one for a new kick to a carrier executing guest code.
+	if (target->task &&
+	    (!test_and_set_tsk_thread_flag(target->task, TIF_NOTIFY_RESUME) ||
+	     (READ_ONCE(target->state) == KLET_RUNNING &&
+	      !READ_ONCE(target->depth))))
+		kick_process(target->task);
 	klet_carrier_put(target);
 }
 
@@ -1774,7 +1811,7 @@ static void klet_do_vcpu_idle(struct klet_carrier *c, u64 deadline_ns)
 	WRITE_ONCE(c->idle, true);
 	smp_mb();
 
-	if (!atomic_read(&c->vrec.pending) && !inst->stopped && !inst->dying &&
+	if (!atomic_read(&c->vrec.pending) && !inst->dying &&
 	    !fatal_signal_pending(current))
 		schedule_hrtimeout(&timeout, HRTIMER_MODE_REL);
 
@@ -1788,65 +1825,15 @@ static void klet_do_vcpu_idle(struct klet_carrier *c, u64 deadline_ns)
 	atomic_or(KLET_VIRQ_TICK, &c->vrec.pending);
 }
 
-/*
- * Gives the CPU back.
- *
- * Which of the two calls does the work depends on the preemption model, and with
- * CONFIG_PREEMPT_DYNAMIC that is a boot parameter:
- *
- *  - `preempt=none` and `preempt=voluntary` enable the cond_resched static call,
- *    so cond_resched() is __cond_resched() and reschedules.
- *  - `preempt=full` *disables* it (__static_call_return0), because Linux already
- *    preempts on the way out of the interrupt; cond_resched() then returns 0
- *    without doing anything, and the schedule() below is what yields.
- *  - Without CONFIG_PREEMPT_DYNAMIC and with CONFIG_PREEMPTION=y, cond_resched()
- *    compiles to a literal `return 0`, so again only the schedule() works.
- *
- * By the time this runs, the service prologue has already taken the kernelet's
- * mirrored depth off Linux's preemption count, so schedule() is legal here even
- * when the kernelet is deep inside a critical section. That is what makes the
- * forced yield possible.
- */
-static void klet_do_yield(struct klet_carrier *c)
-{
-	if (c->forced) {
-		c->forced = false;
-		atomic_inc(&c->inst->n.forced_yields);
-	} else {
-		atomic_inc(&c->inst->n.yields);
-	}
-	if (!cond_resched() && need_resched())
-		schedule();
-}
-
 /* ------------------------------------------------------------------ */
 /* Floating-point state                                               */
 /* ------------------------------------------------------------------ */
-
-/*
- * The kernelet's FpuContext::save() and ::load() are XSAVE and XRSTOR on bare
- * metal. Here the registers may not be live at all — Linux defers loading a task's
- * floating-point state until it returns to user mode — so the two operations are
- * these two services, which make the registers live first and then do the same
- * instruction.
- *
- * Two rules, both because the buffer is the *kernelet's*:
- *
- *  - XSAVE never writes into it and XRSTOR never reads out of it. Everything goes
- *    through a per-carrier staging page, and the kernelet's bytes are copied in or
- *    out around that. XRSTOR reads a header and acts on it; letting it read memory
- *    another processor may be writing is not something to reason about.
- *  - The staged header is validated before XRSTOR sees it. Linux's own validator
- *    and its notion of the permitted feature set are private to its FPU code, so
- *    the endovisor carries its own.
- */
 
 /*
  * The features a tenant may restore: the legacy x87 and SSE state, AVX, and
  * AVX-512's opmask and upper halves — and only those of them the processor's XCR0
  * actually has. Deliberately *not* here:
  *
- *  - PKRU (bit 9), which Linux keeps out of its own user restore mask;
  *  - AMX and anything else behind XFD, because XRSTOR of a component whose
  *    XFD bit is armed raises #NM in kernel mode;
  *  - every supervisor state.
@@ -1882,10 +1869,11 @@ int __init klet_fpu_init(void)
 	{
 		u32 size, offset, flags, unused;
 
-		cpuid_count(XSTATE_CPUID, bit, &size, &offset, &flags, &unused);
+		cpuid_count(CPUID_LEAF_XSTATE, bit, &size, &offset, &flags,
+			    &unused);
 		if (!size || offset < sizeof(struct xregs_state) ||
 		    offset > PAGE_SIZE || size > PAGE_SIZE - offset) {
-			pr_err("kernelet: xfeature %d does not fit the FPU staging page\n",
+			pr_err("kernelet: xfeature %d does not fit the guest FPU buffer\n",
 			       bit);
 			return -EOPNOTSUPP;
 		}
@@ -1899,124 +1887,24 @@ u64 klet_fpu_area_size(void)
 	return klet_fpu_size;
 }
 
-static bool klet_fpu_valid(const struct xregs_state *regs)
+void klet_fpu_configure(struct klet_boot_args *boot)
 {
-	if (regs->i387.mxcsr & ~mxcsr_feature_mask)
-		return false;
-	if (!boot_cpu_has(X86_FEATURE_XSAVE))
-		return true;
-	return !(regs->header.xfeatures & ~klet_fpu_mask) &&
-	       !regs->header.xcomp_bv &&
-	       !memchr_inv(regs->header.reserved, 0,
-			   sizeof(regs->header.reserved));
+	boot->fpu_area_size = klet_fpu_size;
+	boot->fpu_mask = klet_fpu_mask;
+	boot->mxcsr_mask = mxcsr_feature_mask;
+	boot->fxsave_leak = static_cpu_has_bug(X86_BUG_FXSAVE_LEAK);
 }
 
-static void klet_do_fpu_save(struct klet_carrier *c, void *area, u64 len)
-{
-	void *stage = c->fpu_stage;
-	u64 mask = klet_fpu_mask;
-
-	if (!area || len < klet_fpu_size || len > PAGE_SIZE)
-		return;
-	atomic_inc(&c->inst->n.fpu_swaps);
-
-	memset(stage, 0, len);
-	fpregs_lock();
-	/*
-	 * Make the registers live first, exactly as Linux's own
-	 * fpregs_lock_and_load() does (which is not exported to modules).
-	 */
-	if (test_thread_flag(TIF_NEED_FPU_LOAD))
-		switch_fpu_return();
-	if (boot_cpu_has(X86_FEATURE_XSAVE))
-		asm volatile("xsave64 %[s]"
-			     : [s] "+m"(*(char *)stage)
-			     : "a"((u32)mask), "d"((u32)(mask >> 32))
-			     : "memory");
-	else
-		asm volatile("fxsave64 %[s]"
-			     : [s] "+m"(*(char *)stage)
-			     :
-			     : "memory");
-	fpregs_unlock();
-
-	memcpy(area, stage, len);
-}
-
-static void klet_do_fpu_load(struct klet_carrier *c, const void *area, u64 len)
-{
-	struct xregs_state *stage = c->fpu_stage;
-	u64 mask = klet_fpu_mask;
-
-	atomic_inc(&c->inst->n.fpu_swaps);
-	memset(stage, 0, PAGE_SIZE);
-	if (area && len >= klet_fpu_size && len <= PAGE_SIZE) {
-		memcpy(stage, area, len);
-		if (klet_fpu_valid(stage))
-			goto load;
-	}
-	// A rejected context must also displace the previous tenant's registers.
-	atomic_inc(&c->inst->n.fpu_rejects);
-	memset(stage, 0, PAGE_SIZE);
-	stage->i387.cwd = 0x037f;
-	stage->i387.mxcsr = MXCSR_DEFAULT;
-
-load:
-	// XRSTOR initializes absent components only when its request mask includes them.
-
-	fpregs_lock();
-	if (test_thread_flag(TIF_NEED_FPU_LOAD))
-		switch_fpu_return();
-	// Linux uses the same sequence before restores on affected AMD CPUs:
-	// an x87 operation replaces FIP, FDP and FOP even without an exception.
-	if (unlikely(static_cpu_has_bug(X86_BUG_FXSAVE_LEAK)))
-		asm volatile("fnclex; emms; fildl %0"
-			     :
-			     : "m"(*(const u32 *)stage));
-	if (boot_cpu_has(X86_FEATURE_XSAVE))
-		asm volatile("1: xrstor64 %[s]\n"
-			     "2:\n" _ASM_EXTABLE_TYPE(1b, 2b,
-						      EX_TYPE_FPU_RESTORE)
-			     :
-			     : [s] "m"(*stage), "a"((u32)mask),
-			       "d"((u32)(mask >> 32))
-			     : "memory");
-	else
-		asm volatile(
-			"1: fxrstor64 %[s]\n"
-			"2:\n" _ASM_EXTABLE_TYPE(1b, 2b, EX_TYPE_FPU_RESTORE)
-			:
-			: [s] "m"(*stage)
-			: "memory");
-	fpregs_unlock();
-}
-
-/*
- * The prologue and epilogue that bracket every service, on the carrier's Linux
- * stack:
- *
- *  - while depth is above zero the carrier is inside the host, which is exactly
- *    when the watch timer and the eviction sweep must leave its instruction
- *    pointer alone;
- *  - the kernelet's mirrored preemption count comes off on the way in and goes
- *    back on the way out, so a service may sleep even if the kernelet called it
- *    under a guard.
- *
- * Coming back into kernelet code, the epilogue also makes sure this processor
- * is being watched. That is how the yield stub gets the watch re-armed after
- * its schedule(), possibly on a different CPU.
- */
+// Keep the return hook and eviction sweep out of host services.
+// A Linux service may sleep even when its guest caller holds a guard.
 static inline void klet_svc_prologue(struct klet_carrier *c)
 {
-	c->depth++;
-	klet_mirror_out(c, false);
+	WRITE_ONCE(c->depth, c->depth + 1);
 }
 
 static inline void klet_svc_epilogue(struct klet_carrier *c)
 {
-	klet_watch_arm(c);
-	klet_mirror_in(c);
-	c->depth--;
+	WRITE_ONCE(c->depth, c->depth - 1);
 }
 
 /* The one function every service stub lands in, always on the Linux stack. */
@@ -2025,14 +1913,18 @@ void klet_svc_body(struct klet_svc_args *args)
 	struct klet_carrier *c = klet_current_carrier();
 
 	klet_svc_prologue(c);
+	if (unlikely(READ_ONCE(c->slice_deadline_ns))) {
+		if (args->op == KLET_SVC_SLICE_YIELD)
+			klet_slice_handback(c, args->a0);
+		else if (args->op != KLET_SVC_NOP)
+			klet_slice_service(c);
+	}
 	if (args->op != KLET_SVC_NOP)
 		atomic64_inc(&c->inst->service_calls);
-	/* Counted for the tests: a memory service the kernelet called with its
-	 * mirror raised, which the prologue has just lifted. */
-	if (args->op >= KLET_SVC_VM_CREATE && c->excess > 0)
-		atomic64_inc(&c->inst->mem_stats->lifted);
 
 	switch (args->op) {
+	case KLET_SVC_SLICE_YIELD:
+		break;
 	case KLET_SVC_NOP:
 		/*
 		 * With a count, the measurement's second half: what the epilogue
@@ -2056,21 +1948,16 @@ void klet_svc_body(struct klet_svc_args *args)
 		klet_do_out_write(c->inst, &c->inst->console,
 				  (const char *)args->a0, args->a1);
 		break;
-	case KLET_SVC_AGENT_XFER:
-		args->ret = klet_agent_xfer(c->inst, args->a0, args->a1,
-					    (void *)args->a2, args->a3);
+	case KLET_SVC_TYPED_IO:
+		args->ret = klet_typedio_service(c->inst, c->vcpu, args->a0,
+						 args->a1, args->a2, args->a3,
+						 args->a4);
 		break;
 	case KLET_SVC_CONSOLE_READ_BYTE:
 		args->ret = klet_do_console_read_byte(c->inst);
 		break;
-	case KLET_SVC_MEM_ALLOC:
-		args->ret = (u64)klet_do_mem_alloc(c->inst, args->a0, args->a1);
-		break;
-	case KLET_SVC_MEM_FREE:
-		klet_do_mem_free(c->inst, (void *)args->a0, args->a2);
-		break;
 	case KLET_SVC_KSTACK_ALLOC:
-		args->ret = klet_kstack_alloc(c->inst);
+		args->ret = klet_kstack_alloc(c->inst, KLET_TASK_STACK_SIZE);
 		break;
 	case KLET_SVC_KSTACK_FREE:
 		klet_kstack_put(c->inst, args->a0);
@@ -2084,21 +1971,19 @@ void klet_svc_body(struct klet_svc_args *args)
 	case KLET_SVC_VCPU_IDLE:
 		klet_do_vcpu_idle(c, args->a0);
 		break;
-	case KLET_SVC_VCPU_YIELD:
-		klet_do_yield(c);
-		/* Eviction still wins: tell the stub not to resume. */
-		args->ret = (c->inst->stopped || c->inst->dying || c->evicted) ?
-				    1 :
-				    0;
+	case KLET_SVC_TLS_BASE:
+		if (klet_tls_live(c)) {
+			preempt_disable();
+			args->ret = x86_fsbase_read_cpu();
+			WRITE_ONCE(c->vrec.tls_gs,
+				   x86_gsbase_read_cpu_inactive());
+			preempt_enable();
+		} else {
+			args->ret = 0;
+		}
 		break;
 	case KLET_SVC_VCPU_ON_SPIN:
 		klet_do_on_spin(c);
-		break;
-	case KLET_SVC_FPU_SAVE:
-		klet_do_fpu_save(c, (void *)args->a0, args->a1);
-		break;
-	case KLET_SVC_FPU_LOAD:
-		klet_do_fpu_load(c, (const void *)args->a0, args->a1);
 		break;
 	case KLET_SVC_STOP:
 		klet_stop_instance(c->inst, args->a0);
@@ -2112,17 +1997,20 @@ void klet_svc_body(struct klet_svc_args *args)
 	case KLET_SVC_VM_ACTIVATE:
 		args->ret = (u64)klet_do_vm_activate(c, args->a0);
 		break;
-	case KLET_SVC_VM_MAP:
-		args->ret = (u64)klet_do_vm_map(c, args->a0, args->a1, args->a2,
-						(u32)args->a3);
-		break;
-	case KLET_SVC_VM_UNMAP:
+	case KLET_SVC_MEM_ASSIGN:
 		args->ret =
-			(u64)klet_do_vm_unmap(c, args->a0, args->a1, args->a2);
+			klet_mem_assign(c->inst, (void *)args->a0, args->a1);
 		break;
-	case KLET_SVC_VM_PROTECT:
-		args->ret = (u64)klet_do_vm_protect(c, args->a0, args->a1,
-						    (u32)args->a2);
+	case KLET_SVC_MEM_RECLAIM:
+		args->ret = klet_mem_reclaim(c->inst);
+		break;
+	case KLET_SVC_VM_ALLOC_PAGE_TABLES:
+		args->ret = (u64)klet_do_vm_alloc_page_tables(
+			c, args->a0, args->a1, args->a2);
+		break;
+	case KLET_SVC_VM_FREE_EMPTY_PAGE_TABLES:
+		args->ret = (u64)klet_do_vm_free_empty_page_tables(
+			c, args->a0, args->a1, args->a2);
 		break;
 	case KLET_SVC_VM_FLUSH:
 		args->ret =
@@ -2152,11 +2040,9 @@ void klet_svc_body(struct klet_svc_args *args)
 	klet_svc_epilogue(c);
 }
 
-/*
- * The stub proper, on the kernelet stack: find the carrier, pack the arguments,
- * and run the service body on the Linux stack. klet_svc_enter5 is the same for
- * the one service with more than three arguments.
- */
+// Finds the carrier, packs arguments, and runs the service on the Linux stack.
+// `klet_svc_enter5` accepts five service arguments (`KLET_SVC_TYPED_IO` uses all five).
+// `klet_svc_enter4` and `klet_svc_enter` pass zero for unused arguments.
 static u64 klet_svc_enter5(u64 op, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
 {
 	struct klet_carrier *c = klet_current_carrier();
@@ -2172,16 +2058,19 @@ static u64 klet_svc_enter5(u64 op, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
 	return args.ret;
 }
 
-static u64 klet_svc_enter(u64 op, u64 a0, u64 a1, u64 a2)
+static u64 klet_svc_enter4(u64 op, u64 a0, u64 a1, u64 a2, u64 a3)
 {
-	struct klet_carrier *c = klet_current_carrier();
-	struct klet_svc_args args = { .op = op, .a0 = a0, .a1 = a1, .a2 = a2 };
+	return klet_svc_enter5(op, a0, a1, a2, a3, 0);
+}
 
-	klet_run_on_linux_stack(c->linux_sp, &args);
-	if (unlikely(READ_ONCE(c->doomed)))
-		for (;;)
-			klet_leave(c, KLET_DEAD);
-	return args.ret;
+static s64 klet_svc_typed_io(u64 op, u64 a0, u64 a1, u64 a2, u64 a3)
+{
+	return klet_svc_enter5(KLET_SVC_TYPED_IO, op, a0, a1, a2, a3);
+}
+
+static inline u64 klet_svc_enter(u64 op, u64 a0, u64 a1, u64 a2)
+{
+	return klet_svc_enter4(op, a0, a1, a2, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2233,7 +2122,7 @@ static void klet_svc_log_write(const char *ptr, u64 len)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
-	if (!c->inst->stub_cycles)
+	if (!c->inst->stub_cycles && !READ_ONCE(c->slice_deadline_ns))
 		klet_measure_switch(c);
 	klet_svc_enter(KLET_SVC_LOG_WRITE, (u64)ptr, len, 0);
 }
@@ -2242,15 +2131,9 @@ static void klet_svc_console_write(const char *ptr, u64 len)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
-	if (!c->inst->stub_cycles)
+	if (!c->inst->stub_cycles && !READ_ONCE(c->slice_deadline_ns))
 		klet_measure_switch(c);
 	klet_svc_enter(KLET_SVC_CONSOLE_WRITE, (u64)ptr, len, 0);
-}
-
-static s64 klet_svc_agent_xfer(u64 channel, u64 send, void *buf, u64 size)
-{
-	return (s64)klet_svc_enter5(KLET_SVC_AGENT_XFER, channel, send,
-				    (u64)buf, size, 0);
 }
 
 static s64 klet_svc_console_read_byte(void)
@@ -2258,14 +2141,14 @@ static s64 klet_svc_console_read_byte(void)
 	return (s64)klet_svc_enter(KLET_SVC_CONSOLE_READ_BYTE, 0, 0, 0);
 }
 
-static void *klet_svc_mem_alloc(u64 size, u64 align)
+static s64 klet_svc_mem_assign(const struct kernelet_range *ranges, u64 nr)
 {
-	return (void *)klet_svc_enter(KLET_SVC_MEM_ALLOC, size, align, 0);
+	return (s64)klet_svc_enter(KLET_SVC_MEM_ASSIGN, (u64)ranges, nr, 0);
 }
 
-static void klet_svc_mem_free(void *ptr, u64 size, u64 align)
+static s64 klet_svc_mem_reclaim(void)
 {
-	klet_svc_enter(KLET_SVC_MEM_FREE, (u64)ptr, size, align);
+	return (s64)klet_svc_enter(KLET_SVC_MEM_RECLAIM, 0, 0, 0);
 }
 
 static s64 klet_svc_vm_create(void)
@@ -2283,19 +2166,16 @@ static s64 klet_svc_vm_activate(u64 space)
 	return (s64)klet_svc_enter(KLET_SVC_VM_ACTIVATE, space, 0, 0);
 }
 
-static s64 klet_svc_vm_map(u64 space, u64 va, u64 paddr, u32 prot)
+static s64 klet_svc_vm_alloc_page_tables(u64 space, u64 va, u64 test_sleep)
 {
-	return (s64)klet_svc_enter5(KLET_SVC_VM_MAP, space, va, paddr, prot, 0);
+	return (s64)klet_svc_enter(KLET_SVC_VM_ALLOC_PAGE_TABLES, space, va,
+				   test_sleep);
 }
 
-static s64 klet_svc_vm_unmap(u64 space, u64 va, u64 len)
+static s64 klet_svc_vm_free_empty_page_tables(u64 space, u64 start, u64 end)
 {
-	return (s64)klet_svc_enter(KLET_SVC_VM_UNMAP, space, va, len);
-}
-
-static s64 klet_svc_vm_protect(u64 space, u64 va, u32 prot)
-{
-	return (s64)klet_svc_enter(KLET_SVC_VM_PROTECT, space, va, prot);
+	return (s64)klet_svc_enter(KLET_SVC_VM_FREE_EMPTY_PAGE_TABLES, space,
+				   start, end);
 }
 
 static s64 klet_svc_vm_flush(u64 space, u64 va, u64 len)
@@ -2317,8 +2197,7 @@ static s64 klet_svc_vm_wait(u64 space, u32 stripe, u64 expected)
 	s64 ret =
 		(s64)klet_svc_enter(KLET_SVC_VM_WAIT, space, stripe, expected);
 
-	if (c->inst->stopped || c->inst->dying || c->evicted ||
-	    fatal_signal_pending(current)) {
+	if (c->inst->dying || c->evicted || fatal_signal_pending(current)) {
 		for (;;)
 			klet_leave(c, KLET_DEAD);
 	}
@@ -2355,15 +2234,14 @@ static void klet_svc_vcpu_idle(u64 deadline_ns)
 	klet_svc_enter(KLET_SVC_VCPU_IDLE, deadline_ns, 0, 0);
 }
 
-static void klet_svc_vcpu_yield(void)
+static void klet_svc_slice_yield(u64 grant)
 {
-	struct klet_carrier *c = klet_current_carrier();
+	klet_svc_enter(KLET_SVC_SLICE_YIELD, grant, 0, 0);
+}
 
-	if (klet_svc_enter(KLET_SVC_VCPU_YIELD, 0, 0, 0)) {
-		/* The sandbox died while we were away. Abandon the coroutine. */
-		for (;;)
-			klet_leave(c, KLET_DEAD);
-	}
+static u64 klet_svc_tls_base(void)
+{
+	return klet_svc_enter(KLET_SVC_TLS_BASE, 0, 0, 0);
 }
 
 static void klet_svc_vcpu_on_spin(void)
@@ -2371,40 +2249,18 @@ static void klet_svc_vcpu_on_spin(void)
 	klet_svc_enter(KLET_SVC_VCPU_ON_SPIN, 0, 0, 0);
 }
 
-static void klet_svc_fpu_save(void *area, u64 len)
-{
-	klet_svc_enter(KLET_SVC_FPU_SAVE, (u64)area, len, 0);
-}
-
-static void klet_svc_fpu_load(const void *area, u64 len)
-{
-	klet_svc_enter(KLET_SVC_FPU_LOAD, (u64)area, len, 0);
-}
-
-/*
- * Leaves the kernelet stack by itself: no stub.
- *
- * The carrier is marked as leaving *before* the pending word is read, so that a
- * virtual interrupt raised in the window is either seen here or makes the raiser
- * flag the carrier. Either way it is not lost: a flag raised while the resume
- * hook is still running makes the exit loop run the hook again, because the
- * patched loop clears TIF_NOTIFY_RESUME before the hook, not after (klet_virq_raise).
- */
-static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
+// Handle a slice grant on the guest stack, while the parked Linux stack
+// is still available to the yield service.
+struct klet_carrier *klet_prepare_user(struct klet_user_ctx *ctx, void *coro_sp)
 {
 	struct klet_carrier *c = klet_current_carrier();
 
-	c->ctx = ctx;
-	WRITE_ONCE(c->state, KLET_USER);
-	smp_mb();
-	if (atomic_read(&c->vrec.pending)) {
-		WRITE_ONCE(c->state, KLET_RUNNING);
-		return KLET_RUN_KERNEL_EVENT;
-	}
-
-	klet_mirror_out(c, false);
-	klet_switch(&c->coro_sp, c->linux_sp);
-	return c->run_ret;
+	if (unlikely(READ_ONCE(c->slice_deadline_ns)))
+		klet_svc_slice_yield(c->slice_id);
+	if (!klet_park_user(c, ctx))
+		return NULL;
+	c->coro_sp = coro_sp;
+	return c;
 }
 
 /*
@@ -2426,17 +2282,14 @@ static void klet_svc_stop(u64 code)
 }
 
 const struct klet_services klet_services = {
-	.abi_version = KLET_ABI_VERSION,
+	.abi_version = KLET_VERSION,
 	.log_write = klet_svc_log_write,
-	.mem_alloc = klet_svc_mem_alloc,
-	.mem_free = klet_svc_mem_free,
-	.user_run = klet_svc_user_run,
+	.user_run = klet_user_run,
 	.vm_create = klet_svc_vm_create,
 	.vm_destroy = klet_svc_vm_destroy,
 	.vm_activate = klet_svc_vm_activate,
-	.vm_map = klet_svc_vm_map,
-	.vm_unmap = klet_svc_vm_unmap,
-	.vm_protect = klet_svc_vm_protect,
+	.vm_alloc_page_tables = klet_svc_vm_alloc_page_tables,
+	.vm_free_empty_page_tables = klet_svc_vm_free_empty_page_tables,
 	.vm_flush = klet_svc_vm_flush,
 	.vm_wait = klet_svc_vm_wait,
 	.vm_wake = klet_svc_vm_wake,
@@ -2445,12 +2298,13 @@ const struct klet_services klet_services = {
 	.vcpu_boot = klet_svc_vcpu_boot,
 	.vcpu_kick = klet_svc_vcpu_kick,
 	.vcpu_idle = klet_svc_vcpu_idle,
-	.vcpu_yield = klet_svc_vcpu_yield,
 	.vcpu_on_spin = klet_svc_vcpu_on_spin,
-	.fpu_save = klet_svc_fpu_save,
-	.fpu_load = klet_svc_fpu_load,
 	.stop = klet_svc_stop,
 	.console_write = klet_svc_console_write,
 	.console_read_byte = klet_svc_console_read_byte,
-	.agent_xfer = klet_svc_agent_xfer,
+	.slice_yield = klet_svc_slice_yield,
+	.tls_base = klet_svc_tls_base,
+	.mem_assign = klet_svc_mem_assign,
+	.mem_reclaim = klet_svc_mem_reclaim,
+	.typed_io = klet_svc_typed_io,
 };

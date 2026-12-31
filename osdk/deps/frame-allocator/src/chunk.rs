@@ -88,25 +88,6 @@ pub(crate) fn max_order_from(addr: Paddr) -> BuddyOrder {
     (addr.trailing_zeros() - PAGE_SIZE.trailing_zeros()) as BuddyOrder
 }
 
-/// Splits a large buddy chunk into two smaller buddies of order `split_order`.
-///
-/// Returns the addresses of each buddy.
-///
-/// # Panics
-///
-/// Panics if the address is not aligned to the `order`.
-pub(crate) fn split_to_order(
-    addr: Paddr,
-    order: BuddyOrder,
-    split_order: BuddyOrder,
-) -> impl Iterator<Item = Paddr> {
-    assert_eq!(addr % size_of_order(order), 0);
-
-    let split_count = 1 << (order - split_order);
-    let split_size = size_of_order(split_order);
-    (0..split_count).map(move |i| addr + split_size * i)
-}
-
 /// The metadata of the head frame in a free buddy chunk.
 #[derive(Debug)]
 pub(crate) struct FreeHeadMeta {
@@ -252,9 +233,10 @@ impl FreeChunk {
 
 #[cfg(ktest)]
 mod test {
+    use ostd::prelude::ktest;
+
     use super::*;
     use crate::test::MockMemoryRegion;
-    use ostd::prelude::ktest;
 
     #[ktest]
     fn greater_order_of_works() {
@@ -343,34 +325,6 @@ mod test {
         assert_split_to_chunk(7, 5, vec![(7, 0), (8, 2)]);
         assert_split_to_chunk(12, 16, vec![(12, 2), (16, 3), (24, 2)]);
         assert_split_to_chunk(1024, 1024, vec![(1024, 10)]);
-    }
-
-    #[ktest]
-    fn split_to_order_works() {
-        use alloc::{vec, vec::Vec};
-
-        #[track_caller]
-        fn assert_split_to_order(
-            addr_frame_num: usize,
-            order: BuddyOrder,
-            split_order: BuddyOrder,
-            expected: Vec<Paddr>,
-        ) {
-            let addr = addr_frame_num * PAGE_SIZE;
-            let chunks: Vec<_> = split_to_order(addr, order, split_order).collect();
-
-            let expected = expected
-                .iter()
-                .map(|addr| addr * PAGE_SIZE)
-                .collect::<Vec<_>>();
-
-            assert_eq!(chunks, expected);
-        }
-
-        assert_split_to_order(0, 3, 3, vec![0]);
-        assert_split_to_order(0, 3, 2, vec![0, 4]);
-        assert_split_to_order(0, 3, 1, vec![0, 2, 4, 6]);
-        assert_split_to_order(0, 3, 0, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[ktest]

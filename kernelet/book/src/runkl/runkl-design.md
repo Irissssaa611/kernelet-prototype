@@ -109,7 +109,10 @@ The endovisor owns each sandbox and Linux schedules its *carriers*, one host tas
 
 Each host CLI invocation is short-lived. It contacts a persistent PID proxy through a Unix socket; the proxy and guest agent exchange lifecycle messages and workload I/O. Their target transport is TypedIO vsock or VirtIO vsock. A separate filesystem backend exposes the root and mount sources to Asterinas. The operation flow below describes these control and data paths.
 
-**Isolation boundary.** The kernelet provides a VM-like boundary between the guest and the host or other sandboxes. The guest agent and workload are inside that same boundary. The runtime does not add a special process marker to protect the agent from a workload with sufficient guest credentials, and it does not reject `CAP_SYS_PTRACE` solely for agent isolation. Ordinary Asterinas process and procfs permission checks still apply. Exec completion is tracked separately so a child killed before exec cannot be reported as successfully started.
+**Isolation boundary.** The kernelet provides a VM-like boundary between the guest and the host or other sandboxes.
+The guest agent and workload are inside that same boundary.
+The runtime does not add a special process marker to protect the agent from a workload with sufficient guest credentials, and it does not reject `CAP_SYS_PTRACE` solely for agent isolation.
+Ordinary Asterinas process and procfs permission checks still apply.
 
 [![The CLI launches the PID proxy, which forwards start, signal, and I/O requests to the guest agent. The agent reports workload exit, and the shared host runtime records the result and wakes waiters.](../images/runkl-guest-protocol.svg)](../images/runkl-guest-protocol.svg)
 
@@ -153,7 +156,7 @@ For the example bundle, the read-only root and writable `/data` are separate mou
 
 ### Runtime operation flow
 
-The CLI reserves the container ID and starts the host PID proxy. The proxy retains the host workload streams and launches `runkl-sandbox`, called the **bridge** below. The bridge issues endovisor ioctls and starts the carrier. The agent prepares the workload inside Asterinas. Each pseudocode line names the actor performing the step. The implementation uses endovisor UAPI v2 with `KLET_MANAGE`, `KLET_REOPEN`, and `KLET_RETIRE` for the managed sandbox lifetime.
+The CLI reserves the container ID and starts the host PID proxy. The proxy retains the host workload streams and launches `runkl-sandbox`, called the **bridge** below. The bridge issues endovisor ioctls and starts the carrier. The agent prepares the workload inside Asterinas. Each pseudocode line names the actor performing the step. The implementation uses the endovisor ioctls `KLET_MANAGE`, `KLET_REOPEN`, and `KLET_RETIRE` for the managed sandbox lifetime.
 
 #### Create: establish the sandbox and prepare the workload
 
@@ -165,7 +168,9 @@ During `create`, `runkl` checks that it can honor the requested configuration. A
 
 `CLI: host_proxy_pid = launch_proxy(host_io)`
 
-The CLI records the proxy PID and its process start time. The proxy opens its command socket and creates two Unix stream socket pairs. It retains one end of each pair and passes the peer descriptors to its bridge child.
+The CLI records the proxy PID and its process start time.
+The proxy opens its local command socket, chooses a random guest context ID (CID) and listens on two ephemeral host ports using `/dev/klet-vsock`.
+It passes the CID and port numbers to the bridge.
 
 `bridge: host_proxy_pidfd = pidfd_open(host_proxy_pid, 0)`
 
@@ -173,21 +178,30 @@ The bridge verifies that the process identified by the pidfd is its parent. The 
 
 `bridge: endovisor_fd = open("/dev/endovisor", O_RDWR | O_CLOEXEC)`
 
-The bridge checks `KLET_GET_API_VERSION` and looks up the registered Asterinas image with `KLET_KIND_LIST`. It uses `KLET_KIND_REGISTER` with the host-supplied image when installing the shared kind for the first time. [Endovisor UAPI](../design/the-endovisor-uapi.md)
+The bridge checks that `KLET_GET_API_VERSION` returns `KLET_VERSION` and looks up the registered Asterinas image with `KLET_KIND_LIST`. It uses `KLET_KIND_REGISTER` with the host-supplied image when installing the shared kind for the first time. [Endovisor UAPI](../design/the-endovisor-uapi.md)
 
 `bridge: persist_new_instance_key(); enter_sandbox_cgroup(); sandbox_fd = ioctl(endovisor_fd, KLET_CREATE, &create)`
 
-The bridge records a fresh 16-byte random key before requesting any retained sandbox resources. The bridge enters the requested absolute cgroup v2 path or creates a private child beneath its inherited cgroup. It supplies the image ID, vCPU count, memory and task limits, and boot command line in `struct klet_create`. The endovisor returns a close-on-exec sandbox descriptor. The initial implementation requests one vCPU.
+The bridge records a fresh 16-byte random key before requesting any retained sandbox resources. The bridge enters the requested absolute cgroup v2 path or creates a private child beneath its inherited cgroup. It supplies the image ID, vCPU count, memory and task limits, and boot command line in `struct klet_create`. The endovisor returns a close-on-exec sandbox descriptor. The bridge requests one vCPU.
 
 `bridge: ioctl(sandbox_fd, KLET_SET_INITRAMFS, &archive_fd)`
 
-**Temporary filesystem interface.** The host supplies the agent, a copy of the workload root, and the accepted process configuration in the boot archive. A future filesystem backend needs its own attachment interface. Live host bind mounts require that backend.
+The bootstrap archive contains the agent, its configuration, the console node and empty directories.
+Its size is independent of the workload's files.
+
+`bridge: ioctl(sandbox_fd, KLET_ATTACH_DEVICE, &block); ioctl(sandbox_fd, KLET_ATTACH_DEVICE, &vsock)`
+
+The CLI passes a locked root image through the proxy to the bridge.
+The bridge attaches it as `/dev/vda` and adds `/dev/vdb` for any configuration file imports.
+A separate attachment gives the sandbox its Vsock CID.
+The endovisor retains the disk file after the bridge closes its copy.
+Any attachment failure aborts creation.
 
 `bridge: ioctl(sandbox_fd, KLET_MANAGE, &manage)`
 
-The bridge supplies the saved key, the process pidfd, and the two peer sockets. The control socket carries lifecycle requests and replies, keepalives, terminal resizes and per-stream output acknowledgements. The data socket carries workload input, output and EOF notifications. The guest sends at most one unacknowledged data frame per output so a slow stdout reader leaves stderr and the control socket usable. The endovisor retains its own references and watches the pidfd. Later CLI invocations can reopen the same sandbox by key even after the proxy or the bridge exits.
-
-**Temporary transport ABI.** Image ABI 9 with the agent-transfer boot requirement exposes the two sockets through the nonblocking `agent_xfer` service. Inside Asterinas, PID 1 uses `/dev/runkl-control` and `/dev/runkl-io`. These endpoints and the two socket fields of `KLET_MANAGE` can be replaced when vsock becomes available. [Kernelet ABI](../design/the-kernelet-abi.md)
+The bridge supplies the saved key and the process pidfd.
+The endovisor retains its own references and watches the pidfd.
+Later CLI invocations can reopen the same sandbox by key even after the proxy or the bridge exits.
 
 `bridge: vcpu_exec_fd = ioctl(sandbox_fd, KLET_GET_VCPU_EXEC_FD, &vcpu_index); carrier_host_pid = fork()`
 
@@ -197,9 +211,20 @@ The endovisor returns a close-on-exec `O_PATH` descriptor identifying the sandbo
 
 The Linux child becomes the carrier when `execveat` succeeds. The bridge waits for it and holds its sandbox descriptor during execution. Asterinas boots the guest agent as PID 1.
 
+Before preparing the workload, PID 1 connects to both proxy ports over [TypedIO Vsock](../typedio/vsock.md).
+The proxy accepts one connection per port from the assigned guest CID and closes its listeners.
+All processes in the sandbox share that CID, so the agent establishes both streams before any workload code runs.
+
 `agent: read_boot_configuration(); prepare_waiting_child(); send(READY)`
 
-PID 1 unshares any requested mount, UTS, IPC and cgroup namespaces before preparing the root and forking the workload. It saves namespace descriptors so it can return to its own view and enter the child's view for guest hooks. The child applies its process settings and waits on a private start gate. Each managed sandbox currently serves a single OCI process. Its private control socket identifies that instance. The proxy receives `READY` before the CLI reports successful creation. A bundle without a process can reach `created`, and its subsequent start fails.
+PID 1 unshares any requested mount, UTS, IPC and cgroup namespaces.
+It mounts the disk at `/disk`, binds `/disk/rootfs` onto `/rootfs` and prepares the requested mounts before forking the workload.
+It saves namespace descriptors so it can return to its own view and enter the child's view for guest hooks.
+The child applies its process settings and waits on a private start gate.
+Each managed sandbox currently serves a single OCI process.
+Its private control socket identifies that instance.
+The proxy receives `READY` before the CLI reports successful creation.
+A bundle without a process can reach `created`, and its subsequent start fails.
 
 `CLI: publish_created(container_record, host_proxy_pid); write_pidfile_if_requested(host_proxy_pid)`
 
@@ -233,15 +258,23 @@ The agent runs the guest-side start hooks before releasing the child. If a hook 
 
 `guest_child: execve(program, args, env)`
 
-The prepared guest child calls `execve` to execute the configured application. The child reports setup or exec errors on a close-on-exec descriptor. After EOF, PID 1 queries its unreaped child through a temporary, guest-only ioctl on the control device. Asterinas records whether the child committed exec, so a fatal signal before exec and an immediate exit after exec produce distinct start outcomes.
+The prepared guest child acknowledges release on its private socket immediately before calling `execve`.
+It reports setup or exec errors on that socket.
+PID 1 waits for the acknowledgement and close-on-exec EOF without an intervening error before reporting success.
+[A fatal signal in this interval can look like an immediate exit.](limitation.md#hooks-process-management-and-transport)
 
 `agent: reply(started_or_start_failed)`
 
-The agent reports exec failure to the proxy and preserves or restores the prepared state when OCI requires rollback. On success, the agent sends `started` before any exit notification for this child, buffering an immediate exit until then. The proxy retains the exec result through the shared runtime library so an interrupted caller can query the outcome.
+The agent forwards setup or exec errors to the proxy.
+Once the child acknowledges release and the socket closes without an error,
+the agent sends `STARTED` before any exit notification for this child.
+The proxy records the transition to `running` before replying to the start CLI.
 
-`CLI: on_exec_success: run_hooks(poststart); return_start_result()`
+`CLI: on_started: run_hooks(poststart); return_start_result()`
 
-The start CLI runs `poststart` before returning success. If a hook fails, the CLI initiates OCI cleanup even though the application has already executed.
+The start CLI runs `poststart` after the proxy acknowledges `STARTED` and before returning success.
+If a hook fails, the CLI initiates OCI cleanup.
+The application may already have exited, and the acknowledgement alone cannot prove that it executed.
 
 `runkl` follows OCI hook ordering; runc v1.3.0 differs by invoking `poststart` during its split `create` path. [runc poststart handling](https://github.com/opencontainers/runc/blob/v1.3.0/libcontainer/container_linux.go#L344-L375)
 
@@ -267,9 +300,9 @@ The proxy cannot forward a direct `SIGKILL` because Linux terminates the proxy i
 
 #### Exit and delete: retain the result, then reclaim resources
 
-`agent: wait4(guest_process_pid, &guest_exit_status, ...); send(exited(guest_process_handle, guest_exit_status))`
+`agent: wait4(guest_process_pid, &guest_exit_status, ...); reap_descendants(); if (flush_succeeded) send(exited(guest_process_handle, guest_exit_status)); else send(error)`
 
-The agent waits for the guest child and reports its exit code or terminating signal to the proxy asynchronously, even without an active CLI invocation.
+The agent retains the workload’s exit status while it terminates and reaps the remaining descendants. With TypedIO Block, a child calls `syncfs` on the workload mount while PID 1 continues to answer keepalives. After a successful flush, PID 1 sends `EXIT` to the proxy even without an active CLI invocation. If the flush fails, PID 1 sends `ERROR` and withholds the exit status.
 
 `proxy: runtime.record_exit(guest_process_handle, guest_exit_status, guest_exit_time); wake_waiters(); publish_stopped()`
 
@@ -308,9 +341,18 @@ The delete CLI runs the remaining `poststop` hooks and removes the container rec
 
 #### Control transport and failure handling
 
-The target design carries lifecycle messages and workload I/O over TypedIO vsock or VirtIO vsock, through a host backend and matching Asterinas frontend. The proxy and agent must continue processing lifecycle requests and keepalive while standard-stream forwarding is blocked. Both frame their messages to handle partial reads and writes, identify each stream and its EOF, and forward data using bounded chunks, buffering, and readiness notification. The initial implementation uses the two host Unix stream sockets installed by `KLET_MANAGE` and the PID 1 character devices described above.
+The target design carries lifecycle messages and workload I/O over TypedIO vsock or VirtIO vsock, through a host backend and matching Asterinas frontend.
+The proxy and agent must continue processing lifecycle requests and keepalive while standard-stream forwarding is blocked.
+Both frame their messages to handle partial reads and writes, identify each stream and its EOF, and forward data using bounded chunks, buffering, and readiness notification.
+The current implementation uses two TypedIO Vsock streams.
+The control stream carries lifecycle requests and replies, keepalives, terminal resizes and per-stream output acknowledgements.
+The data stream carries workload input, output and EOF notifications.
+The guest sends at most one unacknowledged data frame per output so a slow stdout reader leaves stderr and the control stream usable.
 
-The proxy periodically sends `ping`, and the agent responds with a matching `pong`. The agent must answer while lifecycle operations are pending, including while waiting for the child's exec result. After consecutive missed probes reach a threshold, the proxy requests sandbox termination through `KLET_KILL` and waits for the sandbox exit record before releasing workload resources. Probe timing remains an implementation parameter; a pending `start` can still complete normally while the agent continues to answer probes.
+The proxy periodically sends `ping`, and the agent responds with a matching `pong`.
+The agent must answer while lifecycle operations are pending, including while waiting for the child's start acknowledgement.
+After consecutive missed probes reach a threshold, the proxy requests sandbox termination through `KLET_KILL` and waits for the sandbox exit record before releasing workload resources.
+Probe timing remains an implementation parameter; a pending `start` can still complete normally while the agent continues to answer probes.
 
 When the control channel closes, the proxy immediately wakes pending callers with a channel failure. If the channel is lost before a process exit report arrives, the sandbox exit record can establish whether the sandbox stopped, but cannot replace the application's exit status. Recovering that status requires a surviving per-process record; recovery after a lost reply on an otherwise healthy channel remains to be designed.
 
@@ -404,11 +446,13 @@ kernelet/runkl/
 │   │   ├── main.rs           CLI and PID proxy entry points
 │   │   ├── lifecycle.rs      Create, start, state, signal and delete
 │   │   ├── ipc.rs            CLI-to-proxy requests and replies
+│   │   ├── agent_transport.rs  TypedIO Vsock listeners and stream writes
 │   │   ├── proxy.rs          Lifecycle requests, signals and guest exit reports
 │   │   ├── proxy/streams.rs  Stdin, separate outputs and terminal resize
 │   │   ├── state.rs          Instance records and recovery
 │   │   ├── config.rs         Validate the supported OCI configuration
-│   │   ├── snapshot.rs       Build the temporary initramfs
+│   │   ├── bootstrap.rs      Build the PID 1 initramfs
+│   │   ├── workload_root/    Import the bundle into a private ext2 disk
 │   │   ├── hooks.rs          Host-side hooks
 │   │   └── unix.rs           Host descriptor and Unix socket operations
 │   └── sandbox/src/
@@ -417,11 +461,12 @@ kernelet/runkl/
 │       └── uapi.rs           Typed endovisor ioctl wrappers
 ├── agent/src/
 │   ├── main.rs               Guest PID 1, start gate and stream forwarding
+│   ├── agent_transport.rs    Connect PID 1 to the proxy
 │   ├── namespaces.rs         Prepare workload namespaces and enter them for hooks
 │   ├── filesystem.rs         Mount the workload filesystems and prepare /dev
 │   ├── workload.rs           Credentials, guest hooks and exec
 │   ├── spec.rs               Read the trusted guest boot configuration
-│   └── root_metadata.rs      Restore metadata in the private root snapshot
+│   └── workload_root.rs      Mount the disk and apply file import flags
 ├── protocol/src/
 │   ├── lib.rs                Typed lifecycle and I/O frames
 │   ├── memory.rs             Bounds on the per-instance grant
@@ -459,7 +504,10 @@ With `podman run -it`, the driver starts a shell, checks that it has a controlli
 
 ### Filesystem access
 
-With an initramfs snapshot, `create` rejects the example bundle's live bind mount. With a sharing backend, the same bundle starts, writes under its read-only root fail, and writing `/data/result` updates `/srv/demo/data/result` on the host. The host file survives deletion. The driver also checks that creation rejects a requested access mode the selected backend cannot enforce.
+With TypedIO Block, `create` rejects the example bundle's live bind mount.
+With a sharing backend, the same bundle starts, writes under its read-only root fail, and writing `/data/result` updates `/srv/demo/data/result` on the host.
+The host file survives deletion.
+The driver also checks that creation rejects a requested access mode the selected backend cannot enforce.
 
 ### Native containerd shim, if implemented
 

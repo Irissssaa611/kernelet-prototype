@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from contextlib import nullcontext
 
 
 import machine
@@ -54,7 +55,13 @@ def specs(name):
     paths = sorted(base.glob("bench_result.yaml")) or sorted((base / "bench_results").glob("*.yaml"))
     if not paths:
         raise ValueError(f"No metric definitions for {name}")
-    return {p.stem: yaml.safe_load(p.read_text()) for p in paths}
+    definitions = {p.stem: yaml.safe_load(p.read_text()) for p in paths}
+    if name.startswith("fio/ext2_"):
+        # The shared descriptions assume the standalone runner's default IOMMU.
+        for spec in definitions.values():
+            chart = spec["chart"]
+            chart["title"] = chart["title"].replace("w/t IOMMU", "w/o IOMMU")
+    return definitions
 
 
 def plan(destination, selection):
@@ -72,6 +79,15 @@ def plan(destination, selection):
     jobs = {}
     for name in selection or names:
         definitions = specs(name)
+        inputs = common_inputs + (BENCH / name / "run.sh").read_bytes()
+        if name == "vsock/stream":
+            for file in ("vsock_bench.c", "vsock-bench-matrix.h"):
+                inputs += (BENCH / "vsock" / file).read_bytes()
+        elif name.startswith("fio/"):
+            inputs += (BENCH / "fio/common/run_fio.sh").read_bytes()
+            if name.startswith("fio/raw_"):
+                inputs += (BENCH / "fio/common/prepare_raw_disk.sh").read_bytes()
+                inputs += (BENCH / "fio/common/run_raw.sh").read_bytes()
         vcpus = max(s.get("runtime_config", {}).get("smp", 1) for s in definitions.values())
         budget = max(2, vcpus)
         cpus = host["core_cpus"][:budget]
@@ -85,29 +101,30 @@ def plan(destination, selection):
                   "higher": spec["alert"]["bigger_is_better"],
                   "definition": hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()}
             for key, spec in definitions.items()},
-            "input": hashlib.sha256(common_inputs + (BENCH / name / "run.sh").read_bytes()).hexdigest(), "host_cpus": cpus, "systems": unsupported}
+            "input": hashlib.sha256(inputs).hexdigest(), "host_cpus": cpus, "systems": unsupported}
     started = datetime.now(timezone.utc)
     record = {"schema": 1, "id": os.getenv("GITHUB_RUN_ID", started.strftime("%Y%m%d%H%M%S")),
               "attempt": int(os.getenv("GITHUB_RUN_ATTEMPT", "1")), "time": started.isoformat(),
               "sha": output("git", "rev-parse", "HEAD"), "branch": os.getenv("GITHUB_REF_NAME", output("git", "branch", "--show-current")),
-              "repository": os.getenv("GITHUB_REPOSITORY", "asterinas/kernelet-prototype"),
+              "repository": os.getenv("GITHUB_REPOSITORY", "TongmingLAIC/kernelet"),
               "trigger": os.getenv("GITHUB_EVENT_NAME", "local"), "inventory": inventory,
               "machine": host, "environment": {}, "systems": SYSTEMS, "workloads": jobs}
     save(destination, record)
 
 
-def environment():
+def environment(workload):
     cpu = dict(line.split(":", 1) for line in output("lscpu").splitlines() if ":" in line)
+    vm = NATIVE["benchmark_settings"](workload, 1)
     runsc = shutil.which("runsc")
     return {"arch": platform.machine(), "cpu": cpu["Model name"].strip(), "host_kernel": platform.release(),
             "affinity": sorted(os.sched_getaffinity(0)), "runner": os.getenv("RUNNER_NAME", "local"),
             "image": os.getenv("BENCH_IMAGE_ID"), "toolchain": output("rustc", "--version"),
             "host_memory_mib": int(Path("/proc/meminfo").read_text().splitlines()[0].split()[1]) // 1024,
             "threads_per_core": cpu.get("Thread(s) per core", "").strip(), "qemu": output("qemu-system-x86_64", "--version").splitlines()[0],
-            "qemu_cpu": output("make", "-s", "--no-print-directory", "-C", "kernelet", "print-qemu-cpu"),
+            "qemu_cpu": vm["outer_cpu"], "qemu_machine": vm["outer_machine"],
             "runsc": output(runsc, "--version").splitlines()[0] if runsc else None,
             "platform": os.getenv("RUNSC_PLATFORM", "kvm"),
-            "linux_sha256": digest(Path("/opt/linux_binary_cache/vmlinuz")) if Path("/opt/linux_binary_cache/vmlinuz").exists() else None}
+            "linux_sha256": digest(NATIVE["linux_baseline"](ROOT))}
 
 
 def values(definitions, log):
@@ -140,14 +157,20 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
     settings = {"vcpus": cpus, "memory_mib": mib, "host_cpus": host_cpus}
     if system == "gvisor" and name.startswith("boot/"):
         return {"status": "unsupported", "reason": "Guest uptime has no equivalent start event in runsc."}
-    if system == "kernelet":
-        grant = NATIVE["COPY_GRANT_MIB"].get(name, NATIVE["DEFAULT_GRANT_MIB"])
-        settings.update(memory_mib=grant, outer_memory_mib=4096, outer_vcpus=max(cpus, 2))
+    if system == "gvisor" and name.startswith("fio/"):
+        return {"status": "unsupported", "reason": "fio compares the block devices of the three VMs."}
+    kind = NATIVE["disk_kind"](name)
+    env = None
+    completion = None
+    if name == "vsock/stream" and system != "kernelet":
+        if system == "gvisor":
+            return {"status": "unsupported", "reason": "No AF_VSOCK peer for the runsc sandbox."}
+        cmd, vm = NATIVE["virtio_vsock_command"](system, cpus)
+        settings.update(vm)
+    elif system == "kernelet":
+        settings.update(NATIVE["benchmark_settings"](name, cpus))
         serial = log.with_name("serial.log")
         serial.unlink(missing_ok=True)
-        cmd = ["make", "-s", "-C", "kernelet", "asterinas", "AUTO_TEST=none", "ASTER_COMMAND=",
-               f"BENCHMARK={name}", f"SMP={cpus}", f"ASTER_MEMORY_MIB={grant}", "ASTER_HOST_MEMORY=4G",
-               f"ASTER_NATIVE_RUN={scratch}", f"ASTER_NATIVE_SERIAL={serial}"]
     elif system == "gvisor":
         if os.getenv("RUNSC_PROBE_OUTCOME") == "failure":
             return {"status": "failed", "settings": settings,
@@ -157,12 +180,23 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
             return {"status": "unsupported", "settings": settings,
                     "reason": f"Requires {cpus} CPUs, more than the runner permits."}
         cmd = [HERE / "run-gvisor.sh", name, str(cpus), str(mib)]
+        if kind == "ext2":
+            cmd.append("--ext2")
     else:
+        settings["qemu_cpu"] = NATIVE["benchmark_settings"](name, cpus)["outer_cpu"]
+        env = {**os.environ, "BENCHMARK_QEMU_CPU": settings["qemu_cpu"]}
+        if system == "linux":
+            env["BENCHMARK_LINUX_KERNEL"] = str(NATIVE["linux_baseline"](ROOT))
         cmd = ["bash", BENCH / "bench_linux_and_aster.sh", name, "x86-64", system]
+        completion = f"Benchmark finished: {name} on {system}"
     try:
-        with log.open("wb") as transcript:
+        if system != "kernelet" and kind:
+            settings.update(NATIVE["disk_settings"](system, kind))
+            env = {**(env or os.environ), "KERNELET_DISK_TEMPLATE": str(NATIVE["disk_template"](kind))}
+        with (NATIVE["benchmark_invocation"](name, cpus, scratch, serial)
+              if system == "kernelet" else nullcontext(cmd)) as command, log.open("wb") as transcript:
             mask = ",".join(map(str, host_cpus))
-            rc = subprocess.run(["taskset", "-c", mask, "timeout", "-k", "15", "1800", *cmd], cwd=ROOT, stdin=subprocess.DEVNULL,
+            rc = subprocess.run(["taskset", "-c", mask, "timeout", "-k", "15", "1800", *command], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                 stdout=transcript, stderr=subprocess.STDOUT).returncode
         if rc:
             if rc in (124, 137):
@@ -173,12 +207,15 @@ def measure(system, name, definitions, scratch, logs, host_cpus):
             if "The kernel seems panicked" in transcript:
                 raise ValueError("Standalone Asterinas panicked during the benchmark.")
             raise ValueError(f"Runner exited with status {rc}. See the run log artifact.")
-        if system in ("linux", "asterinas") and f"Benchmark finished: {name} on {system}" not in log.read_text(errors="replace"):
+        if completion and completion not in log.read_text(errors="replace"):
             raise ValueError("Guest did not report benchmark completion")
+        if system == "kernelet" and name == "vsock/stream":
+            settings.update(NATIVE["typedio_vsock_settings"](scratch))
+            serial = log  # Only the controller prints validated guest measurements.
         metrics = values(definitions, serial)
         status = "ok" if all("value" in m for m in metrics.values()) else "partial"
         return {"status": status, "settings": settings, "metrics": metrics}
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
         return {"status": "failed", "settings": settings, "reason": str(e)}
 
 
@@ -191,7 +228,7 @@ def collect(path, logs, group):
         raise ValueError("Checkpoint belongs to a different runner boot")
     if group and set(group) != os.sched_getaffinity(0):
         raise ValueError("Effective container CPU mask differs from the frozen budget")
-    env = environment()
+    env = environment(next(iter(run["workloads"])))
     env["affinity"] = host["allowed_cpus"]
     if run["environment"] and run["environment"] != env:
         raise ValueError("Runner environment changed during this collection")

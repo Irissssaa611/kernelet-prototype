@@ -3,6 +3,7 @@
 //! I/O memory and its allocator that allocates memory I/O (MMIO) to device drivers.
 
 mod allocator;
+mod copy;
 pub(crate) mod util;
 
 use core::{
@@ -15,6 +16,7 @@ use inherit_methods_macro::inherit_methods;
 
 pub(crate) use self::allocator::IoMemAllocatorBuilder;
 pub(super) use self::allocator::init;
+use self::copy::Io;
 #[cfg(all(target_arch = "x86_64", feature = "cvm_guest"))]
 use crate::arch::{if_tdx_enabled, tdx_guest::unprotect_gpa_tdvm_call};
 use crate::{
@@ -23,10 +25,7 @@ use crate::{
     cpu::{AtomicCpuSet, CpuSet},
     mm::{
         Fallible, Infallible, PAGE_SIZE, PodOnce, VmIo, VmIoFill, VmIoOnce, VmReader, VmWriter,
-        io::{
-            Io,
-            copy::{memcpy, memset},
-        },
+        io::copy::{memcpy, memset},
         kspace::kvirt_area::KVirtArea,
         page_prop::{CachePolicy, PageFlags, PageProperty, PrivilegedPageFlags},
         tlb::{TlbFlushOp, TlbFlusher},

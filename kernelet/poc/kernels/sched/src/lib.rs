@@ -2,13 +2,9 @@
 
 //! The sched kernel: a kernel proper with **its own task scheduler**.
 //!
-//! Everything below is safe Rust written against real OSTD's scheduler-injection
-//! interface — [`ostd::task::scheduler::inject_scheduler`], the [`Scheduler`] and
-//! [`LocalRunQueue`] traits, [`UpdateFlags`], [`EnqueueFlags`] — so it would
-//! compile against Asterinas's OSTD unchanged. What it proves is that the
-//! *kernelet's* scheduler is what decides which kernelet task runs, on a Linux
-//! host, on virtual CPUs that Linux schedules and knows nothing about.
-//!
+//! This kernel uses OSTD's scheduler-injection interface. The preemption
+//! scenario also samples carrier time through vOSTD's diagnostic API.
+
 //! # The policy
 //!
 //! Strict priority, round-robin within a priority level with a 5 ms slice,
@@ -37,28 +33,27 @@ use core::{
 use align_ext::AlignExt;
 use ostd::{
     arch::{
-        cpu::context::{FpuContext, UserContext},
+        cpu::context::{FpuContext, FsBase, GsBase, UserContext, has_active_user_frame},
         read_tsc,
     },
     boot::{boot_info, smp::register_ap_entry},
-    cpu::{num_cpus, CpuId, PinCurrentCpu},
+    cpu::{CpuId, PinCurrentCpu, num_cpus},
     irq::DisabledLocalIrqGuard,
     mm::{
-        CachePolicy, FrameAllocOptions, PageFlags, PageProperty, Vaddr, VmIo, VmSpace, PAGE_SIZE,
+        CachePolicy, FrameAllocOptions, PAGE_SIZE, PageFlags, PageProperty, Vaddr, VmIo, VmSpace,
     },
-    power::{poweroff, ExitCode},
+    power::{ExitCode, poweroff},
     prelude::*,
-    sync::{SpinLock, WaitQueue},
+    sync::{SpinLock, WaitQueue, Waiter},
     task::{
-        disable_preempt, inject_post_schedule_handler, inject_pre_schedule_handler,
+        Task, TaskOptions, disable_preempt,
         scheduler::{
-            enable_preemption_on_cpu, info::CommonSchedInfo, inject_scheduler, EnqueueFlags,
-            LocalRunQueue, Scheduler, UpdateFlags,
+            EnqueueFlags, LocalRunQueue, Scheduler, UpdateFlags, enable_preemption_on_cpu,
+            info::CommonSchedInfo, inject_scheduler,
         },
-        Task, TaskOptions,
     },
     timer::{Jiffies, TIMER_FREQ},
-    user::{DummyUserHooks, ReturnReason, UserContextApi, UserMode},
+    user::{ReturnReason, UserContextApi, UserMode, UserModeHooks},
     util::id_set::Id,
 };
 
@@ -78,6 +73,23 @@ const ENTRY_POINT: Vaddr = 0x0040_1000;
 const SYS_YIELD: usize = 3000;
 const SYS_FPU_OK: usize = 3001;
 const SYS_FPU_BAD: usize = 3002;
+const SYS_MIGRATE: usize = 3003;
+const ROLE_MIGRATE: u64 = 3;
+
+// Migration stages passed in RSI by `sched.S`.
+const MIGRATE_BLOCK: usize = 0;
+const MIGRATE_SNAPSHOT: usize = 1;
+const MIGRATE_REPLACE: usize = 2;
+
+// Failure codes passed in RSI by `sched.S`.
+const REG_FAILURE_XMM: usize = 0;
+const REG_FAILURE_SELECTOR: usize = 1;
+const REG_FAILURE_FS_BASE: usize = 2;
+const REG_FAILURE_GS_BASE: usize = 3;
+const REG_FAILURE_SYSCALL_RESULT: usize = 4;
+
+const ROLE_FPU_FULL: u64 = 0x1122_3344_5566_7788;
+const ROLE_FPU_DEFERRED: u64 = 0x99aa_bbcc_ddee_ff00;
 
 // ---------------------------------------------------------------------------
 // What a task carries
@@ -101,10 +113,30 @@ struct UserSide {
     vm_space: Arc<VmSpace>,
     /// What goes in `rdi` on the first entry to user mode.
     role: u64,
-    /// This tenant thread's floating-point state. The kernel proper swaps it
-    /// around every task switch, through OSTD's pre- and post-schedule handlers,
-    /// which is where Asterinas does it too.
-    fpu: SpinLock<FpuContext>,
+    registers: SpinLock<UserRegisters>,
+}
+
+struct UserRegisters {
+    fpu: FpuContext,
+    fs: FsBase,
+    gs: GsBase,
+}
+
+impl UserModeHooks for UserSide {
+    fn pre_user_run(&self, guard: &DisabledLocalIrqGuard) {
+        // The entry check can switch tasks before this hook runs.
+        self.vm_space.activate(guard);
+        let registers = self.registers.disable_irq().lock();
+        registers.fs.load();
+        registers.gs.load(guard);
+        registers.fpu.load();
+    }
+
+    fn has_kernel_event(&self) -> bool {
+        // Return to the test kernel to save the registers and check the
+        // deadline even when a CPU-bound tenant makes no system calls.
+        true
+    }
 }
 
 fn info_of(task: &Task) -> Option<&TaskInfo> {
@@ -231,6 +263,7 @@ fn now_ms() -> u64 {
 
 struct PrioScheduler {
     rq: Vec<SpinLock<PrioRunQueue>>,
+    test_preempt: bool,
 }
 
 struct PrioRunQueue {
@@ -274,7 +307,10 @@ impl PrioScheduler {
         for i in 0..nr_cpus {
             rq.push(SpinLock::new(PrioRunQueue::new(i as u32)));
         }
-        Self { rq }
+        Self {
+            rq,
+            test_preempt: mode() == "preempt",
+        }
     }
 }
 
@@ -331,11 +367,7 @@ impl Scheduler<Task> for PrioScheduler {
         rq.levels[prio].push(runnable);
         drop(rq);
 
-        if preempt {
-            Some(target)
-        } else {
-            None
-        }
+        if preempt { Some(target) } else { None }
     }
 
     fn local_rq_with(&self, f: &mut dyn FnMut(&dyn LocalRunQueue<Task>)) {
@@ -348,10 +380,22 @@ impl Scheduler<Task> for PrioScheduler {
 
     fn mut_local_rq_with(&self, f: &mut dyn FnMut(&mut dyn LocalRunQueue<Task>)) {
         let preempt_guard = disable_preempt();
-        let mut rq = self.rq[preempt_guard.current_cpu().as_usize()]
-            .disable_irq()
-            .lock();
+        let cpu = preempt_guard.current_cpu().as_usize();
+        let test_pick = self.test_preempt && ostd::irq::InterruptLevel::current().is_task_context();
+        if !test_pick {
+            f(&mut *self.rq[cpu].disable_irq().lock());
+            return;
+        }
+
+        // The test controls when IRQs are restored around the real queue lock.
+        let irq = ostd::irq::disable_local();
+        scheduling_tests::before_pick(cpu);
+        let mut rq = self.rq[cpu].disable_irq().lock();
         f(&mut *rq);
+        if cpu == 1 && rq.current.is_none() {
+            drop(rq);
+            scheduling_tests::after_empty_pick(irq);
+        }
     }
 }
 
@@ -371,10 +415,8 @@ impl LocalRunQueue<Task> for PrioRunQueue {
                 let cur_prio = prio_of(cur) as usize;
 
                 // Strict priority: anything more urgent takes the processor now.
-                if let Some(best) = self.best_level() {
-                    if best < cur_prio {
-                        return true;
-                    }
+                if self.best_level().is_some_and(|best| best < cur_prio) {
+                    return true;
                 }
 
                 // Round robin inside the level, on a 5 ms slice.
@@ -400,6 +442,32 @@ impl LocalRunQueue<Task> for PrioRunQueue {
 
     fn try_pick_next(&mut self) -> Option<&Arc<Task>> {
         let level = self.best_level()?;
+        // A delayed KICK can refer to the task we already picked.
+        // An explicit yield goes through `pick_next` directly.
+        if let Some(current) = &self.current {
+            let priority = prio_of(current) as usize;
+            if level > priority || (level == priority && self.slice_left != 0) {
+                return None;
+            }
+        }
+        Some(self.take_next(level))
+    }
+
+    fn pick_next(&mut self) -> &Arc<Task> {
+        self.take_next(self.best_level().unwrap())
+    }
+
+    fn dequeue_current(&mut self) -> Option<Arc<Task>> {
+        let out = self.current.take().inspect(|task| task.cpu().set_to_none());
+        if let Some(t) = out.as_ref() {
+            self.dequeued = id_of(t);
+        }
+        out
+    }
+}
+
+impl PrioRunQueue {
+    fn take_next(&mut self, level: usize) -> &Arc<Task> {
         let next = self.levels[level].remove(0);
         let next_id = id_of(&next);
         let prev_id = self
@@ -430,43 +498,9 @@ impl LocalRunQueue<Task> for PrioRunQueue {
         }));
         self.reason = 4;
 
-        self.current.as_ref()
-    }
-
-    fn dequeue_current(&mut self) -> Option<Arc<Task>> {
-        let out = self.current.take().inspect(|task| task.cpu().set_to_none());
-        if let Some(t) = out.as_ref() {
-            self.dequeued = id_of(t);
-        }
-        out
+        self.current.as_ref().unwrap()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Floating-point state
-// ---------------------------------------------------------------------------
-
-/*
- * Where the swap has to go, and why it is not where it first looks like it should
- * be.
- *
- * The obvious place is the task switch, through OSTD's pre- and post-schedule
- * handlers, and that is wrong. Kernel code uses the vector registers: `memcpy`,
- * `memset` and anything the compiler decides to vectorise all live in xmm, and a
- * kernelet runs in kernel mode *on the tenant's live floating-point state*, because
- * the host defers loading and saving it until the return to user mode. So by the
- * time a task switch happens, the live registers are no longer the tenant's, and
- * saving them there saves rubbish over the good copy.
- *
- * The right boundary is the user/kernel one, which is where Asterinas puts it too:
- * save the moment the kernel gets control back from user mode, load the moment
- * before giving it back. These two handlers are still registered, to show that a
- * kernel proper may have them, and they deliberately do nothing to the
- * floating-point state.
- */
-fn pre_schedule(_guard: &DisabledLocalIrqGuard) {}
-
-fn post_schedule(_guard: &DisabledLocalIrqGuard) {}
 
 // ---------------------------------------------------------------------------
 // The command line
@@ -475,10 +509,10 @@ fn post_schedule(_guard: &DisabledLocalIrqGuard) {}
 fn arg(key: &str) -> Option<&'static str> {
     let line: &'static str = &boot_info().kernel_cmdline;
     for token in line.split_whitespace() {
-        if let Some(rest) = token.strip_prefix(key) {
-            if let Some(value) = rest.strip_prefix('=') {
-                return Some(value);
-            }
+        if let Some(rest) = token.strip_prefix(key)
+            && let Some(value) = rest.strip_prefix('=')
+        {
+            return Some(value);
         }
     }
     None
@@ -517,24 +551,40 @@ fn burn_us(us: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Statistics
-// ---------------------------------------------------------------------------
-
-static LOCK_OPS: AtomicU64 = AtomicU64::new(0);
-static LOCK_MAX_WAIT: AtomicU64 = AtomicU64::new(0);
-static SHARED: SpinLock<u64> = SpinLock::new(0);
-static OVERSTAYS: AtomicU64 = AtomicU64::new(0);
-static OVERSTAY_MAX: AtomicU64 = AtomicU64::new(0);
-
-// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
+ostd::cpu_local_cell! {
+    static OWNER: u32 = u32::MAX;
+    static IRQ_TICKS: u64 = 0;
+}
+
+fn init_owner() {
+    assert_eq!(OWNER.load(), u32::MAX);
+    OWNER.store(u32::from(CpuId::current_racy()));
+    if mode() == "preempt" {
+        assert!(ostd::klet::on_irq_stack());
+        ostd::timer::register_callback_on_cpu(|| {
+            // Covers both masked drains and asynchronous kernel upcalls.
+            assert!(ostd::klet::on_irq_stack());
+            assert_eq!(OWNER.load(), u32::from(CpuId::current_racy()));
+            IRQ_TICKS.add_assign(1);
+        });
+        // No task has run yet. A switch back to the top of this same
+        // stack would overwrite the live bootstrap frames.
+        let start = now_ms();
+        let before = IRQ_TICKS.load();
+        while IRQ_TICKS.load() == before {
+            assert!(now_ms() - start < 1000, "no bootstrap IRQ");
+            core::hint::spin_loop();
+        }
+    }
+}
+
 #[ostd::main]
 pub fn main() {
+    init_owner();
     inject_scheduler(Box::leak(Box::new(PrioScheduler::new(num_cpus()))) as &dyn Scheduler<Task>);
-    inject_pre_schedule_handler(pre_schedule);
-    inject_post_schedule_handler(post_schedule);
     TRACE.disable_irq().lock().reserve(TRACE_CAP);
 
     let m = mode();
@@ -555,30 +605,23 @@ pub fn main() {
 
     match m {
         "policy" => scenario_policy(),
-        "coop" => scenario_coop(false),
-        "coop-over" => scenario_coop(true),
+        "preempt" => scenario_preempt(),
+        "stop" => scenario_stop(),
         "fair" => scenario_fair(arg_u64("tasks", 1) as usize, arg_u64("over", 0) != 0),
         "perf" => scenario_perf(),
         "fpu" => scenario_fpu(),
+        "migrate" => scenario_migrate(),
         other => {
             println!("SCHED: unknown mode {}", other);
             poweroff(ExitCode::Failure);
         }
     }
 
-    /*
-     * Last, and it has to be last. This is what registers the tick callback that
-     * sets `need_preempt`, and `Task::run` ends in `might_preempt()`: with the
-     * callback already registered, the first task created here would take the
-     * processor and the bootstrap context — which has no task to come back to —
-     * would be abandoned with the rest of the scenario uncreated. Real OSTD has
-     * the same shape; its own documentation puts `enable_preemption_on_cpu` after
-     * initialization for this reason.
-     */
     enable_preemption_on_cpu();
 }
 
 fn ap_main() {
+    init_owner();
     enable_preemption_on_cpu();
 }
 
@@ -600,7 +643,7 @@ where
     Arc::new(
         TaskOptions::new(move || {
             func();
-            LIVE.fetch_sub(1, Ordering::Relaxed);
+            LIVE.fetch_sub(1, Ordering::Release);
         })
         .data(TaskInfo {
             id,
@@ -659,7 +702,7 @@ fn user_task(
     Arc::new(
         TaskOptions::new(move || {
             run_user_thread();
-            LIVE.fetch_sub(1, Ordering::Relaxed);
+            LIVE.fetch_sub(1, Ordering::Release);
         })
         .data(TaskInfo {
             id,
@@ -669,7 +712,11 @@ fn user_task(
             user: Some(UserSide {
                 vm_space,
                 role,
-                fpu: SpinLock::new(FpuContext::new()),
+                registers: SpinLock::new(UserRegisters {
+                    fpu: FpuContext::new(),
+                    fs: FsBase::default(),
+                    gs: GsBase::default(),
+                }),
             }),
         })
         .build()
@@ -677,10 +724,7 @@ fn user_task(
     )
 }
 
-/// What every tenant thread's task runs. The loop is the one from the 100-line
-/// kernel; what is new is that the address space is activated on each trip, so
-/// that a virtual CPU that ran another tenant's thread a moment ago ends up in
-/// the right one.
+/// Saves the tenant's registers before the next scheduling point.
 fn run_user_thread() {
     let current = Task::current().unwrap();
     let info = info_of(&current).unwrap();
@@ -690,30 +734,36 @@ fn run_user_thread() {
         let mut ctx = UserContext::default();
         ctx.set_instruction_pointer(ENTRY_POINT);
         ctx.set_rdi(user.role as usize);
+        if matches!(user.role, ROLE_FPU_FULL | ROLE_FPU_DEFERRED) {
+            ctx.set_rsi(usize::from(user.role == ROLE_FPU_FULL));
+            ctx.set_r10(usize::from(arg("fsgsbase") == Some("1")));
+        }
         UserMode::new(ctx)
     };
 
-    loop {
-        user.vm_space.activate(&ostd::irq::disable_local());
-        // This thread's own floating-point state, live for the trip to user mode.
-        user.fpu.disable_irq().lock().load();
-        let reason = user_mode.execute(&DummyUserHooks);
-        // And back into its own area before any kernelet code touches xmm.
-        user.fpu.disable_irq().lock().save();
-        let ctx = user_mode.context_mut();
+    let mut next_stage = MIGRATE_BLOCK;
+    user_mode.loop_with_until(user, |user, reason, ctx| {
+        // `has_kernel_event` always returns true for these tenants, so every
+        // user exit reaches this callback before the next scheduling point.
+        {
+            let guard = ostd::irq::disable_local();
+            let mut registers = user.registers.disable_irq().lock();
+            registers.fs.save();
+            registers.gs.save(&guard);
+            registers.fpu.save();
+        }
         match reason {
-            ReturnReason::UserSyscall => {
-                if handle_syscall(info, ctx) {
-                    return;
-                }
+            ReturnReason::UserSyscall if user.role == ROLE_MIGRATE => {
+                handle_migration(ctx, &mut next_stage)
             }
+            ReturnReason::UserSyscall => handle_syscall(info, ctx),
             ReturnReason::UserException => {
                 println!("SCHED: t{} unexpected exception, giving up", info.id);
                 poweroff(ExitCode::Failure);
             }
-            ReturnReason::KernelEvent => (),
+            ReturnReason::KernelEvent => past_deadline() || now_ms() >= info.deadline_ms,
         }
-    }
+    });
 }
 
 static FPU_CHECKINS: AtomicU64 = AtomicU64::new(0);
@@ -754,14 +804,31 @@ fn handle_syscall(info: &TaskInfo, ctx: &mut UserContext) -> bool {
             past_deadline() || now_ms() >= info.deadline_ms
         }
         SYS_FPU_OK => {
-            FPU_CHECKINS.fetch_add(1, Ordering::Relaxed);
-            ctx.set_rax(0);
+            if ctx.rsi() == 1 {
+                let bases = if ctx.r10() != 0 { "checked" } else { "skipped" };
+                println!("SCHED-FPU t{} FS/GS bases {}", info.id, bases);
+            }
+            let seed = info.user.as_ref().unwrap().role as usize;
+            assert_eq!(ctx.r12(), seed);
+            ctx.set_rax(!seed);
             Task::yield_now();
+            assert_eq!(ctx.rax(), !seed);
+            assert_eq!(ctx.r12(), seed);
+            ctx.set_rax(seed);
+            FPU_CHECKINS.fetch_add(1, Ordering::Relaxed);
             past_deadline() || now_ms() >= info.deadline_ms
         }
         SYS_FPU_BAD => {
             FPU_FAILED.store(true, Ordering::Relaxed);
-            println!("SCHED-FPU t{} FAILED: an xmm register changed", info.id);
+            let state = match ctx.rsi() {
+                REG_FAILURE_XMM => "XMM register",
+                REG_FAILURE_SELECTOR => "TLS selector",
+                REG_FAILURE_FS_BASE => "FS base",
+                REG_FAILURE_GS_BASE => "GS base",
+                REG_FAILURE_SYSCALL_RESULT => "syscall result",
+                _ => "unknown register",
+            };
+            println!("SCHED-FPU t{} FAILED: {} changed", info.id, state);
             true
         }
         other => {
@@ -782,7 +849,7 @@ static WAKE_STAMP_P: AtomicU64 = AtomicU64::new(0);
 static WAKES: AtomicU64 = AtomicU64::new(0);
 static WAKE_LATENCY_MAX: AtomicU64 = AtomicU64::new(0);
 
-/// Several kernel tasks and two tenant threads at three priority levels, some
+/// Several kernel tasks and three tenant threads at three priority levels, some
 /// CPU-bound, one asleep and being woken from the *other* virtual CPU.
 ///
 /// The level-1 tasks stop half way through, because strict priority means level 2
@@ -802,36 +869,35 @@ fn scenario_policy() {
     );
 
     // Level 0 on vCPU 0: asleep, and urgent the moment it is woken.
-    kernel_task(1, 0, Some(0), || loop {
-        let woken = SLEEPER.wait_until(|| {
-            if SLEEPER_READY.swap(false, Ordering::Acquire) {
-                Some(true)
-            } else if SLEEPER_STOP.load(Ordering::Acquire) || past_deadline() {
-                Some(false)
-            } else {
-                None
+    kernel_task(1, 0, Some(0), || {
+        loop {
+            let woken = SLEEPER.wait_until(|| {
+                if SLEEPER_READY.swap(false, Ordering::Acquire) {
+                    Some(true)
+                } else if SLEEPER_STOP.load(Ordering::Acquire) || past_deadline() {
+                    Some(false)
+                } else {
+                    None
+                }
+            });
+            if !woken {
+                break;
             }
-        });
-        if !woken {
-            break;
+            let stamp = WAKE_STAMP_P.load(Ordering::Acquire);
+            if stamp != 0 {
+                let dt = read_tsc().wrapping_sub(stamp);
+                WAKE_LATENCY_MAX.fetch_max(dt, Ordering::Relaxed);
+            }
+            event("run", 1, u32::from(CpuId::current_racy()));
+            burn_us(1000);
         }
-        let stamp = WAKE_STAMP_P.load(Ordering::Acquire);
-        if stamp != 0 {
-            let dt = read_tsc().wrapping_sub(stamp);
-            WAKE_LATENCY_MAX.fetch_max(dt, Ordering::Relaxed);
-        }
-        event("run", 1, u32::from(CpuId::current_racy()));
-        burn_us(1000);
     })
     .start();
 
-    // Level 1: CPU-bound, one per virtual CPU, until half way.
-    kernel_task(2, 1, Some(0), move || {
-        while !past_deadline() && now_ms() < half {
-            burn_us(200);
-        }
-    })
-    .start();
+    // Two equal-priority tenants spin entirely in user mode. Only a tick
+    // or an urgent wake can end a slice before the deadline.
+    user_task(2, 1, Some(0), vm.clone(), 0, half).start();
+    user_task(6, 1, Some(0), vm.clone(), 0, half).start();
 
     // Level 1 on the other virtual CPU, and the one that wakes the urgent task —
     // from across, so the wake goes through the endovisor's kick.
@@ -839,6 +905,7 @@ fn scenario_policy() {
         let mut next = now_ms() + 30;
         while !past_deadline() && now_ms() < half {
             burn_us(200);
+            ostd::task::scheduler::might_preempt();
             if now_ms() >= next {
                 next = now_ms() + 30;
                 WAKE_STAMP_P.store(read_tsc(), Ordering::Release);
@@ -859,18 +926,19 @@ fn scenario_policy() {
     kernel_task(4, 2, Some(0), || {
         while !past_deadline() {
             burn_us(200);
+            ostd::task::scheduler::might_preempt();
         }
     })
     .start();
     kernel_task(5, 2, Some(1), || {
         while !past_deadline() {
             burn_us(200);
+            ostd::task::scheduler::might_preempt();
         }
     })
     .start();
 
-    // Two tenant threads at two different levels, sharing one address space.
-    user_task(6, 1, Some(0), vm.clone(), 0, half).start();
+    // Share the second vCPU with a kernel task in the second half.
     user_task(7, 2, Some(1), vm.clone(), 0, u64::MAX).start();
 
     reaper(|| {
@@ -884,61 +952,340 @@ fn scenario_policy() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 2: cooperative — spin locks while Linux preempts the carriers
+// Scenario 2: host preemption, guest scheduling and virtual interrupts
 // ---------------------------------------------------------------------------
 
-/// Nothing is pinned here, on purpose: a task that migrates between virtual CPUs
-/// is also a carrier that Linux may move between processors, and the question the
-/// experiment asks — is a carrier ever descheduled in the middle of a critical
-/// section — has to be asked of a carrier that has been preempted and moved.
-fn scenario_coop(overstayer: bool) {
-    for i in 0..4u32 {
-        kernel_task(10 + i, 1, None, move || {
-            while !past_deadline() {
-                for _ in 0..200 {
-                    let t0 = read_tsc();
-                    let mut g = SHARED.lock();
-                    *g += 1;
-                    // A short critical section: a handful of memory operations.
-                    let mut x = *g;
-                    for _ in 0..16 {
-                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    }
-                    *g ^= x & 1;
-                    drop(g);
-                    let waited = read_tsc() - t0;
-                    LOCK_OPS.fetch_add(1, Ordering::Relaxed);
-                    LOCK_MAX_WAIT.fetch_max(waited, Ordering::Relaxed);
-                }
-            }
-        })
-        .start();
+/// Control the ordering of remote enqueues, queue decisions and IRQ delivery.
+/// Only the preemption test installs these hooks.
+mod scheduling_tests {
+    use super::*;
+
+    const PATHS: [&str; 2] = ["bootstrap", "retry"];
+    static PICKS_READY: AtomicU64 = AtomicU64::new(0);
+    static ENQUEUES_DONE: AtomicU64 = AtomicU64::new(0);
+
+    const DELAYED_PICK: u64 = PATHS.len() as u64 + 1;
+    static CANCEL_PARK: WaitQueue = WaitQueue::new();
+    static DELAY_KICK: AtomicBool = AtomicBool::new(false);
+    static LOW_RAN: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn check_completion() {
+        assert!(LOW_RAN.load(Ordering::Relaxed));
     }
 
-    if overstayer {
-        kernel_task(20, 1, None, || {
-            while !past_deadline() {
-                let t0 = read_tsc();
-                {
-                    let _guard = disable_preempt();
-                    burn_us(10_000);
-                }
-                OVERSTAYS.fetch_add(1, Ordering::Relaxed);
-                OVERSTAY_MAX.fetch_max(read_tsc() - t0, Ordering::Relaxed);
+    // A user tick wakes a worker on the same vCPU, just as a process
+    // timer wakes the worker that queues a signal in Asterinas.
+    pub(super) fn check_user_interrupt() {
+        use ostd::{cpu::PrivilegeLevel, irq::InterruptLevel};
+
+        static WORK: WaitQueue = WaitQueue::new();
+        static TICKED: AtomicBool = AtomicBool::new(false);
+        static PENDING: AtomicBool = AtomicBool::new(false);
+
+        struct Hooks;
+        impl UserModeHooks for Hooks {
+            fn pre_user_run(&self, _guard: &DisabledLocalIrqGuard) {
+                assert!(!PENDING.load(Ordering::Relaxed), "missed kernel event");
+                assert!(!past_deadline(), "no user timer event");
             }
+
+            fn has_kernel_event(&self) -> bool {
+                ostd::task::scheduler::might_preempt();
+                PENDING.load(Ordering::Relaxed)
+            }
+        }
+
+        kernel_task(12, 0, Some(0), || {
+            WORK.wait_until(|| TICKED.load(Ordering::Relaxed).then_some(()));
+            PENDING.store(true, Ordering::Relaxed);
         })
         .start();
+        ostd::timer::register_callback_on_cpu(|| {
+            if InterruptLevel::current() == InterruptLevel::L1(PrivilegeLevel::User) {
+                TICKED.store(true, Ordering::Relaxed);
+                WORK.wake_one();
+            }
+        });
+
+        let space = new_vm_space(include_bytes!("../sched"));
+        space.activate(&ostd::irq::disable_local());
+        let mut ctx = UserContext::default();
+        ctx.set_instruction_pointer(ENTRY_POINT);
+        ctx.set_rdi(0);
+        UserMode::new(ctx).loop_with_until(&Hooks, |_, reason, _| {
+            assert_eq!(reason, ReturnReason::KernelEvent);
+            true
+        });
+        println!("SCHED-EVENT handled before user reentry");
     }
 
-    reaper(|| {
-        println!(
-            "SCHED-RESULT coop lock_ops={} max_lock_wait_cycles={} overstays={} max_overstay_cycles={}",
-            LOCK_OPS.load(Ordering::Relaxed),
-            LOCK_MAX_WAIT.load(Ordering::Relaxed),
-            OVERSTAYS.load(Ordering::Relaxed),
-            OVERSTAY_MAX.load(Ordering::Relaxed)
-        );
+    pub(super) fn before_pick(cpu: usize) {
+        if cpu == 0 {
+            // Wake the waiter between entering park and checking its predicate.
+            CANCEL_PARK.wake_one();
+        } else if DELAY_KICK.swap(false, Ordering::Relaxed) {
+            // Hold the IRQ mask across both remote enqueues and the pick.
+            // The KICK for the high-priority task arrives only after we pick it.
+            PICKS_READY.store(DELAYED_PICK, Ordering::Release);
+            wait_for(&ENQUEUES_DONE, DELAYED_PICK);
+        }
+    }
+
+    pub(super) fn cancel_park() {
+        let (waiter, waker) = Waiter::new_pair();
+        CANCEL_PARK.enqueue(waker);
+        waiter.wait();
+        assert!(Task::need_yield());
+    }
+
+    fn wait_for(counter: &AtomicU64, expected: u64) {
+        while counter.load(Ordering::Acquire) < expected {
+            assert!(!past_deadline(), "timed out coordinating remote enqueues");
+            core::hint::spin_loop();
+        }
+    }
+
+    pub(super) fn after_empty_pick(irq: DisabledLocalIrqGuard) {
+        let sent = ENQUEUES_DONE.load(Ordering::Acquire);
+        if sent >= PATHS.len() as u64 || ostd::klet::idle_calls() != sent {
+            return;
+        }
+        PICKS_READY.store(sent + 1, Ordering::Release);
+        wait_for(&ENQUEUES_DONE, sent + 1);
+        drop(irq);
+        assert!(Task::need_yield());
+    }
+
+    pub(super) fn run() {
+        for (round, path) in PATHS.into_iter().enumerate() {
+            let expected_calls = round as u64;
+            let peer = kernel_task(20 + round as u32, 1, Some(1), move || {
+                assert_eq!(ostd::klet::idle_calls(), expected_calls);
+                println!("SCHED-IDLE {} ok calls={}", path, expected_calls);
+                if round + 1 == PATHS.len() {
+                    DELAY_KICK.store(true, Ordering::Relaxed);
+                }
+            });
+            wait_for(&PICKS_READY, expected_calls + 1);
+            peer.start();
+            ENQUEUES_DONE.store(expected_calls + 1, Ordering::Release);
+        }
+
+        let high = kernel_task(22, 0, Some(1), || {
+            assert!(Task::need_yield());
+            check_irq_stack();
+            ostd::task::scheduler::might_preempt();
+            assert!(!LOW_RAN.load(Ordering::Relaxed));
+            println!("SCHED-KICK high priority ran first");
+        });
+        let low = kernel_task(23, 2, Some(1), || LOW_RAN.store(true, Ordering::Relaxed));
+        wait_for(&PICKS_READY, DELAYED_PICK);
+        high.start();
+        low.start();
+        ENQUEUES_DONE.store(DELAYED_PICK, Ordering::Release);
+    }
+}
+
+// Power off while another carrier can leave the guest on any physical IRQ.
+fn scenario_stop() {
+    static READY: AtomicBool = AtomicBool::new(false);
+
+    assert_eq!(num_cpus(), 2);
+    kernel_task(10, 1, Some(1), || {
+        let _guard = disable_preempt();
+        let _irq = ostd::irq::disable_local();
+        READY.store(true, Ordering::Release);
+        loop {
+            core::hint::spin_loop();
+        }
+    })
+    .start();
+    kernel_task(11, 1, Some(0), || {
+        while !READY.load(Ordering::Acquire) {
+            assert!(!past_deadline(), "peer did not start");
+            core::hint::spin_loop();
+        }
+        println!("SCHED-STOP peer spinning");
+        poweroff(ExitCode::Success);
+    })
+    .start();
+}
+
+// Leave less than the old 32 KiB redirect threshold. Only an asynchronous
+// upcall can advance the counter inside the loop. Check that the callback
+// left the interrupted task's frames intact and returned to its stack.
+#[inline(never)]
+fn check_irq_stack() {
+    let mut canary = [0x5au8; 8192];
+    core::hint::black_box(&mut canary);
+    assert!(!ostd::klet::on_irq_stack());
+    let before = IRQ_TICKS.load();
+    while IRQ_TICKS.load() == before {
+        assert!(!past_deadline(), "no low-stack kernel tick");
+        core::hint::spin_loop();
+    }
+    assert!(!ostd::klet::on_irq_stack());
+    assert!(core::hint::black_box(&canary).iter().all(|&b| b == 0x5a));
+}
+
+// Exercise both ways into L2 while the L1 callback owns the IRQ stack.
+fn check_nested_irqs() {
+    use ostd::{
+        cpu::PrivilegeLevel,
+        irq::{self, InterruptLevel, IrqLine},
+    };
+
+    static LINE: SpinLock<Option<IrqLine>> = SpinLock::new(None);
+    static FROM_USER: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    static NESTED: AtomicU32 = AtomicU32::new(0);
+    static DELIVERIES: AtomicU32 = AtomicU32::new(0);
+
+    let mut line = IrqLine::alloc().unwrap();
+    let again = line.clone();
+    line.on_active(move |_| {
+        assert_eq!(InterruptLevel::current(), InterruptLevel::L2);
+        if DELIVERIES.fetch_add(1, Ordering::Relaxed) == 0 {
+            // This event must wait for the current L2 handler to return.
+            again.raise();
+            assert_eq!(DELIVERIES.load(Ordering::Relaxed), 1);
+        }
     });
+    *LINE.disable_irq().lock() = Some(line);
+
+    irq::register_bottom_half_handler_l2(|_| {
+        assert_eq!(InterruptLevel::current(), InterruptLevel::L2);
+        assert!(ostd::klet::on_irq_stack());
+        NESTED.fetch_add(1, Ordering::Relaxed);
+    });
+    irq::register_bottom_half_handler_l1(|guard, _| {
+        let level = InterruptLevel::current();
+        let from_user = level == InterruptLevel::L1(PrivilegeLevel::User);
+        if OWNER.load() != 0
+            || DONE.load(Ordering::Relaxed)
+            || from_user != FROM_USER.load(Ordering::Relaxed)
+        {
+            return guard;
+        }
+        assert!(matches!(level, InterruptLevel::L1(_)));
+        let mut canary = [0x5au8; 4096];
+        core::hint::black_box(&mut canary);
+        drop(guard);
+
+        // No guards or service calls in this loop. Only a redirect can
+        // interrupt it and run the nested timer bottom half.
+        let before = NESTED.load(Ordering::Relaxed);
+        while NESTED.load(Ordering::Relaxed) == before {
+            assert!(!past_deadline(), "no nested timer interrupt");
+            core::hint::spin_loop();
+        }
+        let mask = irq::disable_local();
+        let before = NESTED.load(Ordering::Relaxed);
+        LINE.disable_irq().lock().as_ref().unwrap().raise();
+        assert_eq!(DELIVERIES.load(Ordering::Relaxed), 0);
+        drop(mask);
+        assert_eq!(DELIVERIES.load(Ordering::Relaxed), 2);
+        assert!(NESTED.load(Ordering::Relaxed) >= before + 2);
+        assert_eq!(InterruptLevel::current(), level);
+        assert!(core::hint::black_box(&canary).iter().all(|&b| b == 0x5a));
+        DONE.store(true, Ordering::Relaxed);
+        irq::disable_local()
+    });
+
+    while !DONE.load(Ordering::Relaxed) {
+        assert!(!past_deadline(), "no first-level timer interrupt");
+        core::hint::spin_loop();
+    }
+    // Repeat on the synchronous return from user_run. Its entry guard
+    // must not keep IRQs masked after L1 drops the callback guard.
+    FROM_USER.store(true, Ordering::Relaxed);
+    DELIVERIES.store(0, Ordering::Relaxed);
+    DONE.store(false, Ordering::Relaxed);
+    scheduling_tests::check_user_interrupt();
+    assert!(DONE.load(Ordering::Relaxed));
+    assert!(InterruptLevel::current().is_task_context());
+    assert!(!ostd::klet::on_irq_stack());
+    LINE.disable_irq().lock().take();
+    println!("SCHED-IRQ nested timer and repeated line OK");
+}
+
+fn scenario_preempt() {
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    static TEST_HANDLER: AtomicBool = AtomicBool::new(false);
+    static HANDLER_STOLEN_NS: AtomicU64 = AtomicU64::new(0);
+    static PEER_RAN: AtomicBool = AtomicBool::new(false);
+    static LOCK: SpinLock<()> = SpinLock::new(());
+
+    scheduling_tests::run();
+
+    kernel_task(10, 1, Some(0), || {
+        ostd::timer::register_callback_on_cpu(|| {
+            let _irq = ostd::irq::disable_local();
+            assert_eq!(OWNER.load(), 0);
+            TICKS.fetch_add(1, Ordering::Relaxed);
+            if TEST_HANDLER.swap(false, Ordering::Relaxed) {
+                let start_ns = ostd::klet::stolen_ns();
+                burn_us(100_000);
+                HANDLER_STOLEN_NS.store(ostd::klet::stolen_ns() - start_ns, Ordering::Relaxed);
+            }
+        });
+        let peer = kernel_task(11, 1, Some(0), || {
+            PEER_RAN.store(true, Ordering::Relaxed);
+        });
+        // Queue the peer under the lock so it cannot win an earlier slice.
+        let lock = LOCK.lock();
+        peer.start();
+        println!("SCHED-CONTENTION begin");
+
+        let irq = ostd::irq::disable_local();
+        let inner_irq = ostd::irq::disable_local();
+        let ticks_before_mask = TICKS.load(Ordering::Relaxed);
+        // Out-of-order release must leave the inner guard in force.
+        drop(irq);
+        let start_ns = ostd::klet::stolen_ns();
+        burn_us(100_000);
+        let masked_stolen_ns = ostd::klet::stolen_ns() - start_ns;
+        assert_eq!(TICKS.load(Ordering::Relaxed), ticks_before_mask);
+        // Stretch one pending callback to observe Linux switching the
+        // carrier out inside the handler as well as under each guard.
+        TEST_HANDLER.store(true, Ordering::Relaxed);
+        drop(inner_irq);
+        assert!(!ostd::klet::on_irq_stack());
+        assert_eq!(OWNER.load(), 0);
+        let handler_stolen_ns = HANDLER_STOLEN_NS.load(Ordering::Relaxed);
+        assert!(handler_stolen_ns > 0);
+        let ticks_at_unmask = TICKS.load(Ordering::Relaxed);
+        assert!(ticks_at_unmask > ticks_before_mask);
+
+        let start_ns = ostd::klet::stolen_ns();
+        burn_us(200_000);
+        let lock_stolen_ns = ostd::klet::stolen_ns() - start_ns;
+        let ticks = TICKS.load(Ordering::Relaxed) - ticks_at_unmask;
+        println!("SCHED-CONTENTION end");
+        assert!(masked_stolen_ns > 0 && lock_stolen_ns > 0);
+        assert!(ticks >= SLICE_TICKS as u64);
+        assert!(!PEER_RAN.load(Ordering::Relaxed));
+        assert!(Task::need_yield());
+        ostd::task::scheduler::might_preempt();
+        assert!(!PEER_RAN.load(Ordering::Relaxed));
+        drop(lock);
+
+        // Even without a guard, a kernel IRQ must return to this task.
+        check_irq_stack();
+        assert!(Task::need_yield());
+        scheduling_tests::cancel_park();
+        assert!(!PEER_RAN.load(Ordering::Relaxed));
+        ostd::task::scheduler::might_preempt();
+        assert!(PEER_RAN.load(Ordering::Relaxed));
+        check_nested_irqs();
+        println!(
+            "SCHED-RESULT preempt masked_stolen_ns={} lock_stolen_ns={} handler_stolen_ns={} ticks={}",
+            masked_stolen_ns, lock_stolen_ns, handler_stolen_ns, ticks
+        );
+    })
+    .start();
+
+    reaper(scheduling_tests::check_completion);
 }
 
 // ---------------------------------------------------------------------------
@@ -952,6 +1299,7 @@ fn scenario_fair(tasks: usize, overstayer: bool) {
         kernel_task(100 + i, prio, Some(vcpu), || {
             while !past_deadline() {
                 burn_us(500);
+                ostd::task::scheduler::might_preempt();
             }
         })
         .start();
@@ -960,8 +1308,10 @@ fn scenario_fair(tasks: usize, overstayer: bool) {
     if overstayer {
         kernel_task(200, 0, Some(0), || {
             while !past_deadline() {
-                let _guard = disable_preempt();
+                let guard = disable_preempt();
                 burn_us(10_000);
+                drop(guard);
+                ostd::task::scheduler::might_preempt();
             }
         })
         .start();
@@ -1013,7 +1363,8 @@ fn percentiles(name: &str, samples: &mut [u64]) {
 fn scenario_perf() {
     let program = include_bytes!("../sched");
 
-    // (a) two kernel tasks yielding to each other on one virtual CPU.
+    // (a) Time a rotation on vCPU 0. While phase 0 lasts, task 33
+    // also yields at priority 1, so the usual order is 30 -> 31 -> 33 -> 30.
     kernel_task(30, 1, Some(0), || {
         let mut n = 0usize;
         while n < PERF_ROUNDS {
@@ -1036,10 +1387,8 @@ fn scenario_perf() {
     })
     .start();
 
-    // (b) wake-up-to-run latency, on the same virtual CPU and across. The wakers
-    //     are at the same level as the yield pair, so they wait for it to finish
-    //     rather than share its round robin, which would make its round trip mean
-    //     something else.
+    // (b) Task 32 blocks until a waker posts a timestamp. The remote
+    // waker can overwrite it if several notifications arrive before 32 runs.
     kernel_task(32, 0, Some(0), || {
         let mut n = 0usize;
         while n < 2 * PERF_ROUNDS && !past_deadline() {
@@ -1130,17 +1479,40 @@ fn scenario_perf() {
 // Scenario 5: the floating-point swap
 // ---------------------------------------------------------------------------
 
+// Exercise the same mutable view that rt_sigreturn uses.
+fn check_fpu_import() {
+    const MXCSR: usize = 24;
+    const XSTATE_BV: usize = 512;
+    const XCOMP_BV: usize = 520;
+    const RESERVED: usize = 528;
+
+    let initial = FpuContext::new();
+    let mut image = initial.clone();
+    assert!(image.is_valid());
+    image.as_bytes_mut()[MXCSR + 3] |= 0x80;
+    assert!(!image.is_valid());
+    assert!(initial.is_valid());
+
+    if initial.features().is_some() {
+        for (offset, value) in [(XSTATE_BV, 1u64 << 63), (XCOMP_BV, 1 << 63), (RESERVED, 1)] {
+            image.as_bytes_mut().copy_from_slice(initial.as_bytes());
+            image.as_bytes_mut()[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            assert!(!image.is_valid());
+        }
+    }
+}
+
 fn scenario_fpu() {
+    check_fpu_import();
     let program = include_bytes!("../sched");
     let vm_a = new_vm_space(program);
     let vm_b = new_vm_space(program);
 
     // Two tenant threads on the *same* virtual CPU, in two different address
     // spaces, each keeping four distinct values in xmm0..xmm3 across every trip
-    // through the kernel. The kernel proper swaps their FpuContexts around the
-    // task switch; if it did not, one would see the other's values.
-    user_task(50, 1, Some(0), vm_a, 0x1122_3344_5566_7788, u64::MAX).start();
-    user_task(51, 1, Some(0), vm_b, 0x99aa_bbcc_ddee_ff00, u64::MAX).start();
+    // through the kernel. Each tenant must recover its own floating-point state.
+    user_task(50, 1, Some(0), vm_a, ROLE_FPU_FULL, u64::MAX).start();
+    user_task(51, 1, Some(0), vm_b, ROLE_FPU_DEFERRED, u64::MAX).start();
 
     reaper(|| {
         let checkins = FPU_CHECKINS.load(Ordering::Relaxed);
@@ -1150,6 +1522,90 @@ fn scenario_fpu() {
             println!("SCHED-RESULT fpu OK checkins={}", checkins);
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 6: a syscall that resumes on a different carrier
+// ---------------------------------------------------------------------------
+
+static MIGRATION_OK: AtomicBool = AtomicBool::new(false);
+
+fn scenario_migrate() {
+    assert!(num_cpus() >= 2);
+    let vm = new_vm_space(include_bytes!("../sched"));
+    user_task(52, 0, None, vm, ROLE_MIGRATE, u64::MAX).start();
+    reaper(|| {
+        assert!(MIGRATION_OK.load(Ordering::Acquire));
+        println!("SCHED-RESULT migrate OK");
+    });
+}
+
+fn handle_migration(ctx: &mut UserContext, next_stage: &mut usize) -> bool {
+    assert_eq!(ctx.rax(), SYS_MIGRATE);
+    assert_eq!(ctx.rsi(), *next_stage);
+    match *next_stage {
+        MIGRATE_BLOCK => {
+            // Moving the owner and dropping an unrelated context must keep
+            // the running frame registered until the switch.
+            let mut running = core::mem::take(ctx);
+            drop(UserContext::default());
+            assert!(has_active_user_frame());
+            migrate_during_syscall(&mut running);
+            *ctx = running;
+            *next_stage = MIGRATE_SNAPSHOT;
+        }
+        MIGRATE_SNAPSHOT => {
+            assert_eq!(ctx.rdi(), 42);
+            assert_eq!(ctx.r10(), 43);
+            assert_eq!(ctx.r12(), 44);
+            let snapshot = ctx.snapshot();
+            let storage = core::ptr::from_ref(ctx.general_regs());
+            ctx.general_regs_mut().r10 = 0;
+            ctx.restore(snapshot);
+            assert_eq!(ctx.r10(), 43);
+            assert_eq!(core::ptr::from_ref(ctx.general_regs()), storage);
+            *next_stage = MIGRATE_REPLACE;
+        }
+        MIGRATE_REPLACE => {
+            // The lower-priority helper cannot run until this tenant yields.
+            static HELPER_RAN: AtomicBool = AtomicBool::new(false);
+            kernel_task(55, 1, Some(1), || {
+                HELPER_RAN.store(true, Ordering::Release);
+            })
+            .start();
+            assert!(has_active_user_frame());
+            *ctx = UserContext::default();
+            assert!(!has_active_user_frame());
+            assert!(!HELPER_RAN.load(Ordering::Acquire));
+            Task::yield_now();
+            assert!(HELPER_RAN.load(Ordering::Acquire));
+            assert_eq!(ctx.r12(), 0);
+            MIGRATION_OK.store(true, Ordering::Release);
+            return true;
+        }
+        _ => unreachable!(),
+    }
+    false
+}
+
+// The unpinned tenant follows its waker. The lower-priority local helper
+// can only start the remote waker after the tenant has actually parked.
+fn migrate_during_syscall(ctx: &mut UserContext) {
+    assert_eq!(CpuId::current_racy().as_usize(), 0);
+    ctx.set_r10(43);
+    let (waiter, waker) = Waiter::new_pair();
+    kernel_task(53, 1, Some(0), move || {
+        kernel_task(54, 2, Some(1), move || {
+            waker.wake_up();
+        })
+        .start();
+    })
+    .start();
+    waiter.wait();
+    assert_eq!(CpuId::current_racy().as_usize(), 1);
+    assert_eq!(ctx.r10(), 43);
+    assert_eq!(ctx.r12(), 44);
+    ctx.set_rax(42);
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,13 +1619,13 @@ where
     F: FnOnce() + Send + 'static,
 {
     kernel_task(999, (NR_LEVELS - 1) as u8, Some(0), move || {
-        while LIVE.load(Ordering::Relaxed) > 1 {
+        while LIVE.load(Ordering::Acquire) > 1 {
             if now_ms() > DEADLINE_MS.load(Ordering::Relaxed) + 4000 {
                 println!(
                     "SCHED: the reaper gave up waiting; {} task(s) still live",
                     LIVE.load(Ordering::Relaxed) - 1
                 );
-                break;
+                poweroff(ExitCode::Failure);
             }
             Task::yield_now();
         }

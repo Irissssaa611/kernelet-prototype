@@ -3,7 +3,7 @@
     "iptables": false,
     "ip-forward": false,
     "ip-masq": false,
-    "storage-driver": "vfs",
+    "storage-driver": "overlay2",
     "exec-opts": ["native.cgroupdriver=cgroupfs"],
     "runtimes": {
         "runkl": {"path": "/usr/bin/runkl"}

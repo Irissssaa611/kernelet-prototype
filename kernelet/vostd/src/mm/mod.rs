@@ -4,13 +4,13 @@
 
 pub(crate) mod backend;
 pub mod dma;
+#[path = "../../../../ostd/src/mm/fault/mod.rs"]
 pub mod fault;
 pub mod frame;
 pub mod heap;
 pub mod io;
 pub(crate) mod page_prop;
 pub(crate) mod page_table;
-pub(crate) mod rcu;
 pub mod tlb;
 pub mod vm_space;
 
@@ -18,10 +18,11 @@ use core::fmt::Debug;
 
 pub use self::{
     frame::{
+        Frame, FrameRef,
         allocator::FrameAllocOptions,
         segment::{Segment, USegment},
+        unique::UniqueFrame,
         untyped::{AnyUFrameMeta, UFrame},
-        Frame, FrameRef,
     },
     io::{
         Fallible, FallibleVmRead, FallibleVmWrite, Infallible, PodAtomic, PodOnce, VmIo, VmIoFill,
@@ -30,13 +31,17 @@ pub use self::{
     page_prop::{CachePolicy, PageFlags, PageProperty},
     vm_space::{Cursor, CursorMut, VmQueriedItem, VmSpace},
 };
-use crate::arch::mm::PagingConsts;
+use crate::arch::mm::{__memcpy_fallible as memcpy_from_kernel, PagingConsts};
 
 /// Virtual addresses.
 pub type Vaddr = usize;
 
-/// Physical addresses.
+/// Sandbox physical addresses, identical to their grant virtual addresses.
 pub type Paddr = usize;
+
+/// A physical address encoded in Linux's hardware page tables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HostPaddr(pub(crate) usize);
 
 /// The end of the user-space virtual address range, exclusive.
 pub const MAX_USERSPACE_VADDR: Vaddr = 0x0000_8000_0000_0000 - PAGE_SIZE;
@@ -78,13 +83,22 @@ pub type Daddr = usize;
 mod mem_obj;
 pub use mem_obj::{HasDaddr, HasPaddr, HasPaddrRange, HasSize, Split};
 
-/// Maps a physical address to the host's linear-map alias of it.
-///
-/// This is the only way the kernelet ever touches tenant memory: through the
-/// direct map, never through a user virtual address.
+/// Returns the virtual address of a byte in the grant.
 #[inline]
-pub(crate) fn paddr_to_vaddr(paddr: Paddr) -> usize {
-    crate::abi::linear_map_base() + paddr
+pub(crate) fn paddr_to_vaddr(paddr: Paddr) -> Vaddr {
+    paddr
+}
+
+/// Returns the sandbox address of a byte in a heap allocation.
+#[inline]
+pub(crate) fn vaddr_to_paddr(vaddr: Vaddr) -> Paddr {
+    vaddr
+}
+
+/// Reaches a host page through Linux's direct map.
+#[inline]
+pub(crate) fn host_paddr_to_vaddr(paddr: HostPaddr) -> Vaddr {
+    crate::abi::linear_map_base() + paddr.0
 }
 
 /// Canonical upper half on the x86-64 host.

@@ -55,12 +55,20 @@ impl ProcFileOps for MemInfoFileOps {
         let slab = crate::vm::mem_slab() / 1024;
         writeln!(printer, "Slab:\t{} kB", slab)?;
 
+        #[cfg(feature = "cvm_guest")]
+        writeln!(
+            printer,
+            "Unaccepted:\t{} kB",
+            ostd::mm::frame::load_total_unaccepted_bytes() / 1024
+        )?;
+
         // A sandbox has a fixed frame grant whose peak usage can be read from vOSTD.
         #[cfg(feature = "kernelet")]
         {
             let peak = crate::vm::mem_grant_peak_bytes();
             writeln!(printer, "KerneletGrantPeak:\t{} kB", peak / 1024)?;
         }
+
         Ok(printer.bytes_written())
     }
 }

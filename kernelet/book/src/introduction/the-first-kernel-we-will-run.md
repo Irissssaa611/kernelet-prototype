@@ -91,7 +91,7 @@ fn create_vm_space(program: &[u8]) -> VmSpace {
 
 Three framework ideas appear here.
 
-**Frames.** The kernel holds physical memory only through handles; a physical address gives it no way to touch the frames. `FrameAllocOptions::new().alloc_segment(n)` allocates `n` physically contiguous pages of RAM and returns a `Segment`, a handle to them. `write_bytes` copies the program into them. Iterating a `Segment` yields its frames one by one, and `.into()` turns each into an *untyped* frame, one holding plain bytes rather than a kernel object, the only kind a user mapping may hold.
+**Frames.** The kernel accesses physical memory through handles. `FrameAllocOptions::new().alloc_segment(n)` returns a `Segment` covering `n` consecutive pages in the kernel's physical address space. For a kernelet these are [sandbox addresses](../design/the-kernelet-abi.md#the-grant-and-the-direct-map). Linux can supply scattered host pages for the segment. `write_bytes` copies the program into the segment. Iteration yields its frames one by one, and `.into()` turns each into an *untyped* frame that holds plain bytes and can be mapped into user space.
 
 **The address space.** An address space, `VmSpace`, is edited only through a **cursor** over a range of virtual addresses. `VmSpace::new()` creates an empty one; on a machine, that is, when OSTD runs the hardware itself, that is a fresh page table. `cursor_mut` opens a cursor, and each `map` call puts one frame at the cursor's address, with the given permissions, and advances the cursor one page. `PageProperty::new_user` with `PageFlags::RWX` makes the pages readable, writable and executable from user mode. `CachePolicy::Writeback` makes them ordinary cached memory.
 
@@ -114,14 +114,16 @@ fn create_user_task(vm_space: Arc<VmSpace>) -> Arc<Task> {
             UserMode::new(user_ctx)
         };
 
-        loop {
-            let return_reason = user_mode.execute(&DummyUserHooks);
-            let user_context = user_mode.context_mut();
+        user_mode.loop_with_until(&DummyUserHooks, |_hooks, return_reason, user_context| {
+            // The CPU registers of the user space
+            // can be accessed and manipulated via
+            // the `UserContext` abstraction.
             if ReturnReason::UserSyscall == return_reason {
                 let vm_space = current.data().downcast_ref::<Arc<VmSpace>>().unwrap();
                 handle_syscall(user_context, vm_space);
             }
-        }
+            false
+        });
     }
 
     Arc::new(TaskOptions::new(user_task).data(vm_space).build().unwrap())
@@ -140,13 +142,11 @@ Inside the function, the task finds its address space again: `Task::current()` i
 
 A `UserContext` is a user program's register file. Its register part is the sixteen general registers, the instruction pointer and the flags, eighteen words; it also records which exception, if any, ended the last run.
 
-The task sets the instruction pointer and leaves the rest zero. Left zero, the flags would run the program with interrupts off, so `execute` sets the interrupt flag itself. The stack pointer stays zero, which is harmless because the program never uses a stack.
+The task sets the instruction pointer. vOSTD enables interrupts before entering user mode. The stack pointer can stay zero because the program never uses a stack.
 
-The loop calls `user_mode.execute(...)`, which **enters user mode** and returns each time the processor comes back into the kernel with something for the kernel to handle: a system call, or a CPU exception such as a page fault. Interrupts it handles itself; then, after giving the scheduler a chance to switch tasks, it goes back to user mode. `DummyUserHooks` is the empty set of hooks: it asks to be told of no other event, so `execute` returns for nothing else.
+The task calls `UserMode::loop_with_until` once. On each system call or exception the loop invokes the callback with the reason and a mutable reference to the saved registers. The callback handles system calls and returns `false` to resume the program. It ignores exceptions, so a faulting instruction would fault again. This program never faults.
 
-When `execute` returns, the kernel has the reason and the program's registers. The return value says what happened. The context now holds the program's registers as they were at that moment. The kernel reads and changes them through `context_mut()` before calling `execute` again. On an exception this loop ignores the reason and calls `execute` again, so a faulting program would fault forever; this one never faults.
-
-So a user program, to this kernel, is a function call that returns now and then. The code that serves the program, `user_task`, lives *inside* a loop, on a kernel stack, and its local variables survive every trip the program makes to user mode and back. Keep that picture: Linux does not share it.
+The loop handles interrupts internally unless the hooks report a pending kernel event. `DummyUserHooks` never reports one. The loop and the variables it borrows stay on the task's kernel stack across each trip to user mode.
 
 <div class="background">
 
@@ -158,11 +158,11 @@ So a user program, to this kernel, is a function call that returns now and then.
 sequenceDiagram
     participant K as kernel task (user_task)
     participant U as user program
-    K->>U: execute(): load the registers, enter user mode
-    U-->>K: syscall: execute() returns UserSyscall
+    K->>U: load the registers, enter user mode
+    U-->>K: syscall, invoke callback with UserSyscall
     K->>K: handle_syscall(context)
-    K->>U: execute() again, with the updated registers
-    U-->>K: syscall: execute() returns UserSyscall
+    K->>U: resume with the updated registers
+    U-->>K: syscall, invoke callback with UserSyscall
     K->>K: handle_syscall: exit
 ```
 
@@ -202,7 +202,7 @@ The handler dispatches on the system call number, which is in `rax` by Linux's c
 
 The kernel never dereferences a user address. For `write` it must read `buf_len` bytes of the *program's* memory at `buf_addr`, so it asks the address space for a **reader** over that range; `reader` refuses a range outside user space, and refuses an address space that is not the one active on this processor, which is why piece 1's `activate` matters. `read_fallible` copies through the reader into a kernel buffer, wrapped as a `VmWriter`.
 
-A bad buffer ends in a panic, never in a stray access. Under vOSTD an unmapped page makes `read_fallible` return an error rather than fault; the kernel then calls `unwrap` on it and panics. On a machine, OSTD turns the page fault into that error only if the kernel has registered a page-fault handler, which this one has not, so OSTD panics in its fault handler instead. A kernelet's panic, like `poweroff`, ends only its sandbox.
+This kernel registers no page-fault handler. On both OSTD and vOSTD, a fault delivered to OSTD for an unmapped buffer therefore causes a panic before OSTD consults its exception table. A kernel that registers a handler can decline the fault and let the exception table turn it into a copy error. A kernelet's panic, like `poweroff`, ends only its sandbox.
 
 **What it asks of the machine:** a safe way to copy from a user address, which may be bad; a console; and power-off.
 
@@ -213,19 +213,19 @@ Here is everything the hundred-line kernel needs, with what OSTD does on a machi
 | the kernel uses | on a machine, OSTD | inside Linux, vOSTD must |
 |---|---|---|
 | `#[ostd::main]` | boots, then calls `main` and yields to the first task | vOSTD's entry, which the endovisor calls, sets up and then calls the same generated `__ostd_main` (*The kernelet ABI*) |
-| `Arc`, `vec!` (the heap) | a heap in the machine's RAM | ask Linux for memory (*The kernelet ABI*) |
+| `Arc`, `vec!` (the heap) | a heap in the machine's RAM | allocate heap objects from pages of the sandbox's grant (*The kernelet ABI*) |
 | `unwrap`, `unimplemented!` (a panic) | prints and halts | print to the host and stop the sandbox (*The kernelet ABI*) |
-| `FrameAllocOptions`, `Segment`, `write_bytes` | allocates from the machine's RAM and writes through its own map of it | allocate from a grant of memory Linux hands it, and write through Linux's direct map, the range of kernel addresses through which all physical memory is reachable (*The kernelet ABI*) |
-| `VmSpace::new`, `cursor_mut`, `map` | writes a hardware page table the processor walks | ask Linux to put the page in a Linux page table (*Tenant memory on Linux's page tables*) |
+| `FrameAllocOptions`, `Segment`, `write_bytes` | allocates from the machine's RAM and writes through its own map of it | allocate frames from the same grant and write through its contiguous kernel mapping (*The kernelet ABI*) |
+| `VmSpace::new`, `cursor_mut`, `map` | writes a hardware page table the processor walks | write the leaf in a page table allocated by Linux (*Tenant memory on Linux's page tables*) |
 | `VmSpace::activate` | loads the page-table register | remember which address space this virtual CPU is in, and switch the carrier to its Linux address space (*Tenant memory on Linux's page tables*) |
 | `TaskOptions`, `Task::run`, `Task::current` | its own tasks, stacks and scheduler | OSTD's code, ported with small changes, on stacks the endovisor allocates for the kernelet's tasks (*Two stacks*; *Tasks and virtual CPUs*) |
-| `disable_preempt` | a per-processor count the scheduler checks | keep the count in the virtual CPU's record, and raise Linux's own preemption count while any guard is held (*Sharing a processor politely*) |
-| `UserMode::execute` | the processor's instruction for entering user mode, and its trap handlers | a carrier, a Linux task that enters user mode on the kernelet's behalf, with a patch to Linux that routes the system call back (*Carrier hooks* through *Into user mode and back*) |
-| `VmSpace::reader`, `read_fallible` | reads the user address; a fault goes to the trap handler, which needs a page-fault handler the kernel registers (this one registers none, so it panics) | walk the page table itself and copy through Linux's direct map (*What vOSTD adds on top*) |
+| `disable_preempt` | a per-processor count the scheduler checks | keep the count in the virtual CPU's record so only guest task switches are blocked (*Sharing a processor politely*) |
+| `UserMode::loop_with_until` | the processor's instruction for entering user mode, and its trap handlers | a carrier, a Linux task that enters user mode on the kernelet's behalf, with a patch to Linux that routes the system call back (*Carrier hooks* through *Into user mode and back*) |
+| `VmSpace::reader`, `read_fallible` | reads the user address; a fault goes to the trap handler, which needs a page-fault handler the kernel registers (this one registers none, so it panics) | copy directly through the active user address in vOSTD (*What vOSTD adds on top*) |
 | `println!`, `poweroff` | the serial port; QEMU's exit port, or a halt | two calls into the host (*The kernelet ABI*) |
 
 <div class="recap">
 
-**Recap.** The hundred-line kernel allocates frames, builds an address space with a cursor, creates a task, and in that task loops over `execute`, which enters user mode and returns on each system call. It copies the program's buffer through a fallible reader rather than touching the address. The table above is the contract that vOSTD and the endovisor must fulfill. The rest of the book fulfills it, chapter by chapter.
+**Recap.** The hundred-line kernel allocates frames, builds an address space with a cursor, creates a task, and runs a user-mode loop that invokes a callback on each system call. It copies the program's buffer through a fallible reader rather than touching the address. The table above is the contract that vOSTD and the endovisor must fulfill. The rest of the book fulfills it, chapter by chapter.
 
 </div>

@@ -3,13 +3,30 @@
 //! Tests for the kernel slab allocation counter.
 
 use alloc::vec::Vec;
+use core::alloc::Layout;
 
 use ostd::{
-    mm::{PAGE_SIZE, heap::HeapSlot},
+    mm::{
+        PAGE_SIZE,
+        heap::{GlobalHeapAllocator, HeapSlot},
+    },
     prelude::ktest,
 };
 
-use crate::slab_cache::SlabCache;
+use crate::{HeapAllocator, slab_cache::SlabCache, type_from_layout};
+
+#[ktest]
+fn large_slot_layout_boundaries() {
+    let layout = Layout::from_size_align(1, PAGE_SIZE).unwrap();
+    let slot = HeapAllocator.alloc(layout).unwrap();
+    assert_eq!(slot.size(), PAGE_SIZE);
+    assert!(slot.as_ptr().addr().is_multiple_of(PAGE_SIZE));
+    HeapAllocator.dealloc(slot).unwrap();
+
+    let too_large = Layout::from_size_align(isize::MAX as usize, 1).unwrap();
+    assert!(type_from_layout(too_large).is_none());
+    assert!(HeapAllocator.alloc(too_large).is_err());
+}
 
 /// Allocating enough slots forces new slabs, increasing the counter by at
 /// least one page each, and freeing them releases some slabs back.

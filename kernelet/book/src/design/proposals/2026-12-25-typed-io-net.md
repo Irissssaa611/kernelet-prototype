@@ -6,6 +6,8 @@
 - Affected chapters: [TypedIO](2026-11-08-typed-io.md), [vOSTD](../what-vostd-adds-on-top.md) and [stopping a kernelet](../stopping-a-kernelet.md)
 - Implementation or experiments: We reviewed the Asterinas network stack and VirtIO-net driver. Kernel tests and performance measurements are still pending.
 
+> This draft predates the current [TypedIO implementation](../../typedio/README.md). Its queue and buffer examples use the earlier proposed interfaces.
+
 ## Summary
 
 We propose TypedIO-net, a virtual Ethernet device for Asterinas running inside a kernelet. Once the network is configured, clients on the Linux host can use ordinary TCP sockets to access services in the kernelet. Applications continue to use IP addresses and ports as before. Each endpoint's network stack manages its side of the connection.
@@ -312,7 +314,7 @@ pub struct LinkStatus {
 
 **The frontend reserves one RX submission credit for `WatchLink`.** After retrieving a `Down` reply, the frontend must submit another watch. If new frame requests take every available slot first, the frontend may have to wait for a frame before it can submit the watch. Without incoming traffic, it could miss the recovery indefinitely.
 
-The frontend reads the granted depth `D` from [`Queue::depth()`](../../typedio/vostd/device-and-queue.md). If `D` is less than 2, the frontend leaves the device disabled because the queue cannot accept a frame request and a watch at the same time. Otherwise, it reserves one entry in its pending request table for the watch and uses the remaining `D - 1` entries for frame requests. All vCPUs claim free entries under the same lock before calling `try_submit()`. The frontend releases the entry if submission fails or when it retrieves the completion. If a watch submission returns `WouldBlock`, the frontend retries on `CAPACITY_AVAILABLE`.
+The frontend reads the granted depth `D` from `Queue::depth()`. If `D` is less than 2, the frontend leaves the device disabled because the queue cannot accept a frame request and a watch at the same time. Otherwise, it reserves one entry in its pending request table for the watch and uses the remaining `D - 1` entries for frame requests. All vCPUs claim free entries under the same lock before calling `try_submit()`. The frontend releases the entry if submission fails or when it retrieves the completion. If a watch submission returns `WouldBlock`, the frontend retries on `CAPACITY_AVAILABLE`.
 
 When the next watch arrives, the backend checks whether the link is still `Down` before registering the watch. If the link recovers between those steps, the recovery handler could find no pending request, leaving the new watch waiting indefinitely. The backend therefore uses the same lock for state updates, comparisons and watch registration. After registering a watch, it rechecks cancellation and device removal under the lock. A state change, cancellation and removal may race. Only the handler that removes the request under the lock may complete it. It releases the lock before doing so. Each request therefore completes exactly once.
 

@@ -25,10 +25,12 @@
 #include <linux/mutex.h>
 #include <linux/preempt.h>
 #include <linux/refcount.h>
+#include <linux/rbtree.h>
 #include <linux/rwsem.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/wait.h>
+#include <asm/ptrace.h>
 
 #include "uapi/endovisor.h"
 
@@ -36,39 +38,41 @@
 /* The image ABI. Mirrors vostd/src/abi.rs; keep the two in step.     */
 /* ------------------------------------------------------------------ */
 
-#define KLET_ABI_VERSION 9ULL
+#define KLET_CPU_LOCAL_MAX (1UL << 20)
+#define KLET_IRQ_EXPLICIT BIT(31)
+#define KLET_GUARD_COUNT_MASK GENMASK(30, 0)
+#define KLET_GRANT_KIND_MASK BIT_ULL(0)
+#define KLET_GRANT_STEP (KLET_GRANT_KIND_MASK << 1)
+
+enum klet_grant_kind {
+	KLET_GRANT_GUARD = 0,
+	KLET_GRANT_DISPATCH = 1,
+};
+
 #define KLET_BOOT_STABLE_TSC BIT(0)
 #define KLET_BOOT_FOUR_LEVEL_PT BIT(1)
-#define KLET_BOOT_AGENT_XFER BIT(2)
+#define KLET_BOOT_FLUSH_CURRENT BIT(3)
+#define KLET_BOOT_IRQ_STACK BIT(4)
+#define KLET_BOOT_DEFER_TLS BIT(5)
+#define KLET_BOOT_NO_PKU BIT(6)
+#define KLET_BOOT_SYSCALL_FRAME BIT(7)
+#define KLET_BOOT_FIXED_GRANT BIT(8)
+#define KLET_BOOT_DIRECT_FPU BIT(14)
+#define KLET_BOOT_BALLOON BIT(15)
+#define KLET_BOOT_NO_VMA BIT(16)
+#define KLET_BOOT_KERNEL_PAGE_FAULT BIT(18)
+#define KLET_BOOT_TYPED_IO BIT(19)
 #define KLET_BOOT_PLATFORM_REQUIREMENTS \
-	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT)
+	(KLET_BOOT_STABLE_TSC | KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_NO_PKU)
 
-/* Errors of the vm_* services, returned negated. */
-#define KLET_INVALID \
-	1 /* an address outside the area, a bad argument, a space not this kernelet's, an entry already present */
-#define KLET_NOT_OWNED 2 /* a frame outside the grant */
-#define KLET_LIMIT 3 /* the configured maximum of spaces */
-#define KLET_NOMEM 5 /* vm_create: Linux could not allocate the address space */
-#define KLET_STATE \
-	6 /* vm_wait with the vCPU's interrupts off: the sleeping contract */
-/* KLET_LIMIT is also a vm_map whose page-table page Linux could not allocate. */
+// Only `vm_flush` accepts this in place of a space id.
+#define KLET_SPACE_CURRENT U64_MAX
 
-/*
- * What crosses for a protection: three bits and a cache policy. The endovisor
- * builds Linux's pgprot_t from its own constants; a kernelet never supplies
- * raw page-table bits.
- */
-#define KLET_PROT_READ (1u << 0)
-#define KLET_PROT_WRITE (1u << 1)
-#define KLET_PROT_EXEC (1u << 2)
-#define KLET_PROT_CACHE_SHIFT 4 /* 3 bits; only 0, write-back, is accepted */
-#define KLET_PROT_CACHE_MASK (7u << KLET_PROT_CACHE_SHIFT)
-#define KLET_PROT_LARGE (1u << 8) /* a 2 MiB page: refused in this version */
-/* Test hook, honoured only with klet_test_hooks=1: sleep inside vm_map. */
-#define KLET_PROT_TEST_SLEEP (1u << 31)
-#define KLET_PROT_VALID                                      \
-	(KLET_PROT_READ | KLET_PROT_WRITE | KLET_PROT_EXEC | \
-	 KLET_PROT_CACHE_MASK | KLET_PROT_LARGE | KLET_PROT_TEST_SLEEP)
+// Memory services return these errors negated.
+#define KLET_INVALID 1
+#define KLET_LIMIT 3
+#define KLET_NOMEM 5
+#define KLET_STATE 6
 
 /* How many address spaces one kernelet may have at once. */
 #define KLET_MAX_SPACES 4096
@@ -88,50 +92,60 @@ struct klet_space_rec {
 	u64 lock[KLET_SPACE_LOCK_WORDS];
 };
 
-/*
- * Counters of the memory paths, shared read-only with the kernelet so that a
- * test kernel can take deltas around a test. Instrumentation for the tests, no
- * part of the design: a kernel proper never needs them.
- */
+// vOSTD counts leaf edits and unmap batches.
+// The endovisor counts faults and remaining services.
 struct klet_mem_stats {
-	atomic64_t faults; /* calls of the area's ->fault */
-	atomic64_t mkwrites; /* calls of the area's ->pfn_mkwrite */
+	atomic64_t faults;
+	atomic64_t mkwrites; // Write protection faults
 	atomic64_t reported; /* of those, recorded as a tenant exception */
-	atomic64_t kernel_faults; /* kernel-mode accesses, answered SIGBUS */
-	atomic64_t maps; /* vm_map calls */
-	atomic64_t unmaps; /* vm_unmap calls */
+	atomic64_t kernel_faults;
+	atomic64_t maps;
+	atomic64_t unmaps;
 	atomic64_t unmapped; /* entries cleared by them */
-	atomic64_t protects; /* vm_protect calls */
-	atomic64_t protected_; /* entries rewritten by them */
+	atomic64_t protects;
 	atomic64_t flushes; /* vm_flush calls over a range */
 	atomic64_t flush_alls; /* vm_flush calls for everything */
 	atomic64_t waits; /* vm_wait calls */
 	atomic64_t wait_sleeps; /* of those, ones that slept */
 	atomic64_t wakes; /* vm_wake calls */
 	atomic64_t spaces; /* spaces created */
-	atomic64_t
-		lifted; /* vm_* entered with the kernelet's mirror raised, lifted */
 };
+
+// The grant begins with one slot per 4 KiB page, including the array itself.
+// Only the endovisor writes `page`. vOSTD owns the remaining bytes.
+struct klet_meta_slot {
+	u8 storage[40];
+	u32 ref_count;
+	u8 vostd[12];
+	struct page *page;
+};
+
+static_assert(sizeof(struct klet_meta_slot) == 64);
+static_assert(offsetof(struct klet_meta_slot, page) == 56);
+
+// A permanent slot for every page, including the metadata pages themselves.
+static inline unsigned long klet_grant_meta_pages(u64 max_bytes)
+{
+	unsigned long pages = max_bytes >> PAGE_SHIFT;
+
+	return DIV_ROUND_UP(pages * sizeof(struct klet_meta_slot), PAGE_SIZE);
+}
 
 struct klet_boot_args {
 	u64 abi_version;
-	u64 grant_pages_ptr;
-	u64 grant_len;
+	u64 grant_base;
+	u64 grant_initial_bytes;
+	u64 vmemmap_base;
+	u64 sizeof_struct_page;
 	u64 linear_map_base;
 	u64 nr_vcpus;
-	/*
-	 * How vOSTD finds its own vCPU record, and mirrors its guard depth into
-	 * Linux's preemption count, without calling a service: two dependent
-	 * loads from gs: and one instruction.
-	 */
-	u64 gs_current_task;
-	u64 gs_preempt_count;
-	u64 task_hooks_off;
-	u64 hooks_vrec_off;
+	// Linux GS displacement of the pointer to the running vCPU record.
+	u64 gs_vrec;
 	u64 fpu_area_size;
-	u64 fpu_area_align;
+	u64 fpu_mask;
+	u32 mxcsr_mask;
+	u32 fxsave_leak;
 	u64 tsc_khz;
-	u64 mirror_preempt;
 	/* The sandbox's command line, from KLET_CREATE. */
 	u64 cmdline_ptr;
 	u64 cmdline_len;
@@ -143,115 +157,111 @@ struct klet_boot_args {
 	u64 nr_space_recs;
 	u64 mem_stats; /* struct klet_mem_stats */
 	u64 pgtable_levels; /* 4, or 5 under LA57: what vOSTD's walk must follow */
+	u64 leaf_mask; // Read-only executable user PTE flags, including _PAGE_SPECIAL.
 	u64 initramfs_ptr, initramfs_len;
 	u64 realtime_ns, realtime_tsc;
 	u8 rng_seed[32];
+	u64 grant_max_bytes;
+	u64 balloon_shared;
+	u64 pte_pfn_mask; // Host physical address bits in a PTE (excludes memory encryption bits).
+	u64 typed_io_irq_lines; // Four atomic u64 pending-line words, aligned to 64 bytes.
 };
 
-/* The eighteen general registers, in the order vOSTD's GeneralRegs has them. */
+// The first fifteen words of x86-64 pt_regs, in the same order.
+struct klet_general_regs {
+	u64 r15, r14, r13, r12, bp, bx, r11, r10, r9, r8;
+	u64 ax, cx, dx, si, di;
+};
+
+// The remaining fields of the saved frame follow OSTD's TrapFrame.
 struct klet_user_ctx {
-	u64 rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp;
-	u64 r8, r9, r10, r11, r12, r13, r14, r15;
-	u64 rip, rflags;
-	u64 trap_num;
-	u64 error_code;
+	struct klet_general_regs general;
+	u64 trap_num, error_code;
+	u64 rip, cs, rflags, rsp, ss;
+	// Points at `general` or the common register prefix of the carrier's `pt_regs`.
+	struct klet_general_regs *gp_regs;
 	u64 fault_addr;
 	u64 fs_base, gs_base;
 	u16 fsindex, gsindex;
-	u32 pkru;
+} __aligned(16);
+
+// The carrier owns this snapshot until the guest restores `irq_off`.
+struct klet_upcall {
+	u64 ip, flags;
+	u64 addr, error_code, sp;
+	u32 irq_off;
+	u16 cs, ss;
+	u32 vector; // Zero for an asynchronous interrupt.
 };
 
-/*
- * One virtual CPU's record: written by both sides.
- *
- * `preempt_info` is OSTD's preemption word. Bits 0..30 are the guard depth and
- * bit 31 is `!need_preempt`. While the depth is non-zero or `irq_off` is set,
- * vOSTD has raised Linux's own per-processor preemption count by exactly one
- * (the mirror), however deep it nests. vOSTD updates the word with single
- * read-modify-write instructions; the endovisor only reads
- * it, and only to decide whether to deliver a virtual interrupt now or leave it
- * pending. It is never trusted for anything that must be right — in particular
- * un-mirroring measures Linux's own count instead.
- */
+// Shared between the carrier and its guest virtual CPU.
 struct klet_vcpu_rec {
 	u32 vcpu_id;
 	u32 nr_vcpus;
-	atomic_t pending;
-	/*
-	 * OSTD's preemption word: the guard count in bits 0..30, `!need_preempt` in
-	 * bit 31. A guard does *not* mask this vCPU's interrupts, exactly as a
-	 * preemption guard on bare metal does not mask the processor's.
-	 */
+	u32 dispatch; // One active batch of virtual interrupt handlers.
+	// Only the low 31 bits request an extension. vOSTD owns this word.
 	u32 preempt_info;
-	/*
-	 * The virtual interrupt flag, inverted. vOSTD sets it for a critical
-	 * section; the endovisor sets it at the moment it redirects into the upcall
-	 * stub, which is what hardware does to IF; the stub clears it at the end, as
-	 * iret would. It starts at 1, as a processor comes out of reset with IF
-	 * clear, and vOSTD clears it once it can take a virtual interrupt.
-	 */
+	// Bit 31 masks delivery explicitly. Bits 0..30 count guest IRQ guards.
+	// The vCPU starts masked until vOSTD is ready to handle interrupts.
 	u32 irq_off;
-	/*
-	 * Non-zero exactly while Linux's per-processor preemption count includes the
-	 * kernelet's one. Not the same as "critical": the kernelet sets it after the
-	 * count goes up and clears it before the count comes down, so this — and not
-	 * the guard count — is what says whether an involuntary deschedule was a
-	 * failure of the mirror or happened in a window the kernelet was already
-	 * leaving.
-	 */
-	u32 mirrored;
-	u64 virq_ip;
+	// 1 while the carrier owns both bases. The guest clears it on import.
+	u32 tls_live;
+	struct klet_upcall *upcall;
 	/*
 	 * The address space this vCPU has activated: a space id, 0 for none.
-	 * Written by vm_activate, read on the way to user mode to know which
-	 * Linux address space the carrier must adopt.
+	 * Published by vm_activate after the carrier switches to that mm.
+	 * Checked again on the way to user mode.
 	 */
 	u64 space;
-	/*
-	 * The low bound of the kernelet stack the current OSTD task is on, written
-	 * by vOSTD at every task switch. The endovisor refuses to deliver an upcall
-	 * unless there is room below the interrupted rsp for Linux's own reserve
-	 * and the upcall frame, because the upcall is pushed on *that* stack.
-	 */
+	// Lower bound of the interrupted stack. vOSTD publishes it on task switch.
+	// The asynchronous entry saves registers here before switching stacks.
 	u64 stack_limit;
-	/* How long the host has kept this vCPU off a processor while it was
-	 * running kernelet code. Written by the endovisor, read by the kernelet. */
-	u64 stolen_ns;
+	u64 grant; // Zero if inactive. Bit 0 selects dispatch (1) or guard (0).
+	u64 last_irq_mask; // Guest diagnostic, opaque to the host.
+	// Keep remote writes off the cache line containing both local counters.
+	atomic_t pending __aligned(64);
 	/* Timer samples since the guest last consumed them, split by interrupted mode. */
 	atomic64_t kernel_ticks;
 	atomic64_t user_ticks;
+	/* How long the host has kept this vCPU off a processor while it was
+	 * running kernelet code. Written by the endovisor, read by the kernelet. */
+	u64 stolen_ns;
+	// Immutable for the lifetime of the carrier. The first task switch
+	// leaves the bootstrap stack available for interrupt callbacks.
+	u64 irq_stack_top;
+	u64 irq_stack_size;
+	u64 task_stack_size;
+	// Second half of the TLS snapshot returned by tls_base().
+	u64 tls_gs;
 };
 
-/*
- * How much of a kernelet stack must be left below the interrupted instruction
- * for an upcall to be delivered there: 16 KiB for Linux's own use on this task
- * (a hard interrupt taken on top of the kernelet stack) and 16 KiB for the
- * upcall's own frames.
- */
-#define KLET_UPCALL_HEADROOM (32 * 1024)
-
-#define KLET_PREEMPT_GUARD_MASK 0x7fffffffu
+// Linux interrupt entry and return can use the interrupted stack.
+// Allow space for the register save and the call into the stack switch.
+// Until the first task switch, callbacks also run on the interrupted stack.
+#define KLET_UPCALL_HEADROOM (THREAD_SIZE + 1024)
+#define KLET_BOOT_UPCALL_HEADROOM (THREAD_SIZE + 16 * 1024)
 
 /* Virtual interrupt lines. */
 #define KLET_VIRQ_TICK (1u << 0)
 #define KLET_VIRQ_KICK (1u << 1)
-/* The summary bit for device lines. No device currently raises it. */
+// The summary bit for device lines.
+// TypedIO queues and byte pipes raise it when an armed request is satisfied.
 #define KLET_VIRQ_LINES (1u << 2)
 #define KLET_VIRQ_CONSOLE (1u << 3)
+#define KLET_VIRQ_BALLOON (1u << 4)
 
 struct klet_services {
 	u64 abi_version;
 	void (*log_write)(const char *ptr, u64 len);
-	void *(*mem_alloc)(u64 size, u64 align);
-	void (*mem_free)(void *ptr, u64 size, u64 align);
-	u64 (*user_run)(struct klet_user_ctx *ctx);
+	// Jump with the context in RDI and the guest continuation in RSI.
+	void (*user_run)(void);
 	/* Tenant memory: a VmSpace is a Linux address space (space.c). */
 	s64 (*vm_create)(void);
 	s64 (*vm_destroy)(u64 space);
 	s64 (*vm_activate)(u64 space);
-	s64 (*vm_map)(u64 space, u64 va, u64 paddr, u32 prot);
-	s64 (*vm_unmap)(u64 space, u64 va, u64 len);
-	s64 (*vm_protect)(u64 space, u64 va, u32 prot);
+	// `test_sleep` is 0 or 1; 1 sleeps `klet_test_sleep_ms` when `klet_test_hooks=1`.
+	s64 (*vm_alloc_page_tables)(u64 space, u64 va, u64 test_sleep);
+	s64 (*vm_free_empty_page_tables)(u64 space, u64 start, u64 end);
 	s64 (*vm_flush)(u64 space, u64 va, u64 len);
 	s64 (*vm_wait)(u64 space, u32 stripe, u64 expected);
 	s64 (*vm_wake)(u64 space, u32 stripe);
@@ -260,17 +270,21 @@ struct klet_services {
 	void (*vcpu_boot)(u64 id);
 	void (*vcpu_kick)(u64 id);
 	void (*vcpu_idle)(u64 deadline_ns);
-	void (*vcpu_yield)(void);
 	void (*vcpu_on_spin)(void);
-	void (*fpu_save)(void *area, u64 len);
-	void (*fpu_load)(const void *area, u64 len);
 	void (*stop)(u64 code);
 	/* The console, what the kernel proper prints; log_write is vOSTD's log. */
 	void (*console_write)(const char *ptr, u64 len);
 	// Returns the next input byte, or `-EAGAIN` if the queue is empty.
 	s64 (*console_read_byte)(void);
-	s64 (*agent_xfer)(u64 channel, u64 send, void *buf, u64 size);
+	void (*slice_yield)(u64 grant);
+	u64 (*tls_base)(void);
+	s64 (*mem_assign)(const struct kernelet_range *ranges, u64 nr);
+	s64 (*mem_reclaim)(void);
+	s64 (*typed_io)(u64 op, u64 a0, u64 a1, u64 a2, u64 a3);
 };
+
+static_assert(offsetof(struct klet_boot_args, typed_io_irq_lines) == 256);
+static_assert(offsetof(struct klet_services, typed_io) == 192);
 
 struct klet_entry_table {
 	u64 abi_version;
@@ -281,6 +295,7 @@ struct klet_entry_table {
 	void (*virq_entry)(void);
 	u32 max_vcpus;
 	u32 boot_requirements;
+	const void *cpu_local_start, *cpu_local_end;
 };
 
 /* Return values of the user_run service. */
@@ -318,15 +333,13 @@ struct klet_exec_head {
 /* Each of the console and log rings. */
 #define KLET_OUT_RING (64 * 1024)
 
-/*
- * Every kernelet stack is this big, and they all come from one per-sandbox pool
- * that is never given back to vmalloc until the sandbox is destroyed. A kernel
- * that forks and exits churns task stacks, and vfree() of a vmalloc area costs
- * the whole machine a lazy-purge TLB flush eventually; a pool costs the sandbox
- * a few megabytes of address space and the machine nothing. The kernelet's build
- * is told the same number through OSTD_TASK_STACK_SIZE_IN_PAGES.
- */
-#define KLET_STACK_SIZE (256 * 1024)
+// Task stacks have room for guest frames and Linux interrupt entry/exit.
+// Booting the kernel needs more space. After the first switch this same
+// allocation serves all IRQ callbacks on the vCPU.
+#define KLET_TASK_STACK_SIZE (2 * THREAD_SIZE)
+#define KLET_VCPU_STACK_SIZE (64 * 1024)
+static_assert(KLET_TASK_STACK_SIZE > KLET_UPCALL_HEADROOM);
+static_assert(KLET_VCPU_STACK_SIZE > KLET_BOOT_UPCALL_HEADROOM);
 
 /*
  * The bound on the pool is the sandbox's max_tasks (KLET_CREATE) plus one
@@ -335,14 +348,13 @@ struct klet_exec_head {
  * end from taking more.
  */
 
-/* The lowest address of a space's area: the tree's VMAR_LOWEST_ADDR, 64 KiB. */
+// Asterinas reserves the first 64 KiB of user space.
 #define KLET_WINDOW_START 0x10000UL
 
 /* The eviction sweep's period. */
 #define KLET_SWEEP_INTERVAL_NS (1000 * 1000)
 
-/* The per-processor watch timer's period: the tick, the preemption point for a
- * kernelet that has none, and the virtual-interrupt delivery point. */
+// Period of the guest timer interrupt.
 #define KLET_WATCH_INTERVAL_NS (1000 * 1000)
 
 /* An idle vCPU with no deadline of its own sleeps to the next tick. */
@@ -360,22 +372,13 @@ enum klet_cstate {
 
 struct klet_inst;
 
-/*
- * One address space of the kernelet's (a vOSTD VmSpace): a Linux mm from
- * kernelet_mm_alloc(), a file with an inode of its own, and the one PFN-mapped
- * area over the whole user range. The mm's page table *is* the tenant
- * process's page table.
- */
+// The endovisor pins this VMA-free address space until all walkers stop.
 struct klet_space {
 	struct klet_inst *inst;
 	unsigned int id; /* slot + 1; 0 is "no space" */
 	bool live;
 	bool dying;
-	struct mm_struct
-		*mm; /* the endovisor's mm_users reference, until vm_destroy */
-	struct file *file; /* the endovisor's reference */
-	unsigned long start,
-		end; /* the area; found with vma_lookup() on every use */
+	struct mm_struct *mm;
 	/* Service calls in flight: vm_destroy waits for them. */
 	atomic_t users;
 	/* The range lock's slow path: carriers waiting for a lock word. */
@@ -390,12 +393,8 @@ struct klet_tls {
 };
 
 struct klet_carrier {
-	/* Must be first: the published hooks->vrec offset assumes nothing, but
-	 * keeping the hooks first makes the two offsets easy to read. */
 	struct carrier_event_hooks hooks;
-	/* The shared record. Its offset from `hooks` is in the boot arguments. */
-	struct klet_vcpu_rec vrec;
-
+	void *allocation; // Original pointer, before any alignment padding.
 	struct klet_inst *inst; /* a reference, for as long as the record lives */
 	struct task_struct *task;
 	enum klet_cstate state;
@@ -405,39 +404,23 @@ struct klet_carrier {
 	void *stack;
 	void *coro_sp;
 	void *linux_sp;
-	u64 run_ret;
 	struct klet_user_ctx *ctx;
 	struct klet_tls host_tls;
-	u32 host_pkru;
+	bool guest_tls_installed;
+	bool can_defer_tls;
+	// Zero forces full validation on the next flat return.
+	u64 adopted_epoch;
 
 	/*
 	 * How deep the carrier is inside host services. Zero means the kernelet
 	 * is running its own code on its own stack, which is the only state in
-	 * which the watch timer may hijack its instruction pointer.
+	 * which the return hook may redirect its instruction pointer.
 	 */
 	int depth;
 
 	/*
-	 * The mirror. `pc_base` is Linux's preempt_count() as it was when this
-	 * carrier last entered kernelet code; `excess` is how much above that the
-	 * kernelet had raised it when the carrier last left, which is what has to
-	 * go back on the way in. Measuring Linux's own count is deliberate: the
-	 * kernelet writes `masked`, and nothing the kernelet writes may decide how
-	 * much the endovisor subtracts from Linux's state.
-	 */
-	int pc_base;
-	int excess;
-	/*
-	 * Linux's count as klet_mirror_out found it when it was neither pc_base
-	 * nor pc_base + 1, or -1. klet_mirror_out may run on a kernelet stack, where
-	 * no Linux function may be called, so the warning is printed by klet_enter
-	 * once the carrier is back on its Linux stack.
-	 */
-	int mirror_fault_pc;
-
-	/*
 	 * Set on the Linux stack when a fatal signal is found pending on the
-	 * carrier, in a service (klet_svc_body) or by the watch timer in kernelet
+	 * carrier, in a service (klet_svc_body) or on interrupt return to kernelet
 	 * code: the carrier must not go back into the kernelet, but leave it for
 	 * good and die, so that a SIGKILL ends the sandbox wherever the carrier
 	 * was. `killed_in` says which, for the log.
@@ -453,21 +436,15 @@ struct klet_carrier {
 	u64 off_cpu_ns;
 	/* Rate limit for vcpu_on_spin: at most once per tick. */
 	unsigned long last_on_spin;
-	/* When the first of two strikes was recorded. */
-	u64 strike1_ns;
-	/* Where fpu_save writes and fpu_load reads: never the kernelet's buffer. */
-	void *fpu_stage;
 
 	/* address spaces */
 	struct mm_struct *blank_mm; /* the carrier's own, empty one */
-	struct mm_struct *cur_mm; /* whatever it has adopted */
+	// Adopted slot for the active space, without a reference.
+	struct klet_space *user_space;
 
-	/*
-	 * pt_regs hold the tenant's live registers, because ctx was applied to
-	 * them and the tenant has run since. Only then may the resume hook take a
-	 * snapshot of them into ctx before entering the kernelet for an exception
-	 * or an event.
-	 */
+	// The resume hook may snapshot `pt_regs` when this is set in `KLET_USER`.
+	// A flat syscall borrows the frame while in `KLET_RUNNING`
+	// and restores it before Linux can resume user mode.
 	bool user_live;
 
 	/* a pending exception to report through user_run */
@@ -476,40 +453,41 @@ struct klet_carrier {
 	u64 exc_error;
 	u64 exc_addr;
 
-	/* the eviction sweep set our instruction pointer to the exit stub */
+	// A stop or fatal signal redirected this carrier to the exit stub.
 	bool evicted;
-
-	/* where the yield stub has to put us back */
-	unsigned long yield_ip;
 
 	/* the boot handshake for a vCPU other than 0, and where this carrier
 	 * sleeps: waiting to be booted, and waiting in vcpu_idle */
 	bool boot_requested;
 	wait_queue_head_t idle_wq;
 
-	/*
-	 * Set by the watch timer when it redirects into the yield stub because a
-	 * critical section kept the processor past its second strike (strike1_ns
-	 * above), so that the yield is counted as a forced one.
-	 */
-	bool forced;
-
-#ifdef CONFIG_PREEMPT_NOTIFIERS
 	struct preempt_notifier pnotifier;
 	bool pnotifier_on;
-#endif
+
+	// Only the host can issue or retire a grant. Its timer is CPU local.
+	bool slice_used;
+	u64 slice_id;
+	u64 slice_deadline_ns;
 
 	refcount_t refs;
 	struct list_head link;
+
+	struct klet_upcall upcall;
+
+	// The guest locates each cell relative to the record, independent of
+	// the size of the host-only prefix.
+	struct klet_vcpu_rec vrec;
+	u8 cpu_local[] __aligned(64);
 };
 
-/* What the log says about the first few forced yields of a sandbox. */
-#define KLET_FORCED_RECORDS 3
-struct klet_forced_rec {
-	int vcpu, pid, cpu;
-	unsigned long ip;
-	u32 guards, irq_off;
-};
+static_assert(offsetof(struct klet_vcpu_rec, grant) == 48);
+static_assert(offsetof(struct klet_vcpu_rec, pending) == 64);
+static_assert(offsetof(struct klet_vcpu_rec, irq_stack_top) == 96);
+static_assert(sizeof(struct klet_upcall) == 56);
+static_assert(sizeof(struct klet_vcpu_rec) == 128);
+static_assert(offsetof(struct klet_carrier, cpu_local) -
+		      offsetof(struct klet_carrier, vrec) ==
+	      sizeof(struct klet_vcpu_rec));
 
 /*
  * Counters, per sandbox, and added into the module's totals (klet_totals) when
@@ -519,22 +497,19 @@ struct klet_forced_rec {
 struct klet_counters {
 	atomic_t evictions;
 	atomic_t ticks;
-	atomic_t watch_fires; /* requested firings of the watch timer (kicks) */
-	atomic_t kick_ipis; /* kick IPIs that found their carrier running */
-	atomic_t fires_redirected; /* requested firings that delivered an upcall */
-	atomic_t fires_elsewhere; /* ... that found user mode, a service or Linux code */
-	atomic_t fires_masked; /* ... that found a critical section */
+	atomic_t return_rescheds;
+	atomic_t guard_grants;
+	atomic_t irq_grants;
+	atomic_t guard_returns;
+	atomic_t irq_returns;
+	atomic_t service_ends;
+	atomic_t expiries;
+	atomic_t timer_fires;
+	atomic_t revocations;
 	atomic_t virqs; /* upcalls delivered by redirect */
-	atomic_t deferrals; /* ticks that found the vCPU masked */
-	atomic_t forced_yields;
-	atomic_t yields; /* voluntary vcpu_yield service calls */
-	atomic_t bad_preempt; /* involuntary switch-out while masked */
 	atomic_t on_spins;
 	atomic_t yield_tos;
 	atomic_t mm_switches;
-	atomic_t fpu_swaps;
-	atomic_t fpu_rejects;
-	atomic_t mirror_faults;
 	/* Where a fatal signal to a carrier of the live sandbox was acted on. */
 	atomic_t kills_in_service;
 	atomic_t kills_in_kernelet;
@@ -543,7 +518,7 @@ struct klet_counters {
 
 // A loadable segment of the restricted PIE image.
 struct klet_image_segment {
-	u64 offset, filesz, memsz;
+	u64 offset, file_offset, filesz, memsz;
 	u32 flags;
 };
 
@@ -565,7 +540,11 @@ struct klet_kind {
 	unsigned int nr_pages, nr_segments, nr_relocs;
 	struct klet_image_segment segments[KLET_IMAGE_SEGMENTS];
 	struct klet_image_reloc *relocs;
+	// Pairs of instruction and recovery offsets in the immutable relocation list.
+	unsigned int first_fixup, nr_fixups;
 	u64 entry_offset;
+	size_t cpu_local_offset, cpu_local_size;
+	u32 cpu_local_align;
 	u32 max_vcpus;
 	u32 boot_requirements;
 	size_t text_size, data_size; // Shared and private mapped bytes.
@@ -589,11 +568,94 @@ struct klet_out {
 	spinlock_t lock;
 };
 
-enum klet_agent_channel {
-	KLET_AGENT_CONTROL,
-	KLET_AGENT_IO,
-	KLET_AGENT_CHANNELS,
+#define KLET_ASSIGN_RANGES 32
+#define KLET_ASSIGN_CHUNK_PAGES 64
+#define KLET_ASSIGN_PAGES 16384
+#define KLET_RECLAIM_SLOTS 2
+#define KLET_RECLAIM_RANGES 512
+#define KLET_SLOT_PAGES 8192
+#define KLET_RECLAIM_PAGES (KLET_RECLAIM_SLOTS * KLET_SLOT_PAGES)
+#define KLET_PAGE_RECLAIMING 1UL
+
+static inline bool klet_page_is_reclaiming(const struct page *page)
+{
+	return ((unsigned long)page & KLET_PAGE_RECLAIMING) != 0;
+}
+
+static inline struct page *klet_page_unmark(struct page *page)
+{
+	return (struct page *)((unsigned long)page & ~KLET_PAGE_RECLAIMING);
+}
+
+enum {
+	KLET_SLOT_EMPTY = 0,
+	KLET_SLOT_BUSY = 1,
+	KLET_SLOT_SUBMITTED = 2,
+	KLET_SLOT_DONE = 3,
 };
+#define KLET_SLOT_PHASE_MASK 3UL
+#define KLET_SLOT_LAST BIT(2)
+#define KLET_SLOT_FAILED BIT(3)
+
+struct klet_balloon_slot {
+	// Bits 0..1 hold Empty (0), Busy (1), Submitted (2), or Done (3).
+	// Bit 2 (KLET_SLOT_LAST) marks the final submission of a reclaim wave.
+	// Bit 3 (KLET_SLOT_FAILED) marks a host-rejected submission awaiting guest abort.
+	atomic_long_t state;
+	unsigned long nr_ranges;
+	u8 pad[64 - 2 * sizeof(unsigned long)];
+	struct kernelet_range ranges[KLET_RECLAIM_RANGES];
+} __aligned(64);
+
+static_assert(offsetof(struct klet_balloon_slot, state) == 0);
+static_assert(offsetof(struct klet_balloon_slot, nr_ranges) == 8);
+static_assert(offsetof(struct klet_balloon_slot, ranges) == 64);
+static_assert(sizeof(struct klet_balloon_slot) ==
+	      64 + KLET_RECLAIM_RANGES * sizeof(struct kernelet_range));
+
+#define KLET_REQ_ACTIVE BIT(0)
+#define KLET_REQ_COUNT_SHIFT 1
+
+// Shared with vOSTD. Keep free_pages on its own cache line from host fields.
+struct klet_balloon {
+	atomic_long_t free_pages;
+	u8 pad0[64 - sizeof(atomic_long_t)];
+	atomic_long_t low;
+	// Bit 0 is active; upper bits hold the requested page budget for a wave.
+	atomic_long_t req;
+	u8 pad1[64 - 2 * sizeof(atomic_long_t)];
+	struct klet_balloon_slot slots[KLET_RECLAIM_SLOTS];
+} __aligned(64);
+
+static_assert(offsetof(struct klet_balloon, free_pages) == 0);
+static_assert(offsetof(struct klet_balloon, low) == 64);
+static_assert(offsetof(struct klet_balloon, req) == 72);
+static_assert(offsetof(struct klet_balloon, slots) == 128);
+static_assert(sizeof(struct klet_balloon) ==
+	      128 + KLET_RECLAIM_SLOTS * sizeof(struct klet_balloon_slot));
+
+struct klet_reclaim_job {
+	struct list_head link;
+	struct klet_inst *inst;
+	unsigned int slot_idx;
+	unsigned int nr_ranges;
+	bool queued;
+	bool in_flight;
+	struct kernelet_range ranges[KLET_RECLAIM_RANGES];
+};
+
+struct klet_reclaim_waiter {
+	unsigned long freed;
+	bool done;
+};
+
+// Shared with the image; only the four atomic words carry state.
+// Mirrors the TypedIO IrqLines ABI in typedio/core/src/abi.rs.
+#define KLET_NR_IRQ_LINES TIO_IRQ_LINES
+struct klet_irq_lines {
+	atomic64_t pending[TIO_IRQ_PENDING_WORDS];
+} __aligned(64);
+static_assert(sizeof(struct klet_irq_lines) == 64);
 
 struct klet_inst {
 	refcount_t refs; /* the sandbox file's, and each carrier record's */
@@ -610,9 +672,37 @@ struct klet_inst {
 	u64 memory_initial, memory_max, max_tasks;
 	struct cgroup *cgrp; /* the sandbox's control group, held */
 
-	/* the grant */
-	u64 *grant_pages;
+	// Keep the ownership records private even when a guest dies mid-update.
+	struct page **grant_pages;
+	struct klet_meta_slot *grant_meta;
+	struct vm_struct *grant_area;
+	struct cgroup_subsys_state *grant_css;
+	atomic_long_t granted_pages;
+	struct klet_balloon balloon;
+	// Serializes concurrent klet_mem_reclaim() submissions on this sandbox.
+	spinlock_t reclaim_lock;
+	// Protected by inst->lock; tracks active reclaim wave, in-flight slots,
+	// and the active shrinker waiter for the current wave.
+	bool reclaim_wave_open;
+	unsigned int reclaim_inflight;
+	unsigned long wave_reclaimed;
+	struct klet_reclaim_waiter *reclaim_waiter;
+	wait_queue_head_t reclaim_wait;
+	unsigned int reclaim_vcpu;
+	struct klet_reclaim_job reclaim_jobs[KLET_RECLAIM_SLOTS];
 	struct klet_boot_args boot;
+	spinlock_t
+		grant_lock; // Excludes page reference removal during TypedIO pinning.
+
+	// TypedIO devices: `mutex` protects the opaque Rust handle and attachment setup.
+	unsigned long typedio;
+	spinlock_t typedio_irq_lock; // Protects carrier routing in any context.
+	struct klet_carrier
+		*typedio_vcpus[KLET_MAX_VCPUS]; // Under `typedio_irq_lock`.
+	bool typedio_detached; // Under `grant_lock`.
+	bool typedio_vsock_attached; // One context per sandbox, under `mutex`.
+	struct klet_irq_lines
+		typedio_lines; // Atomic pending bits shared with the image.
 
 	unsigned int nr_vcpus;
 	struct klet_carrier *vcpus[KLET_MAX_VCPUS];
@@ -630,6 +720,8 @@ struct klet_inst {
 
 	/* address spaces, and their shared records */
 	struct mutex spaces_lock;
+	// Teardown invalidates every cached return without visiting carriers.
+	u64 space_epoch;
 	struct klet_space *spaces;
 	unsigned int nr_spaces;
 	struct klet_space_rec *space_recs;
@@ -647,40 +739,15 @@ struct klet_inst {
 
 	/* the kernelet-stack pool: every stack ever made, busy or free */
 	struct list_head kstack_all;
+	struct rb_root kstack_by_address;
 	unsigned int kstack_max; /* the pool's bound: max_tasks + nr_vcpus */
 	unsigned int kstack_made; /* the pool's size, against its bound */
 	unsigned int kstack_total; /* stacks made over the sandbox's life */
 	unsigned int kstack_returned; /* ... and given back to vmalloc */
 
-	/*
-	 * The kernelet's heap: every block mem_alloc handed out that mem_free
-	 * has not taken back, by number (carrier.c, klet_do_mem_alloc). What is
-	 * left in it when the sandbox ends is freed then.
-	 */
-	struct klet_heap {
-		spinlock_t lock;
-		struct klet_heap_block {
-			void *base;
-			size_t bytes;
-		} *block;
-		u32 *free; /* the numbers not in use, a stack */
-		u32 nr_free;
-		u32 size; /* entries in block[] and free[] */
-	} heap;
-	atomic64_t heap_allocs; /* blocks handed out */
-	atomic64_t heap_frees; /* ... freed by the kernelet */
-	atomic64_t heap_reaped; /* ... freed when the sandbox ended */
-	atomic64_t
-		heap_bad_frees; /* mem_free of an address that is not a block */
-
-	/*
-	 * The end (sandbox.c, klet_end). `stopped`: the kernel proper powered
-	 * off. `dying`: the sandbox has been marked dying, for whatever reason,
-	 * stop included; no carrier may arrive after it. `exited`: every carrier
-	 * is gone since, and `exit` is final. `released`: the last copy of the
-	 * sandbox descriptor is closed. `destroyed`: everything is given back.
-	 */
-	bool stopped;
+	// `klet_end()` records the first exit reason under `lock` before
+	// publishing `dying`. No new carriers may arrive after that point.
+	// Once the last carrier leaves, `exited` makes the record readable.
 	bool dying;
 	bool exited;
 	bool released;
@@ -703,7 +770,6 @@ struct klet_inst {
 
 	/* the console and the log, drained by out_work */
 	struct klet_out console, log;
-	struct socket *agent_sockets[KLET_AGENT_CHANNELS];
 	// Console input from the sandbox descriptor, protected by `lock`.
 	DECLARE_KFIFO(console_input, u8, 4096);
 	wait_queue_head_t input_wq;
@@ -712,10 +778,6 @@ struct klet_inst {
 
 	atomic64_t service_calls;
 	struct klet_counters n;
-	atomic_t longest_defer_us; /* the longest deferral, in microseconds */
-	atomic_t longest_tick_gap_us; /* the longest gap between two ticks of a running watch timer */
-	atomic_t forced_recorded;
-	struct klet_forced_rec forced_rec[KLET_FORCED_RECORDS];
 
 	/* What one service costs, measured on the first log line (carrier.c). */
 	u64 stub_cycles;
@@ -723,21 +785,11 @@ struct klet_inst {
 	bool stub_reported;
 };
 
-int klet_agent_get(int control_fd, int io_fd, struct socket **socks);
-void klet_agent_put(struct socket **socks);
-void klet_agent_shutdown(struct klet_inst *inst);
-s64 klet_agent_xfer(struct klet_inst *inst, u64 channel, u64 send, void *buf,
-		    u64 size);
-
 /* The module's totals, of every sandbox destroyed (main.c). */
 struct klet_totals {
 	struct klet_counters n;
 	atomic_t sweeps;
-	atomic_t longest_defer_us;
-	atomic_t longest_tick_gap_us;
-	atomic_t forced_recorded;
-	struct klet_forced_rec forced_rec[KLET_FORCED_RECORDS];
-	atomic64_t heap_allocs, heap_frees, heap_reaped, heap_bad_frees;
+	atomic64_t grant_allocated, grant_released;
 	atomic_t kstack_total, kstack_returned;
 	/* Carrier records allocated and freed: equal once every carrier is gone. */
 	atomic_t carriers_made, carriers_freed;
@@ -747,7 +799,6 @@ struct klet_totals {
 extern struct klet_totals klet_totals;
 
 extern const struct klet_services klet_services;
-extern bool klet_mirror;
 
 static inline struct klet_carrier *
 klet_carrier_of(struct carrier_event_hooks *hooks)
@@ -760,31 +811,9 @@ static inline struct klet_carrier *klet_current_carrier(void)
 	return klet_carrier_of(current->carrier_hooks);
 }
 
-/*
- * What the kernelet says about itself. Believed only for "deliver the upcall now
- * or leave it pending": nothing the kernelet writes decides how much the endovisor
- * changes Linux's own state.
- */
-static inline u32 klet_guards(struct klet_carrier *c)
-{
-	return READ_ONCE(c->vrec.preempt_info) & KLET_PREEMPT_GUARD_MASK;
-}
-
 static inline bool klet_irq_off(struct klet_carrier *c)
 {
 	return READ_ONCE(c->vrec.irq_off) != 0;
-}
-
-/* The kernelet is in a critical section. */
-static inline bool klet_critical(struct klet_carrier *c)
-{
-	return klet_guards(c) != 0 || klet_irq_off(c);
-}
-
-/* Linux's preemption count currently includes the kernelet's one. */
-static inline bool klet_mirrored(struct klet_carrier *c)
-{
-	return READ_ONCE(c->vrec.mirrored) != 0;
 }
 
 /*
@@ -800,8 +829,14 @@ static inline bool klet_in_kernelet(struct klet_carrier *c)
 	       READ_ONCE(c->depth) == 0 && !READ_ONCE(c->idle) && !c->evicted;
 }
 
-bool klet_owns_frame(struct klet_inst *inst, u64 paddr);
-
+struct page *klet_grant_data_page(const struct klet_inst *inst, u64 page_index);
+int klet_balloon_init(void);
+void klet_balloon_exit(void);
+void klet_balloon_register_sandbox(struct klet_inst *inst);
+void klet_balloon_drain(struct klet_inst *inst);
+s64 klet_mem_assign(struct klet_inst *inst, const struct kernelet_range *ranges,
+		    u64 nr);
+s64 klet_mem_reclaim(struct klet_inst *inst);
 // Is `ip` inside this sandbox's executable image mapping?
 static inline bool klet_in_image_text(struct klet_inst *inst, unsigned long ip)
 {
@@ -815,30 +850,28 @@ static inline bool klet_in_image_text(struct klet_inst *inst, unsigned long ip)
 enum klet_svc_op {
 	KLET_SVC_NOP, /* nothing; with a count, the stub measurement */
 	KLET_SVC_LOG_WRITE,
-	KLET_SVC_MEM_ALLOC,
-	KLET_SVC_MEM_FREE,
 	KLET_SVC_KSTACK_ALLOC,
 	KLET_SVC_KSTACK_FREE,
 	KLET_SVC_VCPU_BOOT,
 	KLET_SVC_VCPU_KICK,
 	KLET_SVC_VCPU_IDLE,
-	KLET_SVC_VCPU_YIELD,
 	KLET_SVC_VCPU_ON_SPIN,
-	KLET_SVC_FPU_SAVE,
-	KLET_SVC_FPU_LOAD,
+	KLET_SVC_TLS_BASE,
 	KLET_SVC_STOP,
 	KLET_SVC_CONSOLE_READ_BYTE,
 	KLET_SVC_VM_CREATE,
 	KLET_SVC_VM_DESTROY,
 	KLET_SVC_VM_ACTIVATE,
-	KLET_SVC_VM_MAP,
-	KLET_SVC_VM_UNMAP,
-	KLET_SVC_VM_PROTECT,
+	KLET_SVC_VM_ALLOC_PAGE_TABLES,
+	KLET_SVC_VM_FREE_EMPTY_PAGE_TABLES,
 	KLET_SVC_VM_FLUSH,
 	KLET_SVC_VM_WAIT,
 	KLET_SVC_VM_WAKE,
 	KLET_SVC_CONSOLE_WRITE,
-	KLET_SVC_AGENT_XFER,
+	KLET_SVC_SLICE_YIELD,
+	KLET_SVC_MEM_ASSIGN,
+	KLET_SVC_MEM_RECLAIM,
+	KLET_SVC_TYPED_IO,
 };
 
 /*
@@ -857,17 +890,29 @@ struct klet_svc_args {
 };
 
 /* switch.S */
-void klet_switch(void **save_sp, void *new_sp);
+void klet_switch(struct klet_carrier *c, void *new_sp);
+void klet_flat_entry(void);
+bool klet_flat_begin(struct pt_regs *regs, struct klet_vcpu_rec *vrec);
+bool klet_flat_end(struct klet_carrier *c, struct klet_user_ctx *ctx, void *sp,
+		   struct pt_regs *regs);
+void klet_resume_user(void **save_sp, void *new_sp, u64 reason);
+void klet_user_run(void);
+struct klet_carrier *klet_prepare_user(struct klet_user_ctx *ctx,
+				       void *coro_sp);
 void klet_coro_trampoline(void);
 void klet_coro_main(struct klet_carrier *c);
 void klet_run_on_linux_stack(void *linux_sp, struct klet_svc_args *args);
 void klet_exit_stub(void);
-void klet_yield_stub(void);
+
+static inline void klet_redirect_to_exit(struct pt_regs *regs)
+{
+	regs->flags &= ~X86_EFLAGS_AC;
+	regs->ip = (unsigned long)klet_exit_stub;
+}
 
 /* carrier.c */
 void klet_svc_body(struct klet_svc_args *args);
 void klet_evict_leave(void);
-unsigned long klet_yield_body(void);
 struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu);
 struct klet_carrier *klet_carrier_get(struct klet_carrier *c);
 void klet_carrier_put(struct klet_carrier *c);
@@ -882,9 +927,9 @@ extern const struct carrier_event_hooks klet_carrier_hooks;
 
 /* main.c */
 struct file *klet_lifeline_create(struct klet_carrier *c);
-int klet_publish_host_offsets(struct klet_inst *inst);
 int klet_fpu_init(void);
 u64 klet_fpu_area_size(void);
+void klet_fpu_configure(struct klet_boot_args *boot);
 extern struct workqueue_struct *klet_wq;
 extern struct mutex klet_table_lock;
 extern struct klet_kind klet_kinds[KLET_MAX_KINDS];
@@ -918,17 +963,39 @@ extern bool klet_test_hooks;
 extern unsigned int klet_test_sleep_ms;
 
 /* space.c: tenant memory, a VmSpace as a Linux address space */
+bool klet_on_user_fault(unsigned long address, unsigned long error_code);
 int klet_spaces_init(struct klet_inst *inst);
 void klet_spaces_free(struct klet_inst *inst);
 void klet_spaces_destroy(struct klet_inst *inst);
-int klet_space_adopt(struct klet_carrier *c, u64 id);
+int klet_space_adopt_slow(struct klet_carrier *c, u64 id);
+
+static inline bool klet_space_current(struct klet_carrier *c)
+{
+	struct klet_space *sp = c->user_space;
+
+	// Activating a different slot clears `user_space`.
+	// Teardown can still retire and reuse this slot on another vCPU.
+	// A carrier returning to userspace pins a non-null `current->mm`,
+	// so a replacement cannot reuse that address.
+	// Never dereference the slot's `mm` here.
+	return sp && smp_load_acquire(&sp->live) &&
+	       READ_ONCE(sp->mm) == current->mm;
+}
+
+static inline int klet_space_adopt(struct klet_carrier *c, u64 id)
+{
+	if (!id || klet_space_current(c))
+		return 0;
+	return klet_space_adopt_slow(c, id);
+}
 void klet_leave_space(struct klet_carrier *c);
 s64 klet_do_vm_create(struct klet_carrier *c);
 s64 klet_do_vm_destroy(struct klet_carrier *c, u64 id);
 s64 klet_do_vm_activate(struct klet_carrier *c, u64 id);
-s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 paddr, u32 prot);
-s64 klet_do_vm_unmap(struct klet_carrier *c, u64 id, u64 va, u64 len);
-s64 klet_do_vm_protect(struct klet_carrier *c, u64 id, u64 va, u32 prot);
+s64 klet_do_vm_alloc_page_tables(struct klet_carrier *c, u64 id, u64 va,
+				 u64 test_sleep);
+s64 klet_do_vm_free_empty_page_tables(struct klet_carrier *c, u64 id, u64 start,
+				      u64 end);
 s64 klet_do_vm_flush(struct klet_carrier *c, u64 id, u64 va, u64 len);
 s64 klet_do_vm_wait(struct klet_carrier *c, u64 id, u32 stripe, u64 expected);
 s64 klet_do_vm_wake(struct klet_carrier *c, u64 id, u32 stripe);
@@ -940,29 +1007,45 @@ void klet_evict_exit(void);
 void klet_evict_arm(struct klet_inst *inst);
 
 /* watch.c */
-extern bool klet_watch;
-int klet_watch_init(void);
+void klet_watch_init(void);
 void klet_watch_exit(void);
-void klet_watch_arm(struct klet_carrier *c);
-bool klet_virq_redirect(struct klet_carrier *c, struct pt_regs *regs);
-void klet_watch_fire_now(void);
+void klet_watch_arm(void);
+
+/* irq_return.c */
+bool klet_on_kernel_page_fault(struct pt_regs *regs, unsigned long address,
+			       unsigned long error_code);
+enum kernelet_irq_action klet_on_kernel_return(struct pt_regs *regs,
+					       unsigned long deny_mask);
 
 /* the kernelet-stack pool, in carrier.c */
-u64 klet_kstack_alloc(struct klet_inst *inst);
+bool klet_kstack_contains(struct klet_inst *inst, u64 ptr, size_t len);
 void klet_kstack_put(struct klet_inst *inst, u64 base);
 unsigned int klet_kstack_pool_destroy(struct klet_inst *inst,
 				      unsigned int *busy);
 
-/* the heap, in carrier.c */
-void klet_heap_init(struct klet_inst *inst);
-unsigned long klet_heap_destroy(struct klet_inst *inst, unsigned long *bytes);
+/* slice.c */
+enum klet_slice_end_reason {
+	KLET_SLICE_HANDBACK,
+	KLET_SLICE_SERVICE,
+	KLET_SLICE_CONFLICT,
+	KLET_SLICE_SCHEDULE,
+	KLET_SLICE_SWITCH,
+	KLET_SLICE_EXIT,
+};
+
+void klet_slice_end(struct klet_carrier *c, enum klet_slice_end_reason reason);
+void klet_slice_service(struct klet_carrier *c);
+void klet_slice_handback(struct klet_carrier *c, u64 id);
+bool klet_update_slice_and_check_resched(struct klet_carrier *c,
+					 unsigned long deny_mask,
+					 bool redirect);
 
 /* sched.c */
-int klet_sched_init(void);
+int klet_publish_vrec_offset(struct klet_inst *inst);
+void klet_sched_init(void);
 void klet_sched_exit(void);
 void klet_sched_attach(struct klet_carrier *c);
 void klet_sched_detach(struct klet_carrier *c);
 void klet_do_on_spin(struct klet_carrier *c);
-void klet_kick_remote(struct klet_carrier *c);
 
 #endif /* _KLET_ENDOVISOR_H */

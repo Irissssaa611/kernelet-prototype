@@ -1,0 +1,26 @@
+kernelet: deliver supervisor page faults to the running guest kernel
+
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -90,3 +90,7 @@
+ 	bool (*on_kernel_fault)(struct pt_regs *regs, int trapnr);
++
++	// IRQs off. Redirect the saved frame without invoking guest code.
++	bool (*on_kernel_page_fault)(struct pt_regs *regs, unsigned long address,
++				     unsigned long error_code);
+ };
+ 
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -1266,4 +1266,11 @@
+ 	}
+ 
++#ifdef CONFIG_KERNELET
++	if (unlikely(tsk->carrier_hooks) && !user_mode(regs) &&
++	    tsk->carrier_hooks->on_kernel_page_fault &&
++	    tsk->carrier_hooks->on_kernel_page_fault(regs, address, error_code))
++		return;
++#endif
++
+ 	/*
+ 	 * If we're in an interrupt, have no user context or are running

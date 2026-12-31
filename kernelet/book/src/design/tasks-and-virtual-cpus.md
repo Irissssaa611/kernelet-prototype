@@ -32,7 +32,7 @@ A **virtual CPU** is one of the processors a sandbox is given when it is created
 
 ## The kernelet's tasks are its own
 
-vOSTD's task layer is the real OSTD's code: a task is a function, a stack and a saved register set; switching tasks saves one set of callee-saved registers and loads another; waiting is a matter of OSTD's own wait queues. None of it involves Linux, which never sees a kernelet task at all. The two places where the machine shows through are the stack and the context switch, and both are familiar from chapter 9.
+vOSTD's task layer is the real OSTD's code: a task is a function, a stack and a saved register set; switching tasks saves one set of callee-saved registers and loads another; waiting is a matter of OSTD's own wait queues. None of it involves Linux, which never sees a kernelet task at all. The two places where the machine shows through are the stack and the context switch, and both are familiar from [Two stacks](two-stacks.md#the-switch).
 
 *Simplified from `vostd/src/task/mod.rs` and `vostd/src/task/kernel_stack.rs`: `build`, `KernelStack`.*
 
@@ -49,7 +49,7 @@ impl KernelStack {
     pub(super) fn new_with_guard_page() -> Result<Self> {
         let base = unsafe { (svc().kstack_alloc)() } as Vaddr;  // from the endovisor's pool
         if base == 0 { return Err(Error::NoMemory); }
-        Ok(Self { base, size: KERNEL_STACK_SIZE })
+        Ok(Self { base, size: crate::vcpu::vrec().task_stack_size })
     }
 }
 ```
@@ -58,7 +58,7 @@ The context switch is OSTD's `switch.S`, byte for byte: save eight words (the st
 
 The kernel proper chooses the policy. It implements OSTD's `Scheduler` trait, a run queue per CPU with `enqueue`, `pick_next` and `update_current`, and registers it with `inject_scheduler` before it creates any task; OSTD calls those functions without knowing the type, which is how a scheduler written for a bare-metal kernel runs unchanged in a kernelet. If the kernel proper registers none, OSTD's own first-in-first-out scheduler is used, which is what the hundred-line kernel gets.
 
-A test shows that the policy is the kernelet's and not Linux's. The test kernel in `poc/kernels/sched/src/lib.rs` injects a strict-priority scheduler with round-robin inside each level, a policy that Linux's fair scheduler, under which every carrier runs, would never produce, and the test `make -C poc sched-policy` checks every one of its switches against a model of the policy.
+A test shows that the policy is the kernelet's and not Linux's. The test kernel in `poc/kernels/sched/src/lib.rs` injects a strict-priority scheduler with round-robin inside each level, a policy that Linux's fair scheduler, under which every carrier runs, would never produce, and the test `make -C poc sched-policy` checks every one of its switches against a model of the policy. Two user threads on the same vCPU loop without system calls. The test requires a tick-driven switch in each direction.
 
 ## The virtual CPU record
 
@@ -70,43 +70,72 @@ A carrier and the kernelet need a small amount of shared state per virtual CPU, 
 struct klet_vcpu_rec {
 	u32 vcpu_id;            /* which virtual CPU this is: CpuId::current() reads it */
 	u32 nr_vcpus;
-	atomic_t pending;       /* virtual interrupts raised and not yet taken: the next chapter */
+	u32 dispatch;           // a virtual IRQ batch is starting or running
 	u32 preempt_info;       /* OSTD's preemption word: guard count and need-preempt bit */
-	u32 irq_off;            /* the virtual interrupt flag, inverted */
-	u32 mirrored;           /* the mirror of Linux's preemption count, two chapters on */
-	u64 virq_ip;            /* where an upcall interrupted the kernelet: the next chapter */
+	u32 irq_off;            // explicit mask and local IRQ guard count
+	struct klet_upcall *upcall; // Saved state for interrupts and kernel page faults.
 	u64 space;              /* the tenant address space this vCPU has activated: see tenant memory */
 	u64 stack_limit;        /* the bottom of the current task's kernelet stack */
-	u64 stolen_ns;          /* how long Linux kept this vCPU off a processor */
+	u64 grant;              // host-issued time slice grant at byte 48
+	u64 last_irq_mask;      // last guard that masked an enabled vCPU
+	atomic_t pending __aligned(64);
 	atomic64_t kernel_ticks; /* watch samples in kernel mode awaiting delivery */
 	atomic64_t user_ticks;   /* watch samples in guest userspace awaiting delivery */
+	u64 stolen_ns;          // time off CPU during kernelet execution
+	u64 irq_stack_top;      // exclusive upper bound of the bootstrap and IRQ stack
+	u64 irq_stack_size;     // bytes in the vCPU stack
+	u64 task_stack_size;    // bytes returned by kstack_alloc
 };
 ```
 
-The record's place is what makes it fast to find: it is embedded in the endovisor's per-carrier structure, directly after the table of hooks that `task_struct` points at.
+The endovisor publishes a nonzero `grant` only when Linux defers a pending reschedule.
+Bit 0 selects the return point, with 0 for the last preemption guard and 1 for the end of an IRQ batch.
+The remaining bits identify the grant. Zero means no grant.
+vOSTD passes the complete identifier to [`slice_yield`](../endovisor/carrier-scheduling.md#grant-indication-and-return-service).
+
+The record occupies the last 128 bytes of the fixed part of the carrier.
+A flexible array follows it.
+The endovisor charges the carrier and its array to the memory cgroup selected at sandbox creation,
+even if Linux moves the carrier task to a different group after admission.
+Before the first guest instruction on each vCPU, the endovisor copies the instance's relocated template of static CPU-local cells into that array.
+The first cache line of the record holds the local guard counts.
+Remote senders write `pending` on the second line, so posting an interrupt does not displace the line containing those counts.
 
 <div class="background">
 
-**Linux: per-processor data and `%gs`.** Linux keeps a block of per-processor variables, and on x86-64 the segment register `%gs` points at the current processor's block, so that reading one of them is a single `mov` with a `%gs:` prefix, whichever processor the code is on. Two of those variables matter here: the pointer to the **current task**, and the **preemption count**, the nesting depth of `preempt_disable()`, which Linux raises around code that must not be preempted. The block's layout is Linux's own, so a module learns the offsets at run time.
+**Linux: per-processor data and `%gs`.** Linux keeps a block of variables per host processor.
+On x86-64 the kernel GS base selects the current processor's block.
+A GS-relative load at the same displacement therefore reads a different slot after Linux migrates a carrier.
 
 </div>
 
-When a sandbox starts, the endovisor publishes the offsets that lead from `%gs` to the record. It computes the `%gs`-relative offset of the current-task pointer, checks it by reading the pointer back and comparing it with `current`, and publishes it in the boot arguments together with the offset of the hooks pointer inside `task_struct`, the offset of the record from the hooks, and the offset of Linux's preemption count. vOSTD then finds its record with two dependent loads and no call:
+The endovisor publishes the displacement of one pointer in `BootArgs.gs_vrec`.
+When a carrier attaches or resumes, the endovisor writes the address of its embedded record into the local slot.
+It clears the slot on switch-out and detach.
+Linux still uses `task_struct.carrier_hooks` to find the carrier.
+The guest can go directly to its record.
 
-*Simplified from `vostd/src/vcpu.rs`: `vrec`.*
+*Simplified from `vostd/src/vcpu.rs`, function `vrec`.*
 
 ```rust
-pub(crate) fn vrec() -> &'static VcpuRec {
-    let task: usize;
-    unsafe { asm!("mov {t}, gs:[{o}]", t = out(reg) task, o = in(reg) GS_CURRENT_TASK) };
-    let hooks = unsafe { core::ptr::read((task + TASK_HOOKS_OFF) as *const usize) };
-    unsafe { &*((hooks + HOOKS_VREC_OFF) as *const VcpuRec) }
+let offset = GS_VREC.load(Ordering::Relaxed);
+let rec: *const VcpuRec;
+unsafe {
+    asm!("mov {rec}, gs:[{offset}]", rec = out(reg) rec, offset = in(reg) offset);
+    &*rec
 }
 ```
 
-The two loads are right even if the carrier moves between them: whichever processor the carrier is on, `%gs` names that processor's block, the block's current task is this carrier, and this carrier's hooks lead to this virtual CPU's record.
+A [static cell](../vostd/vcpu-local-state.md) declared by `cpu_local_cell!` lies at the record address plus 128 bytes plus its offset in the template.
+A host migration leaves that address valid.
+A virtual IRQ callback also returns to the interrupted vCPU.
+A synchronous kernel page fault can block, so vOSTD copies the carrier's saved state onto the interrupted task before calling the fault handler.
+A guest scheduling point can change vCPUs, so vOSTD resolves a fresh address after such a point.
 
-Everything OSTD keeps per CPU, such as the scheduler's run-queue locks and the timer callbacks, is in vOSTD an array with one slot per virtual CPU, indexed by the `vcpu_id` in the record. The one per-CPU word that must be updated with single instructions, OSTD's preemption word (a guard count and a *need-preempt* bit meaning "switch tasks at the next chance"), lives in the record itself, for a reason the next chapter gives.
+A naturally aligned integer up to eight bytes needs one instruction to read or write its value on x86-64.
+Other copies run with local virtual interrupts masked.
+Separately constructed `CpuLocalCell` values and objects declared by `cpu_local!` keep indexed storage.
+This lets a caller use `get_on_cpu` for a shareable remote object.
 
 ## Starting, idling, kicking
 
@@ -114,13 +143,15 @@ A machine's processors are started at boot, halted when idle, and interrupted wh
 
 ### Starting
 
-Virtual CPU 0 starts with the sandbox, and the others start when the kernel proper asks for them, as secondary processors do on a machine. The carrier of virtual CPU 0 enters the image at `kernelet_entry`. The others wait in the resume hook's first trip (chapter 8) until the kernel proper, as it would on a machine, registers an entry function for the secondary processors with `register_ap_entry`. vOSTD then calls `vcpu_boot(i)` for each, the endovisor wakes the waiting carrier, and it enters the image at `vcpu_entry`, runs the registered function, and falls into the idle loop below.
+Virtual CPU 0 starts with the sandbox, and the others start when the kernel proper asks for them, as secondary processors do on a machine. The carrier of virtual CPU 0 enters the image at `kernelet_entry`. The others wait in the [resume hook's first trip](carriers.md#entering-the-kernelet) until the kernel proper, as it would on a machine, registers an entry function for the secondary processors with `register_ap_entry`. vOSTD then calls `vcpu_boot(i)` for each, the endovisor wakes the waiting carrier, and it enters the image at `vcpu_entry`, runs the registered function, and falls into the idle loop below.
 
 A sibling can queue a task on an application processor while its bootstrap callback is still registering per-CPU timer and scheduler state. vOSTD records the request and lets the callback finish. The idle loop makes the first task switch explicitly. Switching earlier would discard the bootstrap stack and skip the remaining initialization.
 
 ### Idling
 
 A virtual CPU with nothing to run calls `vcpu_idle`, and its carrier sleeps in Linux until something is pending. Spinning would burn the sandbox's share of a real processor for nothing. The sleep is *killable*, so that `SIGKILL` ends it, which is how a sandbox is stopped.
+
+Before calling the host, vOSTD masks local virtual interrupt delivery and checks `need_preempt`. A KICK already handled by the guest sets that bit, so the vCPU skips the call and checks the run queue again. A later KICK stays pending until the host has checked for it or woken the carrier. The mask affects only guest delivery. Linux interrupts and wakeups remain enabled.
 
 *Simplified from `endovisor/carrier.c`: `klet_do_vcpu_idle`.*
 
@@ -155,14 +186,21 @@ fn set_need_preempt(cpu_id: CpuId) {
 }
 
 fn reschedule<F>(mut f: F)                       // the heart of every scheduling decision
-where F: FnMut(&mut LocalRunQueue) -> ReschedAction {
-    open_resched_window();                       // clears need-preempt; the next chapter says what else it does
+where F: FnMut(&mut dyn LocalRunQueue) -> ReschedAction {
+    let mut spins = 0;
     let next_task = loop {
-        match f(local_run_queue) {
-            ReschedAction::DoNothing => return,
+        crate::vcpu::deliver_pending_no_switch();
+        let mut action = ReschedAction::DoNothing;
+        scheduler_singleton().mut_local_rq_with(&mut |rq| {
+            action = f(rq);
+            if !matches!(action, ReschedAction::CancelPark) {
+                cpu_local::clear_need_preempt();
+            }
+        });
+        match action {
+            ReschedAction::DoNothing | ReschedAction::CancelPark => return,
             ReschedAction::Retry => {            // nothing runnable here
-                spins += 1;
-                if spins >= IDLE_SPINS { crate::vcpu::idle(0); } else { spin_loop(); }
+                if spins < IDLE_SPINS { spins += 1; spin_loop(); } else { crate::vcpu::idle(0); }
             }
             ReschedAction::SwitchTo(next) => break next,
         }
@@ -181,16 +219,31 @@ When the kernelet's scheduler puts a task on another virtual CPU's run queue, th
 
 A carrier runs many tenant threads in turn, so two things a thread owns must change with it: its address space and its floating-point and vector registers.
 
-A virtual CPU runs the threads of many tenant processes in turn, and each process has its own address space. The kernel proper, as on a machine, activates the right `VmSpace` before it runs a thread; in vOSTD, `activate` records the space in the virtual CPU's record (the `space` field above), and the carrier switches to that process's Linux address space on its next trip to user mode. The switch itself is `klet_space_adopt`, which the chapter on tenant memory builds, and which both hooks of chapter 10 call just before they apply the registers.
+A virtual CPU runs the threads of many tenant processes in turn, and each process has its own address space. Before running a thread, the kernel proper activates its `VmSpace`.
+[`vm_activate`](tenant-memory-on-linux-page-tables.md#the-address-space-switch) switches the carrier to the process's Linux address space before recording the space ID in the virtual CPU's `space` field.
+The guest can then access user memory even before it returns to user mode.
 
-The floating-point and vector registers belong to a tenant thread too. To Linux they are the *carrier's* user state: Linux saves them when it switches the carrier out and restores them, lazily, before the carrier next returns to user mode, and it does not know that the kernelet has put a different thread on the carrier in between.
+Linux preserves the carrier's floating-point and vector registers across scheduling and temporary use by the host kernel. A carrier may switch tenants before returning to user mode. Linux therefore completes any pending restore when the carrier attaches, when it resumes on a CPU and when the host kernel finishes borrowing its registers.
 
-OSTD already has the type for a thread's own copy, `FpuContext`, which the kernel proper saves when a thread leaves user mode and loads before it returns. vOSTD implements its `save` and `load` with two services, `fpu_save` and `fpu_load`. Each first makes the registers live, if Linux had deferred restoring them, and then executes the same `xsave` or `xrstor` instruction a machine would.
+<div class="background">
 
-The instruction never touches the kernelet's buffer directly. `xrstor` reads a header from the buffer and acts on it, and the kernelet's buffer may lie in a frame that the kernelet has also mapped into a tenant, which could rewrite it between a check and the instruction. So the endovisor copies the buffer to a page of its own, validates the copy, and runs the instruction on that.
+**x86: extended state.** `XSAVE` saves selected register groups into an aligned memory area. Its header records which groups contain noninitial state. `XRSTOR` uses that header to restore registers or initialize them. The legacy `FXSAVE` and `FXRSTOR` instructions use a fixed 512-byte image.
+
+</div>
+
+The kernel proper tracks each thread's registers with `CpuSync`. If the same thread resumes after an ordinary syscall, the registers stay live. When another thread takes over, vOSTD saves the outgoing thread's registers if its memory copy is stale. Before the incoming thread enters user mode, vOSTD loads its registers directly from its private [`FpuContext`](../vostd/fpu-state-management.md).
+
+Signal return and ptrace update a private image through the existing OSTD interface. vOSTD marks the image as edited when it lends out a mutable view. Before restoring an edited image it checks the component mask, header and MXCSR control bits. A hardware save clears the marker. Ordinary tenant switches therefore need no staging copy or content checks.
+
+If the image is invalid, vOSTD loads initial registers and reports a general-protection fault through the user exception path before the tenant runs. The kernel proper delivers `SIGSEGV`. The pre-user hook and user entry run with virtual interrupts masked, so the same vCPU consumes the pending fault.
 
 <div class="recap">
 
-**Recap.** Linux schedules a sandbox's virtual CPUs, each carried by one Linux task; on each, the kernelet's own scheduler, injected by the kernel proper, picks which kernelet task runs. Tasks, stacks and the context switch are OSTD's own code; only the stack memory comes from the endovisor. Each virtual CPU has a record that vOSTD finds through Linux's per-processor current-task pointer in two loads. A virtual CPU is started with `vcpu_boot`, sleeps in Linux with `vcpu_idle` under a lost-wake-up-proof protocol, and is prodded with `vcpu_kick`.
+**Recap.** Linux schedules a sandbox's virtual CPUs, each carried by one Linux task.
+The kernelet's own scheduler picks the task that runs on each vCPU.
+Tasks, stacks and the context switch are OSTD's own code.
+The endovisor supplies the stack memory.
+Using the displacement in `BootArgs.gs_vrec`, vOSTD reads the running carrier's record pointer with one GS-relative load.
+A virtual CPU is started with `vcpu_boot`, sleeps in Linux with `vcpu_idle` under a lost-wake-up-proof protocol, and is prodded with `vcpu_kick`.
 
 </div>

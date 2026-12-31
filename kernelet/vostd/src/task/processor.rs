@@ -2,24 +2,20 @@
 
 //! Ported from real OSTD's `task/processor.rs` at `ab9a4cfdc`.
 //!
-//! Three changes:
+//! Four changes:
 //!
 //! 1. A task switch reports a quiescent state to the shared OSTD RCU monitor.
 //! 2. "Local IRQs" are this virtual CPU's virtual interrupts, so the guard that
 //!    `switch_to_task` forgets and `after_switching_to` releases is the vCPU's
-//!    mask depth. It is also, through the mirror, the host's preemption count,
-//!    which means the context switch itself is protected from the host
-//!    descheduling the carrier halfway through — for free, and for the same
-//!    reason OSTD wanted interrupts off there.
+//!    mask depth. Linux may switch the carrier out at any instruction.
 //! 3. `after_switching_to` also tells the endovisor which kernelet stack an
-//!    upcall may now be pushed onto, and closes the window in which
-//!    [`super::scheduler`] lets nothing preempt this vCPU into scheduling
-//!    again.
+//!    upcall may now be pushed onto.
+//! 4. Before switching stacks, save any user registers still on this carrier.
 
 use alloc::sync::Arc;
 use core::{ptr::NonNull, sync::atomic::Ordering};
 
-use super::{Task, POST_SCHEDULE_HANDLER, PRE_SCHEDULE_HANDLER};
+use super::{POST_SCHEDULE_HANDLER, PRE_SCHEDULE_HANDLER, Task};
 use crate::{
     arch::task::{context_switch, first_context_switch},
     cpu_local_cell,
@@ -59,6 +55,8 @@ pub(super) fn switch_to_task(next_task: Arc<Task>) {
     let irq_guard = crate::irq::disable_local();
 
     before_switching_to(&next_task, &irq_guard);
+    // Finish the outgoing syscall snapshot before releasing switched_to_cpu.
+    crate::arch::cpu::context::save_current_frame(&irq_guard);
 
     let next_task_ctx_ptr = next_task.ctx().get().cast_const();
 
@@ -147,18 +145,6 @@ pub(super) unsafe fn after_switching_to() {
         handler(&irq_guard);
     }
 
-    // The scheduling decision that brought this task here has been carried
-    // out; preemption may decide again.
-    super::scheduler::end_resched_window();
-
     drop(irq_guard);
-
     drop(prev);
-
-    // A preemption the window stopped: its upcall consumed its interrupt, so
-    // neither the unmask above nor the next guard drop, which deliver only what
-    // is pending, would act on it before the next upcall, a watch period later.
-    if super::scheduler::take_deferred() {
-        super::scheduler::might_preempt();
-    }
 }

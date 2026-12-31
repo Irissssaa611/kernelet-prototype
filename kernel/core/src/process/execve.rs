@@ -64,7 +64,7 @@ pub(crate) fn do_execve(
     let exec_cred = prepare_exec_cred(program_to_load.elf_path(), ctx)?;
 
     let new_vmar = VmarHandle::new(ProcessVm::new(executable_path.clone()));
-    let elf_load_info = program_to_load.load_to_vmar(&new_vmar, &path_resolver)?;
+    let elf_load_info = program_to_load.load_to_vmar(&new_vmar, &path_resolver, &exec_cred)?;
 
     // Ensure no other thread is concurrently performing exit_group or execve.
     // If such an operation is in progress, return EAGAIN.
@@ -175,7 +175,7 @@ fn prepare_exec_cred(elf_path: &Path, ctx: &Context) -> Result<ExecCred> {
     } else {
         None
     };
-    let setgid = if elf_mode.has_set_gid() {
+    let setgid = if elf_mode.has_set_gid() && elf_mode.is_group_executable() {
         Some(elf_path.group()?)
     } else {
         None
@@ -209,7 +209,7 @@ fn do_execve_no_return(
     // This prevents race conditions when checking access permissions while opening
     // `/proc/[pid]/mem` or `/proc/[pid]/maps`.
     let (vmar_guard, old_vmar) = activate_vmar(ctx, new_vmar);
-    apply_exec_cred(process, &ctx.credentials_mut(), exec_cred)?;
+    apply_exec_cred(process, &ctx.credentials_mut(), exec_cred);
     drop(vmar_guard);
     drop(old_vmar);
 
@@ -236,10 +236,6 @@ fn do_execve_no_return(
     *thread_local.sig_stack().borrow_mut() = SigStack::default();
     // Restore the process exit signal to SIGCHLD.
     process.set_exit_signal(SIGCHLD);
-
-    // Gate EOF also occurs on a fatal signal; publish successful exec independently.
-    #[cfg(feature = "kernelet")]
-    process.mark_exec_committed();
 
     Ok(())
 }
@@ -348,17 +344,11 @@ fn set_cpu_context(
 }
 
 /// Applies prepared credentials.
-fn apply_exec_cred(
-    process: &Process,
-    credentials: &Credentials<ReadWriteOp>,
-    exec_cred: ExecCred,
-) -> Result<()> {
-    if exec_cred.will_change_ids() {
+fn apply_exec_cred(process: &Process, credentials: &Credentials<ReadWriteOp>, exec_cred: ExecCred) {
+    if exec_cred.honors_setid() {
         process.clear_parent_death_signal();
     }
-    credentials.apply_exec_cred(exec_cred)?;
-
-    Ok(())
+    credentials.apply_exec_cred(exec_cred);
 }
 
 fn reset_vfork_child(process: &Process) {

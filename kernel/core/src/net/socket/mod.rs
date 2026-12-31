@@ -59,15 +59,7 @@ mod private {
                 try_op()
             } else {
                 self.wait_events(events, timeout.as_ref(), try_op)
-                    .map_err(|err| match err.error() {
-                        Errno::ERESTARTSYS if timeout.is_some() => {
-                            errno!(EINTR, "the socket operation is interrupted by a signal")
-                        }
-                        Errno::ETIME => {
-                            errno!(EAGAIN, "the socket timeout expired")
-                        }
-                        _ => err,
-                    })
+                    .map_err(|error| super::map_socket_wait_error(error, timeout))
             }
         }
 
@@ -75,6 +67,17 @@ mod private {
         fn protocol_ioctl(&self, _raw_ioctl: RawIoctl) -> Result<i32> {
             Err(errno!(ENOTTY, "the socket ioctl command is unknown"))
         }
+    }
+}
+
+/// Applies the common timeout and interruption policy for socket waits.
+pub(crate) fn map_socket_wait_error(error: Error, timeout: Option<core::time::Duration>) -> Error {
+    match error.error() {
+        Errno::ERESTARTSYS if timeout.is_some() => {
+            errno!(EINTR, "the socket operation is interrupted by a signal")
+        }
+        Errno::ETIME => errno!(EAGAIN, "the socket timeout expired"),
+        _ => error,
     }
 }
 

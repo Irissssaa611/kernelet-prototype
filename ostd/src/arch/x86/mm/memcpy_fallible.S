@@ -4,8 +4,9 @@
 .code64
 
 // Copies `size` bytes from `src` to `dst`. This function works with exception handling
-// and can recover from a page fault. The source range must not overlap with the destination range
-// (In virtual address level. Their corresponding physical addresses can be overlapped).
+// and can recover from a page fault. The copy advances both pointers forward.
+// Untyped ranges may overlap virtually or physically. In that case the copied
+// bytes are unspecified, but the remaining byte count still reports progress.
 //
 // Returns number of bytes that failed to copy.
 //

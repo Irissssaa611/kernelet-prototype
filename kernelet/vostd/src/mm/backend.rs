@@ -1,35 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! What a `VmSpace` is made of: a Linux address space the endovisor made,
-//! named by an id. Every change to it is a `vm_*` service; vOSTD only reads
-//! its page table, through the direct map ([`super::page_table`]).
+//! Linux services for the address space of a `VmSpace`.
+//!
+//! Linux owns the table pages and performs synchronous TLB shootdowns.
+//! vOSTD edits leaf entries locally in [`super::page_table`].
 //!
 //! A host memory service can sleep while the caller retains its guest spin
 //! locks and preemption guards. Sleeping memory services require virtual
 //! interrupts to be enabled.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::{Paddr, Vaddr};
-use crate::{abi, abi::svc, sync::r2};
+use super::{HostPaddr, Vaddr, tlb::TlbFlushOpKind};
+use crate::{abi, sync::r2};
 
-/// `vm_map` cannot fail on the tree (`vm_space.rs:365`): a page-table page
-/// that cannot be allocated is a kernel panic there, and here it ends the
-/// kernelet the same way.
-#[cold]
-fn map_failed(va: Vaddr, paddr: Paddr, err: i64) -> ! {
-    let what = match -err {
-        abi::KLET_INVALID => {
-            "the slot is not empty (a vOSTD bug: the range lock should exclude it)"
-        }
-        abi::KLET_NOT_OWNED => "the frame is not this kernelet's",
-        abi::KLET_LIMIT => "no page-table page could be allocated",
-        _ => "an unexpected error",
-    };
-    panic!(
-        "map of {:#x} at {:#x} failed with {}: {}",
-        paddr, va, err, what
-    );
+/// The contention test requests a delay even for an existing table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AllocationMode {
+    Normal,
+    DelayForTest,
 }
 
 /// Every sleeping service's stub: the sleeping contract's assertion, and then
@@ -44,6 +33,9 @@ fn sleeping(name: &str) {
 
 /// One Linux-native address space: its id and its shared record.
 pub(crate) struct Backend {
+    // A complete unmap holds all stripes. A later insertion clears this flag
+    // before publishing any leaf PTE.
+    cleared: AtomicBool,
     id: u64,
     rec: &'static abi::SpaceRec,
 }
@@ -55,14 +47,15 @@ impl core::fmt::Debug for Backend {
 }
 
 impl Backend {
-    /// `vm_create`: a Linux address space with its one area.
-    pub(crate) fn new() -> Self {
+    /// Creates an empty Linux address space with no VMAs.
+    pub(super) fn new() -> Self {
         sleeping("vm_create");
         // SAFETY: the service makes a Linux address space and touches nothing
         // of the kernelet's.
-        let id = unsafe { (svc().vm_create)() };
+        let id = unsafe { (abi::svc().vm_create)() };
         assert!(id > 0, "vm_create failed with {}", id);
         Self {
+            cleared: AtomicBool::new(true),
             id: id as u64,
             rec: abi::space_rec(id as u64),
         }
@@ -70,14 +63,13 @@ impl Backend {
 
     /// The physical address of Linux's `mm->pgd`.
     #[inline]
-    pub(crate) fn root(&self) -> Paddr {
-        self.rec.root_paddr.load(Ordering::Relaxed) as Paddr
+    pub(crate) fn root(&self) -> HostPaddr {
+        HostPaddr(self.rec.root_paddr.load(Ordering::Relaxed) as usize)
     }
 
-    /// What the vCPU record holds when this space is active.
     #[inline]
-    pub(crate) fn token(&self) -> usize {
-        self.id as usize
+    pub(crate) fn is_active(&self) -> bool {
+        crate::arch::mm::is_current_space(self.id)
     }
 
     /// The range lock's words, in the space's shared record.
@@ -85,50 +77,66 @@ impl Backend {
         &self.rec.lock
     }
 
-    /// Maps one frame. Ends the kernelet if the host cannot.
-    pub(crate) fn map(&self, va: Vaddr, paddr: Paddr, prot: u32) {
-        sleeping("vm_map");
-        // SAFETY: the endovisor checks the frame against the grant.
-        let r = unsafe { (svc().vm_map)(self.id, va as u64, paddr as u64, prot) };
-        if r < 0 {
-            map_failed(va, paddr, r);
+    /// Asks Linux to install any missing links down to the L1 table.
+    pub(super) fn alloc_page_tables(&self, va: Vaddr, mode: AllocationMode) {
+        sleeping("vm_alloc_page_tables");
+        let delay = u64::from(mode == AllocationMode::DelayForTest);
+        // SAFETY: The exclusive cursor pins this space and covers the page.
+        let result = unsafe { (abi::svc().vm_alloc_page_tables)(self.id, va as u64, delay) };
+        assert_eq!(result, 0, "vm_alloc_page_tables failed with {result}");
+    }
+
+    pub(super) fn mark_mapped(&self) {
+        if self.cleared.load(Ordering::Relaxed) {
+            self.cleared.store(false, Ordering::Relaxed);
         }
     }
 
-    /// Clears and flushes. The count of what it cleared is the caller's, from
-    /// its own walk: `zap_vma_ptes()` reports none.
-    pub(crate) fn unmap(&self, va: Vaddr, len: usize) {
-        sleeping("vm_unmap");
-        // SAFETY: the service clears entries of this kernelet's space.
-        let r = unsafe { (svc().vm_unmap)(self.id, va as u64, len as u64) };
-        assert!(r >= 0, "vm_unmap({:#x}, {:#x}) failed with {}", va, len, r);
+    pub(super) fn mark_cleared(&self) {
+        self.cleared.store(true, Ordering::Relaxed);
     }
 
-    /// Rewrites one present entry. Not flushed.
-    pub(crate) fn protect(&self, va: Vaddr, prot: u32) {
-        sleeping("vm_protect");
-        // SAFETY: as above.
-        let r = unsafe { (svc().vm_protect)(self.id, va as u64, prot) };
-        assert!(r == 1, "vm_protect({:#x}) failed with {}", va, r);
+    // Only queried after the last VmSpace owner has gone. The full-range
+    // cursor and the retire queue provide the required synchronization.
+    pub(super) fn was_cleared(&self) -> bool {
+        self.cleared.load(Ordering::Relaxed)
     }
 
-    /// `len == usize::MAX`: everything. Never sleeps.
-    pub(crate) fn flush(&self, va: Vaddr, len: usize) {
-        let len = if len == usize::MAX {
-            u64::MAX
-        } else {
-            len as u64
+    /// Detaches empty L1 tables for whole regions under the exclusive cursor.
+    pub(super) fn free_empty_page_tables(&self, start: Vaddr, end: Vaddr) {
+        sleeping("vm_free_empty_page_tables");
+        // SAFETY: The cursor excludes all other cursors in these regions.
+        // Linux flushes the translations and defers reuse for its own readers.
+        let result =
+            unsafe { (abi::svc().vm_free_empty_page_tables)(self.id, start as u64, end as u64) };
+        assert_eq!(result, 0, "vm_free_empty_page_tables failed with {result}");
+    }
+
+    /// Synchronously invalidates the specified TLB entries. Never sleeps.
+    pub(crate) fn flush(&self, op: &TlbFlushOpKind) {
+        Self::flush_space(self.id, op);
+    }
+
+    /// Resolve the target inside the service, where a guest IRQ cannot
+    /// replace the active space between selecting it and taking a reference.
+    pub(crate) fn flush_current(op: &TlbFlushOpKind) {
+        Self::flush_space(abi::KLET_SPACE_CURRENT, op);
+    }
+
+    fn flush_space(space: u64, op: &TlbFlushOpKind) {
+        let (va, len) = match op {
+            TlbFlushOpKind::All => (0, u64::MAX),
+            TlbFlushOpKind::Range(range) => (range.start as u64, range.len() as u64),
         };
         // SAFETY: a TLB flush of this kernelet's space.
-        let r = unsafe { (svc().vm_flush)(self.id, va as u64, len) };
+        let r = unsafe { (abi::svc().vm_flush)(space, va, len) };
         assert!(r == 0, "vm_flush failed with {}", r);
     }
 
-    /// Makes this the space the current virtual CPU's carrier adopts on its
-    /// way to user mode. Never sleeps.
+    /// Activates the space on this carrier before returning to vOSTD.
     pub(crate) fn activate(&self) {
-        // SAFETY: records the vCPU's current space.
-        let r = unsafe { (svc().vm_activate)(self.id) };
+        // SAFETY: The caller retains the space across the switch.
+        let r = unsafe { (abi::svc().vm_activate)(self.id) };
         assert!(r == 0, "vm_activate failed with {}", r);
     }
 
@@ -137,14 +145,14 @@ impl Backend {
     pub(crate) fn wait(&self, stripe: usize, expected: u64) {
         sleeping("vm_wait");
         // SAFETY: names a word of this space's record by index.
-        let r = unsafe { (svc().vm_wait)(self.id, stripe as u32, expected) };
+        let r = unsafe { (abi::svc().vm_wait)(self.id, stripe as u32, expected) };
         assert!(r == 0, "vm_wait failed with {}", r);
     }
 
     /// Wakes the waiters of word `stripe`. Never sleeps.
     pub(crate) fn wake(&self, stripe: usize) {
         // SAFETY: as above.
-        let r = unsafe { (svc().vm_wake)(self.id, stripe as u32) };
+        let r = unsafe { (abi::svc().vm_wake)(self.id, stripe as u32) };
         assert!(r == 0, "vm_wake failed with {}", r);
     }
 
@@ -152,7 +160,7 @@ impl Backend {
     pub(crate) fn destroy(self) {
         sleeping("vm_destroy");
         // SAFETY: the space has no cursor, no mapping and no frame left.
-        let r = unsafe { (svc().vm_destroy)(self.id) };
+        let r = unsafe { (abi::svc().vm_destroy)(self.id) };
         assert!(r == 0, "vm_destroy failed with {}", r);
     }
 }

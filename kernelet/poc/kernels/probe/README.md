@@ -2,11 +2,7 @@
 
 This kernel uses the same API as the 100-line kernel to exercise three mechanisms:
 
-1. **demand paging**: only the program's text is mapped; the program stores
-   to an unmapped page, the area's fault handler reports the fault to the
-   kernelet as a page-fault exception, the kernel maps a fresh frame there,
-   and the store is retried. A 2 GiB write exceeds the host heap's per-allocation limit.
-   The endovisor refuses the buffer and the kernel proper returns `-ENOMEM`.
+1. **Demand paging and allocation failure.** Initially only the program's text is mapped. When the program stores to an unmapped page, the area's fault handler reports a page fault to the kernelet. The kernel maps a fresh frame and retries the store. A subsequent 2 GiB `write` requires a buffer larger than the sandbox's fixed 4 MiB grant. The guest heap cannot satisfy `Vec::try_reserve_exact`, so the kernel returns `-ENOMEM`.
 2. **three exceptions other than page faults**: `ud2` (trap 6), twice in a
    row, which Linux turns into `SIGILL` and the resume hook into a
    `CpuException::InvalidOpcode` (the second shows that a fault signal the
@@ -21,17 +17,20 @@ This kernel uses the same API as the 100-line kernel to exercise three mechanism
    so that the only way the host gets that processor back is to evict the
    kernelet when the runtime kills the sandbox.
 
-The book uses it in chapter 7 (seccomp before the syscall hook), chapter 10
-(exceptions), chapter 14 (stopping a kernelet: kill and eviction) and chapter
-15 (faults on tenant memory).
+The book uses this kernel to explain
+[seccomp before the syscall hook](../../../book/src/design/carrier-hooks.md#the-patch-hunk-by-hunk),
+[exceptions](../../../book/src/design/into-user-mode-and-back.md#coming-back-by-an-exception),
+[stopping a kernelet](../../../book/src/design/stopping-a-kernelet.md)
+and [faults on tenant memory](../../../book/src/design/tenant-memory-on-linux-page-tables.md#faults).
 
 ## How it is built and run
 
 `make -C poc probe`: `KLET_KERNEL=probe`, the image, the module, the holder run by
 `run-test` as the test, and three boots. The first is the probe, which the
 holder ends a second after the start with a SIGKILL to the carrier
-(`--kill-after 1000`); the carrier is spinning in kernelet code, so the watch
-timer finds the signal and evicts it; checked by `check-probe-log`. The second
+(`--kill-after 1000`). The carrier spins with a preemption guard and virtual
+interrupts masked. `check-probe-log` checks that the guest return hook
+finds the signal and evicts it. The second
 runs the same image and tenant with a seccomp filter, installed by the holder
 between the fork and the exec (`--seccomp-kill 1000`), that kills the process
 on system call 1000, the endless one: seccomp runs before the syscall hook, so
@@ -41,8 +40,8 @@ Linux to deliver, that the carrier died by it, that its death ended the
 sandbox with nobody killing anything, and that Linux printed no warning (a
 carrier that lived on would hit one in seccomp at its next system call). The
 third ends the probe with `KLET_KILL` (`--klet-kill-after 1000`): the sandbox
-is marked dying first, the watch timer stops, and the eviction sweep the kill
-arms takes the processor back; `check-probe-klet-kill`.
+is marked dying first. Either the guest return hook or the eviction sweep
+can catch the carrier. `check-probe-klet-kill` checks its termination.
 
 ## Files
 

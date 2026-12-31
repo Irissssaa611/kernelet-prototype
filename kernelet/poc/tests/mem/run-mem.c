@@ -40,6 +40,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <stdbool.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -171,7 +173,10 @@ static int wait_kmsg(const char *needle, int timeout_s)
 			}
 			if (errno == EPIPE)
 				continue;
-			break;
+			outf("RUN-MEM: read /dev/kmsg waiting for %s: %s\n",
+			     needle, strerror(errno));
+			close(fd);
+			return -1;
 		}
 		rec[n] = 0;
 		if (strstr(rec, needle)) {
@@ -181,6 +186,7 @@ static int wait_kmsg(const char *needle, int timeout_s)
 			return 0;
 		}
 	}
+	outf("RUN-MEM: timed out waiting for %s\n", needle);
 	close(fd);
 	return -1;
 }
@@ -331,15 +337,138 @@ static void stop_and_continue(long pid)
 
 static char mode[64];
 
+// The 8 MiB case needs the original 4 MiB layout for the aligned run.
+// Larger grants need room for a 64-byte slot per 4 KiB page at boot.
+static int configure_balloon(struct experiment_opts *opt, const char *cmdline)
+{
+	unsigned long long max;
+	unsigned int meta_mib;
+	char extra;
+
+	if (sscanf(cmdline, "mode=balloon max_mib=%llu %c", &max, &extra) !=
+		    1 ||
+	    max < 8 || max % 2 || max > (KLET_GRANT_MAX >> 20)) {
+		outf("RUN-MEM: BALLOON_MAX_MIB must be even and between 8 and %llu MiB\n",
+		     KLET_GRANT_MAX >> 20);
+		return -1;
+	}
+	meta_mib = (max + 63) / 64;
+	opt->memory_max_mib = max;
+	opt->memory_initial_mib = POC_INITIAL_MIB;
+	if (max > 8)
+		opt->memory_initial_mib += (meta_mib + 1) & ~1U;
+	return 0;
+}
+
+// Trigger Linux reclaim and acknowledge the observed shrink before regrowth.
+static int observe_balloon(struct sandbox *sb, const char *phase,
+			   unsigned int min_mib, unsigned int max_mib,
+			   bool use_memcg)
+{
+	struct klet_stats st = {};
+	unsigned long long before;
+	const char *path = use_memcg ? CGROUP "/memory.reclaim" :
+				       "/proc/sys/vm/drop_caches";
+	const char *val = use_memcg ? "1048576\n" : "2";
+	size_t val_len = strlen(val);
+	char marker[64];
+	int fd, i;
+
+	snprintf(marker, sizeof(marker), "BALLOON-READY-%s", phase);
+	if (wait_kmsg(marker, 30))
+		return -1;
+	if (ioctl(sb->fd, KLET_GET_STATS, &st)) {
+		outf("RUN-MEM: %s KLET_GET_STATS before reclaim: %s\n", phase,
+		     strerror(errno));
+		return -1;
+	}
+	before = st.memory_granted;
+	if (before < ((__u64)min_mib << 20) ||
+	    before > ((__u64)max_mib << 20)) {
+		outf("RUN-MEM: %s expected %u..%u MiB, got %llu KiB\n", phase,
+		     min_mib, max_mib, before >> 10);
+		return -1;
+	}
+	fd = open(path, O_WRONLY);
+	if (fd < 0) {
+		outf("RUN-MEM: %s open %s: %s\n", phase, path, strerror(errno));
+		return -1;
+	}
+	ssize_t n = write(fd, val, val_len);
+	if (n != (ssize_t)val_len) {
+		outf("RUN-MEM: %s write %s: %s\n", phase, path,
+		     n < 0 ? strerror(errno) : "short write");
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	for (i = 0; i < 150; i++) {
+		usleep(10000);
+		if (ioctl(sb->fd, KLET_GET_STATS, &st)) {
+			outf("RUN-MEM: %s KLET_GET_STATS during reclaim: %s\n",
+			     phase, strerror(errno));
+			return -1;
+		}
+		if (st.memory_granted && st.memory_granted < before) {
+			outf("MEM-CHECK ok balloon shrink (%s) %llu -> %llu KiB\n",
+			     use_memcg ? "memcg" : "global", before >> 10,
+			     st.memory_granted >> 10);
+			n = write(sb->fd, "+", 1);
+			if (n != 1) {
+				outf("RUN-MEM: %s send reclaim acknowledgment: %s\n",
+				     phase,
+				     n < 0 ? strerror(errno) : "short write");
+				return -1;
+			}
+			snprintf(marker, sizeof(marker), "BALLOON-ACK-%s",
+				 phase);
+			return wait_kmsg(marker, 10);
+		}
+	}
+	outf("RUN-MEM: %s reclaim (%s) timed out, %llu -> %llu KiB\n", phase,
+	     use_memcg ? "memcg" : "global", before >> 10,
+	     st.memory_granted >> 10);
+	return -1;
+}
+
+static void check_empty_maps(long pid)
+{
+	char path[64], byte;
+	int fd;
+
+	snprintf(path, sizeof(path), "/proc/%ld/maps", pid);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		outf("MEM-CHECK FAIL open %s: %s\n", path, strerror(errno));
+		return;
+	}
+	if (read(fd, &byte, 1) == 0)
+		out("MEM-CHECK ok active tenant has no Linux VMAs\n");
+	else
+		outf("MEM-CHECK FAIL expected EOF in %s\n", path);
+	close(fd);
+}
+
 /* What the mode does while the sandbox runs: called once every carrier is forked. */
-static void observe_carriers(struct sandbox *sb)
+static void observe_carriers(struct sandbox *sb,
+			     const struct experiment_opts *opt)
 {
 	long cpid = sb->nr_vcpus > 1 ? sb->pids[1] : -1;
 
-	if (strcmp(mode, "kill") == 0) {
+	if (strcmp(mode, "balloon") == 0) {
+		unsigned int max = opt->memory_max_mib;
+
+		if (observe_balloon(sb, "INITIAL", opt->memory_initial_mib, max,
+				    true) ||
+		    observe_balloon(sb, "FULL", max, max, false)) {
+			out("MEM-CHECK FAIL balloon reclaim\n");
+			ioctl(sb->fd, KLET_KILL, &(__u32){ 1 });
+		}
+	} else if (strcmp(mode, "kill") == 0) {
 		if (cpid > 0 && wait_kmsg("MEM-KILL-ME", 30) == 0) {
 			usleep(500 *
 			       1000); /* let the sibling fault for a while first */
+			check_empty_maps(cpid);
 			preempt_with_competitor(cpid, 1500);
 			signal_and_check(cpid, sb->pids[0]);
 			stop_and_continue(cpid);
@@ -397,25 +526,11 @@ int main(void)
 	struct experiment_opts opt = {};
 	struct sandbox sb;
 	unsigned int nr_vcpus;
-	int status, refs, fd, sys_fd;
+	int status, sys_fd;
 
 	sandbox_who = "RUN-MEM";
 	sandbox_read_staged("/tests/10-mem.arg", mode, sizeof(mode), &nr_vcpus,
 			    cmdline, sizeof(cmdline));
-
-	/* The area starts at 0x10000: security_mmap_addr() refuses it below
-	 * vm.mmap_min_addr. */
-	fd = open("/proc/sys/vm/mmap_min_addr", O_RDONLY);
-	if (fd >= 0) {
-		char b[32] = "";
-		if (read(fd, b, sizeof(b) - 1) > 0 &&
-		    strtoul(b, NULL, 0) > 0x10000) {
-			outf("RUN-MEM: vm.mmap_min_addr is %s, above the area's 0x10000\n",
-			     b);
-			return 1;
-		}
-		close(fd);
-	}
 
 	if (strcmp(mode, "pressure") == 0) {
 		if (syscall(SYS_swapon, "/dev/vda", 0) != 0) {
@@ -431,11 +546,31 @@ int main(void)
 	sandbox_opts_init(&opt.carriers);
 	opt.cgroup = CGROUP;
 	opt.kernel_log = 1;
+	if (!strcmp(mode, "balloon")) {
+		int ctrl;
+
+		if (configure_balloon(&opt, cmdline))
+			return 1;
+		ctrl = open("/sys/fs/cgroup/cgroup.subtree_control",
+			    O_WRONLY | O_CLOEXEC);
+		if (ctrl < 0) {
+			outf("RUN-MEM: open /sys/fs/cgroup/cgroup.subtree_control: %s\n",
+			     strerror(errno));
+			return 1;
+		}
+		if (write(ctrl, "+memory", 7) != 7) {
+			outf("RUN-MEM: enable cgroup memory controller: %s\n",
+			     strerror(errno));
+			close(ctrl);
+			return 1;
+		}
+		close(ctrl);
+	}
 
 	sys_fd = open_system();
 	register_kind(sys_fd, "mem", IMAGE_PATH);
 	experiment_start(&sb, sys_fd, "mem", nr_vcpus, cmdline, &opt);
-	observe_carriers(&sb);
+	observe_carriers(&sb, &opt);
 	status = experiment_finish(&sb);
 	close(sys_fd);
 	outf("RUN-MEM: the sandbox's holder status %d\n", status);
@@ -443,9 +578,8 @@ int main(void)
 		vmstat(v1);
 		vmstat_print("whole run, vmstat delta", v0, v1);
 	}
-	refs = module_references("endovisor");
-	outf("RUN-MEM: no carrier left (module references: %d)\n",
-	     refs < 0 ? 0 : refs);
+	if (wait_endovisor_released() < 0)
+		return EXIT_FAILURE;
 	out("RUN-MEM: done\n");
 	return 0;
 }

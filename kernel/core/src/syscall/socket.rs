@@ -94,8 +94,6 @@ pub(super) fn sys_socket(
                 }
             }
         }
-        // Kernelets have no vsock transport. The default arm reports EAFNOSUPPORT.
-        #[cfg(not(feature = "kernelet"))]
         (CSocketAddrFamily::AF_VSOCK, SockType::SOCK_STREAM) => {
             crate::net::socket::vsock::VsockStreamSocket::new(is_nonblocking)? as Arc<dyn FileLike>
         }

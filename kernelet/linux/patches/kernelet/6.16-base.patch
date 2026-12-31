@@ -1,0 +1,72 @@
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -6340,6 +6340,11 @@
+ 
+ 	rootflags=	[KNL] Set root filesystem mount option string
+ 
++	rseq_slice_ext= [KNL] RSEQ based time slice extension
++			Format: boolean
++			Control enablement of RSEQ based time slice extension.
++			Default is 'on'.
++
+ 	rootfstype=	[KNL] Set root filesystem type
+ 
+ 	rootwait	[KNL] Wait (indefinitely) for root device to show up.
+--- a/arch/x86/entry/syscalls/syscall_32.tbl
++++ b/arch/x86/entry/syscalls/syscall_32.tbl
+@@ -473,3 +473,4 @@
+ 465	i386	listxattrat		sys_listxattrat
+ 466	i386	removexattrat		sys_removexattrat
+ 467	i386	open_tree_attr		sys_open_tree_attr
++471	i386	rseq_slice_yield	sys_rseq_slice_yield
+--- a/arch/x86/entry/syscalls/syscall_64.tbl
++++ b/arch/x86/entry/syscalls/syscall_64.tbl
+@@ -391,6 +391,7 @@
+ 465	common	listxattrat		sys_listxattrat
+ 466	common	removexattrat		sys_removexattrat
+ 467	common	open_tree_attr		sys_open_tree_attr
++471	common	rseq_slice_yield	sys_rseq_slice_yield
+ 
+ #
+ # Due to a historical design error, certain syscalls are numbered differently
+--- a/include/linux/rseq.h
++++ b/include/linux/rseq.h
+@@ -65,7 +65,7 @@
+  * If parent process has a registered restartable sequences area, the
+  * child inherits. Unregister rseq for a clone with CLONE_VM set.
+  */
+-static inline void rseq_fork(struct task_struct *t, unsigned long clone_flags)
++static inline void rseq_fork(struct task_struct *t, u64 clone_flags)
+ {
+ 	if (clone_flags & CLONE_VM) {
+ 		t->rseq = NULL;
+@@ -107,7 +107,7 @@
+ static inline void rseq_migrate(struct task_struct *t)
+ {
+ }
+-static inline void rseq_fork(struct task_struct *t, unsigned long clone_flags)
++static inline void rseq_fork(struct task_struct *t, u64 clone_flags)
+ {
+ }
+ static inline void rseq_execve(struct task_struct *t)
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -15,6 +15,7 @@
+ #include <linux/preempt.h>
+ #include <linux/cpumask_types.h>
+ 
++#include <linux/lockdep.h>
+ #include <linux/cache.h>
+ #include <linux/irqflags_types.h>
+ #include <linux/smp_types.h>
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -2200,7 +2200,7 @@
+ 	smp_wmb();
+ 	WRITE_ONCE(task_thread_info(p)->cpu, cpu);
+ 	p->wake_cpu = cpu;
+-#endif
++#endif /* CONFIG_SMP */
+ }
+ 
+ /*

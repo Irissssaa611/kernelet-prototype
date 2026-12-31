@@ -18,7 +18,6 @@
 #include "sandbox.h"
 
 enum {
-	GRANT_BYTES = 4U << 20,
 	PROGRESS_TIMEOUT_MS = 90000,
 	CONSOLE_SCAN_INTERVAL_MS = 10,
 	SCAN_BATCH_RECORDS = 32,
@@ -27,6 +26,7 @@ enum {
 
 struct instance {
 	unsigned int cpus;
+	unsigned long long memory_initial_bytes;
 	const char *marker, *archive;
 	struct sandbox sb;
 	FILE *console;
@@ -37,10 +37,12 @@ struct instance {
 
 static struct instance instances[] = {
 	{ .cpus = 1,
+	  .memory_initial_bytes = GRANT_BYTES,
 	  .marker = "one",
 	  .archive = "/one.cpio",
 	  .sb = { .fd = -1 } },
 	{ .cpus = 2,
+	  .memory_initial_bytes = 4U << 20,
 	  .marker = "two",
 	  .archive = "/two.cpio.gz",
 	  .sb = { .fd = -1 } },
@@ -91,7 +93,7 @@ static void launch(struct instance *s)
 	struct klet_create create = {
 		.kind = kind,
 		.nr_vcpus = s->cpus,
-		.memory_initial = GRANT_BYTES,
+		.memory_initial = s->memory_initial_bytes,
 		.memory_max = GRANT_BYTES,
 		.max_tasks = 64,
 		.cmdline = (unsigned long)command,
@@ -317,9 +319,7 @@ int main(void)
 	kind = -1;
 	close(system_fd);
 	system_fd = -1;
-	int refs = module_references("endovisor");
-	expect(refs == 0, "expected zero module references, found %d", refs);
-	sandbox_say("no carrier left (module references: 0)");
+	expect(wait_endovisor_released() == 0, "endovisor teardown failed");
 	sandbox_say(
 		"PASS Asterinas workloads on 1 and 2 vCPUs, isolation and teardown");
 	return 0;

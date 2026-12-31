@@ -68,6 +68,11 @@ pub mod security;
 mod syscall;
 mod thread;
 mod time;
+#[cfg(feature = "kernelet")]
+// This integration uses aster-core kernel threads and socket internals.
+// Lower-layer components cannot depend on those scheduling and socket APIs.
+#[path = "../../../kernelet/asterinas/typedio/mod.rs"]
+mod typedio;
 pub mod util;
 // TODO: Add vDSO support for LoongArch.
 #[cfg(not(target_arch = "loongarch64"))]

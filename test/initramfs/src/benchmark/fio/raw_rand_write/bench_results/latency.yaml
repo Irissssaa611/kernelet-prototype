@@ -1,0 +1,14 @@
+alert:
+  bigger_is_better: false
+  threshold: 125%
+chart:
+  description: Direct synchronous random writes to a disposable block device, queue depth 1
+  legend: 4 KiB random write mean latency on {system}
+  title: '[Raw block] 4 KiB random write mean latency'
+  unit: µs
+result_extraction:
+  parser: fio_json
+  direction: randwrite
+  metric: latency
+runtime_config:
+  aster_scheme: 'null'

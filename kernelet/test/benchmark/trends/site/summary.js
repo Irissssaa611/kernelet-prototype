@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
-import { $, systems, fmt, symbol, read } from "./shared.js";
+import {
+  $,
+  systems,
+  suiteNames,
+  subgroupNames,
+  fmt,
+  symbol,
+  read,
+  relativeScore,
+  ratio,
+} from "./shared.js?v=lmbench-label";
 
-const suiteNames = new Map([
-  ["lmbench", "LMbench"],
-  ["sysbench", "Sysbench"],
-  ["hackbench", "Hackbench"],
-  ["schbench", "Schbench"],
-  ["sqlite", "SQLite"],
-  ["boot", "Boot"],
-]);
 const linux = systems.findIndex(([key]) => key === "linux");
 const labels = systems.map(([key, label]) =>
   key === "asterinas" ? "Asterinas" : label,
 );
 const visible = new Set(systems.map(([key]) => key));
 let run,
+  runIndex,
+  catalog,
+  suiteScores,
   rows = [],
-  suites = new Map();
+  suites = new Map(),
+  scoreGroups = new Map();
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -29,15 +35,7 @@ function link(label, href) {
   node.href = href;
   return node;
 }
-function ratio(value) {
-  if (value == null) return "N/A";
-  return (
-    (value < 0.01 || value >= 1000 ? value.toPrecision(2) : value.toFixed(2)) +
-    "×"
-  );
-}
-
-function metricRows(record) {
+function metricRows(record, catalog) {
   const result = [];
   for (const [workload, job] of Object.entries(record.workloads).sort(
     ([a], [b]) => a.localeCompare(b),
@@ -61,47 +59,25 @@ function metricRows(record) {
         };
       });
       const baseline = samples[linux].value;
-      const scores = samples.map(({ value }) => {
-        if (!(baseline > 0 && value > 0)) return null;
-        const score = definition.higher ? value / baseline : baseline / value;
-        return score > 0 && Number.isFinite(score) ? score : null;
-      });
+      const scores = samples.map(({ value }) =>
+        relativeScore(value, baseline, definition.higher),
+      );
       result.push({
         workload,
         group,
+        subgroup: catalog[workload].group,
         metric,
         definition,
         samples,
         scores,
-        shared: scores.every((v) => v != null),
+        shared: systems.every(
+          ([key], i) =>
+            !suiteScores[group].participants.includes(key) || scores[i] != null,
+        ),
       });
     }
   }
   return result;
-}
-function geometricMean(values) {
-  if (!values.length) return null;
-  return Math.exp(
-    values.reduce((sum, v) => sum + Math.log(v), 0) / values.length,
-  );
-}
-function aggregate(metrics) {
-  const workloads = new Map();
-  let shared = 0;
-  for (const row of metrics) {
-    if (!row.shared) continue;
-    if (!workloads.has(row.workload)) workloads.set(row.workload, []);
-    workloads.get(row.workload).push(row);
-    shared++;
-  }
-  const scores = systems.map((_, i) =>
-    geometricMean(
-      Array.from(workloads.values(), (group) =>
-        geometricMean(group.map((row) => row.scores[i])),
-      ),
-    ),
-  );
-  return { scores, shared, workloadCount: workloads.size };
 }
 function showDialog(title, ...content) {
   $("heading").textContent = title;
@@ -159,21 +135,21 @@ function rawDetails(row) {
         ? "Score = system / Linux. "
         : "Score = Linux / system. ") +
         (row.shared
-          ? "Included in the averages."
-          : "Excluded from the four-system averages."),
+          ? "Included in this suite’s geometric mean."
+          : "Excluded from this suite’s geometric mean."),
     ),
     explanation,
     link("View this metric in Trends →", "trends/?" + params),
   );
 }
-function coverageDetails() {
+function coverageDetails(group) {
   const groups = [element("ul"), element("ul")];
-  for (const row of rows)
+  for (const row of scoreGroups.get(group))
     groups[Number(row.shared)].append(
       element("li", row.workload + " · " + row.metric),
     );
   showDialog(
-    "Score coverage",
+    suiteLabel(group) + " score coverage",
     element("h3", "Excluded metrics"),
     groups[0],
     element("h3", "Included metrics"),
@@ -181,44 +157,81 @@ function coverageDetails() {
   );
 }
 
+function scoreButton(group) {
+  const label = subgroupNames.get(group) || suiteLabel(group);
+  const button = element("button", label, "suite-name");
+  button.setAttribute("aria-label", suiteLabel(group));
+  return button;
+}
+
+function coverageCount(included, total, unit) {
+  const label = total === 1 ? unit : unit + "s";
+  return element("span", included + "/" + total + " " + label);
+}
+
 function drawScores() {
-  const total = aggregate(rows);
-  const max = Math.max(1, ...total.scores.filter((v) => v != null));
-  $("scores").replaceChildren(
-    ...systems.map((_, i) => {
-      const item = element("div", undefined, "score-row");
-      const track = element("span", undefined, "bar-track");
-      const bar = element("i");
-      bar.style.width = ((total.scores[i] ?? 0) / max) * 100 + "%";
-      bar.style.background = ["#78d5bb", "#92b5ef", "#f2c775", "#dba4da"][i];
-      track.append(bar);
-      item.append(
-        element("span", labels[i]),
-        track,
-        element("b", ratio(total.scores[i])),
-      );
-      return item;
-    }),
-  );
-  $("coverage").textContent =
-    total.workloadCount +
-    " / " +
-    new Set(rows.map((row) => row.workload)).size +
-    " workloads · " +
-    total.shared +
-    " / " +
-    rows.length +
-    " metrics shared by all four systems";
+  const table = element("table", undefined, "suite-scores");
+  table.setAttribute("aria-label", "Geometric mean performance by suite");
+  const header = table.createTHead().insertRow();
+  ["Suite / coverage", ...labels].forEach((label) => {
+    const th = element("th", label);
+    th.scope = "col";
+    header.append(th);
+  });
+  let body;
+  for (const [group, metrics] of scoreGroups) {
+    const heading = element("th");
+    if (subgroupNames.has(group)) {
+      heading.className = "subgroup";
+    } else {
+      body = table.createTBody();
+      body.setAttribute("aria-label", suiteLabel(group));
+    }
+    const total = suiteScores[group];
+    const row = body.insertRow();
+    heading.scope = "row";
+    const coverage = scoreButton(group);
+    coverage.title =
+      "View included and excluded " + suiteLabel(group) + " metrics";
+    coverage.onclick = () => coverageDetails(group);
+    heading.append(coverage);
+    if (suiteNames.has(group)) {
+      const params = new URLSearchParams({ workload: group, run: run.id });
+      const trend = link("Mean trend →", "trends/?" + params);
+      trend.setAttribute("aria-label", "Mean trend for " + suiteLabel(group));
+      heading.append(trend);
+    }
+    const workloads = new Set(metrics.map((metric) => metric.workload)).size;
+    const counts = element("small");
+    counts.append(
+      coverageCount(total.workloadCount, workloads, "workload"),
+      coverageCount(total.shared, metrics.length, "metric"),
+    );
+    heading.append(counts);
+    row.append(heading);
+    for (const [key] of systems) {
+      const score = total.scores[key];
+      const cell = row.insertCell();
+      cell.textContent = ratio(score);
+      if (score == null)
+        cell.title = total.participants.includes(key)
+          ? "No metrics shared by the participating systems."
+          : "This system does not participate in this suite.";
+    }
+  }
+  $("scores").replaceChildren(table);
 }
 
 function drawPlot() {
-  const totals = Array.from(suites, ([group, metrics]) => ({
+  const totals = Array.from(scoreGroups, ([group, metrics]) => ({
     group,
     metrics,
-    ...aggregate(metrics),
+    ...suiteScores[group],
   }));
   const logs = totals.flatMap((total) =>
-    total.scores.filter((s) => s != null).map(Math.log2),
+    Object.values(total.scores)
+      .filter((s) => s != null)
+      .map(Math.log2),
   );
   const step = Math.max(
     1,
@@ -244,8 +257,10 @@ function drawPlot() {
   }
   $("plot").replaceChildren();
   for (const suite of totals) {
-    const button = element("button", suiteLabel(suite.group), "suite-name");
+    const button = scoreButton(suite.group);
+    if (subgroupNames.has(suite.group)) button.classList.add("subgroup");
     button.onclick = () => {
+      if (!suites.has(suite.group)) return coverageDetails(suite.group);
       if ($("search").value) {
         $("search").value = "";
         drawTables();
@@ -263,13 +278,14 @@ function drawPlot() {
       track.append(tick);
     }
     if (!suite.shared)
-      track.append(element("span", "No four-system overlap", "no-overlap"));
-    suite.scores.forEach((score, i) => {
-      if (score == null || !visible.has(systems[i][0])) return;
+      track.append(element("span", "No shared metrics", "no-overlap"));
+    systems.forEach(([key], i) => {
+      const score = suite.scores[key];
+      if (score == null || !visible.has(key)) return;
       const point = symbol(i);
       point.classList.add("point");
       point.style.left = position(Math.log2(score));
-      point.style.top = 2 + i * 4 + "px";
+      point.style.marginTop = i * 4 - 10 + "px";
       point.removeAttribute("aria-hidden");
       point.setAttribute("role", "img");
       point.title = labels[i] + " · " + ratio(score);
@@ -286,6 +302,61 @@ function drawPlot() {
   }
   $("plot").append(element("span"), axis, element("span"));
 }
+
+function resultCount(workloads, metrics) {
+  const workLabel = workloads === 1 ? "workload" : "workloads";
+  const metricLabel = metrics === 1 ? "metric" : "metrics";
+  return `${workloads} ${workLabel} · ${metrics} ${metricLabel}`;
+}
+
+function appendResults(table, metrics, label) {
+  const body = table.createTBody();
+  if (label) {
+    const heading = element("th");
+    heading.scope = "rowgroup";
+    heading.colSpan = systems.length + 1;
+    const toggle = element("button", label, "result-group");
+    const count = new Set(metrics.map((row) => row.workload)).size;
+    toggle.append(element("small", resultCount(count, metrics.length)));
+    toggle.setAttribute("aria-expanded", "true");
+    toggle.onclick = () => {
+      const expanded = toggle.getAttribute("aria-expanded") === "true";
+      toggle.setAttribute("aria-expanded", String(!expanded));
+      for (const row of body.querySelectorAll("tr + tr")) row.hidden = expanded;
+    };
+    heading.append(toggle);
+    body.insertRow().append(heading);
+  }
+  for (const row of metrics) {
+    const tr = body.insertRow(),
+      button = element("button", row.definition.title, "metric");
+    button.append(element("small", row.workload));
+    button.onclick = () => rawDetails(row);
+    tr.insertCell().append(button);
+    row.scores.forEach((value) => {
+      const badge = element("span", ratio(value), "badge");
+      if (value == null) badge.classList.add("missing");
+      else if (value !== 1)
+        badge.classList.add(value > 1 ? "above" : "below");
+      tr.insertCell().append(badge);
+    });
+  }
+}
+
+function drawResultGroups(table, matching) {
+  // Follow the score table's order, even when a workload name omits the filesystem.
+  const groups = new Map(Array.from(subgroupNames.keys(), (key) => [key, []]));
+  const other = [];
+  for (const row of matching) (groups.get(row.subgroup) || other).push(row);
+  for (const [key, metrics] of groups) {
+    if (metrics.length) appendResults(table, metrics, subgroupNames.get(key));
+  }
+  if (other.length) {
+    const label = other.length === matching.length ? null : "Other workloads";
+    appendResults(table, other, label);
+  }
+}
+
 function drawTables() {
   const search = $("search").value.trim().toLowerCase();
   $("tables").replaceChildren();
@@ -293,11 +364,13 @@ function drawTables() {
   let metricCount = 0,
     workCount = 0;
   for (const [group, all] of suites) {
-    const matching = all.filter((r) =>
-      [suiteLabel(group), r.workload, r.metric, r.definition.title]
-        .join(" ")
-        .toLowerCase()
-        .includes(search),
+    const matching = all.filter(
+      (r) =>
+        subgroupNames.get(r.subgroup)?.startsWith(search) ||
+        [suiteLabel(group), r.workload, r.metric, r.definition.title]
+          .join(" ")
+          .toLowerCase()
+          .includes(search),
     );
     if (!matching.length) continue;
     const count = new Set(matching.map((row) => row.workload)).size;
@@ -313,11 +386,10 @@ function drawTables() {
     };
     $("jumps").append(shortcut);
     const heading = element("summary", suiteLabel(group));
-    heading.append(
-      element("small", count + " workloads · " + matching.length + " metrics"),
-    );
+    heading.append(element("small", resultCount(count, matching.length)));
     const wrapper = element("div", undefined, "scroll");
     const table = element("table");
+    table.setAttribute("aria-label", suiteLabel(group) + " results");
     const header = table.createTHead().insertRow();
     header.append(element("th", "Workload / metric"));
     labels.forEach((label, i) => {
@@ -325,27 +397,12 @@ function drawTables() {
       th.append(symbol(i), " " + label);
       header.append(th);
     });
-    const body = table.createTBody();
-    for (const row of matching) {
-      const tr = body.insertRow(),
-        button = element("button", row.definition.title, "metric");
-      button.append(element("small", row.workload));
-      button.onclick = () => rawDetails(row);
-      tr.insertCell().append(button);
-      row.scores.forEach((value) => {
-        const badge = element("span", ratio(value), "badge");
-        if (value == null) badge.classList.add("missing");
-        else if (value !== 1)
-          badge.classList.add(value > 1 ? "above" : "below");
-        tr.insertCell().append(badge);
-      });
-    }
+    drawResultGroups(table, matching);
     wrapper.append(table);
     panel.append(heading, wrapper);
     $("tables").append(panel);
   }
-  $("count").textContent =
-    workCount + " workloads · " + metricCount + " metrics";
+  $("count").textContent = resultCount(workCount, metricCount);
   if (!metricCount)
     $("tables").append(element("p", "No matching workload or metric."));
 }
@@ -362,13 +419,16 @@ async function loadRun() {
     const record = await read(path);
     if ($("run").value !== id) return;
     run = record;
-    rows = metricRows(run);
+    suiteScores = runIndex.get(id).suites;
+    rows = metricRows(run, catalog);
     const groups = new Set(rows.map((row) => row.group));
-    suites = new Map(
-      [...new Set([...suiteNames.keys(), ...groups])]
-        .filter((group) => groups.has(group))
-        .map((group) => [group, rows.filter((row) => row.group === group)]),
-    );
+    // Start the results panels from whole suites so each metric appears once.
+    scoreGroups = new Map();
+    for (const key of new Set([...suiteNames.keys(), ...groups])) {
+      if (suiteScores[key])
+        scoreGroups.set(key, rows.filter((r) => r.group === key || r.subgroup === key));
+    }
+    suites = new Map([...scoreGroups].filter(([key]) => groups.has(key)));
     const params = new URLSearchParams({ run: id });
     if (
       id !== $("run").options[0].value ||
@@ -409,13 +469,15 @@ systems.forEach(([key], i) => {
   };
   $("legend").append(toggle);
 });
-$("coverage").onclick = coverageDetails;
 $("method").onclick = () =>
   showDialog("How it’s scored", $("methodText").content.cloneNode(true));
 $("run").onchange = loadRun;
 $("search").oninput = drawTables;
 try {
-  const { runs } = await read("index.json");
+  const { branch, runs, workloads } = await read("index.json?v=storage-labels");
+  catalog = workloads;
+  runIndex = new Map(runs.map((entry) => [String(entry.id), entry]));
+  $("branch").textContent = branch;
   if (!runs.length) notice("No benchmark runs have been published yet.");
   else {
     const selected = new URLSearchParams(location.search).get("run");

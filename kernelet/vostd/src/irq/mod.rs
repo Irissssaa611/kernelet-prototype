@@ -5,12 +5,16 @@
 //! A kernelet cannot disable the host processor's interrupts, and must not: the
 //! host's timer, its IPIs and its device interrupts are none of the sandbox's
 //! business. A separate flag in the vCPU record masks virtual interrupt
-//! delivery. Both a virtual IRQ mask and a preemption guard pin the carrier
-//! while the guest uses CPU-local state.
+//! delivery. Both kinds of guard pin a guest task to its vCPU. Only an
+//! IRQ guard excludes virtual interrupt handlers.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 
-use crate::{sync::GuardTransfer, task::atomic_mode::InAtomicMode, util::id_set::Id};
+use crate::{
+    sync::GuardTransfer,
+    task::{atomic_mode::InAtomicMode, preempt::cpu_local},
+    vcpu,
+};
 
 /// Disables this virtual CPU's interrupts.
 ///
@@ -20,14 +24,9 @@ pub fn disable_local() -> DisabledLocalIrqGuard {
     DisabledLocalIrqGuard::new()
 }
 
-/// Diagnostics: who last masked each vCPU's interrupts.
-pub(crate) static LAST_MASK: [core::sync::atomic::AtomicPtr<core::panic::Location<'static>>;
-    crate::cpu::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; crate::cpu::MAX_CPUS];
-
+/// Returns the last location where an IRQ guard masked this vCPU, if recorded.
 pub(crate) fn last_mask() -> Option<&'static core::panic::Location<'static>> {
-    let v = crate::cpu::CpuId::current_racy().as_usize();
-    let p = LAST_MASK[v].load(Ordering::Relaxed);
+    let p = vcpu::try_vrec()?.last_irq_mask.load(Ordering::Relaxed);
     // SAFETY: only `&'static Location`s are stored.
     if p.is_null() {
         None
@@ -47,15 +46,8 @@ pub struct DisabledLocalIrqGuard {
 impl !Send for DisabledLocalIrqGuard {}
 impl !Sync for DisabledLocalIrqGuard {}
 
-// The low bit records whether the outermost guard masked an enabled vCPU.
-// The remaining bits count live guards, including guards transferred across a switch.
-const RESTORE_ENABLED: usize = 1;
-const GUARD_HOLD: usize = 1 << 1;
-static MASK_STATE: [AtomicUsize; crate::cpu::MAX_CPUS] =
-    [const { AtomicUsize::new(0) }; crate::cpu::MAX_CPUS];
-
 pub(crate) fn has_local_guard() -> bool {
-    MASK_STATE[crate::cpu::CpuId::current_racy().as_usize()].load(Ordering::Relaxed) >= GUARD_HOLD
+    cpu_local::has_irq_guard()
 }
 
 // SAFETY: every live guard contributes a hold on this vCPU's interrupt mask.
@@ -64,15 +56,11 @@ unsafe impl InAtomicMode for DisabledLocalIrqGuard {}
 impl DisabledLocalIrqGuard {
     #[track_caller]
     fn new() -> Self {
-        let enabled = crate::arch::irq::is_local_enabled();
-        if enabled {
-            crate::arch::irq::disable_local();
-        }
-        let v = crate::cpu::CpuId::current_racy().as_usize();
-        MASK_STATE[v].fetch_add(GUARD_HOLD + usize::from(enabled), Ordering::Relaxed);
-        if enabled {
-            LAST_MASK[v].store(
-                core::panic::Location::caller() as *const _ as *mut _,
+        if let Some(rec) = vcpu::try_vrec()
+            && cpu_local::inc_irq_guard_count(rec)
+        {
+            rec.last_irq_mask.store(
+                core::ptr::from_ref(core::panic::Location::caller()).cast_mut(),
                 Ordering::Relaxed,
             );
         }
@@ -97,11 +85,7 @@ impl GuardTransfer for DisabledLocalIrqGuard {
 
 impl Drop for DisabledLocalIrqGuard {
     fn drop(&mut self) {
-        let state = &MASK_STATE[crate::cpu::CpuId::current_racy().as_usize()];
-        if state.fetch_sub(GUARD_HOLD, Ordering::Relaxed) == GUARD_HOLD | RESTORE_ENABLED {
-            state.store(0, Ordering::Relaxed);
-            crate::arch::irq::enable_local();
-        }
+        cpu_local::dec_irq_guard_count();
     }
 }
 
@@ -113,23 +97,52 @@ pub(crate) fn enter(f: impl FnOnce(), privilege: crate::cpu::PrivilegeLevel) {
 }
 
 type BottomHalf = fn(DisabledLocalIrqGuard, u8) -> DisabledLocalIrqGuard;
-static BOTTOM_HALF: spin::Once<BottomHalf> = spin::Once::new();
+static BOTTOM_HALF_L1: spin::Once<BottomHalf> = spin::Once::new();
+static BOTTOM_HALF_L2: spin::Once<fn(u8)> = spin::Once::new();
 
 // The guest software interrupt dispatcher uses the x86 timer vector for ticks.
-const TIMER_VECTOR: u8 = 0x20;
+pub(crate) const TIMER_VECTOR: u8 = 0x20;
+// A distinct synthetic vector accounts for device-line delivery.
+pub(crate) const DEVICE_LINE_VECTOR: u8 = 0x21;
 
-/// Installs the instance-wide timer bottom half for every vCPU.
-/// The first registration supplies the handler for the lifetime of the instance.
+/// Registers the first-level bottom half once for all vCPUs.
+///
+/// The handler can drop the guard to allow nested interrupts. It must
+/// return with interrupts disabled. Guest preemption stays disabled.
 pub fn register_bottom_half_handler_l1(handler_fn: BottomHalf) {
-    BOTTOM_HALF.call_once(|| handler_fn);
+    BOTTOM_HALF_L1.call_once(|| handler_fn);
 }
 
-/// Ignores the second-level bottom-half callback.
-/// The endovisor serializes virtual interrupts on each vCPU.
-pub fn register_bottom_half_handler_l2(_handler_fn: fn(u8)) {}
+/// Registers the nested bottom half once for all vCPUs.
+/// Interrupts remain masked throughout this handler.
+pub fn register_bottom_half_handler_l2(handler_fn: fn(u8)) {
+    BOTTOM_HALF_L2.call_once(|| handler_fn);
+}
 
-pub(crate) fn finish_tick() {
-    if let Some(handler_fn) = BOTTOM_HALF.get() {
-        drop(handler_fn(disable_local(), TIMER_VECTOR));
+pub(crate) fn run_bottom_half(irq_num: u8) {
+    match InterruptLevel::current() {
+        InterruptLevel::L1(_) => {
+            let Some(handler) = BOTTOM_HALF_L1.get() else {
+                return;
+            };
+
+            // Hand the dispatcher's explicit mask to the callback as a
+            // counted guard. Neither transfer may open an unmasked window.
+            let _preempt = crate::task::disable_preempt();
+            let guard = disable_local();
+            cpu_local::unmask_without_delivery();
+            let guard = handler(guard, irq_num);
+            cpu_local::mask_for_dispatch(guard);
+        }
+        InterruptLevel::L2 => {
+            if let Some(handler) = BOTTOM_HALF_L2.get() {
+                handler(irq_num);
+            }
+        }
+        InterruptLevel::L0 => unreachable!("bottom half outside interrupt context"),
     }
 }
+
+mod line;
+pub use line::{IRQ_LINES, IrqCallbackFunction, IrqLine};
+pub(crate) use line::{dispatch as dispatch_lines, init_lines};

@@ -117,7 +117,7 @@ int open_system(void)
 
 	if (sys_fd < 0)
 		die("/dev/endovisor");
-	if (ioctl(sys_fd, KLET_GET_API_VERSION) != KLET_API_VERSION) {
+	if (ioctl(sys_fd, KLET_GET_API_VERSION) != KLET_VERSION) {
 		sandbox_say("/dev/endovisor speaks another version");
 		exit(127);
 	}
@@ -442,8 +442,8 @@ void sandbox_print_stats(const struct sandbox *sb, const char *when)
 			(unsigned long long)rows[i].stolen_ns / 1000000);
 }
 
-/* The module's reference count from /proc/modules, read once; -1 if not loaded. */
-int module_references(const char *name)
+// Read a module's reference count from `/proc/modules`, or return `-1` on failure.
+static int module_references(const char *name)
 {
 	char line[512];
 	FILE *f = fopen("/proc/modules", "re");
@@ -464,4 +464,48 @@ int module_references(const char *name)
 	}
 	fclose(f);
 	return refs;
+}
+
+// The carrier's initial address space can hold a module reference after
+// exit until Linux runs the work queued by `mmput_async`.
+int wait_endovisor_released(void)
+{
+	enum { TIMEOUT_MS = 5000, POLL_MS = 10 };
+	long long deadline = now_ms() + TIMEOUT_MS;
+	int refs;
+
+	while ((refs = module_references("endovisor")) > 0) {
+		if (now_ms() >= deadline) {
+			sandbox_say(
+				"timed out waiting for endovisor release (module references: %d)",
+				refs);
+			return -1;
+		}
+		msleep(POLL_MS);
+	}
+	if (refs < 0) {
+		sandbox_say(
+			"failed to read endovisor reference count from /proc/modules");
+		return -1;
+	}
+	sandbox_say("no carrier left (module references: 0)");
+	return 0;
+}
+
+int sandbox_attach_device(const struct sandbox *sb,
+			  const struct klet_device *device)
+{
+	return ioctl(sb->fd, KLET_ATTACH_DEVICE, device);
+}
+
+int sandbox_attach_ramdisk(const struct sandbox *sb, unsigned int bytes,
+			   int readonly)
+{
+	struct klet_device device = { .type = KLET_DEVICE_RAMDISK,
+				      .fd = -1,
+				      .flags = readonly ? KLET_DEVICE_READONLY :
+							  0,
+				      .ramdisk_bytes = bytes };
+
+	return sandbox_attach_device(sb, &device);
 }

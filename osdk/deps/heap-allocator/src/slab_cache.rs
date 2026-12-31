@@ -62,10 +62,7 @@ impl<const SLOT_SIZE: usize> SlabCache<SLOT_SIZE> {
         }
 
         // If no empty slab is available, allocate new slabs.
-        let Some(mut allocated_empty) = Self::alloc_slab() else {
-            log::error!("Failed to allocate a new slab");
-            return Err(AllocError);
-        };
+        let mut allocated_empty = Self::alloc_slab().ok_or(AllocError)?;
         let allocated = allocated_empty.meta_mut().alloc().unwrap();
         self.add_slab(allocated_empty);
 
@@ -86,7 +83,7 @@ impl<const SLOT_SIZE: usize> SlabCache<SLOT_SIZE> {
     /// The slot must be allocated from the cache.
     pub(crate) fn dealloc(&mut self, slot: HeapSlot) -> Result<(), AllocError> {
         let which = which_slab(&slot).ok_or_else(|| {
-            log::error!("Can't find the slab for the slot");
+            ostd::error!("cannot find the slab for the slot");
             AllocError
         })?;
 
@@ -99,7 +96,7 @@ impl<const SLOT_SIZE: usize> SlabCache<SLOT_SIZE> {
         }
 
         let mut slab = extracted_slab.ok_or_else(|| {
-            log::error!("Deallocating a slot that is not allocated from the cache");
+            ostd::error!("slot does not belong to this cache");
             AllocError
         })?;
 
@@ -111,7 +108,7 @@ impl<const SLOT_SIZE: usize> SlabCache<SLOT_SIZE> {
         if self.empty.size() > MAX_EMPTY_SLABS {
             while self.empty.size() > EXPECTED_EMPTY_SLABS {
                 self.empty.pop_front();
-                crate::TOTAL_SLAB_ALLOCATED.sub(PAGE_SIZE);
+                crate::slab_counter::TOTAL_SLAB_ALLOCATED.sub(PAGE_SIZE);
             }
         }
 
@@ -121,7 +118,7 @@ impl<const SLOT_SIZE: usize> SlabCache<SLOT_SIZE> {
     /// Allocates a new slab and accounts for the page it consumes.
     fn alloc_slab() -> Option<Slab<SLOT_SIZE>> {
         let slab = Slab::new().ok()?;
-        crate::TOTAL_SLAB_ALLOCATED.add(PAGE_SIZE);
+        crate::slab_counter::TOTAL_SLAB_ALLOCATED.add(PAGE_SIZE);
         Some(slab)
     }
 
@@ -142,7 +139,7 @@ impl<const SLOT_SIZE: usize> Drop for SlabCache<SLOT_SIZE> {
     fn drop(&mut self) {
         for list in [&mut self.empty, &mut self.partial, &mut self.full] {
             while list.pop_front().is_some() {
-                crate::TOTAL_SLAB_ALLOCATED.sub(PAGE_SIZE);
+                crate::slab_counter::TOTAL_SLAB_ALLOCATED.sub(PAGE_SIZE);
             }
         }
     }

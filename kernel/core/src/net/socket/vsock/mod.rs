@@ -18,8 +18,7 @@
 mod addr;
 pub(crate) use addr::VsockSocketAddr;
 
-// The stream transport exchanges VirtIO packets. Kernelets can decode a
-// sockaddr_vm, but the endovisor has no device for this socket family.
+// Select the transport while sharing sockaddr_vm conversion.
 cfg_select! {
     not(feature = "kernelet") => {
         mod stream;
@@ -31,5 +30,11 @@ cfg_select! {
             transport::init();
         }
     }
-    _ => {}
+    _ => {
+        #[path = "../../../../../../kernelet/asterinas/typedio/vsock/mod.rs"]
+        mod typedio;
+        // Control-queue opening may sleep, so the integration starts this
+        // transport in the first kernel thread through crate::typedio::init.
+        pub(crate) use typedio::{VsockStreamSocket, init};
+    }
 }

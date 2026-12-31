@@ -11,23 +11,6 @@
 
 use crate::{abi::svc, mm::Vaddr, prelude::*};
 
-/// The kernelet stack size of a task, in pages, as real OSTD takes it: from the
-/// environment at build time. The host's pool hands out stacks of exactly this
-/// size, so the two numbers have to agree, and the build sets both.
-const STACK_SIZE_IN_PAGES: usize =
-    if let Some(size_str) = option_env!("OSTD_TASK_STACK_SIZE_IN_PAGES") {
-        match usize::from_str_radix(size_str, 10) {
-            Ok(size) => size,
-            Err(_) => panic!(
-                "The environment variable `OSTD_TASK_STACK_SIZE_IN_PAGES` \
-                    specifies an invalid value"
-            ),
-        }
-    } else {
-        64
-    };
-const KERNEL_STACK_SIZE: usize = STACK_SIZE_IN_PAGES * crate::mm::PAGE_SIZE;
-
 #[derive(Debug)]
 pub(super) struct KernelStack {
     base: Vaddr,
@@ -44,7 +27,7 @@ impl KernelStack {
         }
         Ok(Self {
             base,
-            size: KERNEL_STACK_SIZE,
+            size: crate::vcpu::vrec().task_stack_size,
         })
     }
 

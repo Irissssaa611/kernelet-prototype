@@ -1,0 +1,3 @@
+# Native transport tests
+
+`messages.rs` tests wire round trips, validation, bounds, and digest changes with unsafe code forbidden. `host.rs` tests admission rollback, credits, lifetime, cancellation, closure, prefix `POP`, and acknowledging `REARM`. Cancelling an already completed request returns `ENOENT` without altering its unread reply. `pipe.rs` tests pipe wraparound, reservations, cancellation, close/reset, and one-shot demand. `support/` supplies process-local C shims shared with the [backend tests](../../backends/tests/README.md). No Linux module is loaded. Commands are in the [TypedIO README](../../README.md).

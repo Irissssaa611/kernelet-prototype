@@ -1,0 +1,13 @@
+[package]
+workspace = ".."
+name = "typed-io-backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+typed-io = { workspace = true, features = ["host"] }
+typed-io-protocols = { workspace = true, features = ["host"] }

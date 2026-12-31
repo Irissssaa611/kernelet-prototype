@@ -3,3 +3,6 @@
 !distro/nixpkgs.nix
 !test/initramfs/nix/**
 !test/initramfs/src/benchmark/**
+!kernelet/endovisor/userspace/vsock_bench.c
+!kernelet/endovisor/userspace/vsock-bench.c
+!kernelet/endovisor/userspace/vsock-bench-matrix.h

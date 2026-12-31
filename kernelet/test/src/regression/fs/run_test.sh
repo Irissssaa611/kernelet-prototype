@@ -12,52 +12,9 @@ set -e
 
 . /test/with_fixture.sh
 
-check_file_size() {
-    local file_name="$1"
-    local expected_size="$2"
-
-    if [ ! -f "$file_name" ]; then
-        echo "Error: File does not exist."
-        return 1
-    fi
-
-    actual_size=$(du -b "$file_name" | cut -f1)
-
-    if [ "$actual_size" -eq "$expected_size" ]; then
-        return 0
-    else
-        echo "Error: File size is incorrect: expected ${expected_size}, but got ${actual_size}."
-        return 1
-    fi
-}
-
-test_ext2() {
-    local ext2_dir="$1"
-    local test_file="$2"
-
-    cd ${ext2_dir}
-
-    # Test case for the big file feature
-    for i in $(seq 1 10); do
-        truncate -s 500M ${test_file}
-        check_file_size ${test_file} $((500 * 1024 * 1024))
-        truncate -s 2K ${test_file}
-        check_file_size ${test_file} $((2 * 1024))
-    done
-
-    # Clean up
-    rm -f ${test_file}
-    sync
-    cd -
-}
-
-test_fdatasync() {
-    ./fdatasync/fdatasync /
-    rm -f /test_fdatasync.txt
-    with_fixture /dev/vda ./fdatasync/fdatasync /ext2
-    rm -f /ext2/test_fdatasync.txt
-    with_fixture /dev/vdb ./fdatasync/fdatasync /exfat
-    rm -f /exfat/test_fdatasync.txt
+test_fdatasync_other_filesystems() {
+    SYNC_TEST_ROOT=/ ./fdatasync/fdatasync
+    SYNC_TEST_ROOT=/exfat with_fixture /dev/vdb ./fdatasync/fdatasync
 }
 
 test_mount_bind_file() {
@@ -93,30 +50,10 @@ test_mount_bind_file() {
     rm -f "$file_a" "$file_b"
 }
 
-echo "Start ext2 fs test......"
-with_fixture /dev/vda test_ext2 "/ext2" "test_file.txt"
-with_fixture /dev/vda ./ext2/fallocate
-with_fixture /dev/vda ./ext2/file_io
-with_fixture /dev/vda ./ext2/mknod
-with_fixture /dev/vda ./ext2/namei
-with_fixture /dev/vda ./ext2/open_dir
-with_fixture /dev/vda ./ext2/open_unlink
-with_fixture /dev/vda ./ext2/permissions
-with_fixture /dev/vda ./ext2/preadv_short_read
-with_fixture /dev/vda ./ext2/readdir
-with_fixture /dev/vda ./ext2/rename
-with_fixture /dev/vda ./ext2/rmdir
-with_fixture /dev/vda ./ext2/shared_block_device
-with_fixture /dev/vda ./ext2/short_rw
-with_fixture /dev/vda ./ext2/sparse
-with_fixture /dev/vda ./ext2/sticky
-with_fixture /dev/vda ./ext2/symlink
-with_fixture /dev/vda ./ext2/unix_socket
-with_fixture /dev/vda ./ext2/xattr
-echo "Finished ext2 tests."
+with_fixture /dev/vda with_fixture /dev/vdd ./ext/run_test.sh
 
 echo "Start fdatasync test......"
-test_fdatasync
+test_fdatasync_other_filesystems
 echo "All fdatasync test passed."
 
 echo "Start mount bind file test......"
@@ -142,6 +79,10 @@ with_fixture /dev/vdb ./exfat/read_eof
 ./isolation/chroot
 ./isolation/pivot_root
 
+TEST_TMPDIR=/tmp ./link/link_unlinked
+TEST_TMPDIR=/ext2 with_fixture /dev/vda ./link/link_unlinked
+
+./mount/anonymous_bind
 ./mount/listmount
 ./mount/mount_api
 ./mount/mount_capability
@@ -156,8 +97,11 @@ TEST_TMPDIR=/ext2 with_fixture /dev/vda ./name_max/name_max
 ./overlayfs/lchown_lower_symlink
 ./overlayfs/link_lower_file
 ./overlayfs/mknod_whiteout_rejected
+./overlayfs/nested_metacopy_redirect
+./overlayfs/opaque_redirect
 ./overlayfs/ovl_test
 ./overlayfs/readdir_small_buffer
+./overlayfs/redirect_metacopy
 ./overlayfs/rmdir_lower_only_nonempty
 ./overlayfs/sparse_copyup_consistency
 ./overlayfs/xino_dino_identity
@@ -165,6 +109,7 @@ TEST_TMPDIR=/ext2 with_fixture /dev/vda ./name_max/name_max
 ./procfs/dentry_cache
 ./procfs/fd
 ./procfs/getdents
+./procfs/mounts
 ./procfs/mountstats
 ./procfs/pid_mem
 ./procfs/proc_fd_open_fifo_after_setid
@@ -179,12 +124,15 @@ TEST_TMPDIR=/ext2 with_fixture /dev/vda ./name_max/name_max
 ./pseudofs/pseudo_inode
 ./pseudofs/pseudo_mount
 
+./ramfs/fallocate
 ./ramfs/read_eof
 ./ramfs/read_truncate_race
 ./ramfs/readdir
 
 ./rename/permission
 ./rename/same_inode
+TEST_TMPDIR=/tmp ./rename/replaced_link_count
+TEST_TMPDIR=/ext2 with_fixture /dev/vda ./rename/replaced_link_count
 
 ./statx/btime
 

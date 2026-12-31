@@ -31,13 +31,7 @@ install -m755 "$here/../cli.sh" "$stage/opt/runkl/cli.sh"
 install -m644 "$here/../cli.py" "$stage/opt/runkl/cli.py"
 install -m644 "$here/alpine-image.txt" "$stage/opt/runkl/image"
 install -Dm644 "$here/capture-config.json" "$stage/opt/runkl/hooks/00-capture.json"
-install -Dm644 "$top/tools/docker/manager-daemon.json" "$stage/etc/docker/daemon.json"
 make -C "$top/runkl" install-profile DESTDIR="$stage"
-# Match the development image's Podman storage configuration for guide commands.
-mkdir -p "$stage/etc/containers"
-printf '%s\n' '[storage]' 'driver = "vfs"' \
-    'graphroot = "/var/lib/containers/storage"' 'runroot = "/run/containers/storage"' \
-    > "$stage/etc/containers/storage.conf"
 install -Dm644 "$stage/opt/runkl/podman-hooks/90-profile.json" "$stage/opt/runkl/hooks/90-profile.json"
 
 disk=$(mktemp "$work/manager-XXXXXXXX.ext4")

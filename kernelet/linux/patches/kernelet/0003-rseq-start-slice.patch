@@ -1,0 +1,47 @@
+--- a/include/linux/rseq_entry.h
++++ b/include/linux/rseq_entry.h
+@@ -123,6 +123,8 @@
+ 	if (rseq_slice_extension_enabled())				\
+ 		unsafe_put_user(0U, &rseq->slice_ctrl.all, efault);	\
+ } while (0)
++
++static __always_inline void rseq_start_slice(struct task_struct *curr);
+ 
+ static __always_inline bool __rseq_grant_slice_extension(bool work_pending)
+ {
+@@ -170,8 +172,17 @@
+ 		unsafe_put_user(usr_ctrl.all, &rseq->slice_ctrl.all, efault);
+ 	}
+ 
++	rseq_start_slice(curr);
++	return true;
++
++efault:
++	force_sig(SIGSEGV);
++	return false;
++}
++
++static __always_inline void rseq_start_slice(struct task_struct *curr)
++{
+ 	rseq_stat_inc(rseq_stats.s_granted);
+-
+ 	curr->rseq.slice.state.granted = true;
+ 	/* Store expiry time for arming the timer on the way out */
+ 	curr->rseq.slice.expires = data_race(rseq_slice_ext_nsecs) + ktime_get_mono_fast_ns();
+@@ -218,15 +229,10 @@
+ 	 *
+ 	 * which would be inconsistent state.
+ 	 */
+-	scoped_guard(irq) {
++	scoped_guard(irqsave) {
+ 		clear_tsk_need_resched(curr);
+ 		clear_preempt_need_resched();
+ 	}
+-	return true;
+-
+-efault:
+-	force_sig(SIGSEGV);
+-	return false;
+ }
+ 
+ static __always_inline bool rseq_grant_slice_extension(unsigned long ti_work, unsigned long mask)

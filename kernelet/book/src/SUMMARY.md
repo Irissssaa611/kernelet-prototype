@@ -6,6 +6,7 @@
 
 - [Kernelets on Linux](introduction/README.md)
 - [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md)
+- [Threat model and trust boundaries](introduction/threat-model.md)
 - [The first kernel we will run](introduction/the-first-kernel-we-will-run.md)
 
 # Design
@@ -29,26 +30,13 @@
     - [Design proposal template](design/proposals/template.md)
     - [2026-10-31 Reduce syscall overhead](design/proposals/2026-10-31-reduce-syscall-overhead.md)
     - [2026-11-08 TypedIO](design/proposals/2026-11-08-typed-io.md)
-    - [2026-11-09 FPU state management](design/proposals/2026-11-09-fpu-state-management.md)
-    - [2026-12-18 TypedIO Vsock](design/proposals/2026-12-18-typed-io-vsock.md)
-    - [2026-12-18 TypedIO Block](design/proposals/2026-12-18-typed-io-block.md)
+    - [2026-11-28 Physical memory management in Kernelet](design/proposals/2026-11-28-managing-physical-pages-on-linux.md)
     - [2026-12-25 TypedIO Net](design/proposals/2026-12-25-typed-io-net.md)
-
-- [TypedIO API Reference](typedio/README.md)
-    - [Shared protocols](typedio/protocols/common.md)
-        - [Block protocol](typedio/protocols/block.md)
-        - [Vsock protocol](typedio/protocols/vsock.md)
-    - [vOSTD devices and queues](typedio/vostd/device-and-queue.md)
-        - [DMA buffers](typedio/vostd/dma.md)
-        - [Byte pipes](typedio/vostd/byte-pipe.md)
-    - [Host framework](typedio/framework/backend-api.md)
-    - [Device drivers]()
-        - [Block driver](typedio/drivers/block.md)
-        - [Vsock driver](typedio/drivers/vsock.md)
 
 # Endovisor
 
 - [Endovisor interfaces](endovisor/README.md)
+- [Carrier scheduling isolation and time slice extensions](endovisor/carrier-scheduling.md)
 
 # runkl
 
@@ -66,3 +54,27 @@
 # vOSTD
 
 - [vOSTD API](vostd/README.md)
+- [vCPU-local state](vostd/vcpu-local-state.md)
+- [FPU state management](vostd/fpu-state-management.md)
+
+# TypedIO
+
+- [TypedIO](typedio/README.md)
+- [One request from end to end](typedio/one-request-from-end-to-end.md)
+- [Where the backend lives](typedio/where-the-backend-lives.md)
+- [Protocols and messages](typedio/protocols-and-messages.md)
+- [Device discovery and configuration](typedio/discovery-and-configuration.md)
+- [Kernelet buffers](typedio/kernelet-buffers.md)
+- [Request submission and completion](typedio/requests-and-completions.md)
+- [Backend framework](typedio/backend-framework.md)
+- [Byte pipes and reservations](typedio/byte-pipes.md)
+- [Interrupt delivery and completion draining](typedio/interrupts.md)
+- [Lifetime and resource bounds](typedio/lifetime-and-resource-bounds.md)
+- [TypedIO Vsock](typedio/vsock.md)
+- [TypedIO Block](typedio/block.md)
+- [Future devices](typedio/future-devices.md)
+- [Alternatives and related work](typedio/alternatives-and-related-work.md)
+- [Performance hypotheses and validation](typedio/performance-and-validation.md)
+- [Performance results](typedio/performance-results.md)
+- [Implementation status](typedio/implementation-status.md)
+- [Open questions](typedio/open-questions.md)

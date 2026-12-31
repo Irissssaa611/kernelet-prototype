@@ -10,7 +10,7 @@
 [package]
 name = "probe"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
 license = "MPL-2.0"
 publish = false
 
@@ -20,7 +20,7 @@ path = "src/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
-ostd = { package = "vostd", path = "../../../vostd" }
+ostd.workspace = true
 align_ext.workspace = true
 
 [lints]

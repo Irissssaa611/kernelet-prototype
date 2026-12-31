@@ -205,98 +205,92 @@ mod write;
 /// This macro is used to define syscall handler.
 /// The first param is the number of parameters,
 /// The second param is the function name of syscall handler,
-/// The third is optional, means the args(if parameter number > 0),
+/// The third reads an argument by index,
 /// The fourth is optional, means if cpu ctx is required.
 macro_rules! syscall_handler {
-    (0, $fn_name: ident, $args: ident, $ctx: expr) => {
+    (0, $fn_name: ident, $arg: ident, $ctx: expr) => {
         $fn_name($ctx)
     };
-    (0, $fn_name: ident, $args: ident, $ctx: expr, $user_ctx: expr) => {
+    (0, $fn_name: ident, $arg: ident, $ctx: expr, $user_ctx: expr) => {
         $fn_name($ctx, $user_ctx)
     };
 
-    (1, $fn_name: ident, $args: ident, $ctx: expr) => {
-        $fn_name($args[0] as _, $ctx)
+    (1, $fn_name: ident, $arg: ident, $ctx: expr) => {
+        $fn_name($arg(0) as _, $ctx)
     };
-    (1, $fn_name: ident, $args: ident, $ctx: expr, $user_ctx: expr) => {
-        $fn_name($args[0] as _, $ctx, $user_ctx)
-    };
-
-    (2, $fn_name: ident, $args: ident, $ctx: expr) => {
-        $fn_name($args[0] as _, $args[1] as _, $ctx)
-    };
-    (2, $fn_name: ident, $args: ident, $ctx: expr, $user_ctx: expr) => {
-        $fn_name($args[0] as _, $args[1] as _, $ctx, $user_ctx)
+    (1, $fn_name: ident, $arg: ident, $ctx: expr, $user_ctx: expr) => {
+        $fn_name($arg(0) as _, $ctx, $user_ctx)
     };
 
-    (3, $fn_name: ident, $args: ident, $ctx: expr) => {
-        $fn_name($args[0] as _, $args[1] as _, $args[2] as _, $ctx)
+    (2, $fn_name: ident, $arg: ident, $ctx: expr) => {
+        $fn_name($arg(0) as _, $arg(1) as _, $ctx)
     };
-    (3, $fn_name: ident, $args: ident, $ctx: expr, $user_ctx: expr) => {
-        $fn_name($args[0] as _, $args[1] as _, $args[2] as _, $ctx, $user_ctx)
+    (2, $fn_name: ident, $arg: ident, $ctx: expr, $user_ctx: expr) => {
+        $fn_name($arg(0) as _, $arg(1) as _, $ctx, $user_ctx)
     };
 
-    (4, $fn_name: ident, $args: ident, $ctx: expr) => {
+    (3, $fn_name: ident, $arg: ident, $ctx: expr) => {
+        $fn_name($arg(0) as _, $arg(1) as _, $arg(2) as _, $ctx)
+    };
+    (3, $fn_name: ident, $arg: ident, $ctx: expr, $user_ctx: expr) => {
+        $fn_name($arg(0) as _, $arg(1) as _, $arg(2) as _, $ctx, $user_ctx)
+    };
+
+    (4, $fn_name: ident, $arg: ident, $ctx: expr) => {
+        $fn_name($arg(0) as _, $arg(1) as _, $arg(2) as _, $arg(3) as _, $ctx)
+    };
+    (4, $fn_name: ident, $arg: ident, $ctx: expr, $user_ctx: expr) => {
         $fn_name(
-            $args[0] as _,
-            $args[1] as _,
-            $args[2] as _,
-            $args[3] as _,
-            $ctx,
-        )
-    };
-    (4, $fn_name: ident, $args: ident, $ctx: expr, $user_ctx: expr) => {
-        $fn_name(
-            $args[0] as _,
-            $args[1] as _,
-            $args[2] as _,
-            $args[3] as _,
+            $arg(0) as _,
+            $arg(1) as _,
+            $arg(2) as _,
+            $arg(3) as _,
             $ctx,
             $user_ctx,
         )
     };
 
-    (5, $fn_name: ident, $args: ident, $ctx: expr) => {
+    (5, $fn_name: ident, $arg: ident, $ctx: expr) => {
         $fn_name(
-            $args[0] as _,
-            $args[1] as _,
-            $args[2] as _,
-            $args[3] as _,
-            $args[4] as _,
+            $arg(0) as _,
+            $arg(1) as _,
+            $arg(2) as _,
+            $arg(3) as _,
+            $arg(4) as _,
             $ctx,
         )
     };
-    (5, $fn_name: ident, $args: ident, $ctx: expr, $user_ctx: expr) => {
+    (5, $fn_name: ident, $arg: ident, $ctx: expr, $user_ctx: expr) => {
         $fn_name(
-            $args[0] as _,
-            $args[1] as _,
-            $args[2] as _,
-            $args[3] as _,
-            $args[4] as _,
+            $arg(0) as _,
+            $arg(1) as _,
+            $arg(2) as _,
+            $arg(3) as _,
+            $arg(4) as _,
             $ctx,
             $user_ctx,
         )
     };
 
-    (6, $fn_name: ident, $args: ident, $ctx: expr) => {
+    (6, $fn_name: ident, $arg: ident, $ctx: expr) => {
         $fn_name(
-            $args[0] as _,
-            $args[1] as _,
-            $args[2] as _,
-            $args[3] as _,
-            $args[4] as _,
-            $args[5] as _,
+            $arg(0) as _,
+            $arg(1) as _,
+            $arg(2) as _,
+            $arg(3) as _,
+            $arg(4) as _,
+            $arg(5) as _,
             $ctx,
         )
     };
-    (6, $fn_name: ident, $args: ident, $ctx: expr, $user_ctx: expr) => {
+    (6, $fn_name: ident, $arg: ident, $ctx: expr, $user_ctx: expr) => {
         $fn_name(
-            $args[0] as _,
-            $args[1] as _,
-            $args[2] as _,
-            $args[3] as _,
-            $args[4] as _,
-            $args[5] as _,
+            $arg(0) as _,
+            $arg(1) as _,
+            $arg(2) as _,
+            $arg(3) as _,
+            $arg(4) as _,
+            $arg(5) as _,
             $ctx,
             $user_ctx,
         )
@@ -304,62 +298,103 @@ macro_rules! syscall_handler {
 }
 
 macro_rules! dispatch_fn_inner {
-    ( $args: ident, $ctx: ident, $user_ctx: ident, $handler: ident ( args[ .. $cnt: tt ] ) ) => {
-        $crate::syscall::syscall_handler!($cnt, $handler, $args, $ctx)
+    ( $arg: ident, $ctx: ident, $user_ctx: ident, $handler: ident ( args[ .. $cnt: tt ] ) ) => {
+        $crate::syscall::syscall_handler!($cnt, $handler, $arg, $ctx)
     };
-    ( $args: ident, $ctx: ident, $user_ctx: ident, $handler: ident ( args[ .. $cnt: tt ] , &user_ctx ) ) => {
-        $crate::syscall::syscall_handler!($cnt, $handler, $args, $ctx, &$user_ctx)
+    ( $arg: ident, $ctx: ident, $user_ctx: ident, $handler: ident ( args[ .. $cnt: tt ] , &user_ctx ) ) => {
+        $crate::syscall::syscall_handler!($cnt, $handler, $arg, $ctx, &$user_ctx)
     };
-    ( $args: ident, $ctx: ident, $user_ctx: ident, $handler: ident ( args[ .. $cnt: tt ] , &mut user_ctx ) ) => {
+    ( $arg: ident, $ctx: ident, $user_ctx: ident, $handler: ident ( args[ .. $cnt: tt ] , &mut user_ctx ) ) => {
         // `$user_ctx` is already of type `&mut ostd::cpu::UserContext`,
         // so no need to take `&mut` again
-        $crate::syscall::syscall_handler!($cnt, $handler, $args, $ctx, $user_ctx)
+        $crate::syscall::syscall_handler!($cnt, $handler, $arg, $ctx, $user_ctx)
     };
 }
 
 macro_rules! impl_syscall_nums_and_dispatch_fn {
-    // $args, $user_ctx, and $dispatcher_name are needed since Rust macro is hygienic
     ( $( $name: ident = $num: literal => $handler: ident $args: tt );* $(;)? ) => {
         // First, define the syscall numbers
         $(
             pub(crate) const $name: u64 = $num;
         )*
 
-        // Then, define the dispatcher function
+        // Every registered syscall has the same ordinary POSIX wrapper ABI.
+        // A function table keeps argument promotion and cold error frames out
+        // of the dispatcher, including for syscalls with large stack frames.
+        #[inline(never)]
         pub(crate) fn syscall_dispatch(
             syscall_number: u64,
-            args: [u64; 6],
             ctx: &crate::context::Context,
             user_ctx: &mut ostd::arch::cpu::context::UserContext,
-        ) -> $crate::prelude::Result<$crate::syscall::SyscallReturn> {
-            match syscall_number {
+        ) -> $crate::syscall::SyscallOutcome {
+            type Handler = fn(
+                u64,
+                &crate::context::Context,
+                &mut ostd::arch::cpu::context::UserContext,
+            ) -> $crate::syscall::SyscallOutcome;
+
+            #[cold]
+            #[inline(never)]
+            fn unknown(
+                number: u64,
+                _ctx: &crate::context::Context,
+                user_ctx: &mut ostd::arch::cpu::context::UserContext,
+            ) -> $crate::syscall::SyscallOutcome {
+                ostd::warn!("Unimplemented syscall number: {}", number);
+                let error = $crate::errno!(ENOSYS, "syscall was unimplemented");
+                $crate::syscall::finish_syscall(user_ctx, Err(error))
+            }
+
+            const TABLE_LEN: usize = {
+                let mut length = 0;
                 $(
-                    $num => {
-                        $crate::syscall::log_syscall_entry!($name);
-                        $crate::syscall::dispatch_fn_inner!(args, ctx, user_ctx, $handler $args)
+                    if $num >= length {
+                        length = $num + 1;
                     }
                 )*
-                _ => {
-                    ostd::warn!("Unimplemented syscall number: {}", syscall_number);
-                    Err($crate::errno!(
-                        ENOSYS,
-                        "syscall was unimplemented"
-                    ))
-                }
+                length
+            };
+            static TABLE: [Handler; TABLE_LEN] = {
+                let mut table = [unknown as Handler; TABLE_LEN];
+                let mut occupied = [false; TABLE_LEN];
+                $(
+                    assert!(!occupied[$num], "duplicate syscall number");
+                    occupied[$num] = true;
+                    table[$num] = {
+                        #[inline(never)]
+                        fn invoke(
+                            _number: u64,
+                            ctx: &crate::context::Context,
+                            user_ctx: &mut ostd::arch::cpu::context::UserContext,
+                        ) -> $crate::syscall::SyscallOutcome {
+                            $crate::syscall::log_syscall_entry!($name);
+                            let _arg = |index| $crate::cpu::LinuxAbi::syscall_arg(user_ctx, index);
+                            let result = $crate::syscall::dispatch_fn_inner!(
+                                _arg, ctx, user_ctx, $handler $args
+                            );
+                            $crate::syscall::finish_syscall(user_ctx, result)
+                        }
+                        invoke
+                    };
+                )*
+                table
+            };
+
+            // Check the original u64 before narrowing to a table index.
+            // Unknown numbers, including holes, retain their real number.
+            if syscall_number < TABLE_LEN as u64 {
+                TABLE[syscall_number as usize](syscall_number, ctx, user_ctx)
+            } else {
+                unknown(syscall_number, ctx, user_ctx)
             }
         }
-    }
+    };
 }
 
 // Export macros to sub-modules
 use dispatch_fn_inner;
 use impl_syscall_nums_and_dispatch_fn;
 use syscall_handler;
-
-struct SyscallArgument {
-    syscall_number: u64,
-    args: [u64; 6],
-}
 
 /// Syscall return
 #[derive(Clone, Copy, Debug)]
@@ -370,61 +405,62 @@ enum SyscallReturn {
     NoReturn,
 }
 
-impl SyscallArgument {
-    fn new_from_context(user_ctx: &UserContext) -> Self {
-        let syscall_number = user_ctx.syscall_num() as u64;
-        let args = user_ctx.syscall_args().map(|x| x as u64);
-        Self {
-            syscall_number,
-            args,
-        }
-    }
+/// The signal path must recheck the registers after a ptrace stop.
+#[derive(Clone, Copy)]
+pub(crate) enum SyscallOutcome {
+    Complete,
+    Restart,
+    InspectRegisters,
 }
 
-pub(crate) fn handle_syscall(ctx: &Context, user_ctx: &mut UserContext) {
-    let syscall_frame = SyscallArgument::new_from_context(user_ctx);
-    let syscall_return = arch::syscall_dispatch(
-        syscall_frame.syscall_number,
-        syscall_frame.args,
-        ctx,
-        user_ctx,
-    );
+pub(crate) fn handle_syscall(
+    ctx: &Context,
+    user_ctx: &mut UserContext,
+    number: usize,
+) -> SyscallOutcome {
+    arch::syscall_dispatch(number as u64, ctx, user_ctx)
+}
 
-    match syscall_return {
-        Ok(return_value) => {
-            if let SyscallReturn::Return(return_value) = return_value {
-                user_ctx.set_syscall_ret(return_value as usize);
-            }
-        }
+// Write back the result inside the wrapper so the dispatcher only returns
+// the information needed for signal delivery and syscall restart.
+#[inline(always)]
+fn finish_syscall(user_ctx: &mut UserContext, result: Result<SyscallReturn>) -> SyscallOutcome {
+    let value = match result {
+        Ok(SyscallReturn::Return(value)) => value as usize,
+        Ok(SyscallReturn::NoReturn) => return SyscallOutcome::InspectRegisters,
         Err(err) => {
             debug!("syscall return error: {:?}", err);
             let errno = err.error() as i32;
-            user_ctx.set_syscall_ret((-errno) as usize)
+            (-errno) as usize
         }
+    };
+    user_ctx.set_syscall_ret(value);
+    if value == -(Errno::ERESTARTSYS as i32) as usize {
+        SyscallOutcome::Restart
+    } else {
+        SyscallOutcome::Complete
     }
 }
 
 macro_rules! log_syscall_entry {
     ($syscall_name: tt) => {
         if ostd::log_enabled!(ostd::log::Level::Info) {
-            let syscall_name_str = stringify!($syscall_name);
-            let pid = $crate::current!().pid();
-            let tid = {
-                use $crate::process::posix_thread::AsPosixThread;
-                $crate::context::current_thread!()
-                    .as_posix_thread()
-                    .unwrap()
-                    .tid()
-            };
-            ostd::info!(
-                "[pid={}][tid={}][id={}][{}]",
-                pid,
-                tid,
-                $syscall_name,
-                syscall_name_str
-            );
+            $crate::syscall::log_syscall_entry_slow($syscall_name, stringify!($syscall_name));
         }
     };
 }
 
 use log_syscall_entry;
+
+#[cold]
+#[inline(never)]
+fn log_syscall_entry_slow(number: u64, name: &str) {
+    use crate::process::posix_thread::AsPosixThread;
+
+    let pid = crate::current!().pid();
+    let tid = crate::context::current_thread!()
+        .as_posix_thread()
+        .unwrap()
+        .tid();
+    ostd::info!("[pid={}][tid={}][id={}][{}]", pid, tid, number, name);
+}

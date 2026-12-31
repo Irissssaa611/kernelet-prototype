@@ -51,7 +51,7 @@ use self::copy::{memcpy, memset};
 use crate::{
     Error,
     arch::mm::{__atomic_cmpxchg_fallible, __atomic_load_fallible},
-    mm::kspace::{KERNEL_BASE_VADDR, KERNEL_END_VADDR},
+    mm::KERNEL_VADDR_RANGE,
     prelude::*,
 };
 
@@ -249,22 +249,6 @@ pub enum Fallible {}
 /// to indicate the property of the underlying memory.
 pub enum Infallible {}
 
-/// A marker type for I/O memory regions.
-///
-/// This marker is used by [`memcpy`] and [`memset`]
-/// to indicate that a source or destination operand
-/// resides in I/O memory (MMIO).
-///
-/// Unlike [`Fallible`] and [`Infallible`],
-/// `Io` cannot statically determine
-/// whether a memory access will fault:
-/// MMIO fallibility is platform-dependent.
-/// For example, on Intel TDX
-/// every MMIO access triggers a #VE exception,
-/// whereas on a non-CVM x86 host
-/// the same access completes without faulting.
-pub(crate) enum Io {}
-
 /// Fallible memory read from a `VmWriter`.
 pub trait FallibleVmRead<F> {
     /// Reads all data into the writer until one of the three conditions is met:
@@ -381,6 +365,12 @@ impl_write_fallible!(Fallible, Infallible);
 impl_write_fallible!(Fallible, Fallible);
 impl_write_fallible!(Infallible, Fallible);
 
+// Empty slices may carry a dangling pointer outside kernel space.
+fn is_kernel_buffer(addr: usize, len: usize) -> bool {
+    len == 0
+        || (addr >= KERNEL_VADDR_RANGE.start && len <= KERNEL_VADDR_RANGE.end.saturating_sub(addr))
+}
+
 impl<'a> VmReader<'a, Infallible> {
     /// Constructs a `VmReader` from a pointer and a length, which represents
     /// a memory range in kernel space.
@@ -391,11 +381,7 @@ impl<'a> VmReader<'a, Infallible> {
     ///
     /// [valid]: crate::mm::io#safety
     pub unsafe fn from_kernel_space(ptr: *const u8, len: usize) -> Self {
-        // Rust is allowed to give the reference to a zero-sized object a very small address,
-        // falling out of the kernel virtual address space range.
-        // So when `len` is zero, we should not and need not to check `ptr`.
-        debug_assert!(len == 0 || KERNEL_BASE_VADDR <= ptr.addr());
-        debug_assert!(len == 0 || ptr.addr().checked_add(len).unwrap() <= KERNEL_END_VADDR);
+        debug_assert!(is_kernel_buffer(ptr.addr(), len));
 
         Self {
             cursor: ptr,
@@ -662,10 +648,7 @@ impl<'a> VmWriter<'a, Infallible> {
     ///
     /// [valid]: crate::mm::io#safety
     pub unsafe fn from_kernel_space(ptr: *mut u8, len: usize) -> Self {
-        // If casting a zero sized slice to a pointer, the pointer may be null
-        // and does not reside in our kernel space range.
-        debug_assert!(len == 0 || KERNEL_BASE_VADDR <= ptr.addr());
-        debug_assert!(len == 0 || ptr.addr().checked_add(len).unwrap() <= KERNEL_END_VADDR);
+        debug_assert!(is_kernel_buffer(ptr.addr(), len));
 
         Self {
             cursor: ptr,

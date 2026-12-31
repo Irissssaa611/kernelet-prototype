@@ -4,9 +4,8 @@
 
 use std::{
     env,
-    fs::{File, Metadata},
+    fs::File,
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
 };
 
 use runkl_protocol::spec::{MAX_SPEC_BYTES, Spec};
@@ -14,46 +13,28 @@ use runkl_protocol::spec::{MAX_SPEC_BYTES, Spec};
 use crate::config::invalid;
 
 const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
-// Metadata restoration prepends '/' and passes a C string to the guest.
-pub(crate) const MAX_ARCHIVE_PATH: usize = libc::PATH_MAX as usize - 2;
 const GUEST_PAGE_BYTES: u64 = 4096;
 // Allow two additional guest pages per entry for VFS and file-cache bookkeeping.
 const ENTRY_OVERHEAD_BYTES: u64 = 2 * GUEST_PAGE_BYTES;
 
 /// Host inode attributes represented in a newc entry header.
 #[derive(Default)]
-pub(crate) struct Inode {
-    pub(crate) mode: u32,
-    pub(crate) uid: u32,
-    pub(crate) gid: u32,
-    pub(crate) mtime: u32,
-    pub(crate) rdev: u64,
-}
-
-impl From<&Metadata> for Inode {
-    /// Copies host attributes into newc fields, clamping mtime to the format's 32-bit range.
-    fn from(stat: &Metadata) -> Self {
-        Self {
-            mode: stat.mode(),
-            uid: stat.uid(),
-            gid: stat.gid(),
-            mtime: stat.mtime().clamp(0, u32::MAX as i64) as u32,
-            rdev: stat.rdev(),
-        }
-    }
+struct Inode {
+    mode: u32,
+    rdev: u64,
 }
 
 /// A streaming newc writer that tracks its offset and assigns archive-local inode numbers.
-pub(crate) struct Archive<W> {
-    pub(crate) out: W,
-    pub(crate) pos: u64,
-    pub(crate) inode: u32,
-    pub(crate) unpacked_bytes: u64,
+struct Archive<W> {
+    out: W,
+    pos: u64,
+    inode: u32,
+    unpacked_bytes: u64,
 }
 
 impl<W: Write> Archive<W> {
     /// Appends bytes and enforces the endovisor's limit on the entire initramfs.
-    pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.pos + bytes.len() as u64 > MAX_ARCHIVE_BYTES {
             return Err(invalid("initramfs exceeds the endovisor 1 GiB limit"));
         }
@@ -68,14 +49,14 @@ impl<W: Write> Archive<W> {
     }
 
     /// Emits a newc header, its NUL-terminated name and exactly `size` bytes from the reader.
-    pub(crate) fn entry(
+    fn entry(
         &mut self,
         name: &[u8],
         attributes: Inode,
         size: u64,
         mut file: impl Read,
     ) -> io::Result<()> {
-        if name.contains(&0) || name.len() > MAX_ARCHIVE_PATH || size > u32::MAX as u64 {
+        if name.contains(&0) || name.len() >= libc::PATH_MAX as usize || size > u32::MAX as u64 {
             return Err(invalid("unrepresentable initramfs entry"));
         }
         self.inode += 1;
@@ -85,10 +66,10 @@ impl<W: Write> Archive<W> {
             // Field order follows Documentation/driver-api/early-userspace/buffer-format.rst.
             self.inode,
             attributes.mode,
-            attributes.uid,
-            attributes.gid,
-            1, // c_nlink: hardlink aliases are restored by the agent
-            attributes.mtime,
+            0, // c_uid
+            0, // c_gid
+            1, // c_nlink
+            0, // c_mtime
             size as u32,
             0, // c_devmajor
             0, // c_devminor
@@ -118,7 +99,7 @@ impl<W: Write> Archive<W> {
     }
 
     /// Adds a runtime-supplied entry with the given mode and in-memory contents.
-    pub(crate) fn blob(&mut self, name: &[u8], mode: u32, bytes: &[u8]) -> io::Result<()> {
+    fn blob(&mut self, name: &[u8], mode: u32, bytes: &[u8]) -> io::Result<()> {
         self.entry(
             name,
             Inode {
@@ -131,8 +112,8 @@ impl<W: Write> Archive<W> {
     }
 }
 
-/// Starts a boot archive with the entries required to run PID 1.
-pub(crate) fn archive<W: Write>(output: W, spec: &Spec) -> io::Result<Archive<io::BufWriter<W>>> {
+/// Writes the complete PID 1 bootstrap and returns its estimated peak memory use.
+pub(crate) fn write(output: File, spec: &Spec) -> io::Result<u64> {
     let spec = serde_json::to_vec(spec)?;
     if spec.len() > MAX_SPEC_BYTES {
         return Err(invalid("guest configuration exceeds size limit"));
@@ -146,7 +127,7 @@ pub(crate) fn archive<W: Write>(output: W, spec: &Spec) -> io::Result<Archive<io
         inode: 0,
         unpacked_bytes: 0,
     };
-    for name in [b"dev".as_slice(), b"run", b"rootfs"] {
+    for name in [b"dev".as_slice(), b"run", b"rootfs", b"disk"] {
         archive.blob(name, libc::S_IFDIR | 0o755, &[])?;
     }
     archive.entry(
@@ -154,7 +135,6 @@ pub(crate) fn archive<W: Write>(output: W, spec: &Spec) -> io::Result<Archive<io
         Inode {
             mode: libc::S_IFCHR | 0o600,
             rdev: libc::makedev(5, 1),
-            ..Default::default()
         },
         0,
         io::empty(),
@@ -170,5 +150,7 @@ pub(crate) fn archive<W: Write>(output: W, spec: &Spec) -> io::Result<Archive<io
     )?;
     archive.blob(b"runkl.spec", libc::S_IFREG | 0o600, &spec)?;
 
-    Ok(archive)
+    archive.blob(b"TRAILER!!!", 0, &[])?;
+    archive.out.flush()?;
+    Ok(archive.pos + archive.unpacked_bytes)
 }

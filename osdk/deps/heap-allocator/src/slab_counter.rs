@@ -6,8 +6,20 @@ use core::sync::atomic::{AtomicIsize, Ordering};
 
 use ostd::{
     cpu::{PinCurrentCpu, all_cpus, local::StaticCpuLocal},
-    irq,
+    cpu_local, irq,
 };
+
+cpu_local! {
+    static LOCAL_TOTAL_SLAB_ALLOCATED: AtomicIsize = AtomicIsize::new(0);
+}
+
+/// Total size (in bytes) of physical memory committed to the slab caches.
+pub(crate) static TOTAL_SLAB_ALLOCATED: SlabCounter = SlabCounter::new(&LOCAL_TOTAL_SLAB_ALLOCATED);
+
+/// Returns the total size (in bytes) of memory committed to the slab caches.
+pub fn load_total_slab_size() -> usize {
+    TOTAL_SLAB_ALLOCATED.get()
+}
 
 /// A fast, SMP-friendly, per-CPU counter.
 ///

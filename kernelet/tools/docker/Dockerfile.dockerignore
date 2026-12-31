@@ -10,12 +10,23 @@
 !kernelet/examples/*/runtime-files.txt
 !kernelet/tools/docker/manager-daemon.json
 !kernelet/Makefile
+!kernelet/typedio/abi.mk
+!kernelet/typedio/Cargo.lock
 !kernelet/poc/Makefile
 !kernelet/linux/**
 !kernelet/Cargo.lock
 !kernelet/runkl/Makefile
 !kernelet/runkl/Cargo.lock
+!kernelet/runkl/host/examples/podman/storage.conf
 !kernelet/tools/find-busybox.sh
+# Nix reads the Vsock sources through symlinks in the benchmark tree.
+!flake.lock
+!distro/nixpkgs.nix
+!test/initramfs/nix/**
+!test/initramfs/src/benchmark/**
+!kernelet/endovisor/userspace/vsock_bench.c
+!kernelet/endovisor/userspace/vsock-bench.c
+!kernelet/endovisor/userspace/vsock-bench-matrix.h
 **/.build
 **/target
 **/__pycache__

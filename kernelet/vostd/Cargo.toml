@@ -1,13 +1,12 @@
 # vOSTD: the OSTD-shaped API that the kernel proper is compiled against.
 #
-# The library is named `ostd` so that `hello` can depend on it as
-# `ostd = { package = "vostd", ... }` and keep its source byte-identical to the
-# Asterinas template.
+# The teaching kernels use poc-ostd to register the same allocators as Asterinas.
 
 [package]
 name = "vostd"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+build = "build.rs"
 license = "MPL-2.0"
 publish = false
 
@@ -17,6 +16,8 @@ path = "src/lib.rs"
 
 [features]
 require-stable-tsc = []
+track-idle-calls = []
+test-syscall-frame = []
 
 [dependencies]
 gimli = { version = "0.28", default-features = false, features = ["read-core"] }

@@ -6,6 +6,8 @@
 //!
 //! Reference: <https://www.kernel.org/doc/html/latest/admin-guide/devices.html>
 
+use core::mem::ManuallyDrop;
+
 use device_id::{DeviceId, MajorId, MinorId};
 use spin::Once;
 
@@ -151,6 +153,22 @@ impl Device for SystemConsole {
 }
 
 pub(super) fn init_in_first_process() -> Result<()> {
+    // These independently named ranges share majors with other TTY drivers.
+    // The reservations are held for the lifetime of the kernel.
+    let _regions = ManuallyDrop::new([
+        #[cfg(not(feature = "kernelet"))]
+        char::acquire_device_id(
+            Tty0Device.id().major(),
+            Tty0Device.id().minor(),
+            "/dev/vc/0",
+        )?,
+        char::acquire_device_id(TtyDevice.id().major(), TtyDevice.id().minor(), "/dev/tty")?,
+        char::acquire_device_id(
+            CONSOLE_DEVICE_ID.major(),
+            CONSOLE_DEVICE_ID.minor(),
+            "/dev/console",
+        )?,
+    ]);
     // Only systems with virtual terminals have an active VT to expose as /dev/tty0.
     #[cfg(not(feature = "kernelet"))]
     char::register(Arc::new(Tty0Device))?;

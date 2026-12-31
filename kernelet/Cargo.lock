@@ -106,7 +106,7 @@ name = "hello"
 version = "0.1.0"
 dependencies = [
  "align_ext",
- "vostd",
+ "poc-ostd",
 ]
 
 [[package]]
@@ -124,6 +124,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.109",
+]
+
+[[package]]
+name = "kernelet-allocators"
+version = "0.1.0"
+dependencies = [
+ "vostd",
 ]
 
 [[package]]
@@ -152,7 +159,7 @@ name = "mem"
 version = "0.1.0"
 dependencies = [
  "align_ext",
- "vostd",
+ "poc-ostd",
 ]
 
 [[package]]
@@ -196,13 +203,21 @@ dependencies = [
 name = "paniccheck"
 version = "0.1.0"
 dependencies = [
- "vostd",
+ "poc-ostd",
 ]
 
 [[package]]
 name = "piecheck"
 version = "0.1.0"
 dependencies = [
+ "poc-ostd",
+]
+
+[[package]]
+name = "poc-ostd"
+version = "0.1.0"
+dependencies = [
+ "kernelet-allocators",
  "vostd",
 ]
 
@@ -220,7 +235,7 @@ name = "probe"
 version = "0.1.0"
 dependencies = [
  "align_ext",
- "vostd",
+ "poc-ostd",
 ]
 
 [[package]]
@@ -287,7 +302,7 @@ name = "schedk"
 version = "0.1.0"
 dependencies = [
  "align_ext",
- "vostd",
+ "poc-ostd",
 ]
 
 [[package]]
@@ -405,7 +420,7 @@ name = "yieldk"
 version = "0.1.0"
 dependencies = [
  "align_ext",
- "vostd",
+ "poc-ostd",
 ]
 
 [[package]]

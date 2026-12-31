@@ -177,8 +177,8 @@ dependencies = [
  "inventory",
  "io-util",
  "jhash",
+ "kernelet-allocators",
  "keyable-arc",
- "lending-iterator",
  "logo-ascii-art",
  "loongArch64",
  "lru",
@@ -198,6 +198,8 @@ dependencies = [
  "takeable",
  "tdx-guest",
  "time",
+ "typed-io",
+ "typed-io-protocols",
  "typeflags",
  "typeflags-util",
  "vostd",
@@ -312,7 +314,6 @@ dependencies = [
  "device-id",
  "hashbrown 0.14.5",
  "inherit-methods-macro",
- "lending-iterator",
  "lru",
  "ostd",
  "ostd-pod",
@@ -445,6 +446,7 @@ dependencies = [
  "inherit-methods-macro",
  "ostd",
  "spin",
+ "uart_16550",
 ]
 
 [[package]]
@@ -455,6 +457,7 @@ dependencies = [
  "aster-rights-proc",
  "bitvec",
  "inherit-methods-macro",
+ "kernelet-allocators",
  "osdk-heap-allocator",
  "ostd",
  "ostd-pod",
@@ -671,7 +674,6 @@ name = "cpio-decoder"
 version = "0.1.0"
 dependencies = [
  "int-to-c-enum",
- "lending-iterator",
 ]
 
 [[package]]
@@ -824,35 +826,6 @@ name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
-
-[[package]]
-name = "ext-trait"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d772df1c1a777963712fb68e014235e80863d6a91a85c4e06ba2d16243a310e5"
-dependencies = [
- "ext-trait-proc_macros",
-]
-
-[[package]]
-name = "ext-trait-proc_macros"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ab7934152eaf26aa5aa9f7371408ad5af4c31357073c9e84c3b9d7f11ad639a"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
-name = "extension-traits"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a296e5a895621edf9fa8329c83aa1cb69a964643e36cf54d8d7a69b789089537"
-dependencies = [
- "ext-trait",
-]
 
 [[package]]
 name = "fdt"
@@ -1127,6 +1100,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "078e285eafdfb6c4b434e0d31e8cfcb5115b651496faca5749b88fafd4f23bfd"
 
 [[package]]
+name = "kernelet-allocators"
+version = "0.1.0"
+dependencies = [
+ "vostd",
+]
+
+[[package]]
 name = "keyable-arc"
 version = "0.1.0"
 
@@ -1152,31 +1132,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 dependencies = [
  "spin",
-]
-
-[[package]]
-name = "lending-iterator"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc07588c853b50689205fb5c00498aa681d89828e0ce8cbd965ebc7a5d8ae260"
-dependencies = [
- "extension-traits",
- "lending-iterator-proc_macros",
- "macro_rules_attribute",
- "never-say-never",
- "nougat",
- "polonius-the-crab",
-]
-
-[[package]]
-name = "lending-iterator-proc_macros"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5445dd1c0deb1e97b8a16561d17fc686ca83e8411128fb036e9668a72d51b1d"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
 ]
 
 [[package]]
@@ -1259,22 +1214,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "macro_rules_attribute"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf0c9b980bf4f3a37fd7b1c066941dd1b1d0152ce6ee6e8fe8c49b9f6810d862"
-dependencies = [
- "macro_rules_attribute-proc_macro",
- "paste",
-]
-
-[[package]]
-name = "macro_rules_attribute-proc_macro"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58093314a45e00c77d5c508f76e77c3396afbbc0d01506e7fae47b018bac2b1d"
-
-[[package]]
 name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1339,33 +1278,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "never-say-never"
-version = "6.6.666"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf5a574dadd7941adeaa71823ecba5e28331b8313fb2e1c6a5c7e5981ea53ad6"
-
-[[package]]
-name = "nougat"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97b57b9ced431322f054fc673f1d3c7fa52d80efd9df74ad2fc759f044742510"
-dependencies = [
- "macro_rules_attribute",
- "nougat-proc_macros",
-]
-
-[[package]]
-name = "nougat-proc_macros"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c84f77a45e99a2f9b492695d99e1c23844619caa5f3e57647cffacad773ca257"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1404,9 +1316,7 @@ dependencies = [
 name = "osdk-heap-allocator"
 version = "0.19.0"
 dependencies = [
- "log",
  "ostd",
- "vostd",
 ]
 
 [[package]]
@@ -1445,6 +1355,7 @@ dependencies = [
  "smallvec",
  "spin",
  "tdx-guest",
+ "uart_16550",
  "unwinding",
  "volatile 0.6.1",
  "x86",
@@ -1507,12 +1418,6 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
-
-[[package]]
-name = "polonius-the-crab"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a69ee997a6282f8462abf1e0d8c38c965e968799e912b3bed8c9e8a28c2f9f"
 
 [[package]]
 name = "polyval"
@@ -1900,15 +1805,15 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "tdx-guest"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cb17ba1fb79f628dd53828b65c26bf785c85893ff9d547bed72c3e7a74aed2c"
+checksum = "e1c91a700171dec55077640661173fd372148ce71d5730ca063da6d0e3fd5c76"
 dependencies = [
  "bitflags 1.3.2",
  "iced-x86",
  "log",
  "raw-cpuid",
- "uefi-raw 0.14.0",
+ "spin",
  "x86_64",
 ]
 
@@ -1986,6 +1891,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "typed-io"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.0",
+ "typed-io-derive",
+ "vostd",
+]
+
+[[package]]
+name = "typed-io-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "typed-io-protocols"
+version = "0.1.0"
+dependencies = [
+ "typed-io",
+]
+
+[[package]]
 name = "typeflags"
 version = "0.1.0"
 dependencies = [
@@ -2008,9 +1938,9 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "uart_16550"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a97f2587e2352cdee51c1f55c3eef6ddd4bcb08a9119bfbce800dd4a198fc42a"
+checksum = "c8ae51cd3e1478f97e290bda32a9ddc9512407182c5f3ded60dd6b90b74bf21d"
 dependencies = [
  "bitflags 2.13.0",
 ]
@@ -2057,16 +1987,6 @@ name = "uefi-raw"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8aff2f4f2b556a36a201d335a1e0a57754967a96857b1f47a52d5a23825cac84"
-dependencies = [
- "bitflags 2.13.0",
- "uguid",
-]
-
-[[package]]
-name = "uefi-raw"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3775e5934877acaef4b00f254f252df1e2266903c31e51455c117f4f2824eda"
 dependencies = [
  "bitflags 2.13.0",
  "uguid",

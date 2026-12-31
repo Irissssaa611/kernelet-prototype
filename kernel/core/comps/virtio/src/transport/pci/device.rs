@@ -239,8 +239,20 @@ impl VirtioTransport for VirtioPciModernTransport {
         &mut self,
         func: Box<IrqCallbackFunction>,
     ) -> Result<(), VirtioTransportError> {
-        let (_, irq) = self.msix_manager.config_msix_irq();
+        let (vector, irq) = self.msix_manager.config_msix_irq();
         irq.on_active(func);
+
+        let config_vector = field_ptr!(&self.common_cfg, VirtioPciCommonCfg, config_msix_vector);
+        config_vector
+            .write_once(&vector)
+            .map_err(|_| VirtioTransportError::DeviceStatusError)?;
+        // The device can reject the vector by returning VIRTIO_MSI_NO_VECTOR.
+        let assigned = config_vector
+            .read_once()
+            .map_err(|_| VirtioTransportError::DeviceStatusError)?;
+        if assigned != vector {
+            return Err(VirtioTransportError::DeviceStatusError);
+        }
         Ok(())
     }
 

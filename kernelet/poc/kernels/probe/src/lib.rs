@@ -35,12 +35,12 @@ use align_ext::AlignExt;
 use ostd::{
     arch::cpu::context::{CpuException, UserContext},
     mm::{
-        CachePolicy, FallibleVmRead, FrameAllocOptions, PageFlags, PageProperty, Vaddr, VmIo,
-        VmSpace, VmWriter, PAGE_SIZE,
+        CachePolicy, FallibleVmRead, FrameAllocOptions, PAGE_SIZE, PageFlags, PageProperty, Vaddr,
+        VmIo, VmSpace, VmWriter,
     },
-    power::{poweroff, ExitCode},
+    power::{ExitCode, poweroff},
     prelude::*,
-    task::{disable_preempt, Task, TaskOptions},
+    task::{Task, TaskOptions, disable_preempt},
     user::{DummyUserHooks, ReturnReason, UserMode},
 };
 
@@ -110,15 +110,14 @@ fn create_user_task(vm_space: Arc<VmSpace>) -> Arc<Task> {
             UserMode::new(user_ctx)
         };
 
-        loop {
-            let return_reason = user_mode.execute(&DummyUserHooks);
-            let user_context = user_mode.context_mut();
+        user_mode.loop_with_until(&DummyUserHooks, |_, return_reason, user_context| {
             match return_reason {
                 ReturnReason::UserSyscall => handle_syscall(user_context, vm_space),
                 ReturnReason::UserException => handle_exception(user_context, vm_space),
                 ReturnReason::KernelEvent => (),
             }
-        }
+            false
+        });
     }
 
     Arc::new(TaskOptions::new(user_task).data(vm_space).build().unwrap())
@@ -208,7 +207,9 @@ fn handle_syscall(user_context: &mut UserContext, vm_space: &VmSpace) {
             user_context.set_rax(buf_len);
         }
         SYS_SPIN => {
-            println!("probe: spinning inside the kernelet at depth 0; only eviction can stop me");
+            let _guard = ostd::task::disable_preempt();
+            let _irq = ostd::irq::disable_local();
+            println!("probe: spinning inside the kernelet at depth 0 with guard and IRQ mask");
             loop {
                 core::hint::spin_loop();
             }

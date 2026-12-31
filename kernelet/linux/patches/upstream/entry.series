@@ -1,0 +1,24 @@
+a70e9f647f501e36a6a092888b1ea7386b7c5664  # entry: Split generic entry into generic exception and syscall entry
+29589343488e116ac31f6f3cfa83e43949a2207a  # asm-generic: Provide generic TIF infrastructure
+3c973c51bfbaf356367afa46b94f9100a7d672f2  # entry: Add arch_irqentry_exit_need_resched() for arm64
+3eb6660f26d13acdbcb9241ac3e95d44419f2284  # uaccess: Provide ASM GOTO safe wrappers for unsafe_*_user()
+14219398e3e1ce774d47b2dd55852d9b693cc6e1  # x86/uaccess: Use unsafe wrappers for ASM GOTO
+da3f033a9fbfdb88826c1b0486fe1522fe4f94aa  # x86: Use generic TIF bits
+c04507ac500e2cc8048000c2a849588227554e06 --include=include/linux/sched.h  # sched: Provide and use set_need_resched_current()
+3a95a561f2763e3854e207de3ea821e795a1f1e0  # uaccess: Define pagefault lock guard
+6eb350a2233100a283f882c023e5ad426d0ed63b  # rseq: Protect event mask against membarrier IPI
+e497310b4ffb559e1149ee89470d5c518d234ddf  # uaccess: Provide scoped user access regions
+b2cfc0cd68b830dde80fce2406580e258a1e976d  # uaccess: Provide put/get_user_inline()
+3ca59da7aa5c7f569b04a511dc8670861d58b509 -C0  # rseq: Avoid pointless evaluation in __rseq_notify_resume()
+fdc0f39d289ebcf46ef44f43460207ef24c94ed7  # rseq: Condense the inline stubs
+77f19e4d4fc90a9364f5055a4daf8b98a76cb303  # rseq: Move algorithm comment to top
+41b43a6ba3848be8ceec77b8b2a56ddeca6167ed  # rseq: Remove the ksig argument from rseq_handle_notify_resume()
+067b3b41b4dd5bf51d6874206f5c1f72e0684eeb  # rseq: Simplify registration
+d923739e2e356424cc566143a3323c62cd6ed067 -C1  # rseq: Simplify the event notification
+83409986f49f17b14a675f9c598ad50d4c60191b  # rseq, virt: Retrigger RSEQ after vcpu_run()
+566d8015f7eef11d82cd63dc4e1f620fcfc2a394  # rseq: Avoid CPU/MM CID updates when no event pending
+faba9d250eaec7afa248bba71531a08ccc497aab  # rseq: Introduce struct rseq_data
+5204be16790f305febbf331d0ec2cead7978b3c3  # entry: Clean up header
+54a5ab56242f96555999aaa41228f77b4a76e386  # entry: Remove syscall_enter_from_user_mode_prepare()
+7702a9c2856794b6bf961b408eba3bacb753bd5b  # entry: Inline irqentry_enter/exit_from/to_user_mode()
+4fc9225d19ad6289c03340a520d35e3a6d1aebed -C0  # sched: Move MM CID related functions to sched.h

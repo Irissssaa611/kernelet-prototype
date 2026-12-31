@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! PID 1 inside an Asterinas kernelet.
-//! The agent prepares the workload and reports its readiness, exec outcome and wait status to the
+//! The agent prepares the workload and reports its readiness, start result and wait status to the
 //! host PID proxy.
-//! Control messages and workload streams use separate guest devices so blocked output can be
+//! Control messages and workload streams use separate Vsock streams so blocked output can be
 //! drained independently of a signal or shutdown request.
 
 mod agent_transport;
 mod console_mount;
-mod exec_observation;
 mod filesystem;
 mod namespaces;
 mod spec;
@@ -20,7 +19,7 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{fs::OpenOptionsExt, net::UnixStream},
+        unix::{fs::OpenOptionsExt, net::UnixStream, process::CommandExt},
     },
     thread,
     time::Duration,
@@ -57,15 +56,14 @@ fn main() {
 
 /// Opens the host channels before entering the workload root.
 /// Allocates a terminal inside the configured devpts mount when one exists.
-/// Once the control device is available, give the host a bounded opportunity to receive any setup
-/// error.
+/// Once connected, let the proxy consume any setup error before powering down.
 fn run() -> io::Result<()> {
     filesystem::mount("devtmpfs", "/dev", "devtmpfs", 0, "")?;
-    let mut control = Channel::new(agent_transport::open_control()?);
+    let mut control = Channel::new(agent_transport::connect("RUNKL_CONTROL_PORT")?);
     let result = (|| {
         // SAFETY: This option takes a scalar flag, and all unused arguments are zero.
         check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
-        let io_channel = Channel::new(agent_transport::open_io()?);
+        let io_channel = Channel::new(agent_transport::connect("RUNKL_IO_PORT")?);
         let spec = spec::load()?;
         let mut namespaces = namespaces::Namespaces::unshare(spec.namespace_flags)?;
         prepare_mounts(&spec, &mut control)?;
@@ -84,13 +82,7 @@ fn run() -> io::Result<()> {
             wire::ERROR,
             &message.as_bytes()[..message.len().min(wire::MAX_PAYLOAD)],
         )?;
-        // A disconnected host cannot prevent the guest from powering down.
-        for _ in 0..50 {
-            if control.flush().is_err() || control.outgoing.is_empty() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
+        control.await_shutdown();
     }
     result
 }
@@ -225,6 +217,31 @@ impl Channel {
             received: Vec::new(),
             outgoing: Vec::new(),
             progressed: false,
+        }
+    }
+
+    /// The proxy shuts down its write side after consuming the final frames.
+    /// A suspended proxy can resume.
+    /// If it dies, the endovisor observes its pidfd.
+    fn await_shutdown(&mut self) {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(2);
+        let mut pending = [0; 4096];
+        loop {
+            if let Err(err) = self.flush() {
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            match self.file.read(&mut pending) {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(RETRY_INTERVAL)
+                }
+                Err(_) => return,
+            }
         }
     }
 
@@ -383,7 +400,11 @@ fn child(mut gate: File, files: [File; 3], spec: &spec::Spec) -> ! {
         if start[0] != wire::START {
             return Err(spec::invalid("invalid start gate"));
         }
-        workload::start(spec)
+        let mut command = workload::program(spec)?;
+        // A child killed while waiting for START also closes the gate.
+        // Acknowledge receipt before exec so PID 1 can reject that early EOF.
+        gate.write_all(&wire::encode(wire::STARTED, &[])?)?;
+        Err(command.exec())
     })();
 
     if let Err(e) = result {
@@ -616,7 +637,7 @@ enum GateState {
     Ready,
     RunningHooks { worker: i32, errors: File },
     Released,
-    ConfirmingExec,
+    Executing,
     Failed,
     Closed,
 }
@@ -630,12 +651,9 @@ struct StartGate {
 
 impl StartGate {
     /// Processes a child message or the close-on-exec notification.
-    fn poll(&mut self, control: &mut Channel, pid: i32) -> io::Result<()> {
+    fn poll(&mut self, control: &mut Channel) -> io::Result<()> {
         if matches!(self.state, GateState::Closed) {
             return Ok(());
-        }
-        if matches!(self.state, GateState::ConfirmingExec) {
-            return self.confirm_exec(control, pid);
         }
 
         let mut bytes = [0; 512];
@@ -644,9 +662,10 @@ impl StartGate {
                 if !self.input.is_empty() {
                     return Err(spec::invalid("truncated child message"));
                 }
-                if matches!(self.state, GateState::Released) {
-                    self.state = GateState::ConfirmingExec;
-                    return self.confirm_exec(control, pid);
+                // An exec error arrives before EOF. A fatal signal after the
+                // acknowledgement is indistinguishable from immediate exit.
+                if matches!(self.state, GateState::Executing) {
+                    control.queue(wire::STARTED, &[])?;
                 }
                 self.state = GateState::Closed;
             }
@@ -657,6 +676,9 @@ impl StartGate {
                         ControlReply::Ready if matches!(self.state, GateState::Preparing) => {
                             self.state = GateState::Ready;
                             control.queue(wire::READY, &[])?;
+                        }
+                        ControlReply::Started if matches!(self.state, GateState::Released) => {
+                            self.state = GateState::Executing;
                         }
                         ControlReply::Error(payload) => {
                             self.state = GateState::Failed;
@@ -731,12 +753,112 @@ impl StartGate {
     }
 }
 
+/// Run the final flush in a child so PID 1 can still respond to keepalives.
+/// The worker inherits the pinned root even after PID 1 restores its namespace.
+fn spawn_sync(root: &File) -> io::Result<i32> {
+    // SAFETY: PID 1 is single-threaded. The child only syncs the inherited fd and exits.
+    let worker = check(unsafe { libc::fork() })?;
+    if worker == 0 {
+        // SAFETY: the open file pins the workload mount through the call.
+        let result = check(unsafe { libc::syncfs(root.as_raw_fd()) });
+        let code = match result {
+            Ok(_) => 0,
+            Err(err) => err.raw_os_error().unwrap_or(libc::EIO),
+        };
+        // SAFETY: the worker must not return into the supervisor.
+        unsafe { libc::_exit(code) }
+    }
+    Ok(worker)
+}
+
+/// Keep the workload result until all descendants have closed their files
+/// and the sync worker has confirmed writeback.
+enum Shutdown {
+    Running,
+    Draining { status: i32 },
+    Syncing { status: i32, worker: i32 },
+    Reported,
+}
+
+impl Shutdown {
+    fn exited(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
+
+    fn reap(
+        &mut self,
+        pid: i32,
+        root: &File,
+        gate: &mut StartGate,
+        control: &mut Channel,
+    ) -> io::Result<()> {
+        while !matches!(self, Self::Reported) {
+            let mut raw = 0;
+            // SAFETY: raw is writable status storage for one child.
+            let waited = unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) };
+            if waited < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                // Only ECHILD proves the last close of an unlinked file has run.
+                if err.raw_os_error() != Some(libc::ECHILD) {
+                    return Err(err);
+                }
+                if let Self::Draining { status } = *self {
+                    if matches!(gate.state, GateState::Closed) {
+                        *self = Self::Syncing {
+                            status,
+                            worker: spawn_sync(root)?,
+                        };
+                    }
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            if waited == 0 {
+                if matches!(self, Self::Draining { .. }) {
+                    // Descendants may have forked while their parents were exiting.
+                    // SAFETY: PID 1 owns all remaining processes in this sandbox.
+                    check(unsafe { libc::kill(-1, libc::SIGKILL) })?;
+                }
+                return Ok(());
+            }
+            match *self {
+                Self::Running => {
+                    gate.reaped(waited, raw, pid, control)?;
+                    if waited == pid {
+                        *self = Self::Draining { status: raw };
+                    }
+                }
+                Self::Draining { .. } => (),
+                Self::Syncing { status, worker } => {
+                    if worker != waited || !libc::WIFEXITED(raw) {
+                        return Err(io::Error::other("workload sync worker terminated"));
+                    }
+                    let errno = libc::WEXITSTATUS(raw);
+                    if errno != 0 {
+                        return Err(io::Error::other(format!(
+                            "workload sync failed: {}",
+                            io::Error::from_raw_os_error(errno)
+                        )));
+                    }
+                    control.queue(wire::EXIT, &status.to_be_bytes())?;
+                    *self = Self::Reported;
+                }
+                Self::Reported => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Forks the workload and restores a saved view if the guest unshared namespaces.
 /// PID 1 services host commands while a separate child runs start hooks.
-/// It releases the workload after the hooks succeed and confirms exec through the guest control device.
+/// It releases the workload after the hooks succeed and reports any exec error before exit.
 ///
-/// When the workload exits, PID 1 kills remaining descendants, sends the raw wait status on the
-/// control device and drains output on the I/O device before sending its EOF.
+/// PID 1 reaps the remaining descendants and waits for the sync worker before queuing EXIT.
+/// It continues to answer control requests and drain output until the final frames are sent.
 /// Both outbound queues must be empty before shutdown.
 fn supervise(
     spec: &spec::Spec,
@@ -751,6 +873,8 @@ fn supervise(
         outputs,
         terminal,
     } = streams;
+    // Keep the workload filesystem reachable after PID 1 restores its original namespace.
+    let root = File::open("/")?;
     let (gate, child_gate) = UnixStream::pair()?;
     // These byte streams use ordinary read/write, including the child's
     // close-on-exec notification on the private gate.
@@ -764,8 +888,12 @@ fn supervise(
         drop(outputs);
         drop(namespaces);
         drop(io_channel);
-        // The inherited channel descriptors are close-on-exec. The guest
-        // kernel authorizes each operation by PID even before exec.
+        drop(root);
+        // The control socket is close-on-exec. Close it before running child setup too.
+        // SAFETY: The child never returns to the supervisor or drops its borrowed Channel.
+        unsafe {
+            libc::close(control.file.as_raw_fd());
+        }
         child(child_gate, child_files, spec)
     }
 
@@ -782,8 +910,7 @@ fn supervise(
         input: Vec::new(),
     };
 
-    let mut status = None;
-    let mut exit_sent = false;
+    let mut shutdown = Shutdown::Running;
     let mut eof_sent = false;
     let mut stdin = Stdin {
         file: input,
@@ -792,7 +919,7 @@ fn supervise(
     };
 
     loop {
-        gate.poll(control, pid)?;
+        gate.poll(control)?;
         if control.outgoing.len() < wire::MAX_PAYLOAD
             && let Some((tag, payload)) = control.receive()?
         {
@@ -802,7 +929,7 @@ fn supervise(
                     return Err(spec::invalid("guest creation already continued"));
                 }
                 ControlRequest::Signal(sig) => {
-                    let result = if status.is_some() {
+                    let result = if shutdown.exited() {
                         Err(io::Error::from_raw_os_error(libc::ESRCH))
                     } else {
                         check(unsafe { libc::kill(pid, sig) })
@@ -830,45 +957,26 @@ fn supervise(
         if had_reader && stdin.file.is_none() && !stdin.eof {
             control.queue(wire::STDIN_CLOSED, &[])?;
         }
-        stdout.pump(&mut io_channel, status.is_some())?;
-        stderr.pump(&mut io_channel, status.is_some())?;
-        // Keep the PID allocated through the kernel exec observation, even for an
-        // immediately exiting program. Hook workers finish before gate release.
-        while !matches!(gate.state, GateState::Released | GateState::ConfirmingExec) {
-            let mut raw = 0;
-            // SAFETY: raw is writable status storage for one child.
-            let waited = unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) };
-            if waited <= 0 {
-                break;
-            }
-            if status.is_none() {
-                gate.reaped(waited, raw, pid, control)?;
-            }
-            if waited == pid {
-                status = Some(raw);
-                stdin.file.take();
-                // PID 1 owns all descendants. Close inherited pipe writers even
-                // when a background child outlives the configured process.
-                unsafe {
-                    libc::kill(-1, libc::SIGKILL);
-                }
-            }
+        stdout.pump(&mut io_channel, shutdown.exited())?;
+        stderr.pump(&mut io_channel, shutdown.exited())?;
+        shutdown.reap(pid, &root, &mut gate, control)?;
+        if shutdown.exited() {
+            stdin.file.take();
         }
 
-        if let Some(raw) = status {
-            if matches!(gate.state, GateState::Closed) && !exit_sent {
-                control.queue(wire::EXIT, &raw.to_be_bytes())?;
-                exit_sent = true;
-            }
-            if stdout.file.is_none() && stderr.file.is_none() && !eof_sent {
-                io_channel.queue(wire::OUTPUT_EOF, &[])?;
-                eof_sent = true;
-            }
+        if shutdown.exited() && stdout.file.is_none() && stderr.file.is_none() && !eof_sent {
+            io_channel.queue(wire::OUTPUT_EOF, &[])?;
+            eof_sent = true;
         }
 
         control.flush()?;
         io_channel.flush()?;
-        if exit_sent && eof_sent && control.outgoing.is_empty() && io_channel.outgoing.is_empty() {
+        if matches!(shutdown, Shutdown::Reported)
+            && eof_sent
+            && control.outgoing.is_empty()
+            && io_channel.outgoing.is_empty()
+        {
+            control.await_shutdown();
             return Ok(());
         }
         if !(control.progressed || io_channel.progressed) {
@@ -898,6 +1006,38 @@ mod tests {
             },
             host,
         )
+    }
+
+    #[test]
+    fn gate_eof_only_reports_start_after_the_child_acknowledges_release() {
+        for acknowledged in [false, true] {
+            let (mut control, _host) = channel();
+            let (socket, mut child) = UnixStream::pair().unwrap();
+            let mut gate = StartGate {
+                socket: File::from(OwnedFd::from(socket)),
+                input: Vec::new(),
+                state: GateState::Ready,
+            };
+            gate.release().unwrap();
+            let mut start = [0];
+            child.read_exact(&mut start).unwrap();
+            assert_eq!(start, [wire::START]);
+            if acknowledged {
+                child
+                    .write_all(&wire::encode(wire::STARTED, &[]).unwrap())
+                    .unwrap();
+                gate.poll(&mut control).unwrap();
+                assert!(control.outgoing.is_empty());
+            }
+            // A fatal signal closes the socket on either side of the acknowledgement.
+            drop(child);
+            gate.poll(&mut control).unwrap();
+            assert!(matches!(gate.state, GateState::Closed));
+            assert_eq!(
+                wire::decode(&mut control.outgoing).unwrap(),
+                acknowledged.then_some((wire::STARTED, Vec::new()))
+            );
+        }
     }
 
     #[test]

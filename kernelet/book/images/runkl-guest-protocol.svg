@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="978" viewBox="0 0 840 978" role="img" aria-labelledby="title desc">
   <title id="title">Proposed host–guest protocol for the initial process</title>
-  <desc id="desc">On the Linux host, runkl create launches a PID proxy. The proxy asks the guest agent to prepare the container's initial process. That child waits until a later CLI invocation sends start through the proxy. The agent lets the child call execve and reports the result through the proxy. The proxy forwards caller stdin to the workload through the agent. Stdout and stderr return through the agent and proxy to their respective host endpoints. The proxy also forwards signals and receives an asynchronous exit report.</desc>
+  <desc id="desc">On the Linux host, runkl create launches a PID proxy. The proxy asks the guest agent to prepare the container's initial process. That child waits until a later CLI invocation sends start through the proxy. The child acknowledges release before execve. The agent reports startup through the proxy after the socket closes without an error. The proxy forwards caller stdin to the workload through the agent. Stdout and stderr return through the agent and proxy to their respective host endpoints. The proxy also forwards signals and receives an asynchronous exit report.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M0 0L8 4L0 8Z" fill="#526579"/>
@@ -72,15 +72,15 @@
     <path class="edge reply" d="M281 261H93"/>
   </g>
 
-  <!-- The child itself calls execve. The agent reports whether that call succeeded. -->
+  <!-- The child acknowledges release before execve and can still report an error. -->
   <g class="message" text-anchor="middle">
     <text x="186" y="309">start via Unix socket</text>
     <path class="edge" d="M92 316H280"/>
     <text x="391" y="330">start(init)</text>
     <path class="edge" d="M283 337H499"/>
-    <text x="613" y="352">let child call execve</text>
+    <text x="613" y="352">release child</text>
     <path class="edge" d="M502 359H724"/>
-    <text x="613" y="378">execve succeeds or fails</text>
+    <text x="613" y="378">ack, then EOF or error</text>
     <path class="edge reply" d="M725 385H503"/>
     <text x="391" y="403">started or start_failed</text>
     <path class="edge reply" d="M500 410H284"/>

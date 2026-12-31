@@ -22,7 +22,6 @@ use alloc::{
 
 use cpio_decoder::{CpioDecoder, CpioEntry, FileMetadata, FileType};
 use device_id::{DeviceId, MajorId, MinorId};
-use lending_iterator::LendingIterator;
 // The native boot image uses the gzip reader below.
 #[cfg(not(feature = "kernelet"))]
 use miniz_oxide::{

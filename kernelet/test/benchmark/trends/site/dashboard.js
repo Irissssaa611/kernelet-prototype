@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
-import { $, systems, fmt, symbol, read } from "./shared.js";
+import {
+  $,
+  systems,
+  suiteNames,
+  fmt,
+  symbol,
+  read,
+  relativeScore,
+  ratio,
+} from "./shared.js?v=lmbench-label";
 const query = new URLSearchParams(location.search);
 const visible = new Set(
   systems
@@ -29,8 +38,26 @@ const date = (r) =>
   });
 const current = () => history[selectedRun];
 const definition = () => catalog[$("work").value].metrics[$("metric").value];
+const isMean = () => suiteNames.has($("work").value);
+const displayValue = (point) =>
+  point.value == null
+    ? "N/A"
+    : fmt(point.value) + (isMean() ? "×" : " " + point.unit);
 const start = () => Math.max(0, windowEnd - windowSize + 1);
 function record(i, key) {
+  if (isMean()) {
+    const suite = history[i].suites[$("work").value];
+    if (!suite) return { reason: "Suite was outside this run’s inventory." };
+    if (!suite.participants.includes(key))
+      return { status: "unsupported", reason: "This system does not participate in this suite." };
+    if (!suite.shared) return { reason: "No shared metrics in this suite." };
+    return {
+      value: suite.scores[key],
+      unit: "×",
+      output:
+        "Geometric mean relative to the Linux VM (1.00×). Each workload has equal weight.",
+    };
+  }
   const result = series?.[$("metric").value]?.[history[i].id]?.[key];
   if (!result) return { reason: "Metric was outside this run’s inventory." };
   if (result.unit !== definition().unit)
@@ -59,11 +86,18 @@ async function loadWorkload(preferred) {
   const job = catalog[$("work").value];
   const keys = Object.keys(job.metrics).sort();
   $("metric").replaceChildren(
-    ...keys.map((k) => new Option(job.metrics[k].title, k)),
+    ...keys.map(
+      (k) =>
+        new Option(
+          isMean() ? "Geometric mean vs. Linux" : job.metrics[k].title,
+          k,
+        ),
+    ),
   );
   if (keys.includes(preferred)) $("metric").value = preferred;
   series = null;
   render();
+  if (isMean()) return;
   try {
     const data = await read("../workloads/" + job.file);
     if (request !== generation) return;
@@ -94,22 +128,27 @@ function render() {
   $("action").href = repo + "/actions/runs/" + r.id + "/attempts/" + r.attempt;
   $("machine").textContent = r.boot ? r.boot.slice(0, 12) : "Unknown";
   $("machine").title = r.kernel || "";
-  $("coverage").textContent =
-    r.measured + " / " + r.expected + " metric values";
+  const suite = r.suites[$("work").value];
+  $("coverage").textContent = isMean()
+    ? suite
+      ? `${suite.workloadCount} workloads · ${suite.shared} / ${suite.metricCount} metrics`
+      : "No results for this suite"
+    : r.measured + " / " + r.expected + " metric values";
   $("trigger").textContent =
     { schedule: "Nightly", workflow_dispatch: "Manual" }[r.trigger] ||
     r.trigger;
   $("record").href = "../runs/" + encodeURIComponent(r.id) + ".json";
   $("tableDate").textContent = date(r) + " · " + r.sha.slice(0, 7);
   $("rows").replaceChildren();
+  const linux = record(selectedRun, "linux");
   systems.forEach(([key, label], i) => {
-    const point = record(selectedRun, key);
+    const point = key === "linux" ? linux : record(selectedRun, key);
     const row = $("rows").insertRow();
     if (key === selectedSystem) {
       row.className = "activeRow";
-      $("rawTitle").textContent = label + " measurement";
-      $("samples").textContent =
-        point.value == null ? "N/A" : fmt(point.value) + " " + point.unit;
+      $("rawTitle").textContent =
+        label + (isMean() ? " score" : " measurement");
+      $("samples").textContent = displayValue(point);
       const config = point.settings;
       $("profile").textContent = config
         ? [
@@ -118,6 +157,7 @@ function render() {
             point.runtime,
             config.vcpus + " vCPU",
             config.memory_mib + " MiB",
+            config.disk_backend || config.ext2,
             config.outer_vcpus &&
               "outer VM: " +
                 config.outer_vcpus +
@@ -128,9 +168,8 @@ function render() {
             .filter(Boolean)
             .join(" · ")
         : "";
-      $("reason").textContent = series
-        ? point.reason || point.output || ""
-        : "Loading…";
+      $("reason").textContent =
+        isMean() || series ? point.reason || point.output || "" : "Loading…";
     }
     const btn = document.createElement("button");
     btn.className = "system rowpick";
@@ -140,39 +179,24 @@ function render() {
       render();
     };
     row.insertCell().append(btn);
-    const [value, change, status] = Array.from({ length: 3 }, () => {
+    const [value, score, status] = Array.from({ length: 3 }, () => {
       const cell = row.insertCell();
       cell.className = "num";
       return cell;
     });
-    value.textContent =
-      point.value == null ? "N/A" : fmt(point.value) + " " + point.unit;
-    change.textContent = "—";
-    if (point.value != null) {
-      for (let j = selectedRun - 1; j >= 0; j--) {
-        const previous = record(j, key);
-        if (previous.value == null || previous.cohort !== point.cohort)
-          continue;
-        if (previous.value !== 0) {
-          const delta = 100 * (point.value / previous.value - 1);
-          change.textContent = (delta > 0 ? "+" : "") + delta.toFixed(1) + "%";
-          if (delta)
-            change.classList.add(
-              (definitionNow.higher ? delta > 0 : delta < 0)
-                ? "faster"
-                : "slower",
-            );
-          change.title =
-            "Compared with " +
-            date(history[j]) +
-            " · " +
-            history[j].sha.slice(0, 7);
-        }
-        break;
-      }
-    }
+    value.textContent = isMean() ? "—" : displayValue(point);
+    const relative = isMean()
+      ? point.value
+      : relativeScore(point.value, linux.value, definitionNow.higher);
+    score.textContent = ratio(relative);
+    if (relative != null && relative !== 1)
+      score.classList.add(relative > 1 ? "faster" : "slower");
     status.textContent =
-      point.value != null ? "Measured" : point.status || "Unavailable";
+      point.value != null
+        ? isMean()
+          ? "Geometric mean"
+          : "Measured"
+        : point.status || "Unavailable";
     if (point.reason) status.title = point.reason;
   });
   document
@@ -234,7 +258,7 @@ function draw() {
     ctx.fillText(
       !visible.size
         ? "Select a system above to show its trend"
-        : series
+        : isMean() || series
           ? "No comparable measurements"
           : "Loading…",
       w / 2,
@@ -243,18 +267,20 @@ function draw() {
     return;
   }
   const max = Math.max(...points.map((p) => p.value), 0.000001);
-  const magnitude = 10 ** Math.floor(Math.log10(max / 4));
+  const target = max / (isMean() ? 5 : 4);
+  const magnitude = 10 ** Math.floor(Math.log10(target));
   const step =
-    [1, 2, 2.5, 5, 10].find((n) => n * magnitude >= max / 4) * magnitude;
-  const y = (v) => bottom - ((bottom - top) * v) / (4 * step);
-  ctx.fillText(definition().unit, 4, 13);
-  for (let j = 0; j <= 4; j++) {
+    [1, 2, 2.5, 5, 10].find((n) => n * magnitude >= target) * magnitude;
+  const ticks = isMean() ? Math.ceil(max / step) : 4;
+  const y = (v) => bottom - ((bottom - top) * v) / (ticks * step);
+  if (!isMean()) ctx.fillText(definition().unit, 4, 13);
+  for (let j = 0; j <= ticks; j++) {
     ctx.strokeStyle = "#dde6e2";
     ctx.beginPath();
     ctx.moveTo(left, y(j * step));
     ctx.lineTo(right, y(j * step));
     ctx.stroke();
-    ctx.fillText(fmt(step * j), 4, y(j * step) + 4);
+    ctx.fillText(fmt(step * j) + (isMean() ? "×" : ""), 4, y(j * step) + 4);
   }
   ctx.fillStyle = "#eaf4ef";
   ctx.fillRect(x(selectedRun) - 4, top, 8, bottom - top);
@@ -350,15 +376,29 @@ $("metric").onchange = render;
 $("work").onchange = () => loadWorkload();
 new ResizeObserver(draw).observe($("chart"));
 try {
-  const index = await read("../index.json");
+  const index = await read("../index.json?v=storage-labels");
   history = index.runs;
   catalog = index.workloads;
   const names = Object.keys(catalog).sort();
+  for (const [key, label] of [...suiteNames].reverse()) {
+    if (!history.some((r) => r.suites[key])) continue;
+    catalog[key] = {
+      metrics: {
+        geomean: { title: label + " geometric mean", unit: "×", higher: true },
+      },
+    };
+    names.unshift(key);
+  }
   if (!history.length || !names.length)
     notice("No benchmark runs have been published yet.");
   else {
-    $("work").replaceChildren(...names.map((name) => new Option(name, name)));
-    const preferred = query.get("workload") || "lmbench/process_getppid_lat";
+    $("work").replaceChildren(
+      ...names.map(
+        (name) =>
+          new Option(suiteNames.has(name) ? suiteNames.get(name) + " · Overall" : name, name),
+      ),
+    );
+    const preferred = query.get("workload") || names[0];
     if (names.includes(preferred)) $("work").value = preferred;
     selectedRun = history.findIndex((r) => r.id === query.get("run"));
     windowEnd = history.length - 1;

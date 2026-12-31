@@ -49,8 +49,18 @@ prepare_system() {
         ip link set lo up
         ip link set eth0 up
         ifconfig eth0 10.0.2.15
-        # Mount ext2
-        mount -t ext2 /dev/vda /ext2
+        case "$BENCHMARK_NAME" in
+            fio/raw_*) ;; # The first disk is unformatted.
+            *) mount -t ext2 /dev/vda /ext2 ;;
+        esac
+        case "$BENCHMARK_NAME" in
+            fio/ext2_seq_read_bw|fio/ext2_seq_write_bw)
+                # Keep the 1 GiB buffered fio file below both dirty limits.
+                # Linux halves the background limit if the two limits are equal.
+                echo 100 > /proc/sys/vm/dirty_ratio
+                echo 99 > /proc/sys/vm/dirty_background_ratio
+                ;;
+        esac
     elif [ "$SYSTEM" = "asterinas" ]; then
         # Asterinas-specific preparation (if any)
         :
@@ -66,6 +76,13 @@ main() {
 
     # Prepare the system
     prepare_system
+    # A failed mount must never turn an ext2 result into an initramfs result.
+    if grep -q /ext2 "${BENCHMARK_ROOT}/${BENCHMARK_NAME}/run.sh"; then
+        grep ' /ext2 ext2 ' /proc/mounts || {
+            echo "Missing ext2 benchmark volume" >&2
+            exit 1
+        }
+    fi
 
     # Message to notify the host script. It must align with the READY_MESSAGE in host_guest_bench_runner.sh.
     # DO NOT REMOVE THIS LINE!!!

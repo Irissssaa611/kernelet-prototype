@@ -321,6 +321,13 @@ pub(crate) fn parse(config: &Value) -> io::Result<Spec> {
             text(value)?;
         }
     }
+    if let Some(backend) = config["annotations"].get("org.asterinas.runkl.rootfs")
+        && text(backend)? != "typedio-blk"
+    {
+        return Err(invalid(
+            "unsupported rootfs backend, only typedio-blk is available",
+        ));
+    }
     let hooks = &config["hooks"];
     if !hooks.is_null() {
         object(hooks, "hooks", &[])?;
@@ -825,14 +832,16 @@ mod tests {
         }
     }
 
-    /// Limits temporary file imports to the three manager configuration destinations.
+    /// Limits block image imports to the three manager configuration destinations.
     #[test]
-    fn copied_configuration_mounts() {
+    fn imported_configuration_mounts() {
         let mut mount =
             json!({"type":"bind", "source":"/host/config", "options":["rbind", "rprivate", "ro"]});
         for path in ["/etc/resolv.conf", "/etc/hostname", "/etc/hosts"] {
             mount["destination"] = json!(path);
-            assert_eq!(fs_mount(&mount).unwrap().source, "/host/config");
+            let imported = fs_mount(&mount).unwrap();
+            assert_eq!(imported.source, "/host/config");
+            assert_eq!(imported.flags, libc::MS_RDONLY);
         }
         for path in ["/data", "/etc", "/etc/../etc/hosts"] {
             mount["destination"] = json!(path);
@@ -842,6 +851,11 @@ mod tests {
         mount["source"] = json!("relative");
         assert!(fs_mount(&mount).is_err());
         mount["source"] = json!("/host/config");
+        mount["options"] = json!(["ro", "rw", "nosuid", "noexec", "nodev"]);
+        assert_eq!(
+            fs_mount(&mount).unwrap().flags,
+            libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV
+        );
         mount["options"] = json!(["rshared"]);
         assert!(fs_mount(&mount).is_err());
     }

@@ -1,0 +1,4 @@
+b9eac6a9d93c952c4b7775a24d5c7a1bbf4c3c00  # rseq: Revert to historical performance killing behaviour
+82f572449cfe75f12ea985986da60e11f308f77d  # rseq: Implement read only ABI enforcement for optimized RSEQ V2 mode
+99428157dcf32fdac97355aa1cc1364dbc9e073c  # rseq: Reenable performance optimizations conditionally
+6d99479799c69c3cb588fcda19c81d8f61d64ecd  # rseq: Fix using an uninitialized stack variable in rseq_exit_user_update()

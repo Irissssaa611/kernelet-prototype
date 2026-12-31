@@ -1,53 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * Tenant memory on Linux's own page tables.
- *
- * vOSTD's VmSpace is a Linux address space. Its page table is the only page
- * table the tenant process has: the endovisor writes it through Linux's own
- * functions, in the vm_* services, and vOSTD reads it through the direct map.
- *
- * Per space: an mm from mm_alloc(), on which the endovisor keeps the user
- * reference until vm_destroy (that reference is what keeps exit_mmap(), the one
- * place the area's page-table pages are freed, from running while vOSTD reads
- * them locklessly); a file with an inode of its own; and the one PFN-mapped
- * area over the whole user range, made at vm_create so that vm_map has
- * somewhere to insert before any carrier runs the process.
- *
- * The area's ->fault and ->pfn_mkwrite only record the fault for the kernel
- * proper and return VM_FAULT_NOPAGE. No ->map_pages (no fault-around by Linux)
- * and no ->access (ptrace and /proc/pid/mem, refused by get_user_pages() for a
- * VM_IO | VM_PFNMAP area, fall back to it).
- *
- * A carrier runs the threads of more than one tenant process, so the address
- * space it is in is not its own: on its way to user mode it adopts the one its
- * virtual CPU has activated (klet_space_adopt), with the patch's
- * kernelet_switch_mm(), and when it dies it goes back to its own empty one
- * (klet_leave_space).
- */
+// Each tenant owns an `mm` without VMAs.
+// Linux allocates and links the page tables.
+// vOSTD owns the leaf entries until teardown.
 
-#include <linux/anon_inodes.h>
 #include <linux/delay.h>
-#include <linux/file.h>
-#include <linux/fs.h>
 #include <linux/kernel.h>
 #include <linux/kernelet.h>
 #include <linux/mm.h>
-#include <linux/mman.h>
-#include <linux/module.h>
-#include <linux/pfn.h>
-#include <linux/pgtable.h>
 #include <linux/sched.h>
 #include <linux/sched/coredump.h>
 #include <linux/sched/mm.h>
-#include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
-#include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/wait_bit.h>
 
 #include <asm/pgtable.h>
+#include <asm/trap_pf.h>
 #include <asm/tlbflush.h>
 #include <asm/trapnr.h>
 
@@ -57,20 +27,11 @@
  * The patch exports flush_tlb_mm_range(), but asm/tlbflush.h declares it only
  * #ifndef MODULE: Linux hides its TLB internals from modules on purpose, so the
  * export alone does not make it callable. The prototype is repeated here,
- * exactly as arch/x86/include/asm/tlbflush.h has it in v6.12.
+ * exactly as arch/x86/include/asm/tlbflush.h has it in v6.16.
  */
 extern void flush_tlb_mm_range(struct mm_struct *mm, unsigned long start,
 			       unsigned long end, unsigned int stride_shift,
 			       bool freed_tables);
-
-/*
- * The tree's user range exactly, [VMAR_LOWEST_ADDR, MAX_USERSPACE_VADDR): 64 KiB
- * up to 2^47 minus one page, which is TASK_SIZE_MAX under four-level paging, so
- * that every page the kernel proper can map, the top one included, is inside
- * the area. A space's mm from mm_alloc() has no exec stack to leave room for.
- */
-#define KLET_AREA_START KLET_WINDOW_START
-#define KLET_AREA_END TASK_SIZE_MAX
 
 #define KSTAT_INC(inst, f) atomic64_inc(&(inst)->mem_stats->f)
 
@@ -106,251 +67,33 @@ static void klet_space_put(struct klet_space *sp)
 		wake_up_var(&sp->users);
 }
 
-/* ------------------------------------------------------------------ */
-/* The area                                                           */
-/* ------------------------------------------------------------------ */
-
-/*
- * Records a fault of the tenant's for the kernel proper: the carrier's pending
- * exception, picked up by the resume hook, which returns from user_run with a
- * page fault. Nothing is inserted; the kernel proper's handler maps, which
- * inserts, and the instruction is retried with no second fault.
- */
-static vm_fault_t klet_space_report(struct vm_fault *vmf, bool mkwrite)
+// The x86 user fault path calls this before looking up a VMA.
+// Let Linux handle exceptional fault types and non-tenant accesses.
+bool klet_on_user_fault(unsigned long address, unsigned long error_code)
 {
-	struct vm_area_struct *vma = vmf->vma;
-	struct klet_space *sp = vma->vm_file ? vma->vm_file->private_data :
-					       NULL;
-	struct klet_carrier *c =
-		current->carrier_hooks ? klet_current_carrier() : NULL;
-	bool user = !!(vmf->flags & FAULT_FLAG_USER);
-	bool write = mkwrite || !!(vmf->flags & FAULT_FLAG_WRITE);
-	bool exec = !!(vmf->flags & FAULT_FLAG_INSTRUCTION);
-	struct klet_inst *inst;
+	struct klet_carrier *c = klet_current_carrier();
+	struct klet_inst *inst = c->inst;
 
-	if (!sp)
-		return VM_FAULT_SIGBUS;
-	inst = sp->inst;
-	if (mkwrite)
+	if (unlikely(c->state != KLET_USER || !c->user_live || !c->ctx ||
+		     c->exc_pending || READ_ONCE(inst->dying) ||
+		     !klet_space_current(c) || address >= TASK_SIZE_MAX ||
+		     !(error_code & X86_PF_USER) ||
+		     (error_code & ~(X86_PF_USER | X86_PF_PROT | X86_PF_WRITE |
+				     X86_PF_INSTR))))
+		return false;
+
+	if ((error_code & (X86_PF_PROT | X86_PF_WRITE)) ==
+	    (X86_PF_PROT | X86_PF_WRITE))
 		KSTAT_INC(inst, mkwrites);
 	else
 		KSTAT_INC(inst, faults);
-
-	if (!c || c->inst != inst || inst->stopped || inst->dying)
-		return VM_FAULT_SIGBUS;
-
-	/*
-	 * A kernel-mode access is Linux's own (get_user() on an area address): the
-	 * kernelet is never told, and Linux's exception table turns the SIGBUS
-	 * into -EFAULT.
-	 */
-	if (!user) {
-		KSTAT_INC(inst, kernel_faults);
-		return VM_FAULT_SIGBUS;
-	}
-
 	c->exc_trap = X86_TRAP_PF;
-	c->exc_addr = vmf->address;
-	c->exc_error = (mkwrite ? 1 : 0) | (write ? 2 : 0) | 4 |
-		       (exec ? 16 : 0);
+	c->exc_addr = address;
+	c->exc_error = error_code;
 	c->exc_pending = true;
 	set_thread_flag(TIF_NOTIFY_RESUME);
 	KSTAT_INC(inst, reported);
-	return VM_FAULT_NOPAGE;
-}
-
-static vm_fault_t klet_space_fault(struct vm_fault *vmf)
-{
-	return klet_space_report(vmf, false);
-}
-
-/*
- * A write to a present, read-only entry of a VM_SHARED area. Without this op
- * wp_pfn_shared() would make the entry writable on Linux's own authority;
- * VM_FAULT_NOPAGE stops it (mm/memory.c, wp_pfn_shared, v6.12).
- */
-static vm_fault_t klet_space_pfn_mkwrite(struct vm_fault *vmf)
-{
-	return klet_space_report(vmf, true);
-}
-
-static const struct vm_operations_struct klet_space_vm_ops = {
-	.fault = klet_space_fault,
-	.pfn_mkwrite = klet_space_pfn_mkwrite,
-	/* deliberately no .map_pages and no .access */
-};
-
-static int klet_space_mmap(struct file *file, struct vm_area_struct *vma)
-{
-	struct klet_space *sp = file->private_data;
-
-	if (!current->carrier_hooks)
-		return -EPERM;
-	/* The area belongs in its own space's address space and nowhere else. */
-	if (!sp || vma->vm_mm != sp->mm) {
-		pr_err("kernelet: space %u's area would be mapped into mm %p, not its own %p (current->mm %p)\n",
-		       sp ? sp->id : 0, vma->vm_mm, sp ? sp->mm : NULL,
-		       current->mm);
-		return -EINVAL;
-	}
-
-	vm_flags_set(vma, VM_PFNMAP | VM_IO | VM_DONTEXPAND | VM_DONTDUMP |
-				  VM_DONTCOPY);
-	vma->vm_ops = &klet_space_vm_ops;
-	return 0;
-}
-
-/* .owner: the last fput() of the file may run after the mm's module
- * reference has gone, and the file's operations must not outlive the module. */
-static const struct file_operations klet_space_fops = {
-	.owner = THIS_MODULE,
-	.mmap = klet_space_mmap,
-	.llseek = noop_llseek,
-};
-
-/*
- * Makes the area in @sp's mm. vm_mmap() works on current->mm only, so the
- * calling carrier adopts the new address space for the length of the call and
- * goes back to whatever it had: two page-table loads per process creation.
- */
-static int klet_space_make_area(struct klet_space *sp)
-{
-	struct mm_struct *prev, *back;
-	struct vm_area_struct *vma;
-	unsigned long ret;
-	bool ok = false;
-
-	mmget(sp->mm);
-	prev = kernelet_switch_mm(sp->mm); /* we now own prev's reference */
-
-	ret = vm_mmap(sp->file, KLET_AREA_START,
-		      KLET_AREA_END - KLET_AREA_START,
-		      PROT_READ | PROT_WRITE | PROT_EXEC,
-		      MAP_SHARED | MAP_FIXED, KLET_AREA_START);
-	if (!IS_ERR_VALUE(ret) && ret == KLET_AREA_START) {
-		mmap_read_lock(sp->mm);
-		vma = vma_lookup(sp->mm, KLET_AREA_START);
-		ok = vma && vma->vm_start == KLET_AREA_START &&
-		     vma->vm_end == KLET_AREA_END &&
-		     (vma->vm_flags & VM_PFNMAP) && (vma->vm_flags & VM_SHARED);
-		mmap_read_unlock(sp->mm);
-	}
-
-	back = kernelet_switch_mm(prev); /* consumes prev's, returns ours */
-	if (back)
-		mmput(back);
-
-	if (IS_ERR_VALUE(ret))
-		return (int)ret;
-	if (!ok)
-		return -EINVAL;
-	sp->start = KLET_AREA_START;
-	sp->end = KLET_AREA_END;
-	return 0;
-}
-
-/*
- * Every service that edits a space's page table takes the address space's
- * read lock and finds the area afresh rather than keeping a pointer to it,
- * because a vm_area_struct is only guaranteed to exist while that lock is
- * held. Returns the area
- * with the lock held, or NULL with it released.
- */
-static struct vm_area_struct *klet_space_lock_area(struct klet_space *sp)
-{
-	struct vm_area_struct *vma;
-
-	mmap_read_lock(sp->mm);
-	vma = vma_lookup(sp->mm, sp->start);
-	if (!vma || vma->vm_file != sp->file || !(vma->vm_flags & VM_PFNMAP)) {
-		mmap_read_unlock(sp->mm);
-		return NULL;
-	}
-	return vma;
-}
-
-/*
- * The pmd for @va if a page table exists there, else NULL. Page-table pages
- * of the area are freed only in exit_mmap(), which the endovisor's
- * reference holds off, so the walk needs no lock to stay valid.
- */
-static pmd_t *klet_space_pmd(struct mm_struct *mm, unsigned long va)
-{
-	pgd_t *pgd;
-	p4d_t *p4d;
-	pud_t *pud;
-	pmd_t *pmd, pmdv;
-
-	pgd = pgd_offset(mm, va);
-	if (pgd_none(READ_ONCE(*pgd)))
-		return NULL;
-	p4d = p4d_offset(pgd, va);
-	if (p4d_none(READ_ONCE(*p4d)))
-		return NULL;
-	pud = pud_offset(p4d, va);
-	if (pud_none(READ_ONCE(*pud)) || pud_leaf(READ_ONCE(*pud)))
-		return NULL;
-	pmd = pmd_offset(pud, va);
-	pmdv = pmdp_get_lockless(pmd);
-	if (pmd_none(pmdv) || pmd_leaf(pmdv))
-		return NULL;
-	return pmd;
-}
-
-/*
- * Runs @fn on the entries of [va, va + len), which must lie within one page
- * table that already exists, under that table's PTE lock.
- *
- * pte_offset_map_lock() is what the design names, but __pte_offset_map_lock()
- * is not exported to modules in v6.12, and follow_pfnmap_start(), which is,
- * "must not be used to modify PTE content". apply_to_page_range() is exported
- * and, in its create variant, calls @fn for every slot (the v6.12 bug of the
- * apply_to_existing_page_range() loop is on the !create path only); with the
- * pmd known to exist it allocates nothing.
- */
-static int klet_space_ptes(struct mm_struct *mm, unsigned long va,
-			   unsigned long len, pte_fn_t fn, void *data)
-{
-	if (!klet_space_pmd(mm, va))
-		return -ENOENT;
-	return apply_to_page_range(mm, va, len, fn, data);
-}
-
-struct klet_pte_ctx {
-	unsigned long pfn;
-	pgprot_t prot;
-	bool done;
-};
-
-static int klet_pte_is_pfn(pte_t *pte, unsigned long addr, void *data)
-{
-	struct klet_pte_ctx *ctx = data;
-	pte_t e = ptep_get(pte);
-
-	ctx->done = pte_present(e) && pte_special(e) && pte_pfn(e) == ctx->pfn;
-	return 0;
-}
-
-/*
- * Rewrites one present entry's protection in place with one compare-and-swap,
- * so that a lockless reader never sees it absent (Linux's own
- * ptep_modify_prot_start() clears it first) and the hardware's accessed and
- * dirty updates are not lost. pte_modify() keeps the frame number, the special
- * bit and A/D.
- */
-static int klet_pte_protect(pte_t *pte, unsigned long addr, void *data)
-{
-	struct klet_pte_ctx *ctx = data;
-	pte_t old = ptep_get(pte), new;
-
-	if (!pte_present(old))
-		return -EINVAL; /* create=true calls us for an empty slot too */
-	do {
-		new = pte_modify(old, ctx->prot);
-	} while (!try_cmpxchg64((u64 *)&pte->pte, (u64 *)&old.pte,
-				pte_val(new)));
-	ctx->done = true;
-	return 0;
+	return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -362,9 +105,7 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 	struct klet_inst *inst = c->inst;
 	struct klet_space *sp = NULL;
 	struct mm_struct *mm;
-	struct file *file;
 	unsigned int i;
-	int err;
 
 	mutex_lock(&inst->spaces_lock);
 	for (i = 0; i < inst->nr_spaces; i++) {
@@ -386,41 +127,13 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 		return -KLET_NOMEM;
 	}
 
-	/*
-	 * An inode of its own: anon_inode_getfile() would hand every space the one
-	 * shared anonymous inode, and every space's area would then sit in one
-	 * i_mmap tree, which every rmap walk over any of them would traverse.
-	 */
-	file = anon_inode_create_getfile("[kernelet-space]", &klet_space_fops,
-					 sp, O_RDWR, NULL);
-	if (IS_ERR(file)) {
-		/* An LSM may refuse it (security_inode_init_security_anon). */
-		pr_err("kernelet: vm_create: anon_inode_create_getfile() refused: %ld\n",
-		       PTR_ERR(file));
-		mmput(mm);
-		mutex_unlock(&inst->spaces_lock);
-		return -KLET_NOMEM;
-	}
-
 	sp->inst = inst;
-	sp->id = i + 1;
-	sp->mm = mm;
-	sp->file = file;
+	WRITE_ONCE(sp->id, i + 1);
+	WRITE_ONCE(sp->mm, mm);
 	sp->dying = false;
 	sp->rec = &inst->space_recs[i];
 	init_waitqueue_head(&sp->wq);
 	memset(sp->rec->lock, 0, sizeof(sp->rec->lock));
-
-	err = klet_space_make_area(sp);
-	if (err) {
-		pr_err("kernelet: vm_create: cannot make the area: %d\n", err);
-		fput(file);
-		mmput(mm);
-		sp->mm = NULL;
-		sp->file = NULL;
-		mutex_unlock(&inst->spaces_lock);
-		return -KLET_NOMEM;
-	}
 
 	/*
 	 * Not dumpable, as the carriers are (main.c, klet_load_binary): a
@@ -436,41 +149,20 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 	KSTAT_INC(inst, spaces);
 	mutex_unlock(&inst->spaces_lock);
 
-	if (atomic64_read(&inst->mem_stats->spaces) <= 4)
-		pr_info("kernelet: space %u created: root %#llx, area [%#lx, %#lx), its own inode, mm owner %s\n",
-			sp->id, sp->rec->root_paddr, sp->start, sp->end,
-#ifdef CONFIG_MEMCG
-			READ_ONCE(mm->owner) ? "a task" : "none"
-#else
-			"n/a"
-#endif
-		);
 	return sp->id;
-}
-
-/*
- * Clears every entry of the area and flushes, under the read lock, so that no
- * page table anywhere maps a frame of the grant whoever still holds a
- * reference to the address space.
- */
-static void klet_space_zap_all(struct klet_space *sp)
-{
-	struct vm_area_struct *vma = klet_space_lock_area(sp);
-
-	if (!vma)
-		return;
-	zap_vma_ptes(vma, sp->start, sp->end - sp->start);
-	mmap_read_unlock(sp->mm);
 }
 
 /* Tears a space down. Called with spaces_lock held. */
 static void klet_space_teardown(struct klet_inst *inst, struct klet_space *sp)
 {
 	struct mm_struct *mm = sp->mm;
-	struct file *file = sp->file;
 	unsigned int i, held = 0;
 
 	WRITE_ONCE(sp->live, false);
+	// Publish retirement before any carrier can validate a new epoch.
+	// Writers hold `spaces_lock`. Saturation disables caching.
+	if (inst->space_epoch != U64_MAX)
+		smp_store_release(&inst->space_epoch, inst->space_epoch + 1);
 	WRITE_ONCE(sp->dying, true);
 	wake_up_all(&sp->wq);
 	/* Drop the space's own reference and wait for the calls in flight. */
@@ -480,7 +172,7 @@ static void klet_space_teardown(struct klet_inst *inst, struct klet_space *sp)
 	for (i = 0; i < KLET_SPACE_LOCK_WORDS; i++)
 		if (READ_ONCE(sp->rec->lock[i]))
 			held++;
-	if (held && !inst->dying && !inst->stopped)
+	if (held && !inst->dying)
 		pr_warn("kernelet: space %u destroyed with %u range-lock word(s) held\n",
 			sp->id, held);
 
@@ -497,21 +189,14 @@ static void klet_space_teardown(struct klet_inst *inst, struct klet_space *sp)
 	}
 	spin_unlock(&inst->lock);
 
-	if (mm)
-		klet_space_zap_all(sp);
-
+	kernelet_clear_pgtables(mm);
 	WRITE_ONCE(sp->rec->root_paddr, 0);
-	sp->mm = NULL;
-	sp->file = NULL;
-	/*
-	 * The endovisor's reference. A carrier that still has this mm adopted keeps
-	 * its own and drops it when it next adopts something else, or dies; only
-	 * then does exit_mmap() free the page tables.
-	 */
-	if (file)
-		fput(file);
-	if (mm)
-		mmput(mm);
+	WRITE_ONCE(sp->mm, NULL);
+#ifdef CONFIG_MEMCG
+	// A carrier or an external mm reference can outlive this slot.
+	WRITE_ONCE(mm->owner, NULL);
+#endif
+	mmput_async(mm);
 }
 
 s64 klet_do_vm_destroy(struct klet_carrier *c, u64 id)
@@ -532,19 +217,40 @@ s64 klet_do_vm_destroy(struct klet_carrier *c, u64 id)
 	return 0;
 }
 
-/* Never sleeps: the kernel proper calls activate from its post-schedule
- * handler, with interrupts off. */
+// Switch before publishing the ID. Guest copies may touch user addresses
+// immediately, including before the first return to user mode.
+static void klet_switch_space(struct klet_carrier *c, struct klet_space *sp)
+{
+	struct mm_struct *old;
+
+	if (sp && current->mm != sp->mm) {
+		mmget(sp->mm);
+		old = kernelet_switch_mm(sp->mm);
+		atomic_inc(&c->inst->n.mm_switches);
+		mmput_async(old);
+		// The first switch drops the extra reference to the blank mm.
+		old = xchg(&c->blank_mm, NULL);
+		if (old)
+			mmput_async(old);
+	}
+	c->user_space = sp;
+}
+
 s64 klet_do_vm_activate(struct klet_carrier *c, u64 id)
 {
-	struct klet_space *sp;
+	struct klet_space *sp = NULL;
 
-	if (id != 0) {
+	if (id) {
 		sp = klet_space_get(c->inst, id);
 		if (!sp)
 			return -KLET_INVALID;
-		klet_space_put(sp);
 	}
+
+	WRITE_ONCE(c->adopted_epoch, 0);
+	klet_switch_space(c, sp);
 	WRITE_ONCE(c->vrec.space, id);
+	if (sp)
+		klet_space_put(sp);
 	return 0;
 }
 
@@ -592,6 +298,7 @@ void klet_spaces_wake_all(struct klet_inst *inst)
 int klet_spaces_init(struct klet_inst *inst)
 {
 	mutex_init(&inst->spaces_lock);
+	inst->space_epoch = 1;
 	/* A fork-heavy workload may keep an address space per guest task. */
 	inst->nr_spaces = clamp_t(u64, inst->max_tasks, 64, KLET_MAX_SPACES);
 	inst->spaces = kvcalloc(inst->nr_spaces, sizeof(*inst->spaces),
@@ -608,6 +315,14 @@ int klet_spaces_init(struct klet_inst *inst)
 	inst->boot.space_recs = (u64)(unsigned long)inst->space_recs;
 	inst->boot.nr_space_recs = inst->nr_spaces;
 	inst->boot.mem_stats = (u64)(unsigned long)inst->mem_stats;
+	// Use Linux's write-back user flags, including the host encryption bit,
+	// without setting `_PAGE_ACCESSED` on untouched mappings.
+	// vOSTD adds RW or NX and updates the hardware and saved dirty bits.
+	inst->boot.leaf_mask =
+		(pgprot_val(vm_get_page_prot(VM_READ | VM_EXEC)) &
+		 ~_PAGE_ACCESSED) |
+		_PAGE_SPECIAL;
+	inst->boot.pte_pfn_mask = PTE_PFN_MASK;
 	return 0;
 }
 
@@ -623,34 +338,14 @@ void klet_spaces_free(struct klet_inst *inst)
 /* Adoption at user_run                                               */
 /* ------------------------------------------------------------------ */
 
-int klet_space_adopt(struct klet_carrier *c, u64 id)
+int klet_space_adopt_slow(struct klet_carrier *c, u64 id)
 {
 	struct klet_space *sp;
-	struct mm_struct *old;
 
-	if (id == 0)
-		return 0; /* no space activated: nothing to adopt */
 	sp = klet_space_get(c->inst, id);
 	if (!sp)
 		return -ENOENT;
-
-	if (current->mm != sp->mm) {
-		/* The helper consumes our reference on the new mm and hands back
-		 * the old one's. */
-		mmget(sp->mm);
-		old = kernelet_switch_mm(sp->mm);
-		c->cur_mm = sp->mm;
-		atomic_inc(&c->inst->n.mm_switches);
-		if (old && old != sp->mm)
-			mmput(old);
-		/*
-		 * The carrier's blank mm is dropped at its first adoption: it is
-		 * owned by the carrier, and nothing may outlive its owner.
-		 */
-		old = xchg(&c->blank_mm, NULL);
-		if (old)
-			mmput(old);
-	}
+	klet_switch_space(c, sp);
 	klet_space_put(sp);
 	return 0;
 }
@@ -669,187 +364,50 @@ void klet_leave_space(struct klet_carrier *c)
 
 	mmget(c->blank_mm);
 	old = kernelet_switch_mm(c->blank_mm);
-	c->cur_mm = c->blank_mm;
+	WRITE_ONCE(c->adopted_epoch, 0);
+	c->user_space = NULL;
 	if (old && old != c->blank_mm)
 		mmput(old);
 }
 
-/* ------------------------------------------------------------------ */
-/* vm_map                                                             */
-/* ------------------------------------------------------------------ */
-
-/*
- * Linux's pgprot_t, built from Linux's own constants and the three bits; the
- * kernelet never supplies page-table bits. R must be set: a page without read
- * permission has no Linux entry at all (vOSTD keeps it in its withheld set).
- * RAM is write-back, which is also what track_pfn_insert() imposes on it.
- */
-static int klet_prot_to_pgprot(u32 prot, pgprot_t *out)
+// The caller holds the range exclusively. Linux serializes publication
+// of upper levels shared by concurrent cursors over different ranges.
+// `test_sleep` is 0 for normal allocation or 1 to delay by
+// `klet_test_sleep_ms` when `klet_test_hooks=1`.
+s64 klet_do_vm_alloc_page_tables(struct klet_carrier *c, u64 id, u64 va,
+				 u64 test_sleep)
 {
-	unsigned long vm_flags = VM_SHARED | VM_READ;
+	struct klet_space *sp;
+	int err;
 
-	if (prot & ~KLET_PROT_VALID)
+	if (test_sleep > 1 || !IS_ALIGNED(va, PAGE_SIZE) ||
+	    va < KLET_WINDOW_START || va >= TASK_SIZE_MAX)
 		return -KLET_INVALID;
-	if (!(prot & KLET_PROT_READ))
+	sp = klet_space_get(c->inst, id);
+	if (!sp)
 		return -KLET_INVALID;
-	if (prot & KLET_PROT_LARGE)
-		return -KLET_INVALID; /* 4 KiB pages only, in this version */
-	if (prot & KLET_PROT_CACHE_MASK)
-		return -KLET_INVALID; /* write-back only */
-	if (prot & KLET_PROT_WRITE)
-		vm_flags |= VM_WRITE;
-	if (prot & KLET_PROT_EXEC)
-		vm_flags |= VM_EXEC;
-	*out = vm_get_page_prot(vm_flags);
-	return 0;
-}
-
-/* Called with the area's read lock held. */
-static s64 klet_space_insert(struct klet_space *sp, struct vm_area_struct *vma,
-			     u64 va, u64 paddr, pgprot_t pgprot)
-{
-	unsigned long pfn = paddr >> PAGE_SHIFT;
-	struct klet_pte_ctx ctx = { .done = false };
-	vm_fault_t ret;
-
-	/* The grant check: the frame must be this kernelet's. */
-	if ((paddr & ~PAGE_MASK) || !pfn_valid(pfn) ||
-	    !klet_owns_frame(sp->inst, paddr))
-		return -KLET_NOT_OWNED;
-	if ((va & ~PAGE_MASK) || va < sp->start || va >= sp->end)
-		return -KLET_INVALID;
-
-	ret = vmf_insert_pfn_prot(vma, va, pfn, pgprot);
-	if (ret & VM_FAULT_OOM)
-		return -KLET_LIMIT; /* no page-table page */
-	if (ret != VM_FAULT_NOPAGE)
-		return -KLET_INVALID;
-
-	/*
-	 * insert_pfn() leaves an existing entry alone and still says
-	 * VM_FAULT_NOPAGE, so the slot is checked afterwards, under its PTE lock:
-	 * it must hold the entry just made. A different frame there means the
-	 * range lock failed to exclude a writer, a vOSTD bug.
-	 */
-	ctx.pfn = pfn;
-	klet_space_ptes(sp->mm, va, PAGE_SIZE, klet_pte_is_pfn, &ctx);
-	if (!ctx.done)
-		return -KLET_INVALID;
-	return 0;
-}
-
-static void klet_test_sleep(u32 prot)
-{
-	if ((prot & KLET_PROT_TEST_SLEEP) && klet_test_hooks)
+	if (test_sleep && klet_test_hooks)
 		msleep(klet_test_sleep_ms);
-}
-
-s64 klet_do_vm_map(struct klet_carrier *c, u64 id, u64 va, u64 paddr, u32 prot)
-{
-	struct vm_area_struct *vma;
-	struct klet_space *sp;
-	pgprot_t pgprot;
-	s64 err;
-
-	err = klet_prot_to_pgprot(prot, &pgprot);
-	if (err)
-		return err;
-	sp = klet_space_get(c->inst, id);
-	if (!sp)
-		return -KLET_INVALID;
-	KSTAT_INC(c->inst, maps);
-	klet_test_sleep(prot);
-	vma = klet_space_lock_area(sp);
-	if (!vma) {
-		klet_space_put(sp);
-		return -KLET_INVALID;
-	}
-	err = klet_space_insert(sp, vma, va, paddr, pgprot);
-	mmap_read_unlock(sp->mm);
+	err = kernelet_alloc_page_tables(sp->mm, va);
 	klet_space_put(sp);
-	return err;
+	return err == -ENOMEM ? -KLET_NOMEM : err ? -KLET_INVALID : 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* vm_unmap: zap_vma_ptes(), flushed before it returns                */
-/* ------------------------------------------------------------------ */
-
-/*
- * zap_vma_ptes() clears every present entry of the range, special ones
- * included, and flushes it through Linux's own gather-and-finish before it
- * returns. It is void, and silently does nothing for a range not wholly inside
- * the area, which is why the range is clipped to the area first. The count of
- * entries cleared is vOSTD's own, from its walk before the call.
- */
-s64 klet_do_vm_unmap(struct klet_carrier *c, u64 id, u64 va, u64 len)
+// The guest holds an exclusive cursor over the complete PMD range.
+s64 klet_do_vm_free_empty_page_tables(struct klet_carrier *c, u64 id, u64 start,
+				      u64 end)
 {
-	struct vm_area_struct *vma;
 	struct klet_space *sp;
-	u64 end;
 
-	if ((va & ~PAGE_MASK) || (len & ~PAGE_MASK) || len == 0 ||
-	    va + len < va)
+	if (start >= end || end > TASK_SIZE_MAX + PAGE_SIZE ||
+	    !IS_ALIGNED(start | end, PMD_SIZE))
 		return -KLET_INVALID;
 	sp = klet_space_get(c->inst, id);
 	if (!sp)
 		return -KLET_INVALID;
-	KSTAT_INC(c->inst, unmaps);
-	/* Clip to the area: nothing outside it is ever mapped. */
-	end = min_t(u64, va + len, sp->end);
-	if (va < sp->start)
-		va = sp->start;
-	if (va >= end) {
-		klet_space_put(sp);
-		return 0;
-	}
-	vma = klet_space_lock_area(sp);
-	if (!vma) {
-		klet_space_put(sp);
-		return -KLET_INVALID;
-	}
-	zap_vma_ptes(vma, va, end - va); /* clears and flushes */
-	mmap_read_unlock(sp->mm);
+	kernelet_free_empty_page_tables(sp->mm, start, end);
 	klet_space_put(sp);
 	return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* vm_protect: one page, rewritten in place, not flushed              */
-/* ------------------------------------------------------------------ */
-
-s64 klet_do_vm_protect(struct klet_carrier *c, u64 id, u64 va, u32 prot)
-{
-	struct klet_pte_ctx ctx = { .done = false };
-	struct vm_area_struct *vma;
-	struct klet_space *sp;
-	s64 err;
-
-	err = klet_prot_to_pgprot(prot, &ctx.prot);
-	if (err)
-		return err;
-	if (va & ~PAGE_MASK)
-		return -KLET_INVALID;
-	sp = klet_space_get(c->inst, id);
-	if (!sp)
-		return -KLET_INVALID;
-	KSTAT_INC(c->inst, protects);
-	if (va < sp->start || va >= sp->end) {
-		klet_space_put(sp);
-		return -KLET_INVALID;
-	}
-	vma = klet_space_lock_area(sp);
-	if (!vma) {
-		klet_space_put(sp);
-		return -KLET_INVALID;
-	}
-	if (klet_space_ptes(sp->mm, va, PAGE_SIZE, klet_pte_protect, &ctx))
-		ctx.done = false;
-	mmap_read_unlock(sp->mm);
-	klet_space_put(sp);
-	if (!ctx.done)
-		return -KLET_INVALID; /* no entry there: a vOSTD bug */
-	KSTAT_INC(c->inst, protected_);
-	return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -866,6 +424,12 @@ s64 klet_do_vm_flush(struct klet_carrier *c, u64 id, u64 va, u64 len)
 {
 	struct klet_space *sp;
 
+	// No guest upcall can change this carrier's selection inside a service.
+	if (id == KLET_SPACE_CURRENT) {
+		id = READ_ONCE(c->vrec.space);
+		if (!id)
+			return 0;
+	}
 	sp = klet_space_get(c->inst, id);
 	if (!sp)
 		return -KLET_INVALID;
@@ -919,7 +483,7 @@ s64 klet_do_vm_wait(struct klet_carrier *c, u64 id, u32 stripe, u64 expected)
 	init_wait_entry(&wait, 0);
 	spin_lock_irqsave(&sp->wq.lock, flags);
 	if (READ_ONCE(sp->rec->lock[stripe]) != expected ||
-	    READ_ONCE(sp->dying) || inst->stopped || inst->dying) {
+	    READ_ONCE(sp->dying) || inst->dying) {
 		spin_unlock_irqrestore(&sp->wq.lock, flags);
 		klet_space_put(sp);
 		return 0;

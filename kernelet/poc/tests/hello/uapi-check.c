@@ -1,6 +1,7 @@
 // Exercise the endovisor UAPI during `make hello`.
 //
-// Run `uapi-check IMAGE`, where `IMAGE` is the hello kernelet image.
+// Run `uapi-check IMAGE LARGE_IMAGE` with the two hello images from `stage-hello`.
+// The second has 512 KiB of padding in its CPU-local template.
 // Every check prints `UAPI-CHECK: ok` or `UAPI-CHECK: FAIL` with its result.
 // The final line counts the results;
 // the Makefile's `check-log` target requires the expected number of successes and no failures.
@@ -72,6 +73,52 @@ static void refused(int ret, int err, const char *what)
 	ok(ret < 0 && errno == err, what, how);
 }
 
+#define PT_KLET_SMAP 0x6b6c6574
+#define PT_KLET_FIXUPS 0x6b6c6575
+
+// Mandatory image features from `endovisor/kernelet.h`.
+enum {
+	KLET_BOOT_IRQ_STACK = 1U << 4,
+	KLET_BOOT_SYSCALL_FRAME = 1U << 7,
+	KLET_BOOT_FIXED_GRANT = 1U << 8,
+	KLET_BOOT_DIRECT_FPU = 1U << 14,
+	KLET_BOOT_BALLOON = 1U << 15,
+	KLET_BOOT_NO_VMA = 1U << 16,
+	KLET_BOOT_KERNEL_PAGE_FAULT = 1U << 18,
+	KLET_BOOT_TYPED_IO = 1U << 19,
+};
+
+enum {
+	ENTRY_LOCAL_START = 4 * sizeof(Elf64_Addr) + 2 * sizeof(Elf64_Word),
+	ENTRY_LOCAL_END = ENTRY_LOCAL_START + sizeof(Elf64_Addr),
+	ENTRY_SIZE = ENTRY_LOCAL_END + sizeof(Elf64_Addr),
+};
+
+// Move the entry table to the end of the writable segment.
+// Only the common prefix has file bytes. The caller chooses the in-memory size.
+static size_t append_entry_prefix(unsigned char *copy, size_t length,
+				  Elf64_Phdr *rw, Elf64_Rela *rel,
+				  size_t nr_relocs, size_t table_size)
+{
+	Elf64_Ehdr *header = (Elf64_Ehdr *)copy;
+	Elf64_Addr old = header->e_entry;
+	size_t at = (length + 7) & ~(size_t)7;
+
+	if (at < rw->p_offset + rw->p_memsz)
+		exit(1);
+	memset(copy + length, 0, at - length);
+	memcpy(copy + at, copy + rw->p_offset + (old - rw->p_vaddr),
+	       ENTRY_LOCAL_START);
+	header->e_entry = rw->p_vaddr + at - rw->p_offset;
+	rw->p_filesz = at + ENTRY_LOCAL_START - rw->p_offset;
+	rw->p_memsz = at + table_size - rw->p_offset;
+	for (size_t j = 0; j < nr_relocs; j++)
+		if (rel[j].r_offset >= old &&
+		    rel[j].r_offset - old < table_size)
+			rel[j].r_offset += header->e_entry - old;
+	return at + ENTRY_LOCAL_START;
+}
+
 // Registers corrupted copies of a valid PIE without executing them.
 //
 // Each mutation changes one format requirement. A successful registration is
@@ -97,7 +144,28 @@ static void malformed_images(int sys_fd, const char *path)
 		MISSING_PIE,
 		CLEARED_PIE,
 		ABI_RELOCATION,
+		OLD_STACK_ABI,
+		OLD_SYSCALL_FRAME_ABI,
+		OLD_GRANT_ABI,
+		OLD_FPU_ABI,
+		OLD_BALLOON_ABI,
+		OLD_VM_ABI,
+		OLD_KERNEL_FAULT_ABI,
+		OLD_TYPED_IO_ABI,
+		MISSING_SMAP_TABLE,
+		SHORT_SMAP_RECORD,
+		SMAP_SITE_IN_DATA,
+		BAD_SMAP_SLOT,
+		SMAP_FILE_ALIAS,
+		SMAP_OVERLAP,
+		SHORT_FIXUP,
 		WRITABLE_RELOCATIONS,
+		BAD_LOCAL_START,
+		BAD_LOCAL_ALIGN,
+		LOCAL_ALIGN_RELOCATION,
+		OLD_ABI_AT_END,
+		SHORT_ENTRY,
+		ZERO_FILLED_ENTRY_TAIL,
 		NR_MUTATIONS
 	};
 	static const char *names[NR_MUTATIONS] = {
@@ -119,7 +187,28 @@ static void malformed_images(int sys_fd, const char *path)
 		"missing PIE flag",
 		"cleared PIE flag",
 		"relocation over entry ABI version",
+		"image without IRQ stack support",
+		"image without the syscall frame contract",
+		"image without the fixed grant contract",
+		"image without the direct FPU contract",
+		"image without balloon services",
+		"image without the VMA-free page table contract",
+		"image without the kernel page fault upcall contract",
+		"image without the TypedIO service table contract",
+		"missing SMAP program header",
+		"partial SMAP record",
+		"SMAP site in read-only data",
+		"SMAP site shifted by one byte",
+		"SMAP header naming a different copy of the table",
+		"SMAP sites sharing a slot",
+		"incomplete exception address pair",
 		"writable relocation table",
+		"unaligned CPU-local template",
+		"invalid CPU-local alignment",
+		"relocation over CPU-local alignment",
+		"ABI 10 table at segment end",
+		"truncated entry table with matching ABI version",
+		"CPU-local entry fields outside the file",
 	};
 	struct stat st;
 	unsigned char *original, *copy;
@@ -129,6 +218,9 @@ static void malformed_images(int sys_fd, const char *path)
 						   rx = 0, second_load = 0;
 	size_t null_dynamic = 0, image_end = 0, flags_dynamic = 0,
 	       rela_segment = 0;
+	size_t rela_size = 0, local_start = 0, local_align = 0;
+	size_t writable = 0, smap = 0, fixups = 0;
+	Elf64_Addr trailer = 0;
 	int image_fd = open(path, O_RDONLY | O_CLOEXEC), i;
 
 	if (image_fd < 0 || fstat(image_fd, &st) ||
@@ -144,15 +236,23 @@ static void malformed_images(int sys_fd, const char *path)
 	    eh->e_phnum > (length - eh->e_phoff) / sizeof(*ph))
 		exit(1);
 	extra_phoff = (length + 7) & ~(size_t)7;
+	// Room for either the enlarged program header array or the entry prefix.
+	_Static_assert(ENTRY_LOCAL_START <= sizeof(*ph), "entry prefix fits");
 	copy_capacity = extra_phoff + (eh->e_phnum + 1) * sizeof(*ph);
 	copy = malloc(copy_capacity);
 	if (!copy)
 		exit(1);
 	ph = (Elf64_Phdr *)(original + eh->e_phoff);
 	for (i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type == PT_KLET_SMAP)
+			smap = i;
+		if (ph[i].p_type == PT_KLET_FIXUPS)
+			fixups = i;
 		if (ph[i].p_type == PT_DYNAMIC)
 			dyn_off = ph[i].p_offset;
 		if (ph[i].p_type == PT_LOAD) {
+			if (ph[i].p_flags & PF_W)
+				writable = i;
 			if (ph[i].p_flags & PF_X)
 				rx = i;
 			else if (!second_load)
@@ -161,7 +261,10 @@ static void malformed_images(int sys_fd, const char *path)
 				image_end = ph[i].p_vaddr + ph[i].p_memsz;
 		}
 	}
-	if (!dyn_off || !second_load)
+	if (!dyn_off || !second_load || !writable || !smap || !fixups ||
+	    ph[fixups].p_filesz < 16 ||
+	    ph[smap].p_filesz < 2 * sizeof(int32_t) ||
+	    ph[smap].p_offset > length - 2 * sizeof(int32_t))
 		exit(1);
 	for (size_t at = dyn_off; at <= length - sizeof(Elf64_Dyn);
 	     at += sizeof(Elf64_Dyn)) {
@@ -178,6 +281,8 @@ static void malformed_images(int sys_fd, const char *path)
 					rela_segment = i;
 				}
 		}
+		if (dyn->d_tag == DT_RELASZ)
+			rela_size = dyn->d_un.d_val;
 		if (dyn->d_tag == DT_FLAGS_1)
 			flags_dynamic = at;
 		if (dyn->d_tag == DT_NULL) {
@@ -190,6 +295,25 @@ static void malformed_images(int sys_fd, const char *path)
 	    ph[rela_segment].p_flags != PF_R)
 		exit(1);
 
+	if (rela_size > length - rela_off)
+		exit(1);
+	for (size_t at = rela_off;
+	     at + sizeof(Elf64_Rela) <= rela_off + rela_size;
+	     at += sizeof(Elf64_Rela)) {
+		Elf64_Rela *r = (Elf64_Rela *)(original + at);
+
+		if (r->r_offset == eh->e_entry + ENTRY_LOCAL_START)
+			local_start = at;
+		if (r->r_offset == eh->e_entry + ENTRY_LOCAL_END) {
+			trailer = r->r_addend;
+			local_align = ph[writable].p_offset + trailer -
+				      ph[writable].p_vaddr;
+		}
+	}
+	if (!local_start || !local_align ||
+	    local_align > length - sizeof(uint32_t))
+		exit(1);
+
 	for (i = 0; i < NR_MUTATIONS; i++) {
 		struct klet_kind_register reg = { 0 };
 		Elf64_Ehdr *header;
@@ -199,7 +323,10 @@ static void malformed_images(int sys_fd, const char *path)
 		char what[128];
 		size_t copy_length = length;
 		int result, saved;
+		int expected = i == OLD_ABI_AT_END ? EPROTO : ENOEXEC;
 
+		if (sys_fd < 0 && (i < MISSING_SMAP_TABLE || i > SHORT_FIXUP))
+			continue;
 		memcpy(copy, original, length);
 		header = (Elf64_Ehdr *)copy;
 		segments = (Elf64_Phdr *)(copy + header->e_phoff);
@@ -269,15 +396,123 @@ static void malformed_images(int sys_fd, const char *path)
 		case ABI_RELOCATION:
 			rel->r_offset = header->e_entry;
 			break;
+		case OLD_STACK_ABI:
+		case OLD_SYSCALL_FRAME_ABI:
+		case OLD_GRANT_ABI:
+		case OLD_FPU_ABI:
+		case OLD_BALLOON_ABI:
+		case OLD_VM_ABI:
+		case OLD_KERNEL_FAULT_ABI:
+		case OLD_TYPED_IO_ABI: {
+			// Clear one mandatory bit in the entry's boot requirements.
+			static const Elf64_Word masks[] = {
+				[OLD_STACK_ABI] = KLET_BOOT_IRQ_STACK,
+				[OLD_SYSCALL_FRAME_ABI] =
+					KLET_BOOT_SYSCALL_FRAME,
+				[OLD_GRANT_ABI] = KLET_BOOT_FIXED_GRANT,
+				[OLD_FPU_ABI] = KLET_BOOT_DIRECT_FPU,
+				[OLD_BALLOON_ABI] = KLET_BOOT_BALLOON,
+				[OLD_VM_ABI] = KLET_BOOT_NO_VMA,
+				[OLD_KERNEL_FAULT_ABI] =
+					KLET_BOOT_KERNEL_PAGE_FAULT,
+				[OLD_TYPED_IO_ABI] = KLET_BOOT_TYPED_IO,
+			};
+			size_t entry = ph[writable].p_offset + eh->e_entry -
+				       ph[writable].p_vaddr;
+			Elf64_Word *requirements =
+				(void *)(copy + entry + ENTRY_LOCAL_START -
+					 sizeof(Elf64_Word));
+			*requirements &= ~masks[i];
+			break;
+		}
+		case MISSING_SMAP_TABLE:
+			segments[smap].p_type = PT_NULL;
+			break;
+		case SHORT_SMAP_RECORD:
+			segments[smap].p_filesz--;
+			segments[smap].p_memsz--;
+			break;
+		case SMAP_SITE_IN_DATA:
+			// A zero displacement points at the record itself.
+			memset(copy + ph[smap].p_offset, 0, sizeof(int32_t));
+			break;
+		case BAD_SMAP_SLOT:
+			(*(int32_t *)(copy + ph[smap].p_offset))++;
+			break;
+		case SMAP_FILE_ALIAS:
+			// Duplicate one record outside its load segment.
+			memcpy(copy + length, original + ph[smap].p_offset,
+			       sizeof(int32_t));
+			segments[smap].p_offset = length;
+			segments[smap].p_filesz = sizeof(int32_t);
+			segments[smap].p_memsz = sizeof(int32_t);
+			copy_length += sizeof(int32_t);
+			break;
+		case SMAP_OVERLAP: {
+			// Share the closing slot with the next opening slot.
+			enum { SITE_SIZE = 14, END_SLOT = 11 };
+			int32_t *records = (void *)(copy + ph[smap].p_offset);
+			size_t at = ph[rx].p_offset + ph[smap].p_vaddr +
+				    records[0] - ph[rx].p_vaddr;
+
+			if (at > length - END_SLOT - SITE_SIZE)
+				exit(1);
+			memcpy(copy + at + END_SLOT, original + at, SITE_SIZE);
+			records[1] =
+				records[0] + END_SLOT - (int)sizeof(*records);
+			segments[smap].p_filesz = 2 * sizeof(*records);
+			segments[smap].p_memsz = 2 * sizeof(*records);
+			break;
+		}
+		case SHORT_FIXUP:
+			segments[fixups].p_filesz -= sizeof(uint64_t);
+			segments[fixups].p_memsz -= sizeof(uint64_t);
+			break;
+		case BAD_LOCAL_START:
+			((Elf64_Rela *)(copy + local_start))->r_addend++;
+			break;
+		case BAD_LOCAL_ALIGN:
+			memcpy(copy + local_align, &(uint32_t){ 3 },
+			       sizeof(uint32_t));
+			break;
+		case LOCAL_ALIGN_RELOCATION:
+			// Redirect a data relocation without changing the entry table.
+			rel->r_offset = trailer &
+					~(Elf64_Addr)(sizeof(Elf64_Addr) - 1);
+			break;
+		case OLD_ABI_AT_END:
+		case SHORT_ENTRY:
+		case ZERO_FILLED_ENTRY_TAIL:
+			copy_length = append_entry_prefix(
+				copy, length, &segments[writable], rel,
+				rela_size / sizeof(*rel),
+				i == ZERO_FILLED_ENTRY_TAIL ?
+					ENTRY_SIZE :
+					ENTRY_LOCAL_START);
+			if (i == OLD_ABI_AT_END)
+				memcpy(copy + extra_phoff, &(Elf64_Xword){ 10 },
+				       sizeof(Elf64_Xword));
+			break;
 		case WRITABLE_RELOCATIONS:
 			segments[rela_segment].p_flags |= PF_W;
 			break;
 		}
-		reg.image_fd = memfd_create("bad-pie", MFD_CLOEXEC);
+		if (sys_fd < 0) {
+			snprintf(what, sizeof(what), "invalid-%d.image", i);
+			reg.image_fd =
+				open(what, O_CREAT | O_EXCL | O_WRONLY, 0600);
+		} else {
+			reg.image_fd = memfd_create("bad-pie", MFD_CLOEXEC);
+		}
 		if (reg.image_fd < 0 ||
 		    write(reg.image_fd, copy, copy_length) !=
 			    (ssize_t)copy_length)
 			exit(1);
+		if (sys_fd < 0) {
+			if (close(reg.image_fd))
+				exit(1);
+			continue;
+		}
 		snprintf(reg.name, sizeof(reg.name), "bad-pie-%d", i);
 		result = ioctl(sys_fd, KLET_KIND_REGISTER, &reg);
 		saved = errno;
@@ -285,9 +520,9 @@ static void malformed_images(int sys_fd, const char *path)
 			ioctl(sys_fd, KLET_KIND_UNREGISTER, &(__u32){ result });
 		close(reg.image_fd);
 		errno = saved;
-		snprintf(what, sizeof(what), "PIE loader refuses %s (ENOEXEC)",
-			 names[i]);
-		refused(result, ENOEXEC, what);
+		snprintf(what, sizeof(what), "PIE loader refuses %s (%s)",
+			 names[i], expected == EPROTO ? "EPROTO" : "ENOEXEC");
+		refused(result, expected, what);
 	}
 	free(copy);
 	free(original);
@@ -446,6 +681,153 @@ static _Noreturn void setup_failed(const char *operation)
 	exit(1);
 }
 
+static void set_test_hook(const char *name, int enabled)
+{
+	char path[128];
+
+	snprintf(path, sizeof(path), "/sys/module/endovisor/parameters/%s",
+		 name);
+	int fd = open(path, O_WRONLY);
+
+	if (fd < 0 || write(fd, enabled ? "1" : "0", 1) != 1)
+		setup_failed(name);
+	close(fd);
+}
+
+// Keep the sandbox descriptor open so its final close cannot mask a stalled boot.
+static void carrier_allocation_failure(int sys_fd, int kind)
+{
+	int fd = create(sys_fd, kind, 2, 4 << 20, 4 << 20, 0, 0);
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	struct klet_exit ex;
+	pid_t carriers[2];
+
+	for (int i = 0; i < 2; i++) {
+		int exec = get_exec(fd, i);
+
+		if (i == 1)
+			set_test_hook("klet_test_fail_carrier", 1);
+		if (exec < 0 || (carriers[i] = exec_child(exec, 1, NULL)) < 0)
+			setup_failed(
+				"start carrier for allocation failure test");
+		close(exec);
+		if (!i && !vcpu_state_becomes(fd, 0, KLET_VCPU_WAITING, 5000))
+			setup_failed("wait for the first carrier");
+	}
+	ok(poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN) &&
+		   read(fd, &ex, sizeof(ex)) == sizeof(ex) &&
+		   ex.how == KLET_END_KILLED &&
+		   ex.reason == KLET_KILLED_CARRIER_LOST,
+	   "second carrier allocation failure ends the sandbox",
+	   "missing or incorrect exit record");
+	set_test_hook("klet_test_fail_carrier", 0);
+	close(fd);
+	for (int i = 0; i < 2; i++)
+		if (waitpid(carriers[i], NULL, 0) != carriers[i])
+			setup_failed("reap carrier after allocation failure");
+}
+
+static unsigned long memory_current(const char *group)
+{
+	char path[128];
+	unsigned long used;
+	FILE *file;
+
+	snprintf(path, sizeof(path), "%s/memory.current", group);
+	file = fopen(path, "r");
+	if (!file || fscanf(file, "%lu", &used) != 1)
+		setup_failed("read memory.current");
+	fclose(file);
+	return used;
+}
+
+// Allow for batched charges and deferred frees after teardown.
+// This is less than the 2 MiB retained by four extra large templates.
+#define MAX_RESIDUAL_CHARGE_BYTES (1UL << 20)
+
+// Wait for deferred frees and batched cgroup accounting to settle.
+static unsigned long remaining_charge(const char *group)
+{
+	unsigned long used;
+
+	for (int i = 0; i < 100; i++) {
+		used = memory_current(group);
+		if (used < MAX_RESIDUAL_CHARGE_BYTES)
+			break;
+		msleep(10);
+	}
+	return used;
+}
+
+// A claimed slot returns `EBUSY` even before the carrier has been allocated.
+static void move_admitted_carrier(int fd, unsigned int vcpu, pid_t pid)
+{
+	for (int i = 0; i < 500; i++) {
+		int exec = get_exec(fd, vcpu);
+
+		if (exec < 0 && errno == EBUSY) {
+			FILE *procs = fopen(CG_SELF "/cgroup.procs", "w");
+
+			if (!procs || fprintf(procs, "%d", pid) < 0 ||
+			    fclose(procs))
+				setup_failed("move admitted carrier");
+			return;
+		}
+		if (exec < 0)
+			setup_failed("query carrier admission");
+		close(exec);
+		msleep(5);
+	}
+	setup_failed("wait for carrier admission");
+}
+
+// Leave one vCPU absent so the guest never runs.
+// Measure four extra carriers after the first has paid for the image and grant.
+static long carrier_charge(int sys_fd, int kind)
+{
+	const char *group = "/sys/fs/cgroup/uapi-carriers";
+	enum { NR_CARRIERS = 5 };
+	pid_t carriers[NR_CARRIERS];
+	unsigned long first = 0, last, remaining;
+	int fd;
+
+	join_cgroup(group);
+	fd = create(sys_fd, kind, NR_CARRIERS + 1, 4 << 20, 4 << 20, 0, 0);
+	if (fd < 0)
+		setup_failed("create carrier accounting sandbox");
+	join_cgroup(CG_SELF);
+	for (int i = 0; i < NR_CARRIERS; i++) {
+		int exec = get_exec(fd, i);
+
+		// Move each additional carrier after admission, before allocation.
+		if (i)
+			set_test_hook("klet_test_pause_carrier", 1);
+		if (exec < 0 || (carriers[i] = exec_child(exec, 1, group)) < 0)
+			setup_failed("start accounting carrier");
+		close(exec);
+		if (i) {
+			move_admitted_carrier(fd, i, carriers[i]);
+			set_test_hook("klet_test_pause_carrier", 0);
+		}
+		if (!vcpu_state_becomes(fd, i, KLET_VCPU_WAITING, 5000))
+			setup_failed("wait for accounting carrier");
+		if (!i)
+			first = memory_current(group);
+	}
+	last = memory_current(group);
+	close(fd);
+	for (int i = 0; i < NR_CARRIERS; i++)
+		if (waitpid(carriers[i], NULL, 0) != carriers[i])
+			setup_failed("reap accounting carrier");
+	remaining = remaining_charge(group);
+	sandbox_say("carrier cgroup: first %lu, five %lu, after teardown %lu",
+		    first, last, remaining);
+	ok(remaining < MAX_RESIDUAL_CHARGE_BYTES,
+	   "carrier teardown releases cgroup charges",
+	   "retained carrier charges");
+	return (long)last - (long)first;
+}
+
 // Start a grant in a dedicated cgroup. With a smaller limit the
 // partial allocation must roll back. With enough room the first carrier
 // waits for the second, and the last close must release the entire grant.
@@ -456,7 +838,7 @@ static void large_grant_cleanup(int sys_fd, int kind, unsigned long grant,
 	int limited = limit < grant;
 	unsigned long used = 0, peak = 0;
 	char path[128];
-	int fd, exec, status, attempts;
+	int fd, exec, status;
 	pid_t carrier;
 	FILE *file;
 
@@ -497,20 +879,12 @@ static void large_grant_cleanup(int sys_fd, int kind, unsigned long grant,
 	if (!file || fscanf(file, "%lu", &peak) != 1)
 		setup_failed("read grant cgroup memory.peak");
 	fclose(file);
-	snprintf(path, sizeof(path), "%s/memory.current", group);
-	for (attempts = 0; attempts < 100; attempts++) {
-		file = fopen(path, "r");
-		if (!file || fscanf(file, "%lu", &used) != 1)
-			setup_failed("read grant cgroup memory.current");
-		fclose(file);
-		if (used < (1UL << 20))
-			break;
-		msleep(10);
-	}
+	used = remaining_charge(group);
 	sandbox_say(
 		"large grant cgroup: limit %lu, peak %lu, after teardown %lu",
 		limit, peak, used);
-	ok(peak >= (limited ? limit : grant) && used < (1UL << 20),
+	ok(peak >= (limited ? limit : grant) &&
+		   used < MAX_RESIDUAL_CHARGE_BYTES,
 	   limited ? "failed startup releases the partial charge" :
 		     "interrupted startup releases the complete charge",
 	   "incorrect cgroup peak or retained page charges");
@@ -754,13 +1128,17 @@ int main(int argc, char **argv)
 	__u32 reason;
 
 	sandbox_who = "UAPI-CHECK";
-	if (argc != 2) {
-		sandbox_say("usage: uapi-check IMAGE");
+	if (argc == 3 && !strcmp(argv[1], "--emit-image-tests")) {
+		malformed_images(-1, argv[2]);
+		return 0;
+	}
+	if (argc != 3) {
+		sandbox_say("usage: uapi-check IMAGE LARGE_IMAGE");
 		return 2;
 	}
 	sys_fd = open_system();
-	ok(ioctl(sys_fd, KLET_GET_API_VERSION) == KLET_API_VERSION,
-	   "KLET_GET_API_VERSION is 2", "not 2");
+	ok(ioctl(sys_fd, KLET_GET_API_VERSION) == KLET_VERSION,
+	   "KLET_GET_API_VERSION matches KLET_VERSION", "version mismatch");
 
 	/* KLET_KIND_REGISTER */
 	refused(register_as(sys_fd, "check", argv[1], 1), EINVAL,
@@ -796,6 +1174,7 @@ int main(int argc, char **argv)
 		"KLET_CREATE refuses the root control group (EPERM)");
 	join_cgroup(CG_SELF);
 	descriptor_contract(sys_fd, kind);
+	carrier_allocation_failure(sys_fd, kind);
 	{
 		int control =
 			open("/sys/fs/cgroup/cgroup.subtree_control", O_WRONLY);
@@ -803,8 +1182,24 @@ int main(int argc, char **argv)
 			setup_failed("enable cgroup memory accounting");
 		close(control);
 	}
-	// The 4 GiB grant needs an 8 MiB page table. Exercise rollback
-	// both while building that table and while allocating its pages.
+	{
+		int large = register_as(sys_fd, "large-local", argv[2], 0);
+		long small_delta, large_delta;
+
+		if (large < 0)
+			setup_failed("register large CPU-local template");
+		small_delta = carrier_charge(sys_fd, kind);
+		large_delta = carrier_charge(sys_fd, large);
+		// Four additional copies add 2 MiB.
+		// Allow for batched page charges.
+		ok(large_delta - small_delta >= (1L << 20),
+		   "moved carriers still charge their CPU-local copies to the sandbox",
+		   "missing CPU-local memory charge");
+		if (ioctl(sys_fd, KLET_KIND_UNREGISTER, &(__u32){ large }))
+			setup_failed("unregister large CPU-local template");
+	}
+	// The 4 GiB grant needs an 8 MiB array of page pointers.
+	// Exercise rollback while allocating the array and the backing pages.
 	large_grant_cleanup(sys_fd, kind, KLET_GRANT_MAX, 4UL << 20);
 	large_grant_cleanup(sys_fd, kind, 128UL << 20, 64UL << 20);
 	large_grant_cleanup(sys_fd, kind, 128UL << 20, 256UL << 20);
@@ -829,6 +1224,10 @@ int main(int argc, char **argv)
 		"KLET_CREATE refuses memory_initial above the grant limit (EINVAL)");
 	refused(create(sys_fd, kind, 1, 4 << 20, 2 << 20, 0, 0), EINVAL,
 		"KLET_CREATE refuses memory_initial above memory_max (EINVAL)");
+	refused(create(sys_fd, kind, 1, 4 << 20, KLET_GRANT_MAX + 1, 0, 0),
+		EINVAL, "KLET_CREATE refuses a maximum over 4 GiB");
+	refused(create(sys_fd, kind, 1, 2 << 20, 128 << 20, 0, 0), EINVAL,
+		"KLET_CREATE requires space beyond the metadata array");
 	refused(create(sys_fd, kind, 1, 4 << 20, 4 << 20, KLET_CMDLINE_MAX + 1,
 		       0),
 		EINVAL,
@@ -862,9 +1261,15 @@ int main(int argc, char **argv)
 	   "wrong");
 
 	refused(ioctl(fd, KLET_ATTACH_DEVICE,
+		      &(struct klet_device){ .type = KLET_DEVICE_NET,
+					     .fd = -1 }),
+		EOPNOTSUPP,
+		"KLET_ATTACH_DEVICE refuses the reserved network type (EOPNOTSUPP)");
+	refused(ioctl(fd, KLET_ATTACH_DEVICE,
 		      &(struct klet_device){ .type = KLET_DEVICE_BLOCK,
-					     .fd = 0 }),
-		EOPNOTSUPP, "KLET_ATTACH_DEVICE: EOPNOTSUPP");
+					     .fd = -1 }),
+		EINVAL,
+		"KLET_ATTACH_DEVICE refuses a disk without a file (EINVAL)");
 	reason = 0x80000000u;
 	refused(ioctl(fd, KLET_KILL, &reason), EINVAL,
 		"KLET_KILL refuses the endovisor's own reasons (EINVAL)");

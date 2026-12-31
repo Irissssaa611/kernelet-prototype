@@ -13,6 +13,7 @@ use crate::{
     fs::{
         self,
         file::{InodeMode, InodeType, Permission},
+        utils::NAME_MAX,
         vfs::{
             inode::{Inode, MknodType, RevalidationPolicy},
             inode_ext::InodeExt,
@@ -265,6 +266,14 @@ impl Dentry {
         matches!(self.name_and_parent, NameAndParent::Pseudo(_))
     }
 
+    /// A mountpoint must have a unique key in its parent mount's child table.
+    pub(super) fn check_mountable(&self) -> Result<()> {
+        if matches!(self.name_and_parent, NameAndParent::Anonymous(_)) {
+            return Err(errno!(ENOENT, "an anonymous dentry cannot be a mountpoint"));
+        }
+        Ok(())
+    }
+
     /// Gets the type of the `Dentry`.
     pub(in crate::fs) fn type_(&self) -> InodeType {
         self.type_
@@ -412,8 +421,7 @@ impl DirDentry<'_> {
     }
 
     fn validate_name_len(&self, name: &str) -> Result<()> {
-        let max_namelen = self.inode.fs().max_name_len();
-        if name.len() > max_namelen {
+        if name.len() > NAME_MAX || name.len() > self.inode.fs().max_name_len() {
             return Err(errno!(ENAMETOOLONG, "the path name is too long"));
         }
         Ok(())
@@ -573,7 +581,9 @@ impl DirDentry<'_> {
     /// [`super::PathResolver::lookup_at_path`].
     pub(in crate::fs) fn lookup_child(&self, name: &str) -> Result<Arc<Dentry>> {
         debug_assert!(!is_dot_or_dotdot(name));
-        self.validate_name_len(name)?;
+        if name.len() > NAME_MAX {
+            return Err(errno!(ENAMETOOLONG, "the path name is too long"));
+        }
 
         let mut children = self.children.upread();
 
@@ -594,6 +604,7 @@ impl DirDentry<'_> {
         }
 
         // Looks up via the file system.
+        self.validate_name_len(name)?;
 
         let inode = match self.inode.lookup(name) {
             Ok(inode) => inode,

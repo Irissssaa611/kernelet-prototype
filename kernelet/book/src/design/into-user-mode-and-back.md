@@ -1,43 +1,12 @@
 # Into user mode and back
 
-Everything is now in place for the hundred-line kernel to run its program. The kernel proper's task calls `execute`, which in vOSTD is the service `user_run`. This chapter follows that call out of the kernelet, through Linux, into user mode, and back in again on the program's first system call. At the end the kernel prints *Hello, world*.
+Everything is now in place for the hundred-line kernel to run its program. The task enters `UserMode::loop_with_until`. Each iteration uses the `user_run` service to enter user mode. This chapter follows that call out of the kernelet, through Linux, into user mode, and back in again on the program's first system call. At the end the kernel prints *Hello, world*.
 
 ## Leaving: the `user_run` service
 
-`UserContext::execute` in vOSTD, which `UserMode::execute` calls, keeps OSTD's signature and loop: where OSTD enters user mode with its own assembly and decodes the trap number, vOSTD calls `user_run` with a pointer to the context, and interprets the number it returns.
+vOSTD shares the implementation of `UserMode::loop_with_until` with OSTD. The architecture-specific `UserContext::run` calls the endovisor and records the return reason. It copies FS and GS between the virtual CPU and the context unless the carrier still holds the live bases. The loop passes system calls, exceptions and pending kernel events to the kernel proper's callback. A callback that returns `true` ends the loop.
 
-*Simplified from `vostd/src/arch/cpu/context.rs`: `execute`.*
-
-```rust
-fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
-    self.user_context.general.rflags |= RFLAGS_IF | RFLAGS_ID;
-    loop {
-        let guard = crate::irq::disable_local();
-        hooks.pre_user_run(&guard);
-        // Copy the active FS and GS selectors and bases into the context before user_run,
-        // then capture any changes the guest made before returning.
-        let reason = self.user_context.run();
-        match reason {
-            KLET_RUN_USER_EVENT => crate::vcpu::deliver_no_switch(PrivilegeLevel::User),
-            KLET_RUN_KERNEL_EVENT => crate::vcpu::deliver_no_switch(PrivilegeLevel::Kernel),
-            _ => {}
-        }
-        drop(guard);
-        match reason {
-            KLET_RUN_SYSCALL => return ReturnReason::UserSyscall,
-            KLET_RUN_EXCEPTION => {
-                self.exception = CpuException::new(trap_num, error_code, fault_addr);
-                return ReturnReason::UserException;
-            }
-            KLET_RUN_USER_EVENT | KLET_RUN_KERNEL_EVENT => {
-                hooks.on_user_interrupt();
-                if hooks.has_kernel_event() { return ReturnReason::KernelEvent; }
-            }
-            _ => unreachable!(),
-        }
-    }
-}
-```
+Before each entry into user mode, vOSTD checks for a pending scheduling request. This covers both a timer interrupt in a CPU-bound application and a request raised during a system call. The check comes before `pre_user_run` so the task that resumes can restore its own user state.
 
 `user_run` returns `0` for a system call and `1` for an exception.
 A virtual interrupt that interrupted guest user execution returns `2`.
@@ -45,31 +14,40 @@ An event pending before guest execution begins returns `3`.
 vOSTD uses this distinction to charge timer ticks to the appropriate privilege level.
 
 The endovisor reads and writes one `RawUserContext`.
-It contains the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), followed by the trap number, error code, fault address, FS and GS bases and selectors, and the user protection-key register (PKRU).
+It contains the eighteen registers introduced in [The first kernel we will run](../introduction/the-first-kernel-we-will-run.md), followed by the trap number, error code, fault address, and the FS and GS bases and selectors.
 
-On the endovisor's side, `user_run` is the one service that does not use the stub of the last chapter. It records the context, switches to the Linux stack, and does not come back until a hook brings the carrier into the kernelet again:
+The guest jumps to `klet_user_run` with a pointer to the context in RDI and a continuation address in RSI.
+The assembly saves the continuation and six callee-saved registers on the guest stack.
+On the [direct assembly path](two-stacks.md#a-syscall-with-no-suspended-c-caller), it can switch back to Linux before publishing the context.
+An active [time slice extension](../endovisor/carrier-scheduling.md#grant-lifetime) must be given back first, while the yield service can still use the parked Linux stack.
+Both paths publish the same state and check pending interrupts.
 
-*Simplified from `endovisor/carrier.c`: `klet_svc_user_run`.*
+*Simplified from `endovisor/carrier.c`, function `klet_park_user`.*
 
 ```c
-static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
+static bool klet_park_user(struct klet_carrier *c, struct klet_user_ctx *ctx)
 {
-	struct klet_carrier *c = klet_current_carrier();
-
-	c->ctx = ctx;                               /* where the registers are, and where to put them later */
-	WRITE_ONCE(c->state, KLET_USER);            /* "in, or on the way to, user mode" */
-	smp_mb();                                   /* the state is published before the pending word is read: see virtual interrupts */
-	if (atomic_read(&c->vrec.pending)) {        /* a virtual interrupt arrived meanwhile */
+	c->ctx = ctx;
+	WRITE_ONCE(c->state, KLET_USER);
+	barrier();
+	if (atomic_read(&c->vrec.pending)) {
 		WRITE_ONCE(c->state, KLET_RUNNING);
-		return KLET_RUN_KERNEL_EVENT;
+		return false;
 	}
-	klet_mirror_out(c, false);                  /* give Linux its preemption count back: the mirror, built later */
-	klet_switch(&c->coro_sp, c->linux_sp);      /* to the Linux stack, inside whichever hook entered us */
-	return c->run_ret;                          /* ... much later, with the reason the hook recorded */
+	return true;
 }
 ```
 
-The switch lands inside the `klet_enter` that last entered the kernelet on this carrier, which returns into its caller. That caller is always one of the two hooks: on the very first trip it is the resume hook, running on the carrier's way out of the `execveat` that made it (chapter 8), and on every later trip it is whichever hook brought the carrier in.
+The compiler barrier keeps the state update ahead of the pending check for a local interrupt.
+A remote sender posts the interrupt and requests a Linux resume pass even if it still sees the carrier in guest code.
+Linux clears `TIF_NOTIFY_RESUME` before running the resume hook.
+An interrupt posted after the hook checks for work therefore requests another pass.
+
+If an interrupt is pending, the guest resumes with reason 3.
+The assembly can jump directly from the guest stack.
+If it has already switched to Linux, `klet_flat_end` uses `klet_enter` to resume the saved continuation.
+Neither path repeats the system call.
+The first entry comes from the resume hook on the way out of the [exec that created the carrier](carriers.md#a-carrier-is-born-by-fork-and-exec). On later entries either hook may be the caller.
 
 ## Putting the registers where Linux will find them
 
@@ -78,11 +56,12 @@ Whoever `klet_enter` returns into now has one job: copy the context into the car
 *Simplified from `endovisor/carrier.c`: `klet_install_user_context`.*
 
 ```c
-static void klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs)
+static void klet_install_user_context(struct klet_carrier *c, struct pt_regs *regs,
+				      const struct klet_syscall_tls *saved)
 {
 	struct klet_user_ctx *x = c->ctx;
 
-	if (!klet_install_guest_tls(c))
+	if (!klet_install_guest_tls(c, saved))
 		return;        /* invalid TLS becomes a guest exception */
 	regs->ax = x->rax; regs->bx = x->rbx; regs->cx = x->rcx; regs->dx = x->rdx;
 	regs->si = x->rsi; regs->di = x->rdi; regs->bp = x->rbp; regs->sp = x->rsp;
@@ -101,49 +80,24 @@ The first trip needs nothing special. The carrier arrived by a system call, so t
 
 ## Coming back by a system call
 
-The tenant runs, and executes `syscall`. Linux saves its registers in `pt_regs`, finds the task's hooks, and calls the syscall hook:
+The tenant executes `syscall` and Linux saves its registers in `pt_regs`.
+The assembly entry and the ordinary C hook both use `klet_begin_syscall` to check the carrier and prepare the register frame.
+If the fast path is unavailable, `klet_on_syscall_slow` handles the full TLS snapshot or reports an incompatible entry.
 
-*Simplified from `endovisor/carrier.c`: `klet_on_syscall`, `klet_regs_to_ctx`.*
+*Simplified from `endovisor/carrier.c`, function `klet_regs_to_ctx`.*
 
 ```c
-static bool klet_on_syscall(struct pt_regs *regs)
+static void klet_regs_to_ctx(struct klet_user_ctx *x, struct pt_regs *regs)
 {
-	struct klet_carrier *c = klet_current_carrier();
-
-	if (c->state != KLET_USER || !c->ctx)
-		return false;                           /* not a carrier in user mode: not ours */
-	if (regs->cs != __USER_CS || in_compat_syscall()) {
-		/* a 32-bit entry instruction: report roughly what a machine would raise, a #GP (general-protection fault) */
-		c->exc_trap = X86_TRAP_GP; c->exc_pending = true;
-		set_thread_flag(TIF_NOTIFY_RESUME);
-		return true;
-	}
-
-	klet_regs_to_ctx(c, regs);                  /* pt_regs -> the kernelet's context */
-	c->user_live = false;                       /* the context is now the authority on the registers */
-	regs->orig_ax = -1;
-	klet_enter(c, KLET_RUN_SYSCALL);            /* run the kernelet: user_run returns 0 there */
-
-	/* ... the kernelet handled the call and called user_run again ... */
-	if (c->state == KLET_USER) {
-		klet_space_adopt(c, c->vrec.space);     /* the right address space: built with tenant memory */
-		klet_install_user_context(c, regs);              /* its new registers */
-		c->user_live = true;                    /* from here on pt_regs is the authority, until the next hook */
-	} else {
-		klet_carrier_die(c);                    /* the kernelet stopped instead */
-	}
-	return true;                                /* Linux: do not dispatch this call */
-}
-
-static void klet_regs_to_ctx(struct klet_carrier *c, struct pt_regs *regs)
-{
-	x->rax = regs->orig_ax;                     /* the call number as issued; ax itself holds -ENOSYS by now */
-	x->rbx = regs->bx; /* ... every register ... */ x->rip = regs->ip; x->rflags = regs->flags;
-	x->trap_num = 0; x->error_code = 0; x->fault_addr = 0;
+	regs->ax = regs->orig_ax;
+	x->gp_regs = (struct klet_general_regs *)regs;
 }
 ```
 
-The `klet_enter` in the middle of the hook runs the kernel proper's whole handling of the call. `klet_enter` switches to the kernelet stack, where `user_run` is waiting inside `klet_switch`; `user_run` returns `0`; `execute` returns `UserSyscall`; the kernel proper's loop handles the call and calls `execute` again; `user_run` switches back to the Linux stack, which lands *here*, just after `klet_enter`. Then the hook copies the kernelet's new registers out, returns `true`, and Linux returns to user mode with them, skipping its own system-call table entirely.
+The assembly resumes the guest continuation with 0 in AX.
+The loop invokes its callback with `UserSyscall`.
+When the callback returns `false`, the guest prepares to run user code again.
+The endovisor installs the result and returns `true`, so Linux skips its syscall table.
 
 The kernel proper sees exactly the registers it would see on a machine. The `syscall` instruction itself overwrites two registers on the way in: it puts the return address in `rcx` and the flags in `r11`. `pt_regs` holds them as the instruction left them, and the call number is in `orig_ax`, where Linux's entry code put it.
 
@@ -154,9 +108,9 @@ sequenceDiagram
     participant E as endovisor
     participant K as kernelet
     U->>L: syscall
-    L->>E: hooks->on_syscall(regs)
-    E->>E: pt_regs -> ctx
-    E->>K: klet_enter
+    L->>E: flat_entry or on_syscall
+    E->>E: lend pt_regs to ctx
+    E->>K: resume continuation
     Note over K: user_run returns 0
     K->>K: handle_syscall
     K->>E: user_run again
@@ -165,17 +119,38 @@ sequenceDiagram
     L->>U: return to user mode
 ```
 
-Note what the sequence does *not* say: that the task which comes back is the one that left. Between the two switches the kernelet's own scheduler may have run another task, and then it is that task's `execute` that leaves, with another thread's registers. Nothing in Linux's exit path minds, because everything Linux will restore from the stack is in `pt_regs`, and the hook overwrites all of it.
+The task that returns to user mode can differ from the one that issued the syscall.
+Before switching tasks, vOSTD saves the borrowed registers in the outgoing task's own context.
+The endovisor installs the selected task's registers in the current carrier's `pt_regs`.
+A blocked task can therefore resume on another carrier.
 
 A guest thread uses the x86 FS base for thread-local storage and may also set its GS base.
-The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.
-On guest entry the endovisor validates the selectors and bases, saves the carrier's own TLS and PKRU, and installs the guest values.
-On a syscall, fault, or interrupt from guest userspace, it records the guest selectors, bases and PKRU before restoring the carrier's state.
-Linux's inactive user GS helper keeps the host kernel's per-CPU GS available throughout the exchange.
+Userspace can change either base with `WRFSBASE` or `WRGSBASE` without entering the kernel.
+The latest values may therefore exist only in the CPU registers.
+In kernel mode, GS points to Linux's per-CPU data.
+The endovisor uses Linux's inactive GS helpers to access the user GS base.
+
+Linux already preserves both bases when scheduling a carrier.
+With FSGSBASE enabled, `save_fsgs` reads FS and inactive GS into the outgoing task's `thread_struct`.
+When the carrier runs again, `x86_fsgsbase_load` restores them on the CPU that will run it.
+The carrier can therefore keep the pair live across a Linux context switch without taking its own snapshot.
+
+On a native 64-bit syscall or a user page fault, the endovisor can set `tls_live` to tell vOSTD that the carrier holds the latest bases.
+This requires FSGSBASE, null host and user selectors, and a guest that advertises `KLET_BOOT_DEFER_TLS`.
+The carrier must also have an active scheduling notifier and be free of host tracing.
+If the same guest thread returns without accessing TLS, the endovisor leaves both bases alone.
+When vOSTD needs either base or switches guest tasks, it imports both through the `tls_base` service with virtual interrupts masked and clears `tls_live`.
+The endovisor then validates and installs the selected thread's bases and selectors on return.
+
+Other entries take a full TLS snapshot.
+Without FSGSBASE or with nonzero selectors, the endovisor also restores the carrier's own TLS on entry.
+Otherwise it can leave the user bases installed until the next context is installed or the carrier detaches.
+The full syscall hook keeps its entry snapshot on the Linux stack.
+If the bases stayed installed and Linux did not switch the carrier out, the hook can compare that snapshot with the selected thread's TLS without another hardware read.
 
 ## Coming back by an exception
 
-A tenant's fault must reach the kernel proper as `execute` returning `UserException`, with the trap number and, for a page fault, the address. A tenant's instruction can fault: divide by zero, an illegal instruction, a touch of an address with no mapping. On a machine, OSTD's trap handler would fill those in from the hardware.
+A tenant's fault must reach the kernel proper as a callback with `UserException`, with the trap number and, for a page fault, the address. A tenant's instruction can fault: divide by zero, an illegal instruction, a touch of an address with no mapping. On a machine, OSTD's trap handler would fill those in from the hardware.
 
 <div class="background">
 
@@ -223,7 +198,7 @@ Every other signal the drain finds is discarded, with one exception left for Lin
 
 `SIGKILL` and `SIGSTOP` are left in the queue. The first is how the operator and the endovisor end a carrier, and Linux acts on it in the same loop. The second takes effect at the carrier's next return to user mode, where Linux stops it as it stops any task; a stopped carrier is a stopped virtual CPU until `SIGCONT`, and a virtual CPU that does not return to user mode, because it is idle or runs only kernel tasks, keeps running with the stop pending.
 
-Most signals never reach the queue at all, and that is arranged earlier. The binary-format handler of chapter 8 sets every signal but `SIGKILL` and `SIGSTOP`, which cannot be, to be *ignored*, and clears the signal mask, in every carrier, since each arrives by an exec of its own. An ignored signal is discarded the moment it is sent, so an operator's `SIGTERM`, `SIGQUIT` or `SIGTSTP` to a carrier does nothing.
+Most signals never reach the queue at all, and that is arranged earlier. The [binary-format handler](carriers.md#a-carrier-is-born-by-fork-and-exec) sets every signal but `SIGKILL` and `SIGSTOP`, which cannot be, to be *ignored*, and clears the signal mask, in every carrier, since each arrives by an exec of its own. An ignored signal is discarded the moment it is sent, so an operator's `SIGTERM`, `SIGQUIT` or `SIGTSTP` to a carrier does nothing.
 
 The drain alone would not do, for two reasons. A signal whose default action is to end the task without a core dump, `SIGTERM`, `SIGINT`, `SIGPIPE` and their kind, is fatal at the moment it is sent: the sender sees that nothing will catch it and turns it into a `SIGKILL` on the spot ([`complete_signal()`](https://elixir.bootlin.com/linux/v6.12/source/kernel/signal.c#L994)), before any drain. And the drain runs at the top of one pass of the exit loop, while Linux delivers signals later in the same pass if one was pending when the pass began, so a `SIGQUIT` that arrived between the two would dump core and end the carrier.
 
@@ -239,24 +214,27 @@ static void klet_on_resume(struct pt_regs *regs)
 	struct klet_carrier *c = klet_current_carrier();
 
 	for (;;) {
-		if (c->state == KLET_DEAD || c->inst->stopped || c->inst->dying) {
+		if (c->state == KLET_DEAD || c->inst->dying) {
 			klet_carrier_die(c);                                 /* stopping a kernelet, later */
 			return;
 		}
-		if (c->state == KLET_NEW) {                              /* the first time, out of the exec: wait for the sandbox's start, then enter (chapter 8) */
+		if (c->state == KLET_NEW) {                              // On return from `exec`, wait for the sandbox to start, then enter.
 			if (!klet_vcpu_await(c)) { klet_carrier_die(c); return; }
 			klet_enter(c, KLET_RUN_KERNEL_EVENT);
 			continue;
 		}
 		if (c->state == KLET_USER && !c->exc_pending && klet_drain_signals(c) && c->user_live) {
-			klet_regs_snapshot(c, regs);                         /* the faulting registers, into ctx */
-			c->user_live = false;                                /* ctx is the authority again */
+			klet_regs_snapshot(c, regs, false);
+			klet_unpublish_user(c);
 		}
 		if (c->exc_pending) {                                    /* from a signal, or from the endovisor's own fault handler, later */
 			c->exc_pending = false;
 			if (c->state == KLET_USER && c->user_live) {
-				klet_regs_snapshot(c, regs);                     /* same: ctx must hold the registers of the faulting instruction */
-				c->user_live = false;
+				bool defer_tls = c->exc_trap == X86_TRAP_PF &&
+						 klet_can_defer_tls(c, regs, false);
+
+				klet_regs_snapshot(c, regs, defer_tls);
+				klet_unpublish_user(c);
 			}
 			klet_ctx_set_exception(c);                           /* trap, error code, address -> ctx */
 			klet_enter(c, KLET_RUN_EXCEPTION);                   /* user_run returns 1 */
@@ -265,8 +243,8 @@ static void klet_on_resume(struct pt_regs *regs)
 		if (atomic_read(&c->vrec.pending)) {                     /* a virtual interrupt: the next chapter but one */
 			bool from_user = c->state == KLET_USER && c->user_live;
 			if (from_user) {
-				klet_regs_snapshot(c, regs);                     /* the interrupted registers, into ctx */
-				c->user_live = false;
+				klet_regs_snapshot(c, regs, false);
+				klet_unpublish_user(c);
 			}
 			klet_enter(c, from_user ? KLET_RUN_USER_EVENT : KLET_RUN_KERNEL_EVENT);
 			continue;
@@ -275,7 +253,10 @@ static void klet_on_resume(struct pt_regs *regs)
 			return;                                              /* are live in pt_regs: work of Linux's own brought us here */
 		/* KLET_USER with a context the kernelet has just handed over: it wants user mode */
 		klet_space_adopt(c, c->vrec.space);
-		klet_install_user_context(c, regs);
+		if (klet_tls_live(c))
+			klet_publish_user_regs(c, regs);
+		else
+			klet_install_user_context(c, regs, NULL);
 		return;
 	}
 }
@@ -283,68 +264,91 @@ static void klet_on_resume(struct pt_regs *regs)
 
 The loop shape matters: each `klet_enter` returns when the kernelet calls `user_run` again, and the hook then goes around once more to see whether anything else is pending before it finally applies the registers and returns to Linux.
 
-Before an exception is reported, by either route, the hook copies the current `pt_regs` into the context, so that the kernel proper sees the faulting instruction's registers. The copy, `klet_regs_snapshot`, is needed because the context still holds the registers of the previous trip. `user_live` says which of the two copies is the authority: it is set when the context is applied to `pt_regs`, and cleared when `pt_regs` is copied back into the context, by the syscall hook or by a snapshot; so the snapshot is taken exactly once per trip, and never over registers the kernelet has already seen.
+Before reporting a user exception, the resume hook needs the registers at the faulting instruction.
+When `user_live` is set in `KLET_USER`, it can take them from `pt_regs`.
+After copying the registers into the context, the resume hook calls `klet_unpublish_user` to clear `user_live` and withdraw the flat entry.
+This prevents a second pass from overwriting the snapshot.
+Installing the selected user context sets the flag again.
+
+A [flat syscall](two-stacks.md#a-syscall-with-no-suspended-c-caller) can borrow the published frame across the entire call.
+The carrier runs the guest in `KLET_RUNNING` and applies the selected registers before Linux can run the resume hook.
+If the TLS bases stay live, both `user_live` and the published entry pointer can stay in place for the next syscall.
+A return that needs fresh TLS validates the selected context before publishing it again.
+A failed installation clears both fields so the exception path cannot snapshot the previous frame.
 
 The same flag keeps the hook from rewinding a tenant when it runs for Linux's own work. The exit loop runs the hook for work of Linux's own as well, a reschedule, a signal the drain dropped, a stop and a continue, and then nothing is pending for the kernelet and the registers in `pt_regs` are the tenant's live ones. Applying the context over them would send the tenant back to the return of its last system call, a rewind of everything it had done since, so the hook leaves them alone and returns. The hook therefore runs for every kind of exit work, not only the kernelet's, and is written to find nothing of its own to do.
 
 One of the memory tests, `make -C poc mem-kill`, runs a tenant that keeps a count in a register and the same count in memory and reports the first moment they part, while it is preempted, signaled, and stopped and continued.
 
-Page faults on tenant memory take a shorter path through the endovisor's own fault handler, which sets `exc_pending` directly, as the chapter on tenant memory shows. What the kernel proper sees is the same in both cases: `execute` returns `UserException`, with a `CpuException::PageFault` carrying the address.
+Page faults on tenant memory take a shorter path through the endovisor's own fault handler, which sets `exc_pending` directly, as the chapter on tenant memory shows. What the kernel proper sees is the same in both cases: the callback receives `UserException`, with a `CpuException::PageFault` carrying the address.
 
 ## Hello, world
 
-With chapters 6 to 10 built, `make -C poc hello` boots Linux in QEMU, loads the module, runs the holder, and this appears in the serial log (the run is `.build/serial-hello.log`; one line of Linux's own about an out-of-tree module, the lines of a self-test of the interface that the test runs first, and the counters printed at unload are left out):
+`make -C poc hello` boots Linux in QEMU, loads the module, runs the holder, and writes the serial log to `.build/serial-hello.log`. This excerpt from a Linux 6.16 run omits unrelated Linux messages, the interface self-test and some counters at unload.
 
 ```
-INIT: loading endovisor.ko
-kernelet: endovisor loaded: /dev/endovisor, API 2, image ABI 6, watch on, mirror on, fpu area 1088 B, tsc 3791992 kHz
+INIT: loading endovisor.ko klet_test_hooks=1
+endovisor: loading out-of-tree module taints kernel.
+kernelet: endovisor loaded: /dev/endovisor, interface version 0, fpu area 2688 B, tsc 2499998 kHz, TEST HOOK on
 INIT: running /tests/10-hello
 RUN-TEST: running /holder register hello /hello.image
-kernelet: PIE image loaded: 155648 bytes, 94208 shared, 61440 private per instance, 358 relative relocations
-kernelet: kind 0 "hello" registered: an image of 144984 bytes, PIE text offsets [0x0, 0xec05), 94208 bytes shared
+kernelet: PIE image loaded: 245760 bytes, 217088 shared, 28672 private per instance, 758 relative relocations
+kernelet: kind 0 "hello" registered: an image of 337904 bytes, PIE text offsets [0x0, 0x23e00), 217088 bytes shared
 holder: kind 0 registered: hello from /hello.image
 RUN-TEST: /holder register hello /hello.image exited 0
 RUN-TEST: running /holder run -c /sys/fs/cgroup/sandbox --console /hello.console --log /hello.log hello 1
 kernelet: sandbox 0 created: kind 0 "hello", 1 vcpu(s), memory 4096 KiB (max 65536 KiB), max_tasks 256, cmdline ""
 holder: sandbox 0 created: kind hello, 1 vcpu(s), cmdline ""
-kernelet: sandbox 0: vcpu 0 carrier (pid 50) arrived as kernelet/0/0: address space emptied, every signal ignored, dumpable 1 -> 0
-kernelet: sandbox 0: PIE mapping [0xffffac31c009b000, 0xffffac31c00c1000), shared 94208 bytes, private 61440 bytes
-kernelet: sandbox 0: host offsets: gs:current 0x1fac0, gs:preempt_count 0x1fac8, task->carrier_hooks +1968, hooks->vrec +16
-kernelet: sandbox 0 started: kind "hello" loaded as its instance (61440 bytes of private data), grant 4096 KiB at 0xc00000, charged to its control group
+kernelet: sandbox 0: vcpu 0 carrier (pid 64) arrived as kernelet/0/0: address space emptied, every signal ignored, dumpable 1 -> 0
+kernelet: sandbox 0: PIE mapping [0xffffad2ac0488000, 0xffffad2ac04c4000), shared 217088 bytes, private 28672 bytes
+kernelet: sandbox 0 prepared: kind "hello" loaded as its instance (28672 bytes of private data), grant 4096 KiB, charged to its control group
 kernelet: sandbox 0: every virtual CPU's carrier has arrived (1); booting the kernelet
-kernelet: service stub: 71 cycles through the stack switch, 42 for the service body alone (least of 7 rounds of 2000, rdtsc, interrupts off)
-kernelet: space 1 created: root 0x7c9000, area [0x10000, 0x7ffffffff000), its own inode, mm owner a task
+kernelet: service stub: 21 cycles through the stack switch, 4 for the service body alone (least of 7 rounds of 2000, rdtsc, interrupts off)
+kernelet: space 1 created: root 0xa23000, area [0x10000, 0x7ffffffff000), its own inode, mm owner a task
 kernelet: stopped, exit code 0
 kernelet: arming the eviction sweep every 1000 us on 2 cpu(s)
-kernelet: sandbox 0: vcpu 0 carrier (pid 50) dying
-kernelet: sandbox 0: vcpu 0 carrier (pid 50) lifeline closed, the last one
-kernelet: sandbox 0 is gone: 7 heap block(s) the kernelet still held freed (752 bytes), 2 kernelet stack(s) returned to vmalloc (1 still in use)
+kernelet: sandbox 0: vcpu 0 carrier (pid 64) dying
+kernelet: sandbox 0: vcpu 0 carrier (pid 64) lifeline closed, the last one
+kernelet: sandbox 0 is gone: 2 kernelet stack(s) returned to vmalloc (1 still in use)
 kernelet: sandbox 0 exited: the kernel proper powered off, exit code 0
-holder: sandbox 0 at its end: state 5 (exited), 1 vcpu(s), 4096 KiB granted, 14022 service call(s), 0 virtual interrupt(s), 0 line(s) dropped
-holder: sandbox 0 at its end: vcpu 0 pid 50 state 3 (gone), ran 34 ms, waited 0 ms runnable
+holder: sandbox 0 at its end: state 5 (exited), 1 vcpu(s), 4096 KiB granted, 11 service call(s), 0 virtual interrupt(s), 0 line(s) dropped
+holder: sandbox 0 at its end: vcpu 0 pid 64 state 3 (gone), ran 17 ms, waited 0 ms runnable
 kernelet: sandbox 0 destroyed
 holder: sandbox 0 exited: the kernel proper powered off, exit code 0
 holder: no carrier left (module references: 0)
 RUN-TEST: /holder run -c /sys/fs/cgroup/sandbox --console /hello.console --log /hello.log hello 1 exited 0
 RUN-TEST: /hello.console: Hello, world
-RUN-TEST: /hello.console: 
+RUN-TEST: /hello.console:
 RUN-TEST: /hello.console: 2 line(s)
-RUN-TEST: /hello.log: vOSTD up: grant 0xc00000..0x1000000, linear map 0xffff93d1c0000000, 1 vCPU(s), tsc 3791992 kHz, fpu area 1088 B
-RUN-TEST: /hello.log: vOSTD: heap: a 64-byte allocation and its free, 748 cycles the pair (least of 7 rounds of 1000, rdtsc)
+RUN-TEST: /hello.log: vOSTD up: grant 4096 KiB, linear map 0xffff908480000000, 1 vCPU(s), tsc 2499998 kHz, fpu area 2688 B
+RUN-TEST: /hello.log: vOSTD: 1008 usable grant pages, 0 in use including heap
 RUN-TEST: /hello.log: 2 line(s)
 RUN-TEST: done
 INIT: /tests/10-hello exited 0
 INIT: unloading endovisor
+kernelet: grant: 59295 pages allocated, 59295 released, 0 live
+kernelet: kernelet stacks: 26 made, 26 returned, 0 live
+kernelet: carrier records: 21 made, 21 freed, 0 live
 kernelet: endovisor unloaded
+INIT: unloaded endovisor
 INIT: done
 ```
 
-The log follows one sandbox from registration to destruction. The holder registers the image as a kind, and the endovisor validates its PIE layout and retains its shared pages (chapter 5); the holder creates the sandbox with a console file and a log file, and forks and execs its one carrier, which the handler turns into one (chapter 8); the endovisor maps the shared code with private relocated data, publishes the offsets by which vOSTD will find its way around Linux, and allocates the grant (chapters 5 and 6), and, every carrier having arrived, boots the kernelet, which enters the image and, before anything else, times a heap allocation and its free and then, at its first log line, a service call that does nothing (the numbers are the subject of the last chapter); the kernel proper creates its address space; the program's `write` arrives by the syscall hook and the kernel proper prints the message through `console_write` to the console file, followed by the message's own newline as an empty line; its `exit` becomes the `stop` service, which arms the sweep that takes a processor back from a virtual CPU left spinning; the carrier dies and its lifeline closes, and the last release returns what the kernelet held, the stack the stopping carrier was still standing on included; the holder reads the sandbox's statistics and closes its descriptor, releasing the remaining resources; the test prints the two files; the module's reference count reaches zero and it unloads.
+The log follows one sandbox from registration to destruction. The holder [registers the image](the-endovisor-uapi.md#the-image-format-and-its-requirements) as a kind. The endovisor validates its PIE layout and retains its shared pages. The holder then creates the sandbox with a console file and a log file and [starts its one carrier](carriers.md#a-carrier-is-born-by-fork-and-exec) by fork and exec.
+
+When the first carrier arrives, the endovisor maps the shared code with private relocated data and [allocates the grant](the-kernelet-abi.md#the-grant-and-the-direct-map).
+It passes the displacement of the [vCPU record pointer](tasks-and-virtual-cpus.md#the-virtual-cpu-record) in `BootArgs.gs_vrec`.
+With the only carrier ready, the endovisor boots the kernelet.
+On the first log write the endovisor [times an empty service](what-it-costs.md#the-crossing). The 4,096 KiB grant contains 1,024 pages. The metadata array takes 16 of them, leaving the 1,008 pages reported by vOSTD for both frames and the heap.
+
+The kernel proper creates its address space. The program's `write` arrives by the syscall hook and the kernel proper prints the message through `console_write` to the console file, followed by the message's own newline as an empty line. Its `exit` becomes the `stop` service, which arms the sweep that takes a processor back from a virtual CPU left spinning.
+
+When the last carrier's lifeline closes, the endovisor tears down the tenant mappings and returns the kernelet stacks. The holder can still read the [full grant size](the-endovisor-uapi.md#klet_get_stats) from the exited sandbox. Closing the last descriptor releases the grant. The test prints the two files and unloads the module. The page counters at unload cover the entire run, including the preceding interface self-test.
 
 The build checks that the console file holds the greeting, that the serial log has the exit code, a clean unload, and no Linux error report.
 
 <div class="recap">
 
-**Recap.** `execute` is the service `user_run`, which records the context, marks the carrier as in user mode, and switches to the Linux stack inside whatever hook last entered the kernelet. That hook copies the context into `pt_regs` and returns, and Linux returns to user mode. A system call brings the carrier back through the syscall hook, which copies `pt_regs` into the context and enters the kernelet, where `user_run` returns 0. An exception becomes a signal, which the resume hook takes off the queue before Linux delivers it and reports as `user_run` returning 1. The hundred-line kernel now prints its greeting.
+**Recap.** The user-mode loop invokes `user_run`, which records the context, marks the carrier as in user mode, and switches to the Linux stack inside whatever hook last entered the kernelet. That hook copies the context into `pt_regs` and returns, and Linux returns to user mode. A system call brings the carrier back through the syscall hook, which copies `pt_regs` into the context and enters the kernelet, where `user_run` returns 0. An exception becomes a signal, which the resume hook takes off the queue before Linux delivers it and reports as `user_run` returning 1. The hundred-line kernel now prints its greeting.
 
 </div>

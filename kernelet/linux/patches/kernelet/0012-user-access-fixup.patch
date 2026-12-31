@@ -1,0 +1,26 @@
+kernelet: return the x86 page fault error code to the user access fixup
+
+--- a/arch/x86/include/asm/extable_fixup_types.h
++++ b/arch/x86/include/asm/extable_fixup_types.h
+@@ -69,3 +69,6 @@
+ #define	EX_TYPE_ERETU			21
++#ifdef CONFIG_KERNELET
++#define EX_TYPE_KERNELET_UACCESS	22
++#endif
+ 
+ #endif
+--- a/arch/x86/mm/extable.c
++++ b/arch/x86/mm/extable.c
+@@ -335,4 +335,12 @@
+ 	case EX_TYPE_UACCESS:
+ 		return ex_handler_uaccess(e, regs, trapnr, fault_addr);
++#ifdef CONFIG_KERNELET
++	case EX_TYPE_KERNELET_UACCESS:
++		// Keep the string instruction's progress in CX, SI and DI.
++		if (trapnr != X86_TRAP_PF || !valid_user_address(fault_addr))
++			return 0;
++		regs->dx = error_code;
++		return ex_handler_default(e, regs);
++#endif
+ 	case EX_TYPE_CLEAR_FS:
+ 		return ex_handler_clear_fs(e, regs);

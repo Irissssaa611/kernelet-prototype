@@ -78,6 +78,8 @@ podman rm runkl-podman-demo runkl-podman-shell
 ctr images import --snapshotter=native /opt/runkl/images/alpine-3.22.8.tar
 mkdir -p /mnt/runkl-alpine
 ctr images mount --snapshotter=native "$image" /mnt/runkl-alpine
+mkdir -p /var/lib/runkl-workloads
+mkdir -m700 /var/lib/runkl-workloads/runkl-demo /var/lib/runkl-workloads/runkl-shell
 ```
 
 ### Run one command
@@ -86,6 +88,7 @@ ctr images mount --snapshotter=native "$image" /mnt/runkl-alpine
 cat > /run/runkl-alpine.json <<'JSON'
 {
   "ociVersion": "1.1.0",
+  "annotations": { "org.asterinas.runkl.snapshot": "managed" },
   "root": { "path": "/mnt/runkl-alpine" },
   "process": {
     "cwd": "/",
@@ -120,6 +123,10 @@ ctr tasks list
 
 ```sh
 ctr containers rm runkl-demo runkl-shell
+for id in runkl-demo runkl-shell; do
+    rm -f "/var/lib/runkl-workloads/$id/runkl-root.ext2"
+    rmdir "/var/lib/runkl-workloads/$id"
+done
 ctr images unmount /mnt/runkl-alpine
 rmdir /mnt/runkl-alpine
 rm /run/runkl-alpine.json /run/runkl-shell.json

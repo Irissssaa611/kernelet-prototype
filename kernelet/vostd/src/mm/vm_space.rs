@@ -2,9 +2,8 @@
 
 //! Virtual memory space management.
 //!
-//! A `VmSpace` *is* the tenant process's Linux address space. Its page table
-//! is Linux's, written only by the endovisor's `vm_*` services and read here
-//! through the direct map; vOSTD keeps no page table of its own.
+//! Each `VmSpace` owns a Linux address space without VMAs. Linux supplies
+//! the page tables, and vOSTD updates their leaves through the direct map.
 //!
 //! What vOSTD adds on top of the host's page table:
 //!
@@ -12,55 +11,48 @@
 //!   locks, and that the kernel proper relies on: 64-bit words striped by
 //!   2 MiB region, `CursorMut` exclusive and `Cursor` shared, one
 //!   compare-and-swap uncontended and `vm_wait`/`vm_wake` when contended;
-//! - the **withheld set** of pages mapped without read permission, which a
-//!   Linux page table cannot express and which therefore have no host entry at
-//!   all;
-//! - frame references held by the entries (`into_raw` after a successful map,
+//! - frame references held by the entries, including `PROT_NONE` mappings
+//!   (`into_raw` after a successful map,
 //!   `from_raw` when an unmap reads the entry back), and their release after
-//!   the flush and an RCU grace period;
+//!   the synchronous TLB flush;
 //! - the **retire list** of dropped spaces, drained where sleeping is
 //!   allowed, because the last reference can go inside the post-schedule
 //!   handler with interrupts off.
 
-use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::{
+    cell::Cell,
     ops::Range,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
 };
 
 use super::{
-    backend::Backend,
-    frame::{untyped::AnyUFrameMeta, FrameRef},
+    CachePolicy, HostPaddr, MAX_USERSPACE_VADDR, PAGE_SIZE, PageFlags, PageProperty, UFrame, Vaddr,
+    backend::{AllocationMode, Backend},
+    frame::{FrameRef, meta, untyped::AnyUFrameMeta},
     io::{Fallible, VmReader, VmWriter},
     is_in_user_space, page_table,
-    tlb::{FlushTarget, TlbFlusher},
-    CachePolicy, Paddr, PageFlags, PageProperty, UFrame, Vaddr, MAX_USERSPACE_VADDR, PAGE_SIZE,
+    tlb::{FlushTarget, TlbFlushOpKind, TlbFlusher},
 };
 use crate::{
-    abi,
-    arch::mm::current_page_table_paddr,
+    Error, abi,
     irq::DisabledLocalIrqGuard,
     prelude::Result,
-    sync::SpinLock,
-    task::{atomic_mode::AsAtomicModeGuard, disable_preempt, DisabledPreemptGuard},
-    Error,
+    task::{DisabledPreemptGuard, atomic_mode::AsAtomicModeGuard, disable_preempt},
 };
 
 // ---------------------------------------------------------------------------
 // The test hook and the counters (read through `crate::klet`)
 // ---------------------------------------------------------------------------
 
-/// The contended-cursor test: every map carries the endovisor's test-sleep
-/// bit, so that a cursor's holder sleeps inside `vm_map` and another virtual
-/// CPU's cursor over the same range has to take the range lock's slow path.
+/// Forces the contended-cursor test to sleep in `vm_alloc_page_tables` even when
+/// the table already exists.
 pub(crate) static MAP_TEST_SLEEP: AtomicBool = AtomicBool::new(false);
 
 pub(crate) static LOCK_CAS_RETRIES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOCK_WAITS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static RETIRED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static DRAINED: AtomicU64 = AtomicU64::new(0);
-pub(crate) static WITHHELD_IN: AtomicU64 = AtomicU64::new(0);
-pub(crate) static WITHHELD_OUT: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // The range lock
@@ -71,7 +63,10 @@ const WAITERS: u64 = 1 << 62;
 /// New readers defer to a waiting writer, so that a writer cannot starve.
 const WRITER_WAITING: u64 = 1 << 61;
 const READERS: u64 = WRITER_WAITING - 1;
-const STRIPE_SHIFT: usize = 21; // 2 MiB
+const L1_REGION_SHIFT: usize = 21; // 2 MiB
+const L1_REGION_SIZE: usize = 1 << L1_REGION_SHIFT;
+const UNMAP_BATCH_PAGES: usize = 64; // 512 bytes on the fixed task stack
+const STRIPE_SHIFT: usize = L1_REGION_SHIFT;
 const NR_WORDS: usize = abi::SPACE_LOCK_WORDS;
 
 /// The distinct words a range covers, as a bit mask. A 2 MiB region maps to a
@@ -180,14 +175,9 @@ impl VmSpace {
 // VmSpace
 // ---------------------------------------------------------------------------
 
-/// A page mapped without read permission: no host entry, the frame's
-/// reference held here.
-type Withheld = BTreeMap<Vaddr, (Paddr, PageProperty)>;
-
 /// A virtual address space for user-mode tasks.
 pub struct VmSpace {
     backend: Option<Backend>,
-    withheld: SpinLock<Withheld>,
     /// Allocated here, in task context, so that `Drop` allocates nothing.
     retire: Option<Box<retire::Node>>,
 }
@@ -201,41 +191,16 @@ impl core::fmt::Debug for VmSpace {
 }
 
 impl FlushTarget for VmSpace {
-    fn flush(&self, va: Vaddr, len: usize) {
-        self.backend().flush(va, len);
+    fn flush(&self, op: &TlbFlushOpKind) {
+        self.backend().flush(op);
     }
-}
-
-fn prot_bits(prop: &PageProperty) -> u32 {
-    assert!(
-        prop.cache == CachePolicy::Writeback,
-        "only write-back memory can be mapped for a tenant on this host"
-    );
-    let mut p = 0;
-    if prop.flags.contains(PageFlags::R) {
-        p |= abi::KLET_PROT_READ;
-    }
-    if prop.flags.contains(PageFlags::W) {
-        p |= abi::KLET_PROT_WRITE;
-    }
-    if prop.flags.contains(PageFlags::X) {
-        p |= abi::KLET_PROT_EXEC;
-    }
-    p
-}
-
-fn rwx(flags: PageFlags) -> PageFlags {
-    flags & PageFlags::RWX
 }
 
 impl VmSpace {
-    /// Creates a new VM address space: in the native build, `vm_create`, a
-    /// Linux address space with its one area, ready for `map` before any
-    /// carrier runs in it.
+    /// Creates an empty space that can be populated before activation.
     pub fn new() -> Self {
         Self {
             backend: Some(Backend::new()),
-            withheld: SpinLock::new(BTreeMap::new()),
             retire: Some(Box::new(retire::Node::empty())),
         }
     }
@@ -246,7 +211,7 @@ impl VmSpace {
     }
 
     #[inline]
-    fn root(&self) -> Paddr {
+    fn root(&self) -> HostPaddr {
         self.backend().root()
     }
 
@@ -291,75 +256,59 @@ impl VmSpace {
         })
     }
 
-    /// Activates the space on the current virtual CPU: `vm_activate`, which
-    /// never sleeps. As on the tree, the vCPU keeps a reference to the space
-    /// it has active, and the previous one's is dropped here, which is why a
-    /// `VmSpace` may be dropped with interrupts off.
-    pub fn activate(self: &Arc<Self>, _guard: &DisabledLocalIrqGuard) {
-        let last = core::ptr::with_exposed_provenance::<VmSpace>(ACTIVATED.load());
-        if last == Arc::as_ptr(self) {
+    /// Activates the space on this virtual CPU. The IRQ guard excludes
+    /// another activation until the host record and the owner agree.
+    pub fn activate(self: &Arc<Self>, guard: &DisabledLocalIrqGuard) {
+        if self.backend().is_active() {
             return;
         }
-        ACTIVATED.store(Arc::into_raw(Arc::clone(self)).expose_provenance());
+        // Keep the old space alive until vm_activate publishes the new id.
+        // The caller's Arc keeps the new one alive across the service.
         self.backend().activate();
-        if !last.is_null() {
-            // SAFETY: the pointer came from `Arc::into_raw` when that space was
-            // activated here, and is restored exactly once.
-            drop(unsafe { Arc::from_raw(last) });
-        }
-    }
-
-    pub(super) fn flush_active(start: Vaddr, len: usize) {
-        let _guard = disable_preempt();
-        let active = core::ptr::with_exposed_provenance::<VmSpace>(ACTIVATED.load());
-        if !active.is_null() {
-            // SAFETY: the pin keeps the CPU's active space reference live.
-            unsafe {
-                (*active).backend().flush(start, len);
-            }
-        }
-    }
-
-    pub(super) fn root_is_active(root: Paddr) -> bool {
-        let _guard = disable_preempt();
-        let active = core::ptr::with_exposed_provenance::<VmSpace>(ACTIVATED.load());
-        // SAFETY: activation retains a reference while this vCPU is pinned.
-        !active.is_null() && unsafe { (*active).root() == root }
+        ACTIVE_SPACE_OWNER
+            .get_with(guard)
+            .set(Some(Arc::clone(self)));
     }
 
     fn check_active(&self, vaddr: Vaddr, len: usize) -> Result<()> {
-        if current_page_table_paddr() != self.backend().token() || !is_in_user_space(vaddr, len) {
+        if !self.backend().is_active() || !is_in_user_space(vaddr, len) {
             return Err(Error::AccessDenied);
         }
         Ok(())
     }
 
-    /// Creates a reader to read data from the user space of the current task.
+    /// Creates a reader for the current task's active user space.
+    /// The task must keep this space active while using the reader.
+    #[inline]
     pub fn reader(&self, vaddr: Vaddr, len: usize) -> Result<VmReader<'_, Fallible>> {
         self.check_active(vaddr, len)?;
-        // SAFETY: the range is in user space and the table is this space's.
-        Ok(unsafe { VmReader::<Fallible>::from_space(self.root(), vaddr, len) })
+        // SAFETY: The checked range lies in user space.
+        Ok(unsafe { VmReader::from_user_space(vaddr as *const u8, len) })
     }
 
-    /// Creates a writer to write data into the user space.
+    /// Creates a writer for the current task's active user space.
+    /// The task must keep this space active while using the writer.
+    #[inline]
     pub fn writer(&self, vaddr: Vaddr, len: usize) -> Result<VmWriter<'_, Fallible>> {
         self.check_active(vaddr, len)?;
-        // SAFETY: as above.
-        Ok(unsafe { VmWriter::<Fallible>::from_space(self.root(), vaddr, len) })
+        // SAFETY: The checked range lies in user space.
+        Ok(unsafe { VmWriter::from_user_space(vaddr as *mut u8, len) })
     }
 
     /// Creates a reader/writer pair over the same range.
+    /// The task must keep this space active while using either handle.
+    #[inline]
     pub fn reader_writer(
         &self,
         vaddr: Vaddr,
         len: usize,
     ) -> Result<(VmReader<'_, Fallible>, VmWriter<'_, Fallible>)> {
         self.check_active(vaddr, len)?;
-        // SAFETY: as above.
+        // SAFETY: Both handles use the same checked user range.
         Ok(unsafe {
             (
-                VmReader::<Fallible>::from_space(self.root(), vaddr, len),
-                VmWriter::<Fallible>::from_space(self.root(), vaddr, len),
+                VmReader::from_user_space(vaddr as *const u8, len),
+                VmWriter::from_user_space(vaddr as *mut u8, len),
             )
         })
     }
@@ -378,15 +327,14 @@ impl Drop for VmSpace {
     fn drop(&mut self) {
         if let (Some(backend), Some(mut node)) = (self.backend.take(), self.retire.take()) {
             node.backend = Some(backend);
-            node.withheld = core::mem::take(&mut *self.withheld.lock());
             retire::push(node);
         }
     }
 }
 
-crate::cpu_local_cell! {
-    /// The space active on this vCPU, holding one reference, as the tree's.
-    static ACTIVATED: usize = 0;
+crate::cpu_local! {
+    /// Owns the active space. Readers use the vCPU record for its identity.
+    static ACTIVE_SPACE_OWNER: Cell<Option<Arc<VmSpace>>> = Cell::new(None);
 }
 
 fn check_range(va: &Range<Vaddr>) -> Result<()> {
@@ -414,38 +362,26 @@ struct Core<'a> {
     exclusive: bool,
 }
 
-/// What the slot at `va` holds.
-enum Slot {
-    Table(page_table::Leaf),
-    Withheld(Paddr, PageProperty),
-}
-
 impl Core<'_> {
-    fn slot(&self, va: Vaddr) -> Option<Slot> {
-        if let Some(leaf) = page_table::walk(self.space.root(), va) {
-            return Some(Slot::Table(leaf));
-        }
-        self.space
-            .withheld
-            .lock()
-            .get(&va)
-            .map(|&(p, prop)| Slot::Withheld(p, prop))
+    fn end_for(&self, len: usize) -> Vaddr {
+        assert!(len.is_multiple_of(PAGE_SIZE), "unaligned cursor length");
+        assert!(
+            len <= self.range.end - self.va,
+            "length exceeds cursor range"
+        );
+        self.va + len
     }
 
-    /// The first mapped slot in `[va, end)`: the table merged with the set.
-    fn next_mapped(&self, va: Vaddr, end: Vaddr) -> Option<Vaddr> {
-        let t = page_table::next_present(self.space.root(), va, end);
-        let w = self
-            .space
-            .withheld
-            .lock()
-            .range(va..end)
-            .next()
-            .map(|(&v, _)| v);
-        match (t, w) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+    fn slot(&self, va: Vaddr) -> Option<VmQueriedItem<'_>> {
+        debug_assert!(self.range.contains(&va));
+        let leaf = page_table::walk(self.space.root(), va)?;
+        // SAFETY: The cursor's range lock keeps the leaf's grant frame alive.
+        let paddr = unsafe { meta::from_host(leaf.host_paddr) };
+        Some(VmQueriedItem::MappedRam {
+            // SAFETY: The leaf owns a reference throughout the cursor borrow.
+            frame: unsafe { FrameRef::borrow_paddr(paddr) },
+            prop: PageProperty::new_user(leaf.flags, CachePolicy::Writeback),
+        })
     }
 
     fn query(&mut self) -> Result<(Range<Vaddr>, Option<VmQueriedItem<'_>>)> {
@@ -453,32 +389,12 @@ impl Core<'_> {
         if va >= self.range.end {
             return Err(Error::InvalidArgs);
         }
-        let range = va..va + PAGE_SIZE;
-        let item = self.slot(va).map(|slot| {
-            let (paddr, prop) = match slot {
-                Slot::Table(leaf) => (
-                    leaf.paddr,
-                    PageProperty::new_user(leaf.flags, CachePolicy::Writeback),
-                ),
-                Slot::Withheld(p, prop) => (p, prop),
-            };
-            VmQueriedItem::MappedRam {
-                // SAFETY: the entry (or the set) holds a reference, and the
-                // range lock keeps it there while the cursor is borrowed.
-                frame: unsafe { FrameRef::borrow_paddr(paddr) },
-                prop,
-            }
-        });
-        Ok((range, item))
+        Ok((va..va + PAGE_SIZE, self.slot(va)))
     }
 
     fn find_next(&mut self, len: usize) -> Option<Vaddr> {
-        let end = self.va + len;
-        assert!(
-            end <= self.range.end,
-            "find_next past the end of the cursor's range"
-        );
-        match self.next_mapped(self.va, end) {
+        let end = self.end_for(len);
+        match page_table::next_mapped(self.space.root(), self.va, end) {
             Some(v) => {
                 self.va = v;
                 Some(v)
@@ -518,6 +434,10 @@ pub struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
+    pub(crate) fn has_l1_table(&self) -> bool {
+        page_table::leaf_table(self.core.space.root(), self.core.va).is_some()
+    }
+
     /// Queries the mapping at the current virtual address.
     pub fn query(&mut self) -> Result<(Range<Vaddr>, Option<VmQueriedItem<'_>>)> {
         self.core.query()
@@ -579,158 +499,125 @@ impl<'a> CursorMut<'a> {
         &mut self.flusher
     }
 
-    /// Maps a frame into the current slot and moves to the next one.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the slot is already mapped, or if the host cannot map it
-    /// (which on the tree is a page-table node it cannot allocate).
+    /// Maps a frame in an empty slot and advances one page.
     pub fn map(&mut self, frame: UFrame, prop: PageProperty) {
         let va = self.core.va;
-        assert!(
-            va < self.core.range.end,
-            "the cursor is past the end of its range"
-        );
-        let space = self.core.space;
-
-        if !prop.flags.contains(PageFlags::R) {
-            // No host entry: the frame's reference goes to the withheld set.
-            assert!(
-                page_table::walk(space.root(), va).is_none(),
-                "map over a mapped slot {:#x}",
-                va
-            );
-            let old = space.withheld.lock().insert(va, (frame.into_raw(), prop));
-            assert!(old.is_none(), "map over a mapped slot {:#x}", va);
-            WITHHELD_IN.fetch_add(1, Ordering::Relaxed);
-            self.core.va += PAGE_SIZE;
-            return;
-        }
-        if !space.withheld.lock().is_empty() {
-            assert!(
-                !space.withheld.lock().contains_key(&va),
-                "map over a mapped slot {:#x}",
-                va
-            );
-        }
-
-        let mut prot = prot_bits(&prop);
-        if MAP_TEST_SLEEP.load(Ordering::Relaxed) {
-            prot |= abi::KLET_PROT_TEST_SLEEP;
-        }
-
-        {
-            use super::HasPaddr;
-            space.backend().map(va, frame.paddr(), prot);
-        }
-        // Only now does the reference pass to the entry.
-        let _ = frame.into_raw();
+        assert!(self.core.range.contains(&va), "cursor past end of range");
+        let mode = if MAP_TEST_SLEEP.load(Ordering::Relaxed) {
+            AllocationMode::DelayForTest
+        } else {
+            AllocationMode::Normal
+        };
+        page_table::map(self.core.space.backend(), va, frame, prop, mode);
         self.core.va += PAGE_SIZE;
     }
 
-    /// Clears the mappings in the next `len` bytes and returns how many there
-    /// were. Flushes before it returns, as the tree's does; the frames are
-    /// released after the flush and a grace period.
+    /// Clears the mappings in the next `len` bytes and returns their count.
+    /// Flushes stale translations before releasing the frames.
     pub fn unmap(&mut self, len: usize) -> usize {
-        assert!(
-            len.is_multiple_of(PAGE_SIZE),
-            "unmap of an unaligned length"
-        );
         let start = self.core.va;
-        let end = start + len;
-        assert!(
-            end <= self.core.range.end,
-            "unmap past the end of the cursor's range"
-        );
+        let end = self.core.end_for(len);
         let space = self.core.space;
 
-        // The leaves, read through the direct map before the host clears them.
-        let mut frames: Vec<Paddr> = Vec::new();
-        page_table::for_each_present(space.root(), start, end, &mut |_, leaf| {
-            frames.push(leaf.paddr);
-        });
-        // The count is vOSTD's own: the host's zap reports none.
-        if !frames.is_empty() {
-            space.backend().unmap(start, len);
-        }
-        {
-            let mut set = space.withheld.lock();
-            let keys: Vec<Vaddr> = set.range(start..end).map(|(&v, _)| v).collect();
-            for v in keys {
-                let (p, _) = set.remove(&v).unwrap();
-                frames.push(p);
-                WITHHELD_OUT.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let n = frames.len();
-        if n > 0 {
-            super::rcu::synchronize();
-            for p in frames {
-                // SAFETY: each removed mapping or withheld entry transferred
-                // one UFrame reference while the exclusive range lock was held.
-                drop(unsafe { UFrame::from_raw(p) });
-            }
-        }
-        // As the tree's unmap ends: anything issued before is dispatched too.
         self.flusher.dispatch_tlb_flush();
+        let backend = space.backend();
+        let n = unmap_mapped(backend, start..end);
+        if start == 0 && end == MAX_USERSPACE_VADDR {
+            // Destruction will also reclaim the remaining upper levels.
+            backend.mark_cleared();
+        } else if n != 0 && !crate::task::preempt::cpu_local::irq_is_off() {
+            let first = start.next_multiple_of(L1_REGION_SIZE);
+            // The unmappable top page shares the final 2 MiB PMD; treat
+            // `MAX_USERSPACE_VADDR` as the end of that PMD so it can be reclaimed.
+            let aligned_end = if end == MAX_USERSPACE_VADDR {
+                end + PAGE_SIZE
+            } else {
+                end
+            };
+            let limit = aligned_end & !(L1_REGION_SIZE - 1);
+            if first < limit {
+                backend.free_empty_page_tables(first, limit);
+            }
+        }
         self.core.va = end;
         n
     }
 
-    /// Applies `op` to the next mapped slot in the next `len` bytes, and only
-    /// that one, which `fork` relies on. Returns the slot's range, or `None`
-    /// if there is none (the cursor then stops at the end). Does not flush.
+    /// Updates the first mapping in the next `len` bytes and advances past it.
+    ///
+    /// Returns `None` and moves the cursor to the end of the range if no
+    /// mapping is found. Callers flush stale translations as needed.
     pub fn protect_next(
         &mut self,
         len: usize,
         mut op: impl FnMut(&mut PageFlags, &mut CachePolicy),
     ) -> Option<Range<Vaddr>> {
-        let end = self.core.va + len;
-        assert!(
-            end <= self.core.range.end,
-            "protect_next past the end of the cursor's range"
-        );
-        let Some(va) = self.core.next_mapped(self.core.va, end) else {
-            self.core.va = end;
-            return None;
-        };
-        let space = self.core.space;
-        let slot = self.core.slot(va).unwrap();
-        let (paddr, old) = match slot {
-            Slot::Table(leaf) => (
-                leaf.paddr,
-                PageProperty::new_user(leaf.flags, CachePolicy::Writeback),
-            ),
-            Slot::Withheld(p, prop) => (p, prop),
-        };
-        let mut new = old;
-        op(&mut new.flags, &mut new.cache);
-        let in_table = matches!(slot, Slot::Table(_));
-        let readable = new.flags.contains(PageFlags::R);
-
-        match (in_table, readable) {
-            (true, true) => {
-                if rwx(new.flags) != rwx(old.flags) {
-                    space.backend().protect(va, prot_bits(&new));
+        let end = self.core.end_for(len);
+        let mut found = None;
+        page_table::for_each_mapped_until(
+            self.core.space.root(),
+            self.core.va,
+            end,
+            &mut |va, entry| {
+                let old = entry.snapshot().flags;
+                let mut flags = old;
+                let mut cache = CachePolicy::Writeback;
+                op(&mut flags, &mut cache);
+                assert_eq!(cache, CachePolicy::Writeback);
+                if flags != old {
+                    entry.protect(flags);
                 }
-            }
-            (true, false) => {
-                // Out of the host's table; the entry's reference moves to the set.
-                space.backend().unmap(va, PAGE_SIZE);
-                space.withheld.lock().insert(va, (paddr, new));
-                WITHHELD_IN.fetch_add(1, Ordering::Relaxed);
-            }
-            (false, true) => {
-                space.withheld.lock().remove(&va);
-                space.backend().map(va, paddr, prot_bits(&new));
-                WITHHELD_OUT.fetch_add(1, Ordering::Relaxed);
-            }
-            (false, false) => {
-                space.withheld.lock().insert(va, (paddr, new));
-            }
+                found = Some(va..va + PAGE_SIZE);
+                false
+            },
+        );
+        self.core.va = found.as_ref().map_or(end, |range| range.end);
+        found
+    }
+}
+
+/// Holds a small batch of frame references through synchronous invalidation.
+/// Keeps stack usage bounded and avoids allocating when the grant is full.
+#[inline(never)]
+fn unmap_mapped(backend: &Backend, range: Range<Vaddr>) -> usize {
+    let mut frames = [HostPaddr(0); UNMAP_BATCH_PAGES];
+    let mut total = 0;
+    let mut count = 0;
+    let mut start = 0;
+    let mut end = 0;
+    let flush_fn = |start, end, frames: &[HostPaddr]| {
+        backend.flush(&TlbFlushOpKind::Range(start..end));
+        count_unmap(frames.len());
+        // SAFETY: Each cleared leaf transferred one UFrame reference.
+        // The synchronous flush has invalidated its old translation.
+        unsafe { meta::release_mappings(frames) };
+    };
+    page_table::for_each_mapped_until(backend.root(), range.start, range.end, &mut |va, entry| {
+        if count != 0
+            && (count == frames.len() || va >> L1_REGION_SHIFT != start >> L1_REGION_SHIFT)
+        {
+            flush_fn(start, end, &frames[..count]);
+            count = 0;
         }
-        self.core.va = va + PAGE_SIZE;
-        Some(va..va + PAGE_SIZE)
+        if count == 0 {
+            start = va;
+        }
+        frames[count] = entry.take().host_paddr;
+        end = va + PAGE_SIZE;
+        count += 1;
+        total += 1;
+        true
+    });
+    if count != 0 {
+        flush_fn(start, end, &frames[..count]);
+    }
+    total
+}
+
+fn count_unmap(count: usize) {
+    if let Some(stats) = abi::mem_stats() {
+        stats.unmaps.fetch_add(1, Ordering::Relaxed);
+        stats.unmapped.fetch_add(count as u64, Ordering::Relaxed);
     }
 }
 
@@ -771,7 +658,6 @@ pub(crate) mod retire {
     pub(crate) struct Node {
         next: *mut Node,
         pub(super) backend: Option<Backend>,
-        pub(super) withheld: Withheld,
     }
 
     // SAFETY: a node is owned by exactly one party at a time: the space, then
@@ -785,7 +671,6 @@ pub(crate) mod retire {
             Self {
                 next: core::ptr::null_mut(),
                 backend: None,
-                withheld: BTreeMap::new(),
             }
         }
     }
@@ -809,10 +694,9 @@ pub(crate) mod retire {
     }
 
     /// Whether the caller may sleep here: a virtual CPU's task (or bootstrap)
-    /// context, no guard, no spin lock, interrupts on, not in an upcall.
+    /// context, no guard, no spin lock, virtual interrupts enabled.
     fn safe() -> bool {
         crate::vcpu::is_up()
-            && !crate::vcpu::in_upcall()
             && crate::task::preempt::cpu_local::get_guard_count() == 0
             && !crate::task::preempt::cpu_local::irq_is_off()
             && crate::sync::r2::held() == 0
@@ -839,23 +723,11 @@ pub(crate) mod retire {
         DRAINING.store(false, Ordering::Release);
     }
 
-    /// Unmap everything (which flushes), release every frame after a grace
-    /// period, the withheld set's included, then `vm_destroy`.
+    /// Releases all remaining mappings before teardown.
     fn destroy(mut node: Node) {
         let backend = node.backend.take().unwrap();
-        let mut frames: Vec<Paddr> = Vec::new();
-        page_table::for_each_present(backend.root(), 0, MAX_USERSPACE_VADDR, &mut |_, leaf| {
-            frames.push(leaf.paddr);
-        });
-        if !frames.is_empty() {
-            backend.unmap(0, MAX_USERSPACE_VADDR);
-        }
-        frames.extend(node.withheld.values().map(|&(p, _)| p));
-        super::super::rcu::synchronize();
-        for p in frames {
-            // SAFETY: the retired space owned one UFrame reference per leaf
-            // or withheld entry; teardown consumes each exactly once.
-            drop(unsafe { UFrame::from_raw(p) });
+        if !backend.was_cleared() {
+            unmap_mapped(&backend, 0..MAX_USERSPACE_VADDR);
         }
         backend.destroy();
     }

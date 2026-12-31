@@ -1,0 +1,121 @@
+# Backend framework
+
+The host half of `typed_io` links into the endovisor module. It resolves attachments, captures and validates messages, retains pages, bounds accepted work, and publishes results. Safe Rust backends implement device policy using that framework and trusted C adapters to Linux.
+
+## Registration and dispatch
+
+Module initialization registers factories for file-backed Block, RAM disk, and Vsock. `KLET_ATTACH_DEVICE` invokes a factory before startup and stores its backend with an encoded immutable configuration. A failed factory publishes no attachment. [Discovery and configuration](discovery-and-configuration.md) describes the holder’s inputs and startup cutoff.
+
+`Queue::try_submit` makes one service call. On the submitting **carrier**, the Linux task running a kernelet vCPU, the host captures and validates the wire form, pins resources, records acceptance, and invokes `Backend::handle` directly. The handler runs in Linux process context with no framework lock held. A per-queue admission gate rejects concurrent contenders with `EAGAIN`, preserving accepted handler order without holding a spin lock across backend execution.
+
+Handlers can take sleeping locks and start asynchronous I/O, but must not wait for I/O completion, frontend progress, or another request. Submission therefore requires enabled virtual interrupts and no spin locks. The block frontend stages BIOs submitted from atomic context instead of calling this service there.
+
+<div class="background">
+
+**Linux: deferred work.** A work queue runs an operation later on a Linux worker task. This adds scheduling and queueing cost, but permits operations that may wait. A worker has its own scheduling identity; selecting an allocation accounting group does not automatically attribute its CPU time or all device I/O to the originating carrier.
+
+</div>
+
+`typed_io::host::defer` accepts a `FnOnce() + Send + 'static` closure and returns `Result<(), TransferError>`. Allocation or enqueue failure drops the unqueued closure in the caller. Successful work retains module code and the active memory-control-group scope through execution. This is a process-context API; it is not a guaranteed continuation from an interrupt callback. Block reserves its continuation before starting I/O instead.
+
+Detachment clears routing and removes instance registry references after carriers stop. It closes queues, revokes guest endpoints, and calls `Backend::detached(caller)` for each attachment without framework locks. Backends synchronize this notice with callbacks and owned work. Queue closure alone does not call `detached`. It calls `Backend::cancelled`, as a successful `CANCEL` does, so that a backend that is holding requests can complete the ones that are now marked cancelled. That callback runs without framework locks and must be bounded, non-sleeping, and allocation-free; the Vsock router uses it to complete cancelled posted receives without waiting for traffic.
+
+## The backend request handle
+
+`AcceptedRequest<P>` owns the decoded message and its unique completion right. `Caller { instance, attachment }` identifies the authenticated submitter; neither field comes from the request payload. `RequestError` reports `Cancelled`, `BackendDropped`, or `Transfer`.
+
+*Simplified from `typedio/core/src/host/registry.rs` (`Backend`) and `typedio/core/src/host/queue.rs` (`AcceptedRequest`, `Completer`). Private fields and method bodies are omitted.*
+
+```rust
+pub trait Backend<P: Protocol>: Send + Sync + 'static {
+    fn handle(&self, request: AcceptedRequest<P>);
+    fn cancelled(&self) {}
+    fn detached(&self, _caller: Caller) {}
+}
+impl<P: Protocol> AcceptedRequest<P> {
+    pub fn caller(&self) -> Caller;
+    pub fn message(&self) -> &P::Request;
+    pub fn is_cancelled(&self) -> bool;
+    pub fn into_parts(self) -> (P::Request, Completer<P>);
+    pub fn finish(self, reply: P::Reply);
+    pub fn finish_error(self, error: RequestError);
+}
+impl<P: Protocol> Completer<P> {
+    pub fn caller(&self) -> Caller;
+    pub fn is_cancelled(&self) -> bool;
+    pub fn finish(self, reply: P::Reply);
+    pub fn finish_error(self, error: RequestError);
+}
+```
+
+`message()` borrows the decoded value. `into_parts()` separates it from its completion right, letting an adapter retain buffers while a callback owns the completer. Finishing consumes that right, so it cannot publish twice. Finishing an unsplit request drops its message first; field drop order does the same on abandonment. Dropping an unfinished completer publishes `BackendDropped`, unless cancellation or closure overrides publication. Forgetting it retains its request credit.
+
+Reply encoding uses reserved result storage. Endpoint registration can fail; the framework then rolls back registrations, resets affected pipes, drops the reply, and publishes `Transfer`. `finish` does not return a delivery error to backend policy. Provisional reply endpoints become usable only after successful output copying by `POP`. Completion and buffer-return paths use IRQ-safe locks and do not allocate or sleep.
+
+**Current limitation.** Generic completion does not wait for separately owned buffers. Dropping a split completer can report `BackendDropped` while an adapter still owns a lease. Frame/page retention prevents freeing or retyping, but not later reuse of a pool suballocation after the frontend completes its BIO. The shipped Block adapter keeps its completion policy with its buffers and releases them first on every completion or preparation-failure path. The framework does not enforce this rule for an arbitrary backend; [return observation](open-questions.md#observing-or-demanding-buffer-return) remains open.
+
+## Example: a memory-backed disk
+
+`RamDisk::attachment` allocates zeroed storage, applies read-only policy, and exposes one Block queue. The disk uses a host `Mutex<Vec<u8>>`, a sleeping Linux mutex around private disk bytes. Inline process-context dispatch can take that mutex.
+
+The handler validates the whole operation before copying: nonempty segment list, count, per-segment sector alignment, aggregate length, checked sector offset, and disk extent. Writes also check read-only policy. Reads copy disk bytes into `Writable` leases; writes copy from `Readable` leases into disk storage.
+
+*Unchanged from `typedio/backends/src/ramdisk.rs` (`RamDisk::handle`).*
+
+```rust
+impl Backend<BlockProtocol> for RamDisk {
+    fn handle(&self, request: AcceptedRequest<BlockProtocol>) {
+        let status = self
+            .execute(request.message())
+            .err()
+            .unwrap_or(BlockStatus::Success);
+        request.finish(BlockReply { status });
+    }
+}
+```
+
+Because the handler keeps the request unsplit, `finish` returns its buffers before publishing the result. The sole queue’s admission gate serializes copies through handler return, so a flush encounters no preceding copy still running. The advertised flush succeeds as an ordering operation on volatile memory; it does not promise power-loss durability.
+
+## Example: a block backend
+
+The file backend combines a safe per-attachment sequencer with trusted `BlockTarget`, which retains the holder’s Linux file and credentials. Backend policy validates the operation, read-only restriction, sector range, segment count, and transfer length. The target validates sector-aligned ranges and prepares Linux I/O ownership. The C adapter selects direct or buffered I/O according to the target’s separate direct-I/O alignment requirements.
+
+Preparation and start are distinct. `BlockTarget::read` and `write` consume buffers and a `Completion` policy object and return a `PreparedIo`, or return the policy with `TargetStatus` after dropping all buffers. `flush` prepares a bufferless record. Preparation allocates the callback context, page vectors, and embedded worker continuation before the sequencer admits work. Allocation failure therefore completes with an error without decrementing an active-write count that was never incremented.
+
+*Simplified from `typedio/core/src/host/block_target.rs` (`Completion`, `PreparedIo`). `StartContext::Interrupt` requires worker dispatch when starting from an interrupt callback.*
+
+```rust
+pub trait Completion: Send + 'static {
+    fn is_cancelled(&self) -> bool;
+    fn complete(self, status: TargetStatus);
+}
+impl PreparedIo {
+    pub fn start_in(self, context: StartContext);
+}
+```
+
+`PreparedIo` owns unstarted work. Starting transfers it to C exactly once; dropping it cancels unstarted work through the same completion path. The callback context retains buffers until all Linux access ends. The completion trampoline drops those buffers before calling the policy’s `complete` method. `TargetStatus` distinguishes success, I/O error, invalid request, read-only denial, unsupported operation, and no space. A short transfer is `IoError`, without rollback.
+
+The sequencer tracks active writes, an active flush, and a FIFO of prepared work held behind a barrier. A flush starts after all earlier writes end, and later requests remain held until the flush ends. Reads do not delay a flush. Otherwise operations can complete out of order; callers await completion when they need dependent reads or overlapping writes ordered. Validation and preparation errors complete before sequencer admission.
+
+The waiting FIFO is reserved to `MAX_DEPTH` at attachment time. Every completion, including a read, updates it under an IRQ-saving lock, releases that lock, publishes its reply, and starts a bounded number of eligible records with `start_in(StartContext::Interrupt)`. These starts use already reserved workers. No sleeping sequencer mutex, allocation, or file operation runs from the completion callback. Failed or cancelled flushes end their barrier; earlier write errors are reported by their own replies and are not aggregated into the flush result. The one-queue attachment cannot reopen until old work retires.
+
+[TypedIO Block](block.md#safe-host-submission) describes how the Linux adapter issues, retries, and finalizes prepared file I/O.
+
+## Building the host half
+
+`typed_io_hostlib` is a freestanding Rust `staticlib` containing the host core, safe backends, global allocator, panic handler, and C-callable entry points. The top-level `Makefile` builds it offline for `x86_64-unknown-none` with `-Zbuild-std=core,alloc,compiler_builtins`. The flags select static relocation, kernel code model, no red zone, aborting panics, and PLT calls: `-C relocation-model=static -C code-model=kernel -C no-redzone=y -C panic=abort -Zplt=yes`.
+
+<div class="background">
+
+**Linking: a freestanding Rust object.** A static library is an archive of object files. `ld -r --whole-archive` combines them into one relocatable object for Linux’s Kbuild system. Symbol localization hides Rust implementation symbols while leaving the `tio_` entry points visible. The kernel code model and disabled red zone select addressing and stack assumptions suitable for kernel execution.
+
+</div>
+
+The build does not enable `compiler-builtins-mem`, so memory routines resolve to Linux’s symbols. `objcopy` localizes defined symbols other than `tio_` names. An explicit Kbuild copy rule with `FORCE` and `if_changed` imports that object, which the top-level `Makefile` writes into the `endovisor` directory as `typedio_rust.o_prebuilt`; the host does not require `CONFIG_RUST`. This TypedIO workspace is separate from the image workspace, keeping host build settings out of native Asterinas dependencies.
+
+C passes authenticated service context to `tio_service`. Rust calls C shims through `host::sys` and adapter-specific declarations. Host `SpinLock<T>` saves hardware IRQ state; `Mutex<T>` sleeps. The allocator uses accounted Linux storage and embeds a work record for allocation-free deferred freeing. Dynamic allocations retain module code until that free completes. Host Rust panic calls Linux `panic()` and never unwinds. [Lifetime and resource bounds](lifetime-and-resource-bounds.md) describes accounting and the limits of this ownership scheme.
+
+The host archive reads the configured Linux tree’s IBT, retpoline, return-thunk and SLS settings. `tools/typedio-rustflags.py` probes compiler support; Cargo tracks the selected flags and kernel configuration. Kbuild runs objtool on the copied relocatable Rust object with `--link`, including delayed IBT processing. Explicit terminal instructions in the panic and allocation-error handlers expose their non-returning paths to objtool before C linkage. Linux itself need not enable `CONFIG_RUST`.
+
+`typedio/core/src/abi.rs` is the numeric source for C and Rust consumers. `typedio/core/export_abi.py` and `typedio/abi.mk` generate `.build/include/typedio_abi_generated.h`; module, launcher and userspace dependencies rebuild when the source changes. `make -C endovisor/userspace install-uapi DESTDIR=/staging PREFIX=/usr` installs both public headers and the generated header together. vOSTD’s build script generates its IRQ and service constants from the same source.

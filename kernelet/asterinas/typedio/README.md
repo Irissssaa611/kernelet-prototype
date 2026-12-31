@@ -1,0 +1,9 @@
+# TypedIO frontends
+
+`mod.rs` initializes Block and Vsock before Asterinas publishes device nodes. `block.rs` retains BIO ownership through completion, submits from callers that can sleep when ordering permits, and stages other work for a kernel worker. The block frontend’s IRQ callback drains completions, completes BIOs through the block softirq, and rearms or raises a continuation. The worker handles staged submissions. Transport resources live in `typedio/core/src/image/` and `vostd/`, relative to `kernelet/`.
+
+[`vsock/`](vsock/README.md) implements `AF_VSOCK` stream sockets. `../kernel/core/src/net/socket/vsock/mod.rs`, relative to `kernelet/`, includes it through `#[path]` for kernelet builds; native builds use VirtIO.
+
+`selftest.rs` runs transport and vOSTD probes when the kernel command line contains the explicit flag `typedio.selftest`. It checks buffer ranges and directions, IRQ lifetime, rollback, credits, cancellation-result retention, and closed-queue retirement. It also submits 512-byte subpage I/O. Writable disks exercise 257-page and 33-segment BIOs with a single completion, followed immediately by a flush when supported. On writable disks supporting flush, the staging probe overwrites the first 384 pages (1536 KiB), stages work under preemption/IRQ guards, then flushes and verifies it. Use only disposable disks for these probes.
+
+`block_limits.rs` bounds byte and page spans; `irq_drain.rs` serializes SMP drain ownership and pending handoff in one atomic word. The native image harness covers both. The block fixture sets `ASTER_TYPEDIO_SELFTEST=1`; writable targets without flush support print `TYPEDIO-BLOCK: SKIP atomic staging and flush barrier: flush unsupported`. Staging uses the BIO’s preallocated node, preserving order without allocation under its IRQ-disabling lock.

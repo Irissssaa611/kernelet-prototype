@@ -3,12 +3,9 @@
 //! Independent stdin, stdout, stderr and terminal-size workers for one PID proxy.
 
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io,
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::net::UnixStream,
-    },
+    os::fd::{AsRawFd, RawFd},
     sync::mpsc::{self, SyncSender},
     thread,
     time::Duration,
@@ -58,7 +55,7 @@ fn forward_output(fd: i32, mut data: &[u8]) -> io::Result<()> {
 }
 
 /// Relays stdin and sends one end-of-input frame on host EOF or a closed PTY.
-pub(super) fn forward_input(io: &mut UnixStream) -> io::Result<()> {
+pub(super) fn forward_input(io: &mut File) -> io::Result<()> {
     let mut buf = [0u8; wire::MAX_PAYLOAD];
     loop {
         if !unix::readable(0, Duration::from_millis(200))? {
@@ -153,7 +150,7 @@ fn output_sink(fd: RawFd, tag: u8, tx: &SyncSender<Event>) -> SyncSender<Vec<u8>
 }
 
 /// Demultiplexes guest output. A slow writer only withholds its own stream credit.
-pub(super) fn outputs(stream: UnixStream, tx: &SyncSender<Event>) {
+pub(super) fn outputs(stream: File, tx: &SyncSender<Event>) {
     let mut sinks = [
         Some(output_sink(1, wire::STDOUT, tx)),
         Some(output_sink(2, wire::STDERR, tx)),

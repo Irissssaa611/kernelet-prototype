@@ -1,6 +1,7 @@
 #!/bin/bash
 
 # SPDX-License-Identifier: MPL-2.0
+# Keep the test disk options in sync with kernelet/test/benchmark/run-asterinas-benchmarks.py.
 
 set -e
 set -o pipefail
@@ -20,6 +21,7 @@ BENCHMARK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 source "${BENCHMARK_ROOT}/common/prepare_host.sh"
 RESULT_TEMPLATE="${BENCHMARK_ROOT}/result_template.json"
 BENCH_LINUX_VIRTIOFS_WORK_DIR=""
+BENCHMARK_DISK_DIR=""
 BENCH_LINUX_VIRTIOFSD_PID=""
 BENCH_LINUX_VIRTIOFS_SOCKET=""
 BENCH_VIRTIOFS_CACHE="auto"
@@ -44,6 +46,7 @@ parse_raw_results() {
     local result_file="$4"
     local parser="$5"
     local direction="$6"
+    local metric="$7"
 
     # Extract and sanitize numeric results
     local linux_result aster_result
@@ -54,8 +57,8 @@ parse_raw_results() {
             ;;
         fio_json)
             source "${BENCHMARK_ROOT}/fio/common/parse_result.sh"
-            linux_result=$(extract_fio_result "$LINUX_OUTPUT" "$direction")
-            aster_result=$(extract_fio_result "$ASTER_OUTPUT" "$direction")
+            linux_result=$(extract_fio_result "$LINUX_OUTPUT" "$direction" "$metric")
+            aster_result=$(extract_fio_result "$ASTER_OUTPUT" "$direction" "$metric")
             ;;
         *)
             echo "Error: Unknown result parser '$parser'" >&2
@@ -128,13 +131,28 @@ start_linux_virtiofsd() {
     fi
 }
 
-# Stop the Linux-side virtiofsd and remove its work directory.
-cleanup_linux_virtiofs() {
+cleanup_benchmark() {
+    if [[ -n ${BENCHMARK_DISK_DIR:-} ]]; then
+        if mountpoint -q "$BENCHMARK_DISK_DIR"; then
+            umount "$BENCHMARK_DISK_DIR"
+        fi
+        rmdir "$BENCHMARK_DISK_DIR"
+    fi
     if [[ -n "$BENCH_LINUX_VIRTIOFSD_PID" ]]; then
         kill "$BENCH_LINUX_VIRTIOFSD_PID" 2>/dev/null || true
         wait "$BENCH_LINUX_VIRTIOFSD_PID" 2>/dev/null || true
     fi
     rm -rf "$BENCH_LINUX_VIRTIOFS_WORK_DIR"
+}
+
+# Each boot gets a fresh image, including the second VM in a paired run.
+restore_benchmark_disk() {
+    if [[ -n ${KERNELET_DISK_TEMPLATE:-} ]]; then
+        gzip -dc "$KERNELET_DISK_TEMPLATE" > "${BENCHMARK_DISK_IMAGE:?}"
+    else
+        # A standalone raw fio run can also start without the Kernelet collector.
+        sh "$BENCHMARK_ROOT/fio/common/prepare_raw_disk.sh" > "${BENCHMARK_DISK_IMAGE:?}"
+    fi
 }
 
 # Run the specified benchmark with runtime configurations.
@@ -144,7 +162,9 @@ run_benchmark() {
     local runtime_configs_str="$3" # String with key=value pairs, one per line
 
     echo "Preparing libraries..."
-    if [[ "$single_system" != asterinas ]]; then prepare_libs; fi
+    if [[ "$single_system" != asterinas && -z "${BENCHMARK_LINUX_KERNEL:-}" ]]; then
+        prepare_libs
+    fi
 
     # Default values
     local smp_val=1
@@ -180,6 +200,10 @@ run_benchmark() {
      done <<< "$runtime_configs_str"
 
     # Prepare commands for Asterinas and Linux using arrays
+    if [[ -n ${KERNELET_DISK_TEMPLATE:-} ]]; then
+        # Match the Linux VM and Kernelet, both without a virtual IOMMU.
+        aster_scheme_cmd_part=""
+    fi
     local asterinas_cmd_arr=(make run_kernel "BENCHMARK=${benchmark}")
     # Add scheme part only if it's not empty and the platform is not TDX (OSDK doesn't support multiple SCHEME)
     [[ -n "$aster_scheme_cmd_part" && "$platform" != "tdx" ]] && asterinas_cmd_arr+=("$aster_scheme_cmd_part")
@@ -206,11 +230,20 @@ run_benchmark() {
         BENCH_LINUX_VIRTIOFS_WORK_DIR=$(mktemp -d -p /tmp asterinas-bench-linux-virtiofs-XXXXXX)
         # run_virtiofsd.sh uses vfs.sock under its work directory.
         BENCH_LINUX_VIRTIOFS_SOCKET="${BENCH_LINUX_VIRTIOFS_WORK_DIR}/vfs.sock"
-        trap cleanup_linux_virtiofs EXIT
+        trap cleanup_benchmark EXIT
         asterinas_cmd_arr+=(
             VIRTIOFS=on
             "VIRTIOFS_CACHE=${BENCH_VIRTIOFS_CACHE}"
         )
+    fi
+
+    local first_drive="file=${BENCHMARK_ROOT}/../../build/ext2.img"
+    if [[ -n ${KERNELET_DISK_TEMPLATE:-} || "$benchmark" == fio/raw_* ]]; then
+        BENCHMARK_DISK_DIR=$(mktemp -d /tmp/bench-disk.XXXXXXXX)
+        trap cleanup_benchmark EXIT
+        mount -t tmpfs -o size=2304m,noswap tmpfs "$BENCHMARK_DISK_DIR"
+        export BENCHMARK_DISK_IMAGE="$BENCHMARK_DISK_DIR/disk.img"
+        first_drive="file=$BENCHMARK_DISK_IMAGE,cache=writeback"
     fi
 
     local linux_cmd_arr=(
@@ -220,20 +253,20 @@ run_benchmark() {
         -m "${mem_val}"
         -machine q35,kernel-irqchip=split
         --enable-kvm
-        -kernel "${LINUX_KERNEL}"
+        -kernel "${BENCHMARK_LINUX_KERNEL:-$LINUX_KERNEL}"
         -initrd "${BENCHMARK_ROOT}/../../build/initramfs.cpio.gz"
-        -drive "if=none,format=raw,id=x0,file=${BENCHMARK_ROOT}/../../build/ext2.img"
+        -drive "if=none,format=raw,id=x0,$first_drive"
         -device "virtio-blk-pci,bus=pcie.0,addr=0x6,drive=x0,serial=vext2,disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,request-merging=off,backend_defaults=off,discard=off,write-zeroes=off,event_idx=off,indirect_desc=off,queue_reset=off"
         -drive "if=none,format=raw,id=nvme0n1,file=${BENCHMARK_ROOT}/../../build/nvme0n1.img"
         -device "nvme,drive=nvme0n1,serial=nvme0n1"
         -device "virtio-net-pci,netdev=net01,disable-legacy=on,disable-modern=off,csum=off,ctrl_guest_offloads=off,ctrl_mac_addr=off,ctrl_rx_extra=off,ctrl_rx=off,ctrl_vlan=off,ctrl_vq=off,event_idx=off,guest_announce=off,guest_csum=off,guest_ecn=off,guest_tso4=off,guest_tso6=off,guest_ufo=off,guest_uso4=off,guest_uso6=off,host_ecn=off,host_tso4=off,host_tso6=off,host_ufo=off,host_uso=off,indirect_desc=off,mrg_rxbuf=off,queue_reset=off"
-        -append "console=ttyS0 rdinit=/benchmark/common/bench_runner.sh ${benchmark} linux mitigations=off hugepages=0 transparent_hugepage=never quiet"
+        -append "console=ttyS0 panic=1 rdinit=/benchmark/common/bench_runner.sh ${benchmark} linux mitigations=off hugepages=0 transparent_hugepage=never quiet"
         -netdev "tap,id=net01,script=${BENCHMARK_ROOT}/../../../../tools/net/qemu-ifup.sh,downscript=${BENCHMARK_ROOT}/../../../../tools/net/qemu-ifdown.sh,vhost=on"
         -nographic
     )
     if [[ "$platform" != "tdx" ]]; then
         linux_cmd_arr+=(
-            -cpu Icelake-Server,-pcid,+x2apic
+            -cpu "${BENCHMARK_QEMU_CPU:-Icelake-Server,-pcid,+x2apic}"
         )
     else
         linux_cmd_arr+=(
@@ -259,6 +292,14 @@ run_benchmark() {
     # Run the benchmark depending on the mode
     case "${run_mode}" in
         "guest_only")
+            # Linux can leave a 1 GiB fio file on the shared 2 GiB image.
+            # Reformat before any standalone workload that writes to /ext2.
+            if [[ "$single_system" != linux && -n "$BENCHMARK_DISK_DIR" ]]; then
+                restore_benchmark_disk
+            elif [[ "$single_system" != linux ]] && grep -q '/ext2' "$BENCHMARK_ROOT/$benchmark/run.sh"; then
+                make -C test/initramfs data-disk-images
+                format_ext2_image
+            fi
             if [[ "$single_system" == asterinas ]]; then
                 "${asterinas_cmd_arr[@]}"
                 return
@@ -270,7 +311,12 @@ run_benchmark() {
             if [[ "$single_system" == linux ]]; then
                 make -C test/initramfs data-disk-images
             fi
-            prepare_fs "$benchmark"
+            if [[ -n "$BENCHMARK_DISK_DIR" ]]; then
+                restore_benchmark_disk
+                make initramfs BENCHMARK="$benchmark"
+            else
+                prepare_fs "$benchmark"
+            fi
             if [[ "$virtiofs" == "on" ]]; then
                 start_linux_virtiofsd
             fi
@@ -323,13 +369,17 @@ parse_results() {
     parser=$(yq -r '.result_extraction.parser // "text"' "$bench_result")
     direction=$(yq -r '.result_extraction.direction // empty' "$bench_result")
 
-    if [[ "$parser" == "fio_json" && "$unit" != "MB/s" ]]; then
-        echo "Error: The fio_json parser produces results in MB/s." >&2
-        return 1
+    local metric=bandwidth
+    if [[ "$parser" == "fio_json" ]]; then
+        metric=$(yq -r '.result_extraction.metric // "bandwidth"' "$bench_result")
+        case "$metric:$unit" in
+            bandwidth:MB/s|iops:IOPS|latency:µs) ;;
+            *) echo "Invalid fio metric or unit: $metric ($unit)" >&2; return 1 ;;
+        esac
     fi
 
     generate_template "$unit" "$legend"
-    parse_raw_results "$search_pattern" "$nth_occurrence" "$result_index" "$(extract_result_file "$bench_result")" "$parser" "$direction"
+    parse_raw_results "$search_pattern" "$nth_occurrence" "$result_index" "$(extract_result_file "$bench_result")" "$parser" "$direction" "$metric"
 }
 
 # Clean up temporary files

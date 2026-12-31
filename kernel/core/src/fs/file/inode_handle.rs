@@ -23,7 +23,10 @@ use crate::{
     prelude::*,
     process::signal::{PollHandle, Pollable},
     util::ioctl::RawIoctl,
-    vm::vmar::FileMmapRequest,
+    vm::{
+        page_cache::{ErrorObserver, Readahead},
+        vmar::FileMmapRequest,
+    },
 };
 
 pub(crate) struct InodeHandle {
@@ -32,6 +35,11 @@ pub(crate) struct InodeHandle {
     /// and `ioctl` will be provided by the per-open file object instead of `path`.
     open_file: Option<Box<dyn PerOpenFileOps>>,
     offset: Mutex<usize>,
+    /// Observer of this inode's data-cache writeback errors.
+    inode_wb_error_observer: SpinLock<Option<ErrorObserver>>,
+    /// Observer of the mounted filesystem's aggregated writeback errors.
+    fs_wb_error_observer: Option<SpinLock<ErrorObserver>>,
+    readahead: Readahead,
     /// Path and common states of the handle.
     //
     // This field is placed last so that its `Path` keeps the corresponding filesystem alive
@@ -87,15 +95,54 @@ impl InodeHandle {
                 .transpose()?
         };
 
+        let (inode_wb_error_observer, fs_wb_error_observer) =
+            if !status_flags.contains(StatusFlags::O_PATH) {
+                let inode_observer = inode
+                    .writeback_error_record()
+                    .map(|local_error_record| local_error_record.sample());
+                let fs_observer = path
+                    .fs()
+                    .error_record()
+                    .map(|fs_error_record| SpinLock::new(fs_error_record.sample()));
+                (inode_observer, fs_observer)
+            } else {
+                (None, None)
+            };
+
         Ok(Self {
             open_file,
             offset: Mutex::new(0),
+            inode_wb_error_observer: SpinLock::new(inode_wb_error_observer),
+            fs_wb_error_observer,
+            readahead: Readahead::default(),
             common: FileCommon::new(path, access_mode, status_flags),
         })
     }
 
     pub(crate) fn path(&self) -> &Path {
         self.common.path()
+    }
+
+    /// Syncs this file's filesystem.
+    ///
+    /// Historical errors are consumed even if the current sync fails;
+    /// the current operation's error takes precedence.
+    pub(crate) fn sync_fs(&self) -> Result<()> {
+        if self.status_flags().contains(StatusFlags::O_PATH) {
+            return Err(errno!(EBADF, "the file is opened as a path"));
+        }
+
+        let fs = self.path().fs();
+        let result = fs.sync();
+        let history = if let Some(observer) = &self.fs_wb_error_observer {
+            // A filesystem's error record remains available for its entire lifetime.
+            fs.error_record()
+                .unwrap()
+                .check_and_update(&mut observer.lock())
+        } else {
+            Ok(())
+        };
+        result.and(history)
     }
 
     pub(crate) fn access_mode(&self) -> AccessMode {
@@ -271,6 +318,37 @@ impl InodeHandle {
 
         Ok((open_file.as_ref() as &dyn Any).downcast_ref::<T>())
     }
+
+    /// Returns the readahead state eligible for this buffered read.
+    fn readahead_for_read(
+        &self,
+        writer: &VmWriter,
+        status_flags: StatusFlags,
+    ) -> Option<&Readahead> {
+        if !writer.has_avail() || status_flags.contains(StatusFlags::O_DIRECT) {
+            return None;
+        }
+
+        let readahead = self.readahead()?;
+        let inode = self.path().inode();
+        (inode.type_().is_regular_file() && inode.page_cache().is_some()).then_some(readahead)
+    }
+
+    fn read_at_impl(
+        &self,
+        file_ops: &dyn FileOps,
+        offset: usize,
+        writer: &mut VmWriter,
+        status_flags: StatusFlags,
+    ) -> Result<usize> {
+        let Some(readahead) = self.readahead_for_read(writer, status_flags) else {
+            return file_ops.read_at(offset, writer, status_flags);
+        };
+
+        let len = file_ops.read_at_ahead(offset, writer, status_flags, readahead)?;
+        readahead.finish_read(offset, len);
+        Ok(len)
+    }
 }
 
 impl Pollable for InodeHandle {
@@ -302,10 +380,8 @@ impl FileLike for InodeHandle {
         }
 
         let mut offset = self.offset.lock();
-
-        let len = file_ops.read_at(*offset, writer, status_flags)?;
+        let len = self.read_at_impl(file_ops, *offset, writer, status_flags)?;
         *offset += len;
-
         Ok(len)
     }
 
@@ -326,15 +402,28 @@ impl FileLike for InodeHandle {
 
         let mut offset = self.offset.lock();
 
+        if offset
+            .checked_add(reader.remain())
+            .is_none_or(|end| end > isize::MAX as usize)
+        {
+            return Err(errno!(
+                EINVAL,
+                "the write range exceeds the signed file offset limit"
+            ));
+        }
+
+        let mut write_offset = *offset;
         // FIXME: How can we deal with the `O_APPEND` flag if `open_file` is set?
         if status_flags.contains(StatusFlags::O_APPEND) && self.open_file.is_none() {
             // FIXME: `O_APPEND` should ensure that new content is appended even if another process
             // is writing to the file concurrently.
-            *offset = self.path().size();
+            write_offset = self.path().size();
         }
 
-        let len = file_ops.write_at(*offset, reader, status_flags)?;
-        *offset += len;
+        let len = file_ops.write_at(write_offset, reader, status_flags)?;
+        if len > 0 {
+            *offset = write_offset + len;
+        }
 
         Ok(len)
     }
@@ -347,7 +436,7 @@ impl FileLike for InodeHandle {
 
         let status_flags = self.status_flags();
 
-        file_ops.read_at(offset, writer, status_flags)
+        self.read_at_impl(file_ops, offset, writer, status_flags)
     }
 
     fn write_at(&self, mut offset: usize, reader: &mut VmReader) -> Result<usize> {
@@ -401,6 +490,13 @@ impl FileLike for InodeHandle {
         } else {
             Err(errno!(ENODEV, "the file is not mappable"))
         }
+    }
+
+    fn readahead(&self) -> Option<&Readahead> {
+        self.open_file
+            .as_ref()
+            .is_none_or(|open_file| open_file.supports_readahead())
+            .then_some(&self.readahead)
     }
 
     fn resize(&self, new_size: usize) -> Result<()> {
@@ -524,11 +620,29 @@ impl FileLike for InodeHandle {
             return Err(errno!(EBADF, "the file is opened as a path"));
         }
 
-        if let Some(ref open_file) = self.open_file {
-            return open_file.sync(mode);
-        }
+        let result = if let Some(ref open_file) = self.open_file {
+            open_file.sync(mode)
+        } else {
+            self.path().sync(mode)
+        };
 
-        self.path().sync(mode)
+        // Check even after a direct failure, so the same completed writeback
+        // is not reported again by the next fsync on this description.
+        let local_error_record = self.path().inode().writeback_error_record();
+        let history = if let Some(local_error_record) = local_error_record {
+            let mut observer = self.inode_wb_error_observer.lock();
+            // Overlayfs may expose its upper record only after copy-up.
+            // Start observing it once, preserving the cursor on subsequent syncs.
+            // TODO: Preserve error observation for opens that predate copy-up for overlayfs.
+            // Currently sampling here can skip an upper writeback error already observed
+            // by another open.
+            let observer = observer.get_or_insert_with(|| local_error_record.sample());
+            local_error_record.check_and_update(observer)
+        } else {
+            Ok(())
+        };
+
+        result.and(history)
     }
 }
 
@@ -615,6 +729,11 @@ pub trait PerOpenFileOps: Pollable + FileOps + Any + Send + Sync + 'static {
     /// Implementations that support synchronization must override this method.
     fn sync(&self, _mode: SyncMode) -> Result<()> {
         Err(errno!(EINVAL, "the file does not support synchronization"))
+    }
+
+    /// Returns whether this opened file supports generic page-cache readahead.
+    fn supports_readahead(&self) -> bool {
+        false
     }
 }
 

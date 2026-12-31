@@ -1,0 +1,15 @@
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -2263,7 +2263,6 @@
+ #define alloc_tag_restore(_tag, _old)		do {} while (0)
+ #endif
+ 
+-#endif
+ /* Avoids recursive inclusion hell */
+ #ifdef CONFIG_SCHED_MM_CID
+ void sched_mm_cid_before_execve(struct task_struct *t);
+@@ -2290,3 +2289,4 @@
+ }
+ #endif
+ 
++#endif

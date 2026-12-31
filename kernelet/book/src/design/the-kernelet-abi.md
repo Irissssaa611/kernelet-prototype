@@ -1,11 +1,11 @@
 # The kernelet ABI
 
-The previous chapter was the view from above the framework: a kernel that allocates frames, maps pages and enters user mode. This chapter is the view from below: what is in the image file that the holder registered, and how the code in it talks to the host. Nothing in it runs yet; it is the shape that the next chapters fill in.
+[The first kernel we will run](../introduction/the-first-kernel-we-will-run.md) shows the view from above the framework: a kernel that allocates frames, maps pages and enters user mode. This chapter is the view from below: what is in the image file that the holder registered, and how the code in it talks to the host. Nothing in it runs yet; it is the shape that the next chapters fill in.
 
 A kernelet image is two layers of code compiled into one file, held together by a third thing, an interface.
 
-1. **The kernel proper**, the hundred-line kernel of the last chapter: safe Rust, never edited.
-2. **vOSTD**, a Rust crate whose library name is `ostd`, so that the kernel proper's `use ostd::...` lines resolve to it. It offers every type and function the kernel proper uses, with the same names and signatures as the real OSTD. It is in `vostd/`.
+1. **The kernel proper**, the hundred-line example kernel: safe Rust, never edited.
+2. **vOSTD**, the Rust framework in `vostd/`. The teaching kernel imports it through `poc/kernels/ostd/lib.rs`, which re-exports its API as `ostd` and registers the OSDK frame and heap allocators.
 3. **The image ABI** (an *application binary interface* is the exact layout of what two separately compiled pieces of code pass each other), a few C-layout structures that both vOSTD and the endovisor know: what the host tells the kernelet at start, which functions the kernelet may call, and which functions the host may call. It is in `vostd/src/abi.rs` on the Rust side and `endovisor/kernelet.h` on the C side, and the two must agree byte for byte.
 
 The first two are the image's contents; the third is this chapter's subject.
@@ -31,18 +31,29 @@ The image ABI has three structures. Here they are, trimmed to what this chapter 
 #[repr(C)]
 pub struct BootArgs {
     pub abi_version: u64,
-    pub grant_pages_ptr: u64,    // pointer to sorted host physical page addresses
-    pub grant_len: u64,          // total bytes in the grant
-    pub linear_map_base: u64,    // where Linux maps all of physical memory
+    pub grant_base: u64,         // first sandbox address, also the metadata array
+    pub grant_initial_bytes: u64, // initially backed bytes, including the metadata array
+    pub vmemmap_base: u64,       // base of Linux's page descriptor array
+    pub sizeof_struct_page: u64, // bytes per Linux page descriptor
+    pub linear_map_base: u64,    // base of Linux's direct map
     pub nr_vcpus: u64,           // how many virtual CPUs the sandbox has
-    // ... how to find the virtual CPU record, and the floating-point area's size
+    pub gs_vrec: u64,           // GS displacement of the local record pointer
+    pub fpu_area_size: u64,
+    pub fpu_mask: u64,           // zero selects the legacy format
+    pub mxcsr_mask: u32,
+    pub fxsave_leak: u32,        // AMD x87 pointer workaround
     pub tsc_khz: u64,            // the cycle counter's frequency
     // ... command line and other host information
+    pub leaf_mask: u64,          // initial flags for a user leaf
     pub initramfs_ptr: u64,      // immutable snapshot in this instance
     pub initramfs_len: u64,
     pub realtime_ns: u64,        // Unix time at the paired TSC sample
     pub realtime_tsc: u64,
     pub rng_seed: [u8; 32],
+    pub grant_max_bytes: u64,    // bytes reserved at grant_base
+    pub balloon_shared: u64,     // address of this instance's shared record
+    pub pte_pfn_mask: u64,       // PFN bits in a page-table entry
+    pub typed_io_irq_lines: u64,  // address of the pending device lines
 }
 
 /// The host functions the kernelet may call. Its only way out.
@@ -50,22 +61,25 @@ pub struct BootArgs {
 pub struct Services {
     pub abi_version: u64,
     pub log_write: unsafe extern "C" fn(ptr: *const u8, len: u64),
-    // ... console_write, added later in the table
-    pub mem_alloc: unsafe extern "C" fn(size: u64, align: u64) -> *mut u8,
-    pub mem_free: unsafe extern "C" fn(ptr: *mut u8, size: u64, align: u64),
-    pub user_run: unsafe extern "C" fn(ctx: *mut RawUserContext) -> u64,
+    pub user_run: unsafe extern "C" fn() -> !,
     pub vm_create: unsafe extern "C" fn() -> i64,
     // ... vm_destroy, vm_activate
-    pub vm_map: unsafe extern "C" fn(space: u64, va: u64, paddr: u64, prot: u32) -> i64,
-    // ... vm_unmap, vm_protect, vm_flush, vm_wait, vm_wake
+    pub vm_alloc_page_tables: unsafe extern "C" fn(space: u64, va: u64, test_sleep: u64) -> i64,
+    pub vm_free_empty_page_tables: unsafe extern "C" fn(space: u64, start: u64, end: u64) -> i64,
+    // ... vm_flush, vm_wait, vm_wake
     pub kstack_alloc: unsafe extern "C" fn() -> u64,
     pub kstack_free: unsafe extern "C" fn(base: u64),
     pub vcpu_boot: unsafe extern "C" fn(id: u64),
     pub vcpu_kick: unsafe extern "C" fn(id: u64),
     pub vcpu_idle: unsafe extern "C" fn(deadline_ns: u64),
-    pub vcpu_yield: unsafe extern "C" fn(),
-    // ... vcpu_on_spin, fpu_save, fpu_load
+    // ... vcpu_on_spin
     pub stop: unsafe extern "C" fn(code: u64) -> !,
+    // ... console_write, console_read_byte
+    pub slice_yield: unsafe extern "C" fn(u64),
+    pub(crate) tls_base: unsafe extern "C" fn() -> u64,
+    pub(crate) mem_assign: unsafe extern "C" fn(*const MemoryRange, usize) -> i64,
+    pub(crate) mem_reclaim: unsafe extern "C" fn() -> i64,
+    pub(crate) typed_io: unsafe extern "C" fn(op: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64,
 }
 
 /// The kernelet functions the host may call.
@@ -77,112 +91,254 @@ pub struct EntryTable {
     pub virq_entry: unsafe extern "C" fn(),
     pub max_vcpus: u32,
     pub boot_requirements: u32,
+    pub cpu_local_start: *const u8,
+    pub cpu_local_end: *const u8,
 }
 ```
 
 vOSTD is the only crate in the image that can reach the service table, which it keeps private, so only vOSTD can call a service.
 
-Two rules shape every service. Arguments are integers or pointers into the kernelet's own memory: a space number, a virtual address, a physical address, a buffer to log. The one exception is `mem_free`, whose pointer is into host memory that `mem_alloc` returned, below; the endovisor checks it against a table of the blocks it handed out, kept where the kernelet cannot reach, reads the block's number below the pointer with a read that tolerates a fault, and refuses what it does not recognize (a stale pointer to a block that was freed and handed out again at the same address is the one case it cannot tell apart). And the host writes into the kernelet only through the two pointers vOSTD hands it for that purpose, the user context that `user_run` is given and the area that `fpu_save` is given, and keeps no other. Both keep a buggy vOSTD from steering the endovisor into writing wherever the kernelet says.
+Service arguments include space numbers, addresses, lengths and pointers to buffers. For example, `vm_alloc_page_tables` takes a space ID, a virtual address and a test flag that is zero in normal use. Linux supplies missing tables and vOSTD [installs the leaf](tenant-memory-on-linux-page-tables.md#the-four-edits).
+
+`user_run` is a jump target. The guest supplies the context in RDI, a continuation address in RSI and a 16-byte aligned stack pointer. The endovisor jumps to the continuation with the original stack pointer, the callee-saved registers restored and a [return reason](into-user-mode-and-back.md) in RAX. The other caller-saved registers may change. A normal C call to this entry is invalid.
+
+The `user_run` service updates the user context.
+vOSTD must keep that buffer valid and writable for the duration of the call.
 
 vOSTD defines the entry table under the symbol `kernelet_entry_table`; the final linker records its address in ELF's `e_entry` field:
 
 *Simplified from `vostd/src/abi.rs`: `kernelet_entry_table`.*
 
 ```rust
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static kernelet_entry_table: EntryTable = EntryTable {
-    abi_version: KLET_ABI_VERSION,
+    abi_version: KLET_VERSION,
     kernelet_entry: crate::kernelet_entry,
     vcpu_entry: crate::vcpu_entry,
     virq_entry: crate::vcpu::klet_virq_entry,
     max_vcpus: crate::cpu::MAX_CPUS as u32,
-    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
+    cpu_local_start: core::ptr::addr_of!(crate::cpu::local::__cpu_local_start),
+    cpu_local_end: core::ptr::addr_of!(crate::cpu::local::__cpu_local_end),
+    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT
+        | KLET_BOOT_FLUSH_CURRENT | KLET_BOOT_IRQ_STACK | KLET_BOOT_DEFER_TLS
+        | KLET_BOOT_NO_PKU | KLET_BOOT_SYSCALL_FRAME | KLET_BOOT_FIXED_GRANT
+        | KLET_BOOT_DIRECT_FPU | KLET_BOOT_BALLOON | KLET_BOOT_NO_VMA
+        | KLET_BOOT_KERNEL_PAGE_FAULT | KLET_BOOT_TYPED_IO
+        | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
 
-The endovisor checks `abi_version` at registration and reports `EPROTO` on a mismatch.
+The image ABI and the [endovisor UAPI](the-endovisor-uapi.md#klet_get_api_version) share `KLET_VERSION`.
+The endovisor defines it in `endovisor/uapi/endovisor.h`, and vOSTD and `runkl-sandbox` read it at build time.
+During prototyping the version stays at `0` even when either interface changes incompatibly.
+Two builds reporting `0` can disagree on table layouts or field meanings.
+After either interface changes, rebuild the endovisor, host tools and kernelet images from the same revision.
+The first stable version will be `1`. After that, only incompatible changes to either interface will increment the shared version.
+
+The `slice_yield` service takes the identifier from the [virtual CPU record](tasks-and-virtual-cpus.md#the-virtual-cpu-record).
+A matching call ends the current grant and can schedule the carrier on its Linux stack.
+A stale identifier has no effect. The service and record layout are part of every build, even when `slice_extension=0`.
+
+At registration the endovisor checks `abi_version` before requiring the full entry table.
+A version mismatch returns `EPROTO` even if the table is shorter than expected.
+The entire 56-byte table must lie in the file-backed part of the writable segment.
+Registration returns `ENOEXEC` if any part of the table lies in the zero-filled tail, even when relocations would initialize it.
 Registration fails with `ENOEXEC` if `max_vcpus` is zero or `boot_requirements` contains unknown bits.
 All vOSTD images set bit 1, `KLET_BOOT_FOUR_LEVEL_PT`, because their guest page walker uses four levels.
+They set bit 3, `KLET_BOOT_FLUSH_CURRENT`, to require [flushing the active space](tenant-memory-on-linux-page-tables.md) through `vm_flush`.
+Bit 4, `KLET_BOOT_IRQ_STACK`, is mandatory. The host rejects images that assume the old fixed task stack size with `ENOEXEC`.
+Before guest entry the host initializes three immutable fields in each vCPU record.
+`task_stack_size` gives the size in bytes of every successful `kstack_alloc` allocation.
+The interval from `irq_stack_top - irq_stack_size` up to but excluding `irq_stack_top` belongs to that vCPU until teardown.
+The guest may restart at the top of this stack only after abandoning the bootstrap context and while no IRQ frames are live there.
+Bit 5, `KLET_BOOT_DEFER_TLS`, indicates support for the appended `tls_base` service and the `tls_live` and `tls_gs` fields in the vCPU record.
+When `tls_live` is set, the guest must import both bases before changing either one or switching tasks.
+With virtual interrupts masked, `tls_base()` returns FS and places GS from the same snapshot in `tls_gs`.
+After importing both, the guest clears `tls_live`.
+An older guest continues to receive a full snapshot.
+
+Bit 6, `KLET_BOOT_NO_PKU`, requires the host to disable user protection keys.
+A user thread can change access permissions with `WRPKRU` without making a syscall.
+The guest context has no field for these permissions, so the endovisor refuses to load when Linux enables them.
+Older endovisors reject the unknown bit at image registration.
+
+Registration also requires the following seven bits.
+If any is missing, registration returns `ENOEXEC`.
+
+- Bit 7, `KLET_BOOT_SYSCALL_FRAME`, selects the syscall frame layout.
+- Bit 8, `KLET_BOOT_FIXED_GRANT`, identifies the [slot layout](#the-grant-and-the-direct-map).
+- Bit 14, `KLET_BOOT_DIRECT_FPU`, indicates that vOSTD saves and restores tenant FPU state directly.
+- Bit 15, `KLET_BOOT_BALLOON`, requires the additional boot fields and [memory services](#resizing-the-grant).
+- Bit 16, `KLET_BOOT_NO_VMA`, selects [tenant address spaces without VMAs](tenant-memory-on-linux-page-tables.md) and the page-table services.
+- Bit 18, `KLET_BOOT_KERNEL_PAGE_FAULT`, requires the service layout without a copy operation and [synchronous fault delivery](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant) through `virq_entry` when there is room for the handler. The loader applies the [SMAP alternatives and records copy recovery addresses](the-endovisor-uapi.md#the-image-format-and-its-requirements) before sharing code.
+- Bit 19, `KLET_BOOT_TYPED_IO`, selects the service layout with `typed_io` at byte offset 192.
+  Bit 2 is retired.
+  Older images and hosts reject the incompatible layout at registration.
+
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.
 If any check fails, exec reports `EOPNOTSUPP`.
 
+The last two entry fields delimit a half-open interval in the writable, file-backed load segment.
+Both fields require relative relocations.
+The template starts on a page boundary and spans at most 1 MiB.
+The four bytes at `cpu_local_end` encode its alignment as a little-endian power of two from 1 through 4096.
+Relocations may update pointers inside the template.
+Registration returns `ENOEXEC` for invalid bounds, invalid alignment or a relocation that would overwrite any of those four bytes.
+
+Each carrier gets an aligned copy of the relocated bytes immediately after its [virtual CPU record](tasks-and-virtual-cpus.md#the-virtual-cpu-record).
+The endovisor publishes the record pointer at the kernel GS displacement in `gs_vrec` before guest execution.
+The displacement belongs to the running host build.
+
 ## The grant and the direct map
 
-The holder requests a **grant** of RAM with `memory_initial`. The endovisor rounds the request up to a multiple of 2 MiB and accepts grants through 4 GiB. On the first carrier's arrival it charges the sandbox's control group and obtains zeroed pages from Linux. It prefers adjacent pages and accepts smaller runs when the host is fragmented. Image ABI 9 supplies a pointer to a sorted array containing the physical address of every granted page. The endovisor retains the array for the lifetime of the instance and checks membership before inserting a frame into a tenant's address space.
-
-*Simplified from `endovisor/sandbox.c`: `klet_sandbox_start`.*
-
-```c
-int klet_sandbox_start(struct klet_inst *inst)
-{
-    /* Sample the clock and prepare private image memory and grant pages. */
-    int err = klet_alloc_instance_memory(inst);
-    if (err)
-        return err;
-
-    inst->boot.abi_version = KLET_ABI_VERSION;
-    inst->boot.grant_pages_ptr = (unsigned long)inst->grant_pages;
-    inst->boot.grant_len = inst->memory_initial;
-    inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
-    /* Publish the remaining boot fields before entering the image. */
-    return 0;
-}
-```
+The holder sets the startup size of the **grant** with `memory_initial` and its maximum size with `memory_max`. The endovisor rounds both up to multiples of 2 MiB and accepts a maximum of 4 GiB. Linux charges the zeroed pages to the sandbox's control group, including pages added after startup.
 
 <div class="background">
 
-**Linux: the direct map.** Linux maps *all* of physical memory, in order, into one region of the kernel's address space, called the direct map or linear map. Turning a physical address into a pointer the kernel can dereference is therefore one addition: `__va(paddr)` is `paddr + base`. `kmalloc` and the page allocator hand out direct-map memory, so for them a kernel pointer and a physical address are two names for the same bytes; `vmalloc`, from which the endovisor takes kernelet stacks, is the exception, because it maps scattered pages into a separate region. The line `__va(0)` above is simply the base.
+**Linux: two mappings of RAM.** In the x86-64 direct map, adding `__va(0)` to a host physical address gives the kernel address of that byte of RAM. Linux can also use `vmap()` to map a list of pages in order at consecutive kernel virtual addresses. The same bytes are accessible through both mappings, even when the host pages are scattered.
 
 </div>
 
-vOSTD tracks references and allocation for each 4 KiB frame in the grant.
-A bitmap tracks free pages and records the first nonempty word. To allocate a segment, the allocator also verifies that the candidate pages are adjacent in host physical memory. The peak count records how many grant frames were simultaneously in use.
+The endovisor reserves the maximum range in Linux's kernel virtual address space and prepares the page tables for that range. Its first address becomes the sandbox's first **physical** address, `grant_base`. vOSTD calls an address in this range a `Paddr`. To copy the example program with `segment.write_bytes(0, program)`, it uses the segment's `Paddr` directly. Two consecutive mapped sandbox pages form a contiguous buffer even if their **host** physical addresses (`HostPaddr`) are far apart.
 
-And the translation from a frame's physical address to something the kernelet can read and write is the same one addition Linux uses, with the base the boot arguments supplied:
+<div class="background">
+
+**Linux: page descriptors.** A page frame number (PFN) is a host physical address divided by the page size, rounded down. With `CONFIG_SPARSEMEM_VMEMMAP`, Linux keeps a virtual array of page descriptors called `vmemmap`. Indexing it by PFN locates the page's `struct page`. The descriptor describes the page and occupies separate memory from its contents.
+
+</div>
+
+*Unchanged from `endovisor/sandbox.c`: part of `klet_sandbox_start`.*
+
+```c
+	inst->boot.abi_version = KLET_VERSION;
+	inst->boot.grant_base = (unsigned long)inst->grant_meta;
+	inst->boot.grant_initial_bytes = inst->memory_initial;
+	inst->boot.grant_max_bytes = inst->memory_max;
+	inst->boot.balloon_shared = (unsigned long)&inst->balloon;
+	inst->boot.vmemmap_base = (unsigned long)vmemmap;
+	inst->boot.sizeof_struct_page = sizeof(struct page);
+	inst->boot.linear_map_base = (u64)(unsigned long)__va(0);
+```
+
+The grant starts with one 64-byte `MetaSlot` for **every** 4 KiB page up to the rounded maximum, including pages without backing and those occupied by the array itself. If `memory_initial` and `memory_max` are both 2 MiB, the 512 slots occupy 32 KiB. The allocator receives pages 8 through 511 at boot. Page 8 begins at `grant_base + 32 KiB`, and its slot begins at `grant_base + 8 × 64`.
+
+*Unchanged from `endovisor/kernelet.h`: `klet_meta_slot`.*
+
+```c
+struct klet_meta_slot {
+	u8 storage[40];
+	u32 ref_count;
+	u8 vostd[12];
+	struct page *page;
+};
+```
+
+The endovisor sets each backed slot's last word to the Linux page descriptor. It stores a pointer back to the slot in a word reserved for the page owner, `__folio_index` at offset 32 on the project's Linux 6.16 build. The endovisor checks that offset at compile time. The links stay fixed while a frame is live. An unbacked slot has a null page pointer. vOSTD uses the first 56 bytes for frame metadata, including the reference count. A `Frame` points to its slot.
+
+The endovisor keeps a private array of pointers to the Linux page descriptors outside the grant. It allocates pages in batches, falling back to smaller batches when necessary, and splits each run into individually owned pages. If allocation or mapping fails, it returns all pages acquired so far. It publishes the grant only once the mapping and both links for every initial page are ready.
+
+For a [tenant mapping](tenant-memory-on-linux-page-tables.md#the-four-edits), vOSTD subtracts `vmemmap_base` from the descriptor address and divides by `sizeof_struct_page` to obtain the host PFN. vOSTD accesses the page tables through Linux's direct map using a `HostPaddr`. [User copies](what-vostd-adds-on-top.md#copying-to-and-from-the-tenant) use the active user virtual address. The two conversions in vOSTD make the distinction explicit.
 
 *Unchanged from `vostd/src/mm/mod.rs`: `paddr_to_vaddr`.*
 
 ```rust
-pub(crate) fn paddr_to_vaddr(paddr: Paddr) -> usize {
-    crate::abi::linear_map_base() + paddr
+pub(crate) fn paddr_to_vaddr(paddr: Paddr) -> Vaddr {
+    paddr
 }
 ```
 
-This is how the hundred-line kernel's `segment.write_bytes(0, program)` lands in RAM: vOSTD adds the base to the segment's physical address and copies there. No page table is touched, because Linux mapped that memory before the kernelet existed.
+*Unchanged from `vostd/src/mm/mod.rs`: `host_paddr_to_vaddr`.*
+
+```rust
+pub(crate) fn host_paddr_to_vaddr(paddr: HostPaddr) -> Vaddr {
+    crate::abi::linear_map_base() + paddr.0
+}
+```
+
+## Frames and the heap
+
+At boot, `vostd/src/mm/frame/meta.rs` initializes the backed data pages' reference counts and passes only their address range to the registered frame allocator.
+The OSDK buddy allocator keeps free blocks whose sizes are powers of two.
+It can split a block in half to satisfy a request.
+Two free blocks of the same size can merge if they are the two halves of a single aligned block.
+
+Each virtual CPU caches runs of one to four pages and has a local buddy pool.
+The local pools exchange blocks with a shared buddy pool.
+If a cache refill fails, the allocator tries to allocate just the requested run.
+
+The last free pages may be in an idle virtual CPU's cache.
+If allocation fails, the caller locks all local allocators in virtual CPU order and tries the request on each one.
+For example, a peer might have exactly three pages cached as a single run.
+That run can satisfy a three-page request even when the buddy pools have no aligned four-page block to split.
+
+If no local allocator succeeds, the caller returns all cached runs and local free blocks to the shared pool.
+This lets free buddies from different pools merge.
+The caller retries the original request before releasing the local locks.
+If it still fails, vOSTD tries to grow the grant.
+Another vCPU may take the newly mapped pages before the caller retries.
+The caller requests another aligned run only when the previous transfer supplied a full aligned run.
+If no aligned run is available, it falls back to pulling the largest unbacked ranges; after either a partial aligned transfer or the fallback, it retries once before reporting `Error::NoMemory`.
+
+The registered OSDK heap allocator uses these same frames for Rust objects such as `Vec`, `Box` and `Arc`.
+A slab divides a frame into equal-sized slots for small allocations.
+Larger allocations use whole pages.
+Freeing a frame returns it to the allocator.
+Linux can request these free pages under memory pressure.
+
+vOSTD folds per-vCPU usage deltas into atomic current and peak page counts.
+It counts a page as allocated while a caller, including the heap allocator, holds it.
+Refilling a frame cache or moving free blocks between pools leaves both counts unchanged.
+
+## Resizing the grant
+
+The balloon owns sandbox addresses without backing.
+It groups ranges by the largest aligned power-of-two run each can supply and keeps the lists in the permanently mapped slots.
+vOSTD asks for more pages when the allocator runs low.
+Only the host initiates reclaim.
+`mem_assign` accepts 1 to 32 disjoint ranges (possibly unsorted) covering up to 16,384 data pages (64 MiB) per call.
+`mem_reclaim` reads one of two shared slots per call; each slot accepts 0 to 512 non-overlapping ranges in ascending order covering up to 8,192 data pages (32 MiB), pipelined across up to two slots for up to 16,384 data pages (64 MiB) per reclaim wave.
+Each range holds a page-aligned sandbox address and a page count.
+Neither service sleeps.
+
+**Growth.** `mem_assign(ranges, nr)` borrows the array for the call.
+The endovisor processes ranges in array order, mapping each from high to low addresses.
+It stops at the first failure and returns the number of pages mapped, or a negative error if none succeeded.
+This order lets vOSTD identify the mapped pages from the count alone.
+It gives those pages to the buddy allocator and returns the rest to the balloon.
+
+<div class="background">
+
+**Linux: shrinkers.** Under memory pressure, Linux calls a registered shrinker's `count_objects()` to estimate how much memory it can reclaim.
+It then gives `scan_objects()` a budget.
+Linux tracks [scan progress and the number of objects freed separately](https://elixir.bootlin.com/linux/v6.12/source/mm/shrinker.c#L435).
+Whenever at least one sandbox accepts a request, `scan_objects()` records the requested pages in `sc->nr_scanned`.
+For blocking callers outside the target sandbox, the endovisor shares a 500 ms killable wait across the requested sandboxes for each reclaim wave to finish and returns the exact pages freed by each completed wave (zero if the wait times out or is killed); otherwise it returns zero on submission.
+
+</div>
+
+**Reclaim.** The endovisor posts a page budget in the shared record and raises virtual interrupt 4 on an online carrier.
+vOSTD pipelines up to two shared slots per reclaim wave.
+For each slot it collects multiple free blocks (up to 512 ranges and 8,192 pages, bounded by the remaining wave budget and `free_pages - low`) and claims their slots.
+After collecting the batch, it flushes per-vCPU free deltas once and atomically deducts the batch; if `free_pages` would drop below the low watermark, it pops trailing ranges back to the allocator until the reserve is met.
+It sorts and coalesces the accepted ranges in place, marks `KLET_SLOT_LAST` on the final slot, and calls `mem_reclaim()`.
+An empty (`nr_ranges == 0`) submission resets the slot to `KLET_SLOT_EMPTY` and closes the wave without queuing worker work.
+If validation or sealing of a busy slot fails, the endovisor marks the slot `KLET_SLOT_FAILED`, closes the wave, and returns `-EINVAL`; vOSTD returns those ranges via `abort_slot()` and resets the slot to `KLET_SLOT_EMPTY` with a compare-and-exchange so it never overwrites a live `KLET_SLOT_SUBMITTED` or `KLET_SLOT_DONE` slot.
+On success the endovisor seals the pages, marks the slot `KLET_SLOT_SUBMITTED`, queues the job, and returns zero.
+Its single-threaded worker merges disjoint ranges from all pending slot jobs into one kernel TLB flush before clearing links, releasing backing pages in batches, and publishing `KLET_SLOT_DONE` per slot.
+Only then can vOSTD reuse those addresses.
 
 ## Three small services
 
-Three of the services need no more than a sentence each, and the hundred-line kernel uses all three.
-
-**The heap.** Rust's `Vec`, `Box` and `Arc` need a heap. vOSTD's is the host's: a global allocator that forwards each allocation to the services `mem_alloc` and `mem_free`, which the endovisor implements with Linux's `kvmalloc` and `kvfree`.
-
-*Simplified from `vostd/src/mm/heap.rs`: `HostHeap`.*
-
-```rust
-struct HostHeap;
-
-unsafe impl GlobalAlloc for HostHeap {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        (svc().mem_alloc)(layout.size() as u64, layout.align() as u64)
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        (svc().mem_free)(ptr, layout.size() as u64, layout.align() as u64)
-    }
-}
-
-#[global_allocator]
-static HEAP: HostHeap = HostHeap;
-```
-
 **The console and the log.** `console_write` sends the bytes supplied by the kernel's `println!` and the guest TTY to the configured console file.
 Consecutive writes can form a single line.
-For input, a host write to the sandbox descriptor queues bytes and raises `KLET_VIRQ_CONSOLE` (bit 3) on vCPU 0. Image ABI 9 supplies `console_read_byte()`, which returns the next byte or `-EAGAIN` when the queue is empty. Asterinas drains the queue in a guest thread and feeds its serial TTY line discipline.
+For input, a host write to the sandbox descriptor queues bytes and raises `KLET_VIRQ_CONSOLE` (bit 3) on vCPU 0. `console_read_byte()` returns the next byte or `-EAGAIN` when the queue is empty. Asterinas drains the queue in a guest thread and feeds its serial TTY line discipline.
 vOSTD sends diagnostic records, including panic messages, to `log_write`, which adds a newline to each log record.
 The endovisor queues both streams for a host worker so that a call made under a guest spin lock can return without blocking on the destination.
 When the holder omits an output file, the endovisor uses Linux's kernel log for that stream.
 
-**Temporary guest agent channels.** Image ABI 9 images built against the extended service table set bit 2 in their boot requirements. Older hosts reject the image before invoking it. The extension supplies `agent_xfer(channel, send, buf, size)`. The endovisor connects channel 0 to the runtime's control stream and channel 1 to its stdio stream. The call transfers up to 4096 bytes and returns the number transferred. A receive returns zero at EOF. Either direction can return `-EAGAIN`, and an unconfigured channel returns `-ENODEV`. Asterinas checks that the caller is PID 1 each time it opens, reads, or writes its guest device. The separate control stream lets PID 1 service keepalive and signal requests while workload output is blocked. The temporary guest devices support nonblocking transfers and report `POLLERR` for polling. A guest-local control ioctl lets PID 1 distinguish a child that committed exec from a child that died before exec. Asterinas answers that query without a new endovisor service.
+**TypedIO.** The `typed_io` service dispatches operations for attached devices, including [Vsock](../typedio/vsock.md) and [Block](../typedio/block.md).
+The service table is independent of the runtime's framing and process supervision protocol.
 
 **Power-off.** `poweroff` is the service `stop`, which never returns. The endovisor ends the sandbox with it, never the host.
 
@@ -194,19 +350,20 @@ The endovisor enters the image at `kernelet_entry` with the two tables. vOSTD re
 
 ```rust
 pub(crate) unsafe extern "C" fn kernelet_entry(boot: *const BootArgs, svc: *const Services) {
-    abi::init_tables(boot, svc);          // keep the pointers; check the ABI version
-    let args = &*boot;
+    let args = unsafe {
+        abi::init_tables(boot, svc);
+        &*boot
+    };
     cpu::init(args.nr_vcpus as usize);
+    task::preempt::cpu_local::unmask_without_delivery();
     time::init(args.tsc_khz);
-    let pages = core::slice::from_raw_parts(args.grant_pages_ptr as *const usize,
-                                            args.grant_len as usize / mm::PAGE_SIZE);
-    mm::frame::allocator::init(pages);
-    mm::heap::init();
+    unsafe { mm::frame::meta::init(args) };
+    arch::cpu::context::init_fpu(args);
     // Decode the command line and archive slice from the boot arguments.
     boot::init(cmdline, initramfs, args);
-    // Initialize logging and synchronization, then call each function in
-    // the relocated .init_array once on the bootstrap vCPU.
-    __ostd_main()                          // generated by #[ostd::main]: calls main(), then yields
+    // Initialize logging and synchronization.
+    unsafe { constructors::invoke() };
+    unsafe { __ostd_main() }
 }
 ```
 
@@ -216,6 +373,6 @@ What remains unexplained is where `kernelet_entry` is *called from*: on which Li
 
 <div class="recap">
 
-**Recap.** A kernelet talks to the host through three C-layout tables: boot arguments in, a service table of function pointers out, and an entry table the host calls. Its memory is a grant whose frames it reaches through Linux's direct map, its heap uses host allocations through a service, and its console and log go to files the holder sets, or to `printk` if it sets none. The endovisor starts it by calling `kernelet_entry`, which ends in the kernel proper's `main`.
+**Recap.** The host supplies boot arguments and a service table, then calls `kernelet_entry` through the image's entry table. vOSTD sets aside the grant's metadata array and gives the backed data pages to the frame allocator before entering the kernel proper. Sandbox addresses access the grant directly. Linux page tables contain host physical addresses.
 
 </div>

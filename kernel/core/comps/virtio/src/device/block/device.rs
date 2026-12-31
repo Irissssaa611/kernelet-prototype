@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Debug,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
 use aster_block::{
@@ -124,7 +124,7 @@ impl aster_block::BlockDevice for BlockDevice {
     fn metadata(&self) -> BlockDeviceMeta {
         BlockDeviceMeta {
             max_nr_segments_per_bio: self.queue.max_nr_segments_per_bio(),
-            nr_sectors: self.device.config_manager.capacity_sectors(),
+            nr_sectors: self.device.capacity_sectors.load(Ordering::Relaxed),
         }
     }
 
@@ -144,6 +144,7 @@ impl aster_block::BlockDevice for BlockDevice {
 #[derive(Debug)]
 struct DeviceInner {
     config_manager: ConfigManager<VirtioBlockConfig>,
+    capacity_sectors: AtomicUsize,
     features: BlockFeatures,
     queue: SpinLock<VirtQueue>,
     transport: SpinLock<DeviceTransport>,
@@ -202,6 +203,7 @@ impl DeviceInner {
 
         let device = Arc::new(Self {
             config_manager,
+            capacity_sectors: AtomicUsize::new(0),
             features,
             queue: SpinLock::new(queue),
             transport: SpinLock::new(device_transport),
@@ -218,7 +220,7 @@ impl DeviceInner {
 
         let cloned_device = device.clone();
         let handle_config_change = move |_: &TrapFrame| {
-            cloned_device.handle_config_change();
+            cloned_device.update_capacity();
         };
 
         {
@@ -228,6 +230,9 @@ impl DeviceInner {
             transport.finish_init();
         }
 
+        // Read the initial capacity once configuration notifications are enabled
+        // so a resize during device setup cannot go unnoticed.
+        device.update_capacity();
         Ok(device)
     }
 
@@ -286,8 +291,14 @@ impl DeviceInner {
         }
     }
 
-    fn handle_config_change(&self) {
-        info!("block device config space change");
+    fn update_capacity(&self) {
+        // If a configuration interrupt updates the cache during the initial
+        // read, retry instead of overwriting the newer capacity. The sector
+        // count is independent of all other driver state.
+        self.capacity_sectors
+            .update(Ordering::Relaxed, Ordering::Relaxed, |_| {
+                self.config_manager.capacity_sectors()
+            });
     }
 
     /// Reads data from the device, this function is non-blocking.

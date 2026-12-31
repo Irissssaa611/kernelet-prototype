@@ -185,6 +185,12 @@ impl<'a> VmWriterArray<'a> {
 
 /// Trait defining the read behavior for a collection of [`VmReader`]s.
 pub(crate) trait MultiRead: ReadCString {
+    /// Returns the sole contiguous view, when this is not a scatter/gather buffer.
+    #[cfg_attr(not(feature = "kernelet"), expect(dead_code))]
+    fn as_contiguous(&mut self) -> Option<VmReader<'_>> {
+        None
+    }
+
     /// Reads the exact number of bytes required to exhaust `self` or fill `writer`,
     /// accumulating total bytes read.
     ///
@@ -213,6 +219,12 @@ pub(crate) trait MultiRead: ReadCString {
 
 /// Trait defining the write behavior for a collection of [`VmWriter`]s.
 pub(crate) trait MultiWrite {
+    /// Returns the sole contiguous view, when this is not a scatter/gather buffer.
+    #[cfg_attr(not(feature = "kernelet"), expect(dead_code))]
+    fn as_contiguous(&mut self) -> Option<VmWriter<'_>> {
+        None
+    }
+
     /// Writes the exact number of bytes required to exhaust `writer` or fill `self`,
     /// accumulating total bytes read.
     ///
@@ -274,6 +286,10 @@ impl MultiRead for VmReaderArray<'_> {
 }
 
 impl MultiRead for VmReader<'_> {
+    fn as_contiguous(&mut self) -> Option<VmReader<'_>> {
+        Some(self.clone())
+    }
+
     fn read(&mut self, writer: &mut VmWriter<'_, Infallible>) -> Result<usize, (OstdError, usize)> {
         self.read_fallible(writer)
     }
@@ -338,6 +354,10 @@ impl MultiWrite for VmWriterArray<'_> {
 }
 
 impl MultiWrite for VmWriter<'_> {
+    fn as_contiguous(&mut self) -> Option<VmWriter<'_>> {
+        Some(self.clone_exclusive())
+    }
+
     fn write(
         &mut self,
         reader: &mut VmReader<'_, Infallible>,

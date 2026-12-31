@@ -8,17 +8,28 @@
 //! metal. While in atomic mode, switching tasks or switching to user space
 //! panics.
 
+/// Returns whether preemption or local interrupts are disabled.
+///
+/// Call before taking a lock when selecting between inline sleepable work and
+/// deferring it. The result describes the current context, not a held guard.
+pub fn in_atomic_mode() -> bool {
+    let (guard_count, irq_off) = super::preempt::cpu_local::atomic_state();
+    guard_count != 0 || irq_off
+}
+
 /// Marks a function as one that might sleep.
 ///
 /// Panics if executed in atomic mode.
+#[inline]
 #[track_caller]
 pub fn might_sleep() {
-    let guard_count = super::preempt::cpu_local::get_guard_count();
-    let irq_off = super::preempt::cpu_local::irq_is_off();
+    let (guard_count, irq_off) = super::preempt::cpu_local::atomic_state();
     if guard_count != 0 || irq_off {
         panic!(
             "this function might break atomic mode (guards = {}, interrupts masked = {}; last masked at {:?})",
-            guard_count, irq_off, crate::irq::last_mask()
+            guard_count,
+            irq_off,
+            crate::irq::last_mask()
         );
     }
 }

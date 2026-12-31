@@ -1,0 +1,9 @@
+# Image transport
+
+`mod.rs` exports the safe image API and confines raw host-service calls. `buffer.rs` retains the untyped frames covering each lent range. `device.rs` implements discovery and opening; `queue.rs` owns submission, credits and completion/return processing; `context.rs` implements transactional slot reservation/rollback; `cleanup.rs` retires closed queues. `tags.rs` tracks outstanding tags in reserved storage; `cursor.rs` validates partial-copy progress.
+
+Queue opening and submission require task context, enabled virtual interrupts, and no spinlocks. Queue metadata locks do not span host copies or submission. Opening reserves `depth + 1` boxed pop records and saved-result slots; cancellation retains encountered completions without allocating during later pops. Return owners are extracted under the metadata lock and dropped outside it. See [Requests and completions](../../../../book/src/typedio/requests-and-completions.md) for service errors and concurrency, and [Lifetime and resource bounds](../../../../book/src/typedio/lifetime-and-resource-bounds.md) for bounded closed-queue cleanup.
+
+`endpoint.rs` implements move-only byte-pipe roles, borrowed reservations, partial-fault VM copies, observers, readiness, and IRQ binding. `PIPE_COPY` transfers a contiguous user-memory prefix directly between tenant memory and retained host storage; resolvable faults are handled between host calls before copying continues. Vectors and kernel buffers use reservation-based copies. The [byte-pipe contract](../../../../book/src/typedio/byte-pipes.md) defines finalization, ownership, and one-shot demand.
+
+`native_tests.rs` includes the pure cursor, tag, block-sizing and IRQ-drain regressions. From `typedio/`, run `rustc --edition=2024 --test core/src/image/native_tests.rs -o /tmp/typedio-image-tests && /tmp/typedio-image-tests`, and repeat with `-O`. Unresolvable copy faults return the committed prefix or `EFAULT` when no bytes moved.

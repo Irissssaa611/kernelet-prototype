@@ -40,8 +40,7 @@ use crate::{
     },
     prelude::*,
     process::{Gid, Uid},
-    util::ReadWithLen,
-    vm::page_cache::{BlockAsPageCacheBackend, PageCache, Vmo},
+    vm::page_cache::{BlockAsPageCacheBackend, ErrorRecord, PageCache, Readahead, VmoHandle},
 };
 
 /// Inode number
@@ -84,6 +83,8 @@ impl FatAttr {
 #[derive(Debug)]
 pub(crate) struct ExfatInode {
     inner: RwMutex<ExfatInodeInner>,
+    local_error_record: Arc<ErrorRecord>,
+    fs_error_record: Arc<ErrorRecord>,
     extension: Extension,
 }
 
@@ -143,6 +144,14 @@ struct ExfatInodeInner {
 }
 
 impl BlockAsPageCacheBackend for ExfatInode {
+    fn local_error_record(&self) -> Option<&Arc<ErrorRecord>> {
+        Some(&self.local_error_record)
+    }
+
+    fn fs_error_record(&self) -> &Arc<ErrorRecord> {
+        &self.fs_error_record
+    }
+
     fn submit_read_bio(
         &self,
         idx: usize,
@@ -642,7 +651,12 @@ impl ExfatInodeInner {
 }
 
 impl ExfatInode {
-    fn read_at(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+    fn read_at(
+        &self,
+        offset: usize,
+        writer: &mut VmWriter,
+        readahead: Option<&Readahead>,
+    ) -> Result<usize> {
         let inner = self.inner.upread();
         if inner.inode_type.is_directory() {
             return Err(errno!(EISDIR));
@@ -653,7 +667,9 @@ impl ExfatInode {
             let end = file_size.min(offset + writer.avail());
             (start, end - start)
         };
-        inner.page_cache.read_with_len(read_off, writer, read_len)?;
+        inner
+            .page_cache
+            .read_buffered_with_len(read_off, writer, read_len, readahead)?;
 
         inner.upgrade().update_atime()?;
         Ok(read_len)
@@ -830,6 +846,12 @@ impl ExfatInode {
             let mut inner = inner.upgrade();
             inner.update_atime_mtime_and_ctime()?;
             inner.size = new_size;
+
+            // Evict pages that may have been brought in by concurrent readahead.
+            // Downgrade the lock to avoid deadlock with readahead, which may hold page locks
+            // while acquiring an inode read lock in `submit_read_bio()`.
+            let inner = inner.downgrade();
+            inner.page_cache.evict_range(start..end_offset)?;
         }
 
         let inner = self.inner.read();
@@ -839,9 +861,6 @@ impl ExfatInode {
             let fs_guard = fs.lock();
             inner.sync_metadata(&fs_guard)?;
         }
-
-        // TODO: Do `evict_range` again after write to prevent stale data from being loaded
-        // into page cache during asynchronous read-ahead.
 
         Ok(write_len)
     }
@@ -870,7 +889,8 @@ impl ExfatInode {
         fs_weak: Weak<ExfatFs>,
         root_chain: ExfatChain,
     ) -> Result<Arc<ExfatInode>> {
-        let sb = fs_weak.upgrade().unwrap().super_block();
+        let fs = fs_weak.upgrade().unwrap();
+        let sb = fs.super_block();
 
         let root_cluster = sb.root_dir;
 
@@ -908,6 +928,8 @@ impl ExfatInode {
                 fs: fs_weak,
                 page_cache: PageCache::new_with_backend(size, weak_self.clone() as _).unwrap(),
             }),
+            local_error_record: Arc::new(ErrorRecord::default()),
+            fs_error_record: fs.fs_error_record().clone(),
             extension: Extension::new(),
         });
 
@@ -1019,6 +1041,8 @@ impl ExfatInode {
                 fs: fs_weak,
                 page_cache: PageCache::new_with_backend(size, weak_self.clone() as _).unwrap(),
             }),
+            local_error_record: Arc::new(ErrorRecord::default()),
+            fs_error_record: fs.fs_error_record().clone(),
             extension: Extension::new(),
         });
 
@@ -1356,7 +1380,21 @@ impl FileOps for ExfatInode {
         if status_flags.contains(StatusFlags::O_DIRECT) {
             self.read_direct_at(offset, writer)
         } else {
-            self.read_at(offset, writer)
+            self.read_at(offset, writer, None)
+        }
+    }
+
+    fn read_at_ahead(
+        &self,
+        offset: usize,
+        writer: &mut VmWriter,
+        status_flags: StatusFlags,
+        readahead: &Readahead,
+    ) -> Result<usize> {
+        if status_flags.contains(StatusFlags::O_DIRECT) {
+            self.read_direct_at(offset, writer)
+        } else {
+            self.read_at(offset, writer, Some(readahead))
         }
     }
 
@@ -1561,8 +1599,8 @@ impl Inode for ExfatInode {
         self.inner.read().fs()
     }
 
-    fn page_cache(&self) -> Option<Arc<Vmo>> {
-        Some(self.inner.read().page_cache.as_vmo().clone())
+    fn page_cache(&self) -> Option<VmoHandle> {
+        Some(self.inner.read().page_cache.as_vmo().clone_handle())
     }
 
     fn create(

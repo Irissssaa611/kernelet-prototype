@@ -43,10 +43,8 @@ RUN printf '%s\n' '[Match]' 'Driver=virtio_net' '[Network]' 'DHCP=ipv4' \
         > /etc/tmpfiles.d/manager-dns.conf \
     && systemctl enable systemd-networkd systemd-resolved containerd docker
 
-# Podman's boot services and the guide must open the same vfs storage database.
-RUN printf '%s\n' '[storage]' 'driver = "vfs"' \
-        'graphroot = "/var/lib/containers/storage"' 'runroot = "/run/containers/storage"' \
-        > /etc/containers/storage.conf
+# Podman's boot services and the guide use the same native overlay storage.
+COPY kernelet/runkl/host/examples/podman/storage.conf /etc/containers/storage.conf
 
 # Let each boot disk acquire its own machine ID on first boot.
 RUN truncate -s 0 /etc/machine-id && ln -sf /etc/machine-id /var/lib/dbus/machine-id
@@ -74,11 +72,32 @@ RUN --mount=type=bind,source=kernelet/tools/find-busybox.sh,target=/tmp/find-bus
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-ADD --checksum=sha256:b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601f54625eb \
-    --chmod=0644 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz /opt/kernelet/linux/linux-6.12.tar.xz
+ADD --checksum=sha256:1a4be2fe6b5246aa4ac8987a8a4af34c42a8dd7d08b46ab48516bcc1befbcd83 \
+    --chmod=0644 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.16.tar.xz /opt/kernelet/linux/linux-6.16.tar.xz
 ENV LINUX_MIRROR=file:///opt/kernelet/linux
 
+# Keep one parent beyond the cutoff so git diff works for the first
+# commits on branches forked at or before v6.16.
+# Drop advertised boundaries absent from the pack before deepening.
+# A shallow merge can hide an entire side branch. Keep the pagefault
+# guard commit and its parent reachable even if the main walk skips it.
+RUN url=https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git \
+    && git init --bare /opt/kernelet/linux/torvalds.git \
+    && cd /opt/kernelet/linux/torvalds.git \
+    && git fetch --no-tags --shallow-exclude=refs/tags/v6.16 "$url" refs/tags/v7.3:refs/tags/v7.3 \
+    && test "$(git rev-parse 'v7.3^{commit}')" = c03c1a14507dfaf8b856c2608f9ac216021fc222 \
+    && git cat-file --batch-check='%(objectname) %(objecttype)' <shallow >boundary \
+    && awk '$2 == "commit" {print $1}' boundary >shallow \
+    && rm boundary \
+    && git fetch --no-tags --deepen=1 "$url" refs/tags/v7.3:refs/tags/v7.3 \
+    && guard=3a95a561f2763e3854e207de3ea821e795a1f1e0 \
+    && git fetch --no-tags --depth=2 "$url" "$guard:refs/backports/pagefault-guard" \
+    && git cat-file -e "$guard^1^{tree}" \
+    && git tag v6.16 038d61fd642278bab63ee8ef722c50d10ab01e8f \
+    && git update-ref --no-deref HEAD 'v7.3^{commit}'
+
 COPY kernelet/Makefile /opt/kernelet-build/Makefile
+COPY kernelet/typedio/abi.mk /opt/kernelet-build/typedio/abi.mk
 COPY kernelet/linux/ /opt/kernelet-build/linux/
 RUN make -C /opt/kernelet-build cache-linux BUILD=/tmp/kernelet-linux \
         FRAGMENT=/opt/kernelet-build/linux/runkl.config.fragment \
@@ -89,6 +108,11 @@ RUN --mount=type=bind,target=/src --mount=type=tmpfs,target=/tmp/kernelet-fetch 
     && make crates BUILD=/tmp/kernelet-fetch \
     && make -C poc crates BUILD=/tmp/kernelet-fetch \
     && make -C runkl crates
+
+# Seed the Nix store before the self-hosted runner builds its benchmark image.
+# The runner still evaluates the measured checkout to pick up changed tools.
+RUN --mount=type=bind,target=/src \
+    nix-build /src/test/initramfs/nix --fallback --tarball-ttl 2592000 --no-out-link -A benchmark.package
 
 # Bind the finished stage so only its compressed archive enters the development image.
 RUN --mount=type=bind,from=manager-root,target=/mnt/manager-root \

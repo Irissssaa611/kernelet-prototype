@@ -2,18 +2,14 @@
 /*
  * Module init and exit; the device, /dev/endovisor, and its system operations
  * (the kinds: KLET_KIND_REGISTER, KLET_KIND_LIST, KLET_KIND_UNREGISTER;
- * KLET_CREATE is sandbox.c's); the carrier lifeline; the four host offsets the
- * kernelet needs in order to find its own vCPU record and Linux's preemption
- * count without a call; and the binary-format handler that turns a process
- * executing an exec descriptor into the carrier of its virtual CPU, with every
- * signal it can ignore ignored.
+ * KLET_CREATE is sandbox.c's), the carrier lifeline, and the binary-format
+ * handler for carrier tasks.
  *
- * Also here: the module parameters (klet_mirror; klet_test_hooks and
- * klet_test_sleep_ms, the test hook; klet_watch is in watch.c), the refusal
- * to load on a kernel that emulates the vsyscall page, and the counters
+ * Also here are the memory test hooks, the refusal
+ * to load with vsyscall emulation or user protection keys, and the counters
  * printed at unload, the totals of every sandbox, which end with "endovisor
- * unloaded" and which the tests read: the watch timer's ticks and upcalls,
- * the kicks, STATS, MEMSTATS, the kills, the heap, the kernelet stacks and
+ * unloaded" and which the tests read: the guest clock and virtual interrupts,
+ * the kicks, STATS, MEMSTATS, the kills, the grant, the kernelet stacks and
  * the carrier records.
  */
 
@@ -49,14 +45,15 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 
+#include <asm/cpufeature.h>
 #include <asm/current.h>
 #include <asm/io.h>
-#include <asm/msr.h>
 #include <asm/processor.h>
 #include <asm/ptrace.h>
 #include <asm/tsc.h>
 
 #include "kernelet.h"
+#include "typedio.h"
 
 struct klet_totals klet_totals;
 struct workqueue_struct *klet_wq;
@@ -68,34 +65,16 @@ struct klet_inst *klet_sandboxes[KLET_MAX_SANDBOXES];
 
 static struct linux_binfmt klet_format;
 
-/*
- * Whether the kernelet mirrors its guard depth into Linux's per-processor
- * preemption count. On is the design; off is the control for the experiment that
- * shows what it buys.
- */
-bool klet_mirror = true;
-module_param(klet_mirror, bool, 0444);
-MODULE_PARM_DESC(
-	klet_mirror,
-	"mirror the kernelet's guard depth into Linux's preemption count (default on)");
-
-/*
- * The test hook, off by default and no part of the design. With
- * klet_test_hooks=1, a vm_map whose protection carries KLET_PROT_TEST_SLEEP
- * sleeps klet_test_sleep_ms in Linux, standing in for direct reclaim inside a
- * page-table allocation, so that the contended-cursor test has a holder that
- * sleeps inside vm_map and a second cursor has to take the range lock's slow
- * path.
- */
+// The contention tests delay page-table allocation while a cursor
+// holds the range lock, forcing another cursor to wait in the host.
 bool klet_test_hooks;
 module_param(klet_test_hooks, bool, 0444);
-MODULE_PARM_DESC(
-	klet_test_hooks,
-	"enable the test hook: test-flagged vm_map calls sleep (default off)");
+MODULE_PARM_DESC(klet_test_hooks,
+		 "enable the carrier and page-table test hooks (default off)");
 unsigned int klet_test_sleep_ms = 20;
 module_param(klet_test_sleep_ms, uint, 0444);
 MODULE_PARM_DESC(klet_test_sleep_ms,
-		 "how long a test-flagged vm_map sleeps (default 20 ms)");
+		 "how long a test page-table request sleeps (default 20 ms)");
 
 /* ------------------------------------------------------------------ */
 /* The carrier lifeline                                               */
@@ -131,55 +110,6 @@ struct file *klet_lifeline_create(struct klet_carrier *c)
 	if (IS_ERR(file))
 		klet_carrier_put(c);
 	return file;
-}
-
-/* ------------------------------------------------------------------ */
-/* The four host offsets vOSTD needs without a service call           */
-/* ------------------------------------------------------------------ */
-
-/*
- * `CpuId::current()` is on the hottest path the kernelet has, so it cannot be a
- * service call. What vOSTD does instead is two dependent loads: the host's
- * per-processor current-task pointer through `gs:`, the hooks pointer inside that
- * task, and then the vCPU record, which is embedded in the carrier record the hooks
- * belong to. The mirror is a third: one `inc`/`dec` of the host's preemption count
- * through `gs:`.
- *
- * The `gs:`-relative offsets are derived at run time from the segment base rather
- * than from the linkage value of the per-cpu symbol, and then checked: a wrong
- * offset here would have the kernelet reading and writing arbitrary host memory, so
- * the sandbox does not start if the check fails.
- */
-int klet_publish_host_offsets(struct klet_inst *inst)
-{
-	unsigned long gsbase, hot, off_cur, off_pc;
-	struct task_struct *seen;
-
-	preempt_disable();
-	rdmsrl(MSR_GS_BASE, gsbase);
-	hot = (unsigned long)this_cpu_ptr(&pcpu_hot);
-	off_cur = hot - gsbase + offsetof(struct pcpu_hot, current_task);
-	off_pc = hot - gsbase + offsetof(struct pcpu_hot, preempt_count);
-	seen = *(struct task_struct **)(gsbase + off_cur);
-	preempt_enable();
-
-	if (seen != current) {
-		pr_err("kernelet: the gs: offset of the current-task pointer looks wrong (%#lx gives %p, expected %p)\n",
-		       off_cur, seen, current);
-		return -ELIBBAD;
-	}
-
-	inst->boot.gs_current_task = off_cur;
-	inst->boot.gs_preempt_count = off_pc;
-	inst->boot.task_hooks_off = offsetof(struct task_struct, carrier_hooks);
-	inst->boot.hooks_vrec_off = offsetof(struct klet_carrier, vrec) -
-				    offsetof(struct klet_carrier, hooks);
-
-	pr_info("kernelet: sandbox %d: host offsets: gs:current %#llx, gs:preempt_count %#llx, task->carrier_hooks +%llu, hooks->vrec +%llu\n",
-		inst->slot, inst->boot.gs_current_task,
-		inst->boot.gs_preempt_count, inst->boot.task_hooks_off,
-		inst->boot.hooks_vrec_off);
-	return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -343,7 +273,12 @@ static int klet_load_binary(struct linux_binprm *bprm)
 
 	c = klet_carrier_new(inst, vcpu);
 	if (!c) {
+		// After `begin_new_exec` the slot cannot be retried.
+		// A failed allocation leaves no lifeline to notify the other carriers.
 		err = READ_ONCE(inst->dying) ? -ESRCH : -ENOMEM;
+		if (err == -ENOMEM)
+			klet_end(inst, KLET_END_KILLED, 0,
+				 KLET_KILLED_CARRIER_LOST);
 		goto kill;
 	}
 	err = klet_carrier_attach(c);
@@ -354,10 +289,12 @@ static int klet_load_binary(struct linux_binprm *bprm)
 	/* The carrier's own, empty address space, to fall back to. */
 	mmget(current->mm);
 	c->blank_mm = current->mm;
-	c->cur_mm = current->mm;
 
+	// Serialize the transition with device construction in KLET_ATTACH_DEVICE.
+	mutex_lock(&inst->mutex);
 	spin_lock(&inst->lock);
 	inst->vcpus[vcpu] = c;
+	klet_typedio_carrier_online(c);
 	// A holder can queue console input before the boot carrier arrives.
 	if (vcpu == 0 && !kfifo_is_empty(&inst->console_input))
 		atomic_or(KLET_VIRQ_CONSOLE, &c->vrec.pending);
@@ -365,6 +302,7 @@ static int klet_load_binary(struct linux_binprm *bprm)
 	first = !inst->started;
 	inst->started = true;
 	spin_unlock(&inst->lock);
+	mutex_unlock(&inst->mutex);
 
 	klet_sched_attach(c);
 	pr_info("kernelet: sandbox %d: vcpu %u carrier (pid %d) arrived as %s: address space emptied, every signal ignored, dumpable %d -> 0\n",
@@ -548,7 +486,7 @@ static long klet_dev_ioctl(struct file *file, unsigned int cmd,
 
 	switch (cmd) {
 	case KLET_GET_API_VERSION:
-		return KLET_API_VERSION;
+		return KLET_VERSION;
 	case KLET_KIND_REGISTER:
 		return klet_kind_register(uarg);
 	case KLET_KIND_LIST:
@@ -564,7 +502,14 @@ static long klet_dev_ioctl(struct file *file, unsigned int cmd,
 	}
 }
 
+// Reject access until every fallible module-initialization step has succeeded.
+static int klet_dev_open(struct inode *inode, struct file *file)
+{
+	return READ_ONCE(THIS_MODULE->state) == MODULE_STATE_LIVE ? 0 : -ENODEV;
+}
+
 static const struct file_operations klet_dev_fops = {
+	.open = klet_dev_open,
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = klet_dev_ioctl,
 	.llseek = noop_llseek,
@@ -585,19 +530,32 @@ static int __init klet_init(void)
 {
 	int err;
 
-	/*
-	 * With vsyscall emulation, a tenant that jumps to the vsyscall page
-	 * faults, and Linux's fault handler runs gettimeofday, time or getcpu
-	 * for it (emulate_vsyscall()) and returns to user mode: a system call
-	 * the syscall hook never sees, which no other path in the endovisor can
-	 * catch. Whether `vsyscall=none` was given at boot is held in a static
-	 * of Linux's that no module can read, so a kernel built with emulation
-	 * is refused outright.
-	 */
+	// The return hook needs Linux's interrupt preemption machinery,
+	// including when dynamic preemption is set to none or voluntary.
+	if (!IS_ENABLED(CONFIG_PREEMPTION))
+		return -EOPNOTSUPP;
+
 #ifdef CONFIG_X86_VSYSCALL_EMULATION
+	// The emulated vsyscall page bypasses syscall entry and our hook.
+	// A boot-time override is private to Linux, so reject kernels built
+	// with emulation even when the operator passed vsyscall=none.
 	pr_err("kernelet: refusing to load: this kernel emulates the vsyscall page (CONFIG_X86_VSYSCALL_EMULATION=y), through which a tenant could have Linux run a system call without passing the syscall hook; build Linux with it off\n");
 	return -EINVAL;
 #endif
+
+	// User code can execute WRPKRU without entering the guest kernel.
+	// Linux still reports PKU hardware support when booted with nopku.
+	// TODO: Support PKU once the guest preserves PKRU across task switches
+	// and the carrier restores host permissions on every kernel entry.
+	if (cpu_feature_enabled(X86_FEATURE_OSPKE)) {
+		pr_err("kernelet: user protection keys are enabled, boot Linux with nopku\n");
+		return -EOPNOTSUPP;
+	}
+
+	if (!(pgprot_val(vm_get_page_prot(VM_READ)) & _PAGE_NX)) {
+		pr_err("kernelet: tenant mappings require NX\n");
+		return -EOPNOTSUPP;
+	}
 
 	err = klet_fpu_init();
 	if (err)
@@ -608,23 +566,40 @@ static int __init klet_init(void)
 	if (!klet_wq)
 		return -ENOMEM;
 
+	err = klet_balloon_init();
+	if (err) {
+		destroy_workqueue(klet_wq);
+		return err;
+	}
+	err = klet_typedio_init();
+	if (err) {
+		klet_balloon_exit();
+		destroy_workqueue(klet_wq);
+		return err;
+	}
 	klet_evict_init();
 	klet_watch_init();
 	klet_sched_init();
 	register_binfmt(&klet_format);
 	err = misc_register(&klet_misc);
+	if (!err) {
+		err = klet_typedio_vsock_init();
+		if (err)
+			misc_deregister(&klet_misc);
+	}
 	if (err) {
 		unregister_binfmt(&klet_format);
 		klet_sched_exit();
 		klet_watch_exit();
 		klet_evict_exit();
+		klet_balloon_exit();
+		klet_typedio_exit();
 		destroy_workqueue(klet_wq);
 		return err;
 	}
 
-	pr_info("kernelet: endovisor loaded: /dev/endovisor, API %d, image ABI %llu, watch %s, mirror %s, fpu area %llu B, tsc %u kHz%s\n",
-		KLET_API_VERSION, KLET_ABI_VERSION, klet_watch ? "on" : "off",
-		klet_mirror ? "on" : "off", klet_fpu_area_size(), tsc_khz,
+	pr_info("kernelet: endovisor loaded: /dev/endovisor, interface version %d, fpu area %llu B, tsc %u kHz%s\n",
+		KLET_VERSION, klet_fpu_area_size(), tsc_khz,
 		klet_test_hooks ? ", TEST HOOK on" : "");
 	return 0;
 }
@@ -634,10 +609,13 @@ static void __exit klet_exit(void)
 	struct klet_totals *t = &klet_totals;
 	int i;
 
+	klet_typedio_vsock_exit();
+	klet_typedio_exit();
 	misc_deregister(&klet_misc);
 	unregister_binfmt(&klet_format);
 	/* Waits for a destroy that a release left to the exit path, and the drains. */
 	destroy_workqueue(klet_wq);
+	klet_balloon_exit();
 	klet_watch_exit();
 	klet_evict_exit();
 	klet_sched_exit();
@@ -652,75 +630,50 @@ static void __exit klet_exit(void)
 			klet_kinds[i].used = false;
 		}
 
-	if (atomic_read(&t->sweeps))
+	if (atomic_read(&t->sweeps) || atomic_read(&t->n.evictions))
 		pr_info("kernelet: eviction: %d sweep(s), %d eviction(s)\n",
 			atomic_read(&t->sweeps), atomic_read(&t->n.evictions));
-	{
-		int n = min(atomic_read(&t->forced_recorded),
-			    KLET_FORCED_RECORDS);
-
-		for (i = 0; i < n; i++) {
-			struct klet_forced_rec *r = &t->forced_rec[i];
-
-			pr_info("kernelet: forced yield of vcpu %d (pid %d) on cpu %d at ip %#lx, guards %u, irq_off %u\n",
-				r->vcpu, r->pid, r->cpu, r->ip, r->guards,
-				r->irq_off);
-		}
-	}
-	pr_info("kernelet: watch timer: %d tick(s), %d upcall(s), %d voluntary yield(s)\n",
+	pr_info("kernelet: %d tick(s), %d upcall(s), %d host reschedule(s) on guest return\n",
 		atomic_read(&t->n.ticks), atomic_read(&t->n.virqs),
-		atomic_read(&t->n.yields));
-	pr_info("kernelet: kicks: %d IPI(s), %d requested firing(s): %d delivered an upcall, %d found user mode or a service, %d a critical section\n",
-		atomic_read(&t->n.kick_ipis), atomic_read(&t->n.watch_fires),
-		atomic_read(&t->n.fires_redirected),
-		atomic_read(&t->n.fires_elsewhere),
-		atomic_read(&t->n.fires_masked));
-	pr_info("kernelet: STATS sandboxes=%d deferrals=%d longest_defer_us=%d longest_tick_gap_us=%d forced_yields=%d bad_preempt=%d on_spin=%d yield_to=%d mm_switch=%d fpu_swap=%d fpu_reject=%d mirror_fault=%d stolen_ms=%d kstacks=%d\n",
-		atomic_read(&t->sandboxes), atomic_read(&t->n.deferrals),
-		atomic_read(&t->longest_defer_us),
-		atomic_read(&t->longest_tick_gap_us),
-		atomic_read(&t->n.forced_yields),
-		atomic_read(&t->n.bad_preempt), atomic_read(&t->n.on_spins),
+		atomic_read(&t->n.return_rescheds));
+	pr_info("kernelet: slices guard=%d irq=%d guard_return=%d irq_return=%d service=%d expired=%d revoked=%d timer=%d\n",
+		atomic_read(&t->n.guard_grants), atomic_read(&t->n.irq_grants),
+		atomic_read(&t->n.guard_returns),
+		atomic_read(&t->n.irq_returns), atomic_read(&t->n.service_ends),
+		atomic_read(&t->n.expiries), atomic_read(&t->n.revocations),
+		atomic_read(&t->n.timer_fires));
+	pr_info("kernelet: STATS sandboxes=%d on_spin=%d yield_to=%d mm_switch=%d stolen_ms=%d kstacks=%d\n",
+		atomic_read(&t->sandboxes), atomic_read(&t->n.on_spins),
 		atomic_read(&t->n.yield_tos), atomic_read(&t->n.mm_switches),
-		atomic_read(&t->n.fpu_swaps), atomic_read(&t->n.fpu_rejects),
-		atomic_read(&t->n.mirror_faults), atomic_read(&t->n.stolen_ms),
-		atomic_read(&t->kstack_total));
+		atomic_read(&t->n.stolen_ms), atomic_read(&t->kstack_total));
 	{
 		struct klet_mem_stats *m = &t->mem;
 
-		pr_info("kernelet: MEMSTATS faults=%lld mkwrites=%lld reported=%lld kernel_faults=%lld maps=%lld unmaps=%lld unmapped=%lld protects=%lld protected=%lld flushes=%lld flush_alls=%lld waits=%lld wait_sleeps=%lld wakes=%lld spaces=%lld\n",
+		pr_info("kernelet: MEMSTATS faults=%lld mkwrites=%lld reported=%lld kernel_faults=%lld maps=%lld unmaps=%lld unmapped=%lld protects=%lld flushes=%lld flush_alls=%lld waits=%lld wait_sleeps=%lld wakes=%lld spaces=%lld\n",
 			atomic64_read(&m->faults), atomic64_read(&m->mkwrites),
 			atomic64_read(&m->reported),
 			atomic64_read(&m->kernel_faults),
 			atomic64_read(&m->maps), atomic64_read(&m->unmaps),
 			atomic64_read(&m->unmapped),
-			atomic64_read(&m->protects),
-			atomic64_read(&m->protected_),
-			atomic64_read(&m->flushes),
+			atomic64_read(&m->protects), atomic64_read(&m->flushes),
 			atomic64_read(&m->flush_alls), atomic64_read(&m->waits),
 			atomic64_read(&m->wait_sleeps),
 			atomic64_read(&m->wakes), atomic64_read(&m->spaces));
 	}
-	pr_info("kernelet: kills: %d found in a service, %d in kernelet code by the watch timer\n",
+	pr_info("kernelet: kills: %d found in a service, %d in kernelet code on guest return\n",
 		atomic_read(&t->n.kills_in_service),
 		atomic_read(&t->n.kills_in_kernelet));
 	{
-		s64 allocs = atomic64_read(&t->heap_allocs);
-		s64 frees = atomic64_read(&t->heap_frees);
-		s64 reaped = atomic64_read(&t->heap_reaped);
-		s64 bad = atomic64_read(&t->heap_bad_frees);
+		s64 allocated = atomic64_read(&t->grant_allocated);
+		s64 released = atomic64_read(&t->grant_released);
 
-		pr_info("kernelet: heap: %lld blocks allocated, %lld freed by the kernelet, %lld freed at teardown, %lld live\n",
-			allocs, frees, reaped, allocs - frees - reaped);
-		if (bad)
-			pr_warn("kernelet: heap: %lld mem_free call(s) refused: not a block mem_alloc handed out\n",
-				bad);
-		pr_info("kernelet: kernelet stacks: %d made, %d returned, %d live\n",
-			atomic_read(&t->kstack_total),
-			atomic_read(&t->kstack_returned),
-			atomic_read(&t->kstack_total) -
-				atomic_read(&t->kstack_returned));
+		pr_info("kernelet: grant: %lld pages allocated, %lld released, %lld live\n",
+			allocated, released, allocated - released);
 	}
+	pr_info("kernelet: kernelet stacks: %d made, %d returned, %d live\n",
+		atomic_read(&t->kstack_total), atomic_read(&t->kstack_returned),
+		atomic_read(&t->kstack_total) -
+			atomic_read(&t->kstack_returned));
 	pr_info("kernelet: carrier records: %d made, %d freed, %d live\n",
 		atomic_read(&t->carriers_made), atomic_read(&t->carriers_freed),
 		atomic_read(&t->carriers_made) -

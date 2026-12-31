@@ -6,13 +6,14 @@ use core::{alloc::AllocError, ptr::NonNull};
 
 use crate::{
     impl_frame_meta_for,
-    mm::{
-        FrameAllocOptions, PAGE_SIZE, Paddr, Segment, Vaddr, kspace::LINEAR_MAPPING_BASE_VADDR,
-        paddr_to_vaddr,
-    },
+    mm::{FrameAllocOptions, PAGE_SIZE, Paddr, Segment, paddr_to_vaddr, vaddr_to_paddr},
 };
 
 /// A slot that will become or has been turned from a heap allocation.
+///
+/// The slot size can be obtained from [`Self::size`].
+/// The address of a slot from a [`Slab`] is guaranteed to be aligned to its size.
+/// The address of a slot from a [`Segment`] is guaranteed to be aligned to [`PAGE_SIZE`].
 ///
 /// Heap slots can come from [`Slab`] or directly from a typed [`Segment`].
 ///
@@ -85,10 +86,7 @@ impl HeapSlot {
         let segment = FrameAllocOptions::new()
             .zeroed(false)
             .alloc_segment_with(nframes, |_| LargeAllocFrameMeta)
-            .map_err(|_| {
-                crate::error!("Failed to allocate a large slot");
-                AllocError
-            })?;
+            .map_err(|_| AllocError)?;
 
         let paddr_range = segment.into_raw();
         let vaddr = paddr_to_vaddr(paddr_range.start);
@@ -124,7 +122,7 @@ impl HeapSlot {
 
     /// Gets the physical address of the slot.
     pub fn paddr(&self) -> Paddr {
-        self.addr.as_ptr() as Vaddr - LINEAR_MAPPING_BASE_VADDR
+        vaddr_to_paddr(self.addr.addr().get())
     }
 
     /// Gets the size of the slot.

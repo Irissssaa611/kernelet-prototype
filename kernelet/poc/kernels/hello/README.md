@@ -13,7 +13,4 @@ run on Linux.
 
 ## How it is built
 
-`make -C poc image` (the default `KLET_KERNEL=hello`) builds the crate with vOSTD as
-its `ostd` and pre-links both into the image, `.build/hello.image`.
-`hello.S` is assembled with `gcc -static -nostdlib` into `poc/kernels/hello/hello`, which
-the kernel embeds with `include_bytes!("../hello")`.
+`make -C poc image` (the default `KLET_KERNEL=hello`) builds `.build/hello.image`. The workspace supplies [`poc-ostd`](../ostd/README.md) as `ostd`, linking vOSTD and the OSDK frame and heap allocators into the image. The Makefile assembles `hello.S` with `gcc -static -nostdlib` into `poc/kernels/hello/hello`, which the kernel embeds with `include_bytes!("../hello")`.

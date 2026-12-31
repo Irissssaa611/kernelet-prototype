@@ -21,6 +21,12 @@ struct sandbox {
 	struct klet_exit ex;
 };
 
+// Attach a TypedIO device; returns its index or -1 with errno set.
+int sandbox_attach_device(const struct sandbox *sb,
+			  const struct klet_device *device);
+int sandbox_attach_ramdisk(const struct sandbox *sb, unsigned int bytes,
+			   int readonly);
+
 void sandbox_opts_init(struct sandbox_opts *opt);
 
 int open_system(void);
@@ -45,7 +51,9 @@ void wait_sandbox(int sandbox_fd, const pid_t *pids, unsigned int nr_vcpus,
 int sandbox_exited(const struct sandbox *sb, int timeout_ms);
 void sandbox_print_stats(const struct sandbox *sb, const char *when);
 void sandbox_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-int module_references(const char *name);
+// Poll until the last endovisor reference drops after closing descriptors,
+// and log the outcome via `sandbox_say()`.
+int wait_endovisor_released(void);
 void msleep(int ms);
 long long now_ms(void);
 

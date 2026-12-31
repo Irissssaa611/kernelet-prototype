@@ -6,7 +6,7 @@
 pub(crate) mod cpu_local;
 mod guard;
 
-pub use self::guard::{disable_preempt, DisabledPreemptGuard};
+pub use self::guard::{DisabledPreemptGuard, disable_preempt};
 
 /// Halts the virtual CPU until an interrupt if no preemption is required.
 ///
@@ -23,9 +23,7 @@ pub fn halt_cpu() {
     // SAFETY: an idle task holds no preemption guard and cannot be an RCU reader.
     unsafe { crate::sync::finish_grace_period() };
 
-    if !cpu_local::need_preempt() {
-        crate::vcpu::idle(0);
-    }
+    crate::vcpu::idle(0);
 
     super::scheduler::might_preempt();
 }

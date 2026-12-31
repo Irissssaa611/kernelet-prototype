@@ -11,7 +11,7 @@ mod streams;
 
 use std::{
     collections::VecDeque,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
@@ -32,6 +32,7 @@ use runkl_protocol::{self as wire, ControlReply};
 use serde_json::json;
 
 use crate::{
+    agent_transport::{self, ChannelKind, Listener},
     fail,
     ipc::{self, Action},
     state::{Container, ContainerRecord, ContainerStatus},
@@ -90,8 +91,8 @@ pub(crate) fn inherit(cmd: &mut Command, fds: Vec<RawFd>, session: HostSession) 
 }
 
 /// Encodes one protocol frame and writes it in full to the guest channel.
-fn send(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> io::Result<()> {
-    stream.write_all(&wire::encode(tag, payload)?)
+fn send(stream: &mut File, tag: u8, payload: &[u8]) -> io::Result<()> {
+    agent_transport::write_frame(stream, &wire::encode(tag, payload)?)
 }
 
 /// Input to the proxy event loop from the control, signal, and I/O workers.
@@ -267,13 +268,19 @@ fn commands(listener: UnixListener, token: String, tx: &SyncSender<Event>) {
 /// Decodes frames across socket reads until the consumer returns false. An EOF
 /// before that point is a protocol error.
 fn frames(
-    mut stream: UnixStream,
+    mut stream: File,
     mut consume: impl FnMut(u8, Vec<u8>) -> io::Result<bool>,
 ) -> io::Result<()> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let n = stream.read(&mut chunk)?;
+        let n = match stream.read(&mut chunk) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                unix::readable(stream.as_raw_fd(), Duration::from_secs(30))?;
+                continue;
+            }
+            result => result?,
+        };
         if n == 0 {
             return fail("guest channel closed");
         }
@@ -298,7 +305,7 @@ struct Preparation {
     phase: PreparationPhase,
     since: Instant,
     caller: UnixStream,
-    input: UnixStream,
+    input: File,
 }
 
 /// Holds the control channel and the outstanding start and signal requests.
@@ -306,9 +313,11 @@ struct Preparation {
 struct Session<'a> {
     node: &'a Container,
     record: ContainerRecord,
+    attempt: Option<crate::workload_root::Attempt>,
+    publication: Option<crate::workload_root::Publication>,
     log: std::fs::File,
     events: SyncSender<Event>,
-    control: UnixStream,
+    control: File,
     preparation: Option<Preparation>,
     terminal: bool,
     start: Option<Request>,
@@ -316,7 +325,7 @@ struct Session<'a> {
     queue: VecDeque<Request>,
     pidfile: Option<PathBuf>,
     explicit_size: bool,
-    stdin_handle: UnixStream,
+    stdin_handle: File,
     stdin_closed: bool,
     control_error: Option<(Instant, String)>,
     drained: bool,
@@ -354,6 +363,18 @@ impl Session<'_> {
         }
     }
 
+    fn commit_create(&mut self) -> io::Result<()> {
+        self.record.status = ContainerStatus::Created;
+        self.node.save(&self.record)?;
+        if let Some(path) = self.pidfile.as_ref() {
+            crate::state::atomic_file(path, self.record.proxy.to_string().as_bytes())?;
+        }
+        if let Some(publication) = self.publication.take() {
+            publication.publish()?;
+        }
+        Ok(())
+    }
+
     /// Allows one start and one signal to await replies concurrently.
     /// Further signals wait for the pending signal reply, preserving delivery order.
     fn dispatch(&mut self) -> io::Result<()> {
@@ -375,14 +396,7 @@ impl Session<'_> {
                 Action::CommitCreate
                     if status == ContainerStatus::Creating && self.preparation.is_none() =>
                 {
-                    self.record.status = ContainerStatus::Created;
-                    self.node.save(&self.record)?;
-                    if let Some(path) = self.pidfile.as_ref()
-                        && let Err(err) = crate::state::atomic_file(
-                            path,
-                            self.record.proxy.to_string().as_bytes(),
-                        )
-                    {
+                    if let Err(err) = self.commit_create() {
                         req.answer(Some(err.to_string()));
                         return Err(err);
                     }
@@ -482,12 +496,17 @@ impl Session<'_> {
                 let null = std::fs::File::open("/dev/null")?;
                 // SAFETY: the proxy owns stdin. Replacing it releases the upstream pipe reader.
                 unix::check(unsafe { libc::dup2(null.as_raw_fd(), 0) })?;
-                let _ = self.stdin_handle.shutdown(std::net::Shutdown::Write);
+                let _ = agent_transport::shutdown_write(&self.stdin_handle);
             }
             ControlReply::Error(data) => return fail(String::from_utf8_lossy(&data)),
             ControlReply::Exit(raw) if self.record.wait_status.is_none() => {
                 self.record.status = ContainerStatus::Stopped;
                 self.record.wait_status = Some(raw);
+                if let Some(attempt) = &self.attempt
+                    && let Err(err) = attempt.confirm(raw)
+                {
+                    let _ = writeln!(&self.log, "cannot confirm workflow writeback: {err}");
+                }
                 let _ = writeln!(
                     &self.log,
                     "{} guest agent EXIT id={} wait_status={raw}",
@@ -626,14 +645,40 @@ impl Session<'_> {
     }
 }
 
-/// Launches the bridge, inheriting only the two agent sockets and setup lock.
+/// PID 1 can send its final diagnostic before the data connection exists.
+/// Start the only control reader now and queue ordinary replies for the session.
+fn read_control(control: File, events: &SyncSender<Event>) -> Receiver<String> {
+    let (failure, errors) = mpsc::channel();
+    worker(events, move |tx| {
+        let result = frames(control, |tag, data| {
+            let reply = ControlReply::decode(tag, data)?;
+            if let ControlReply::Error(message) = &reply {
+                let _ = failure.send(String::from_utf8_lossy(message).into_owned());
+            }
+            let more = !matches!(reply, ControlReply::Exit(_) | ControlReply::Error(_));
+            tx.send(Event::Frame(reply)).map_err(io::Error::other)?;
+            Ok(more)
+        });
+        if let Err(err) = &result {
+            let _ = failure.send(err.to_string());
+        }
+        result
+    });
+    errors
+}
+
+/// Launches the bridge, passing the guest CID and two host ports.
 fn start_bridge(
+    events: &SyncSender<Event>,
     log: &std::fs::File,
+    disk: &File,
     memory_bytes: u64,
     cgroup_path: &str,
-) -> io::Result<(UnixListener, UnixStream, UnixStream, std::process::Child)> {
+) -> io::Result<(UnixListener, File, File, std::process::Child)> {
     let listener = UnixListener::bind("proxy.sock")?;
-    let channels = crate::agent_transport::Channels::open()?;
+    let cid = agent_transport::guest_cid()?;
+    let control = Listener::bind()?;
+    let io = Listener::bind()?;
     // Cleanup must not race the helper publishing or attaching its key.
     // The helper releases its inherited lock after launching the carrier and returning to its original cgroup.
     let setup = OpenOptions::new()
@@ -643,8 +688,6 @@ fn start_bridge(
         .mode(0o600)
         .open("setup.lock")?;
     unix::check(unsafe { libc::flock(setup.as_raw_fd(), libc::LOCK_SH) })?;
-    let [control_fd, io_fd] = channels.peer_fds();
-    let fds = [control_fd, io_fd, setup.as_raw_fd()];
     let mut cmd = sandbox();
     cmd.env("RUNKL_SETUP_FD", setup.as_raw_fd().to_string());
     cmd.arg("run")
@@ -652,9 +695,12 @@ fn start_bridge(
             std::env::var_os("RUNKL_IMAGE")
                 .unwrap_or_else(|| "/usr/libexec/runkl/asterinas.image".into()),
         )
-        .args([crate::workload_root::BOOT_INPUT, "instance"])
-        .arg(fds[0].to_string())
-        .arg(fds[1].to_string())
+        .arg(crate::workload_root::BOOT_INPUT)
+        .arg(disk.as_raw_fd().to_string())
+        .arg("instance")
+        .arg(cid.to_string())
+        .arg(control.port().to_string())
+        .arg(io.port().to_string())
         .arg(std::process::id().to_string())
         .arg(memory_bytes.to_string())
         .arg(cgroup_path)
@@ -662,19 +708,41 @@ fn start_bridge(
         .stdout(log.try_clone()?)
         .stderr(log.try_clone()?)
         .process_group(0);
-    inherit(&mut cmd, fds.into(), HostSession::Inherit);
-    let bridge = cmd.spawn()?;
-    Ok((listener, channels.control, channels.io, bridge))
+    inherit(
+        &mut cmd,
+        vec![setup.as_raw_fd(), disk.as_raw_fd()],
+        HostSession::Inherit,
+    );
+    let mut bridge = cmd.spawn()?;
+    drop(setup);
+    let deadline = Instant::now() + PREPARATION_TIMEOUT;
+    let control = control.accept(cid, &mut bridge, deadline, ChannelKind::Control)?;
+    let errors = read_control(control.try_clone()?, events);
+    let io = io
+        .accept(cid, &mut bridge, deadline, ChannelKind::Data(&errors))
+        .inspect_err(|_| {
+            let _ = agent_transport::shutdown_write(&control);
+        })?;
+    Ok((listener, control, io, bridge))
+}
+
+fn inherited_file(fd: RawFd) -> io::Result<File> {
+    // SAFETY: Check that the descriptor is open and keep it out of future execs.
+    unix::check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    // SAFETY: The CLI transferred exclusive ownership of each distinct descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Takes ownership of the bootstrap socket inherited from `create` and serves
 /// one container in its instance directory. The bridge owns the sandbox connection.
 /// A recorded guest wait status takes precedence over a subsequent transport error.
-pub(crate) fn run(raw: RawFd) -> io::Result<i32> {
+pub(crate) fn run(raw: RawFd, disk: RawFd, directory: Option<RawFd>) -> io::Result<i32> {
     // A monitor may expect signal termination; keep that wait status without
     // publishing a host core file containing proxy memory or guest I/O.
     unix::check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
     unix::check(unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    let disk = inherited_file(disk)?;
+    let directory = directory.map(inherited_file).transpose()?;
     // The CLI passed sole ownership of this open bootstrap descriptor.
     let mut bootstrap = unsafe { UnixStream::from_raw_fd(raw) };
     let (tx, rx) = mpsc::sync_channel(64);
@@ -700,6 +768,7 @@ pub(crate) fn run(raw: RawFd) -> io::Result<i32> {
 
     let record = node.record()?;
     let cfg = node.config()?;
+    let attempt = crate::workload_root::Attempt::open(&record.id, &cfg)?;
     let explicit_size = !cfg["process"]["consoleSize"].is_null();
     let terminal = cfg["process"]["terminal"].as_bool().unwrap_or(false);
     let log = OpenOptions::new()
@@ -708,7 +777,9 @@ pub(crate) fn run(raw: RawFd) -> io::Result<i32> {
         .open("sandbox.log")?;
 
     let (listener, control, io, mut bridge) = match start_bridge(
+        &tx,
         &log,
+        &disk,
         memory_bytes,
         cfg["linux"]["cgroupsPath"].as_str().unwrap_or(""),
     ) {
@@ -719,20 +790,16 @@ pub(crate) fn run(raw: RawFd) -> io::Result<i32> {
         }
     };
     commands(listener, record.instance.clone(), &tx);
-    let read_control = control.try_clone()?;
-    worker(&tx, move |tx| {
-        frames(read_control, |tag, data| {
-            let reply = ControlReply::decode(tag, data)?;
-            let more = !matches!(reply, ControlReply::Exit(_));
-            tx.send(Event::Frame(reply)).map_err(io::Error::other)?;
-            Ok(more)
-        })
-    });
     streams::outputs(io.try_clone()?, &tx);
 
     let mut session = Session {
         node: &node,
         record,
+        attempt,
+        publication: directory.map(|directory| crate::workload_root::Publication {
+            directory,
+            file: disk,
+        }),
         log: log.try_clone()?,
         events: tx.clone(),
         control,
@@ -762,6 +829,9 @@ pub(crate) fn run(raw: RawFd) -> io::Result<i32> {
     if let Err(err) = &result {
         session.fail_requests(err);
     }
+    // Acknowledge the final diagnostic or the pair of EXIT and OUTPUT_EOF.
+    // Detaching Vsock before consumption would reset unread pipe data.
+    let _ = agent_transport::shutdown_write(&session.control);
     let known_exit = session.record.wait_status;
     drop(session);
     // A normal exit report is definitive even if the I/O channel subsequently

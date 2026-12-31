@@ -17,7 +17,7 @@ use crate::{
     process::{Process, signal::Pollable},
     util::ioctl::RawIoctl,
     vm::{
-        page_cache::Vmo,
+        page_cache::{Readahead, VmoHandle},
         vmar::{FileMmapRequest, MapHandle},
     },
 };
@@ -104,6 +104,11 @@ pub(crate) trait FileLike: Pollable + Send + Sync + Any {
         // memory mapping".
         // Reference: <https://man7.org/linux/man-pages/man2/mmap.2.html>.
         Err(errno!(ENODEV, "the file is not mappable"))
+    }
+
+    /// Returns the readahead policy shared by buffered reads and file mappings.
+    fn readahead(&self) -> Option<&Readahead> {
+        None
     }
 
     fn resize(&self, new_size: usize) -> Result<()> {
@@ -246,8 +251,8 @@ impl dyn FileLike {
     /// Passing `None` clears the current owner.
     ///
     /// The owner receives `SIGIO` for I/O events on the file description when `O_ASYNC` is set.
-    pub(crate) fn set_owner(&self, owner: Option<&Arc<Process>>) {
-        self.common().owner().set(self, owner);
+    pub(crate) fn set_owner(&self, owner: Option<&Arc<Process>>, ctx: &Context) {
+        self.common().owner().set(self, owner, ctx);
     }
 
     pub(crate) fn downcast_ref<T: FileLike>(&self) -> Option<&T> {
@@ -347,7 +352,7 @@ impl StatusFlagsUpdate {
 /// An object that may be memory mapped into the user address space.
 pub enum MappableObject<'a> {
     /// A VMO (i.e., page cache).
-    Vmo(Arc<Vmo>),
+    Vmo(VmoHandle),
     /// A device mapping.
     Device(&'a dyn Mappable),
 }

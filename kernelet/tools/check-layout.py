@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Check Kernelet directory READMEs and the help command of every script."""
+"""Check Kernelet directory READMEs, script help commands and the TypedIO lockfile."""
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,19 @@ def interpreter(path):
             return "sh"
         return str(path)
     return "sh" if path.suffix == ".sh" else None
+
+
+def registry_crates(lockfile):
+    package = re.compile(r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"\nsource = ')
+    return set(package.findall(lockfile.read_text()))
+
+
+def typedio_lock_errors(root):
+    # The development image caches the crates of the root lockfile only, and
+    # the tests build offline. A version outside that set fails the build there.
+    extra = registry_crates(root / "typedio/Cargo.lock") - registry_crates(root.parent / "Cargo.lock")
+    return [f"typedio/Cargo.lock: {name} {version} is not in the root Cargo.lock; "
+            f"pin it with cargo update --precise" for name, version in sorted(extra)]
 
 
 def main():
@@ -58,7 +72,8 @@ def main():
                     errors.append(f"{path.relative_to(root)} --help (exit {run.returncode}): {os.fsdecode(run.stdout)}")
             except (OSError, subprocess.TimeoutExpired) as err:
                 errors.append(f"{path.relative_to(root)}: {err}")
-    print(f"Checked {len(directories)} directories and {count} script help commands.")
+    errors += typedio_lock_errors(root)
+    print(f"Checked {len(directories)} directories, {count} script help commands and the TypedIO lockfile.")
     if errors:
         sys.exit("\n".join(errors))
 

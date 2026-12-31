@@ -202,9 +202,8 @@ int main(int argc, char **argv)
 	check(ioctl(sys_fd, KLET_KIND_UNREGISTER, &(__u32){ kind }) == 0,
 	      "unregister kind after every instance is destroyed");
 	close(sys_fd);
-	check(module_references("endovisor") == 0,
-	      "endovisor has no remaining references");
-	sandbox_say("no carrier left (module references: 0)");
+	if (wait_endovisor_released() < 0)
+		return EXIT_FAILURE;
 	sandbox_say(
 		"PASS concurrent same-kind instances, private state, relocated pointers, survivor and restart");
 	return 0;

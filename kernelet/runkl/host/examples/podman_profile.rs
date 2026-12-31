@@ -16,14 +16,14 @@ use serde_json::{Value, json};
 
 const KEY: &str = "org.asterinas.runkl.profile";
 const PROFILE: &str = "isolated-alpine";
-const STORAGE: &str = "/run/containers/storage/vfs-containers";
+const STORAGE: &str = "/run/containers/storage/overlay-containers";
 
 /// Identifies the field that differs from the expected Podman profile.
 fn unexpected(field: &str) -> io::Error {
     io::Error::other(format!("Podman bundle differs from {PROFILE} at {field}"))
 }
 
-/// Recognizes a rootful vfs userdata bind and returns its owning container directory.
+/// Recognizes a rootful overlay userdata bind and returns its owning container directory.
 fn metadata_mount(mount: &Value, leaf: &str) -> Option<PathBuf> {
     if mount["type"] != "bind" || mount["options"] != json!(["bind", "rprivate"]) {
         return None;
@@ -118,4 +118,27 @@ fn main() -> io::Result<()> {
     apply(&mut spec)?;
     serde_json::to_writer(io::stdout(), &spec)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_owner_is_confined_to_overlay_storage() {
+        let id = "a".repeat(64);
+        for leaf in ["hostname", ".containerenv"] {
+            let mount = json!({"type": "bind", "options": ["bind", "rprivate"],
+                "source": format!("{STORAGE}/{id}/userdata/{leaf}")});
+            assert_eq!(
+                metadata_mount(&mount, leaf),
+                Some(Path::new(STORAGE).join(&id))
+            );
+            for root in ["/tmp", "/run/containers/storage/vfs-containers"] {
+                let mut other = mount.clone();
+                other["source"] = json!(format!("{root}/{id}/userdata/{leaf}"));
+                assert_eq!(metadata_mount(&other, leaf), None);
+            }
+        }
+    }
 }

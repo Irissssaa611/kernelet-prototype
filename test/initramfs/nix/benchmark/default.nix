@@ -26,6 +26,7 @@ rec {
       ];
     })).override
       { withSystemd = false; };
+  vsock = callPackage ./vsock.nix { };
   schbench = callPackage ./schbench.nix { };
   sqlite-speedtest1 = callPackage ./sqlite-speedtest1.nix { };
   sysbench = if hostPlatform.isx86_64 then pkgsHostTarget.sysbench else null;
@@ -68,6 +69,7 @@ rec {
       cp -r ${p}/conf/* $out/nginx/conf/
     '');
     redis = packWith redis (p: "cp -r ${p}/bin/redis-server $out/bin/");
+    vsock = packWith vsock (p: "cp -r ${p}/bin/vsock_bench $out/bin/");
     schbench = packWith schbench (p: "cp -r ${p}/bin/schbench $out/bin/");
     sqlite = packWith sqlite-speedtest1 (p: "cp -r ${p}/bin/sqlite-speedtest1 $out/bin/");
   }

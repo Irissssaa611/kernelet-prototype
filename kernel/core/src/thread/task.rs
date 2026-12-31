@@ -15,10 +15,13 @@ use crate::{
     cpu::LinuxAbi,
     prelude::*,
     process::{
-        posix_thread::{AsPosixThread, FIRST_POSIX_TID, ThreadLocal, ptrace::PtraceStopResult},
-        signal::{HandlePendingSignal, PauseReason, handle_pending_signal},
+        posix_thread::{AsPosixThread, FIRST_POSIX_TID, ThreadLocal, ptrace::SyscallStop},
+        signal::{
+            HandlePendingSignal, PauseReason, handle_pending_signal,
+            handle_pending_signal_after_syscall,
+        },
     },
-    syscall::handle_syscall,
+    syscall::{SyscallOutcome, handle_syscall},
     thread::{AsThread, exception::handle_exception},
     vm::vmar::is_userspace_vaddr,
 };
@@ -68,27 +71,37 @@ pub(crate) fn create_new_user_task(
             crate::init::on_first_process_startup(&ctx);
         }
 
-        while !current_thread.is_exited() {
-            // Execute the user code
-            let return_reason = user_mode.execute(&ctx);
+        if current_thread.is_exited() {
+            return;
+        }
 
+        // Execute the user code
+        user_mode.loop_with_until(&ctx, |ctx, return_reason, user_ctx| {
+            let mut outcome = SyscallOutcome::InspectRegisters;
             // Handle user events
-            let user_ctx = user_mode.context_mut();
             match return_reason {
                 ReturnReason::UserException => {
                     let exception = user_ctx.take_exception().unwrap();
                     ctx.thread_local.set_orig_syscall_ret(None);
-                    handle_exception(&ctx, user_ctx, exception)
+                    handle_exception(ctx, user_ctx, exception)
                 }
                 ReturnReason::UserSyscall => {
+                    let number = user_ctx.syscall_num();
                     ctx.thread_local
                         .set_orig_syscall_ret(Some(user_ctx.syscall_ret()));
 
-                    let res = ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);
-                    if !matches!(res, PtraceStopResult::Interrupted) {
-                        handle_syscall(&ctx, user_ctx);
-
-                        ctx.posix_thread.ptrace_may_stop_on_syscall(&ctx, user_ctx);
+                    let res = ctx.posix_thread.ptrace_may_stop_on_syscall(ctx, user_ctx);
+                    if res != SyscallStop::Interrupted {
+                        let number = if res == SyscallStop::Skipped {
+                            number
+                        } else {
+                            user_ctx.syscall_num()
+                        };
+                        let result = handle_syscall(ctx, user_ctx, number);
+                        let exit = ctx.posix_thread.ptrace_may_stop_on_syscall(ctx, user_ctx);
+                        if exit == SyscallStop::Skipped {
+                            outcome = result;
+                        }
                     }
                 }
                 ReturnReason::KernelEvent => {
@@ -97,12 +110,15 @@ pub(crate) fn create_new_user_task(
             };
 
             // Exit if the thread terminates
-            if current_thread.is_exited() {
-                break;
+            if ctx.thread.is_exited() {
+                return true;
             }
 
             // Handle signals
-            handle_pending_signal(user_ctx, &ctx);
+            handle_pending_signal_after_syscall(user_ctx, ctx, outcome);
+            if ctx.thread.is_exited() {
+                return true;
+            }
 
             // Handle signals while the thread is stopped
             // FIXME: Currently, we handle all signals when the process is stopped.
@@ -111,23 +127,35 @@ pub(crate) fn create_new_user_task(
             // Certain signals, such as SIGKILL, should be handled even if the process is stopped.
             // We need to further investigate Linux behavior regarding which signals should be handled
             // when the thread is stopped.
-            while !current_thread.is_exited() && ctx.process.is_stopped() {
+            while ctx.process.is_stopped() {
                 let _ = stop_waiter.pause_until_by(
                     || (!ctx.process.is_stopped()).then_some(()),
                     // We currently do not support ptrace.
                     PauseReason::StopBySignal,
                 );
-                handle_pending_signal(user_ctx, &ctx);
+                handle_pending_signal(user_ctx, ctx);
+                if ctx.thread.is_exited() {
+                    return true;
+                }
             }
-        }
+
+            false
+        });
     };
 
-    let user_task_func = move || user_task_entry(*user_ctx);
+    #[cfg(feature = "kernelet")]
+    let user_task_fn = {
+        // Only register values may cross the task boundary.
+        let saved = user_ctx.snapshot();
+        move || user_task_entry(saved.into())
+    };
+    #[cfg(not(feature = "kernelet"))]
+    let user_task_fn = move || user_task_entry(*user_ctx);
 
     TaskOptions::new(move || {
         // TODO: If a kernel "oops" is caught, we should kill the entire
         // process rather than just ending the thread.
-        let _ = super::oops::catch_panics_as_oops(user_task_func);
+        let _ = super::oops::catch_panics_as_oops(user_task_fn);
     })
     .data(thread_ref)
     .local_data(thread_local)
@@ -136,15 +164,13 @@ pub(crate) fn create_new_user_task(
 }
 
 impl UserModeHooks for Context<'_> {
-    // vOSTD invokes this hook on return from a virtual interrupt that interrupted userspace.
-    #[cfg(feature = "kernelet")]
-    fn on_user_interrupt(&self) {
-        // A guest-user tick may wake a signal worker on this CPU. CpuSync's
-        // schedule hooks preserve the interrupted thread's registers across the switch.
-        ostd::task::scheduler::might_preempt();
-    }
-
     fn has_kernel_event(&self) -> bool {
+        // A virtual user tick may have woken a signal worker. Let it run
+        // before testing for signals. The next loop iteration can enter user
+        // mode without checking again.
+        #[cfg(feature = "kernelet")]
+        ostd::task::scheduler::might_preempt();
+
         self.has_pending()
     }
 

@@ -38,6 +38,11 @@ prepare_libs() {
     done
 }
 
+# Both guests need the same ext2 features and an empty volume for each sample.
+format_ext2_image() {
+    mke2fs -F -O ^ext_attr -O ^resize_inode -O ^dir_index "${BENCHMARK_ROOT}/../../build/ext2.img"
+}
+
 # Prepare fs for Linux
 prepare_fs() {
     local benchmark="$1"
@@ -46,7 +51,6 @@ prepare_fs() {
         return 1
     fi
 
-    # Disable unsupported ext2 features of Asterinas on Linux to ensure fairness
-    mke2fs -F -O ^ext_attr -O ^resize_inode -O ^dir_index ${BENCHMARK_ROOT}/../../build/ext2.img
+    format_ext2_image
     make initramfs BENCHMARK=${benchmark}
 }

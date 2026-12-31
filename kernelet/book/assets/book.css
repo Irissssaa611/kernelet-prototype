@@ -14,6 +14,10 @@
 .content .background p:first-child { margin-top: 0; }
 .content .background p:last-child { margin-bottom: 0; }
 
+/* Leave room for the lookup paths alongside the four timing columns. */
+.content .vcpu-layouts :is(th, td) { padding: 0.15em 0.4em; }
+.content .vcpu-layouts th:first-child { width: 35%; }
+
 /* Show only top-level sections in the current page's sidebar outline. */
 .on-this-page > ol ol {
     display: none;

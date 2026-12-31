@@ -35,6 +35,12 @@ impl VmPerms {
     /// allowed by their corresponding `MAY_*` capabilities.
     pub(crate) fn check(&self) -> Result<()> {
         let requested = *self & Self::ALL_PERMS;
+        // The x86 Kernelet backend has no execute-only protection key.
+        // Clearing Present would also prevent instruction fetches.
+        #[cfg(all(feature = "kernelet", target_arch = "x86_64"))]
+        if requested.contains(Self::EXEC) && !requested.contains(Self::READ) {
+            return Err(errno!(EINVAL, "execute-only mappings are unsupported"));
+        }
         // NOTE: `MAY_READ >> 3 == READ`, and so for r/w/x bits.
         let allowed = VmPerms::from_bits_truncate((*self & Self::ALL_MAY_PERMS).bits() >> 3);
         if !allowed.contains(requested) {

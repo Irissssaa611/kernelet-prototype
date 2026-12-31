@@ -1,53 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The preemption word and the virtual interrupt flag of the current virtual CPU.
-//!
-//! Real OSTD keeps the preemption word in one 32-bit CPU-local integer:
-//!
-//! * bits 0 to 30 are `guard_count`, the number of guards the current CPU holds;
-//! * bit 31 is `!need_preempt`.
-//!
-//! so that the task on a CPU should be preempted exactly when the integer is
-//! zero. vOSTD keeps the same word, with the same layout, in the **vCPU record**
-//! rather than in CPU-local storage, for two reasons:
-//!
-//! 1. the endovisor reads it; and
-//! 2. every update must be a single read-modify-write instruction, because a
-//!    virtual interrupt may arrive between a load and a store and the handler
-//!    touches the same word. That is exactly why real OSTD uses `add %gs:…`.
-//!
-//! # A guard and the interrupt flag
-//!
-//! On bare metal a preemption guard does not stop the processor taking an
-//! interrupt; it only forbids the task switch. The record keeps the two apart
-//! as well: the guard count above, and `irq_off`, the virtual interrupt flag,
-//! inverted. But the endovisor redirects into the upcall only outside a
-//! critical section, with no guard held *and* `irq_off` clear, because it
-//! cannot tell whether the upcall will want to switch tasks. An interrupt that
-//! arrives under a guard stays pending, and the drop of the last guard
-//! delivers it (`dec_guard_count`), so a kernelet holding a spin lock gets its
-//! ticks late, never not at all.
-//!
-//! # The mirror
-//!
-//! What the host must defer an involuntary preemption for is *either* of those:
-//! the kernelet is in a critical section when it holds a guard **or** has its
-//! interrupts masked. So the host's own per-processor preemption count is raised
-//! by exactly one on the transition out of "not critical" and lowered on the
-//! transition back — never more, whatever the nesting, because the host's count
-//! has only eight bits for it and 256 nested guards would spill into its
-//! soft-interrupt field.
-//!
-//! The order of the two updates is what keeps it race-free against an upcall:
-//! going in, the record is made critical *before* the host's count is raised, so
-//! the endovisor never sees a non-critical kernelet whose count is already up;
-//! coming out, the host's count is lowered *before* the record is made
-//! non-critical, for the same reason in reverse.
+//! Guest scheduling and virtual interrupt delivery are independent.
+//! Bits 0..30 of `preempt_info` count guards and bit 31 is `!need_preempt`.
+//! A tick can request a switch under a guard. Single-instruction updates
+//! preserve the request until the guest scheduler can act on it.
 
-use core::arch::asm;
+use core::{arch::asm, sync::atomic::Ordering};
 
-use crate::vcpu;
+use crate::{abi::VcpuRec, vcpu};
 
+mod irq;
+
+const IRQ_EXPLICIT: u32 = 1 << 31;
 const NEED_PREEMPT_MASK: u32 = 1 << 31;
 const GUARD_COUNT_MASK: u32 = (1 << 31) - 1;
 
@@ -55,36 +19,27 @@ const GUARD_COUNT_MASK: u32 = (1 << 31) - 1;
 pub(crate) const PREEMPT_INFO_INIT: u32 = NEED_PREEMPT_MASK;
 
 #[inline(always)]
-fn word() -> *mut u32 {
-    vcpu::vrec().preempt_info.get()
-}
-
-#[inline(always)]
-fn irq_word() -> *mut u32 {
-    vcpu::vrec().irq_off.get()
-}
-
-#[inline(always)]
 fn load() -> u32 {
-    if !vcpu::is_up() {
+    let Some(rec) = vcpu::try_vrec() else {
         return PREEMPT_INFO_INIT;
-    }
-    // SAFETY: the word belongs to this vCPU's record.
-    unsafe { core::ptr::read_volatile(word()) }
+    };
+    // SAFETY: This vCPU owns the aligned word. An IRQ can update it between reads.
+    unsafe { core::ptr::read_volatile(rec.preempt_info.get()) }
 }
 
 macro_rules! one_instruction_rmw {
     ($name:ident, $op:literal) => {
         #[inline(always)]
         fn $name(value: u32) {
-            if !vcpu::is_up() {
+            let Some(rec) = vcpu::try_vrec() else {
                 return;
-            }
+            };
             // SAFETY: one aligned read-modify-write of this vCPU's own word.
             unsafe {
                 asm!(
-                    concat!($op, " dword ptr [{p}], {v:e}"),
-                    p = in(reg) word(),
+                    concat!($op, " dword ptr [{p} + {off}], {v:e}"),
+                    p = in(reg) rec,
+                    off = const core::mem::offset_of!(VcpuRec, preempt_info),
                     v = in(reg) value,
                     options(nostack),
                 );
@@ -94,36 +49,107 @@ macro_rules! one_instruction_rmw {
 }
 
 one_instruction_rmw!(add_assign, "add");
-one_instruction_rmw!(sub_assign, "sub");
 one_instruction_rmw!(bitand_assign, "and");
 one_instruction_rmw!(bitor_assign, "or");
 
-/// Whether this vCPU's interrupts are masked.
+/// Read both local words from the same running vCPU.
+#[inline]
+pub(crate) fn atomic_state() -> (u32, bool) {
+    let Some(rec) = vcpu::try_vrec() else {
+        return (0, false);
+    };
+    // SAFETY: the carrier owns the aligned counter. IRQ delivery can
+    // change the reschedule bit but leaves the guard count unchanged.
+    let state = unsafe { rec.preempt_info.get().read_volatile() };
+    (state & GUARD_COUNT_MASK, irq::state(rec) != 0)
+}
+
+/// Whether this vCPU's virtual interrupts are masked for any reason.
 #[inline(always)]
 pub(crate) fn irq_is_off() -> bool {
-    if !vcpu::is_up() {
-        return false;
-    }
-    // SAFETY: the field belongs to this vCPU's record.
-    unsafe { core::ptr::read_volatile(irq_word()) != 0 }
+    vcpu::try_vrec().is_some_and(|rec| irq::state(rec) != 0)
 }
 
-/// Sets or clears the virtual interrupt flag. A plain aligned store: the only
-/// other writer is the endovisor, and it only writes a 1 when the flag is 0.
+pub(crate) fn has_irq_guard() -> bool {
+    vcpu::try_vrec().is_some_and(|rec| irq::state(rec) & GUARD_COUNT_MASK != 0)
+}
+
+/// Clears only the explicit bit, without recursively dispatching interrupts.
 #[inline(always)]
-pub(crate) fn set_irq_off(off: bool) {
-    if !vcpu::is_up() {
+pub(crate) fn unmask_without_delivery() {
+    if let Some(rec) = vcpu::try_vrec() {
+        irq::keep_bits(rec, GUARD_COUNT_MASK);
+    }
+}
+
+/// Checks the state left by the last user-entry hook, including in release builds.
+#[inline(always)]
+pub(crate) fn assert_user_entry() {
+    let rec = vcpu::vrec();
+    // SAFETY: this vCPU owns the counter. A reschedule request may stay pending.
+    let state = unsafe { rec.preempt_info.get().read_volatile() };
+    assert!(state & GUARD_COUNT_MASK == 0 && irq::state(rec) == 1);
+}
+
+/// Takes a guard and reports whether it masked an enabled vCPU.
+#[inline]
+pub(crate) fn inc_irq_guard_count(rec: &VcpuRec) -> bool {
+    // Never let a forgotten guard carry into the explicit mask bit.
+    // A nonzero count already excludes intervening upcalls.
+    if irq::state(rec) & GUARD_COUNT_MASK == GUARD_COUNT_MASK {
+        // Both the panic handler and a poweroff callback may take another guard.
+        core::hint::cold_path();
+        crate::power::stop(crate::power::ExitCode::Failure);
+    }
+    irq::increment(rec) == 0
+}
+
+#[inline]
+pub(crate) fn dec_irq_guard_count() {
+    // A scheduler handoff can transfer a guard. Resolve the current
+    // record again on release instead of saving a pointer in the guard.
+    let Some(rec) = vcpu::try_vrec() else {
+        return;
+    };
+    let state = irq::state(rec);
+    debug_assert_ne!(state & GUARD_COUNT_MASK, 0);
+    if state != 1 {
+        irq::subtract(rec, 1);
         return;
     }
-    // SAFETY: as above.
-    unsafe { core::ptr::write_volatile(irq_word(), if off { 1 } else { 0 }) }
+
+    release_last_irq_guard(rec);
 }
 
-/// The kernelet is in a critical section: it holds a guard, or its interrupts
-/// are masked, or both.
+/// Consumes the guard held across a normal syscall return.
+///
+/// # Safety
+///
+/// The caller must pass the sole guard checked by `assert_user_entry`.
+/// No callbacks, guest switches or IRQ mask changes may intervene.
 #[inline(always)]
-pub(crate) fn in_critical_section() -> bool {
-    get_guard_count() != 0 || irq_is_off()
+pub(crate) unsafe fn consume_user_irq_guard(guard: crate::irq::DisabledLocalIrqGuard) {
+    let rec = vcpu::vrec();
+    debug_assert_eq!(irq::state(rec), 1);
+    core::mem::forget(guard);
+    release_last_irq_guard(rec);
+}
+
+#[inline(always)]
+fn release_last_irq_guard(rec: &VcpuRec) {
+    // Release the last guard before polling. An upcall that wins this
+    // race drains the same pending bits and resumes the interrupted task.
+    irq::replace(rec, 0);
+    if rec.pending.load(Ordering::Relaxed) != 0 {
+        core::hint::cold_path();
+        irq::set_bits(rec, IRQ_EXPLICIT);
+        // An intervening upcall may have left a guard on this vCPU.
+        // Check its depth while masked so new events stay pending.
+        if irq::state(rec) & GUARD_COUNT_MASK == 0 {
+            vcpu::deliver_no_switch();
+        }
+        irq::keep_bits(rec, GUARD_COUNT_MASK);
+    }
 }
 
 /// Returns whether the current task _should_ be preempted or not.
@@ -150,69 +176,62 @@ pub(crate) fn get_guard_count() -> u32 {
 /// Takes a preemption guard.
 #[inline(always)]
 pub(crate) fn inc_guard_count() {
-    let was_critical = in_critical_section();
     add_assign(1);
-    if !was_critical {
-        vcpu::host_preempt_inc();
-    }
 }
 
-/// Pending IRQ delivery at the end of a pin. Slot lookup also serves the
-/// dispatcher, so releasing an internal lookup pin must not re-enter it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum IrqDelivery {
-    Deliver,
-    Defer,
-}
-
-/// Drops a preemption guard.
+/// Dropping a guard leaves any reschedule request for the next guest
+/// scheduling point. Interrupt delivery does not depend on this count.
 #[inline(always)]
-pub(crate) fn dec_guard_count(delivery: IrqDelivery) {
+pub(crate) fn dec_guard_count() {
     debug_assert!(get_guard_count() > 0);
-    let leaving = get_guard_count() == 1 && !irq_is_off();
-
-    let host_wants_cpu = if leaving {
-        vcpu::host_preempt_dec_and_test()
-    } else {
-        false
+    let Some(rec) = vcpu::try_vrec() else {
+        return;
     };
-    sub_assign(1);
-
-    if host_wants_cpu {
-        vcpu::host_yield();
+    // SAFETY: The local vCPU owns this word. The single subtraction
+    // preserves bit 31 even if a handler requests a task switch.
+    unsafe {
+        asm!(
+            "sub dword ptr [{word}], 1",
+            word = in(reg) rec.preempt_info.get(),
+            options(nostack),
+        );
     }
-    if leaving && delivery == IrqDelivery::Deliver {
-        vcpu::deliver_if_pending();
+    // SAFETY: A local handler can change bit 31. Only guard depth matters.
+    if unsafe { core::ptr::read_volatile(rec.preempt_info.get()) } & GUARD_COUNT_MASK == 0 {
+        vcpu::return_slice(rec, crate::abi::GrantKind::Guard);
     }
 }
 
-/// Masks this vCPU's interrupts. Called only when they were unmasked.
+/// Transfers a counted mask to the dispatcher, preserving other guards.
+/// The explicit bit prevents the drop from draining pending events.
+pub(crate) fn mask_for_dispatch(guard: crate::irq::DisabledLocalIrqGuard) {
+    irq_mask();
+    drop(guard);
+}
+
+/// Sets the explicit mask independently of any guards.
 #[inline(always)]
 pub(crate) fn irq_mask() {
-    let was_critical = in_critical_section();
-    set_irq_off(true);
-    if !was_critical {
-        vcpu::host_preempt_inc();
+    if let Some(rec) = vcpu::try_vrec() {
+        irq::set_bits(rec, IRQ_EXPLICIT);
     }
 }
 
-/// Unmasks this vCPU's interrupts. A remaining preemption guard defers
-/// delivery until the final guard is released.
+/// Masks only the local copy or dispatch operation. Restoring the flag
+/// must not recursively dispatch from within the dispatcher or scheduler.
 #[inline(always)]
-pub(crate) fn irq_unmask() {
-    let leaving = get_guard_count() == 0;
-
-    let host_wants_cpu = if leaving {
-        vcpu::host_preempt_dec_and_test()
-    } else {
-        false
-    };
-    set_irq_off(false);
-
-    if host_wants_cpu {
-        vcpu::host_yield();
+pub(crate) fn with_irqs_masked<R>(operation_fn: impl FnOnce() -> R) -> R {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unmask_without_delivery();
+        }
     }
-    if leaving {
-        vcpu::deliver_if_pending();
+
+    if irq_is_off() {
+        return operation_fn();
     }
+    irq_mask();
+    let _restore = Restore;
+    operation_fn()
 }

@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,12 +18,28 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include "launch-asterinas.h"
+#include "klet_vsock.h"
 #include "sandbox.h"
 
 static int system_fd = -1, kind = -1;
 static struct sandbox sb = { .fd = -1 };
 static struct termios saved_terminal;
 static int terminal_is_raw;
+static volatile sig_atomic_t kill_fd = -1;
+#define REQUESTED_KILL_REASON 0x56534f43u
+
+// Enabled explicitly by callers that request signal-driven sandbox termination.
+static void kill_handler(int signo)
+{
+	int saved_errno = errno;
+	__u32 reason = REQUESTED_KILL_REASON;
+
+	(void)signo;
+	if (kill_fd >= 0)
+		ioctl(kill_fd, KLET_KILL, &reason);
+	errno = saved_errno;
+}
 
 static void check(int ok, const char *operation)
 {
@@ -164,8 +181,57 @@ error:
 	return NULL;
 }
 
-int main(void)
+// `block_ro` applies to both disk backends, as `ASTER_BLOCK_RO` does.
+static void attach_typedio_devices(const char *block, unsigned int block_ro,
+				   unsigned int ramdisk_mib,
+				   unsigned int vsock_cid)
 {
+	if (strcmp(block, "-")) {
+		struct klet_device device = {
+			.type = KLET_DEVICE_BLOCK,
+			.flags = block_ro ? KLET_DEVICE_READONLY : 0,
+		};
+		int mode = (block_ro ? O_RDONLY : O_RDWR) | O_CLOEXEC;
+
+		device.fd = open(block, mode | O_DIRECT);
+		if (device.fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP))
+			device.fd = open(block, mode);
+		check(device.fd >= 0, "open TypedIO block file");
+		check(sandbox_attach_device(&sb, &device) >= 0,
+		      "attach TypedIO block file");
+		close(device.fd);
+	}
+	if (ramdisk_mib) {
+		struct klet_device device = {
+			.type = KLET_DEVICE_RAMDISK,
+			.flags = block_ro ? KLET_DEVICE_READONLY : 0,
+			.fd = -1,
+			.ramdisk_bytes = ramdisk_mib << 20,
+		};
+		check(sandbox_attach_device(&sb, &device) >= 0,
+		      "attach TypedIO RAM disk");
+	}
+	if (vsock_cid) {
+		struct klet_device device = { .type = KLET_DEVICE_VSOCK,
+					      .fd = -1,
+					      .vsock_cid = vsock_cid };
+
+		check(sandbox_attach_device(&sb, &device) >= 0,
+		      "attach TypedIO vsock");
+	}
+}
+
+int main(int argc, char **argv)
+{
+	bool kill_on_sigusr1 = argc == 2 &&
+			       !strcmp(argv[1], "--kill-on-sigusr1");
+
+	if (argc == 2 && !strcmp(argv[1], "--help")) {
+		puts("Usage: launch-asterinas [--kill-on-sigusr1]; reads /asterinas.conf. SIGUSR1 requests KLET_KILL; a matching exit returns status 75.");
+		return 0;
+	}
+	check(argc == 1 || kill_on_sigusr1, "launcher arguments");
+
 	char command[KLET_CMDLINE_MAX + 1];
 	struct klet_create create = { .cmdline = (unsigned long)command };
 	struct sandbox_opts opts;
@@ -174,19 +240,30 @@ int main(void)
 	struct klet_exit ex;
 	struct termios raw;
 	int output = STDOUT_FILENO, flags;
-	unsigned int memory_mib, interactive;
+	unsigned int memory_mib, initial_mib, interactive;
+	unsigned int ramdisk_mib = 0, vsock_cid = 0, block_ro = 0;
+	char block[4096] = "-";
 	FILE *config = fopen("/asterinas.conf", "re");
 
 	check(config != NULL, "open workload config");
-	check(fscanf(config, "%u %u %u %llu\n", &create.nr_vcpus, &memory_mib,
-		     &interactive, &create.max_tasks) == 4 &&
+	check(fscanf(config, "%u %u %u %llu %u\n", &create.nr_vcpus,
+		     &memory_mib, &interactive, &create.max_tasks,
+		     &initial_mib) == 5 &&
 		      create.nr_vcpus > 0 && create.nr_vcpus <= KLET_MAX_VCPUS,
 	      "read workload resources");
 	check(fgets(command, sizeof(command), config) && strchr(command, '\n'),
 	      "read kernel command line");
 	command[strcspn(command, "\n")] = 0;
+	int devices = fscanf(config, "%u %u %4095s %u", &ramdisk_mib,
+			     &vsock_cid, block, &block_ro);
+	check(devices == 4, "read device configuration");
+	check(ramdisk_mib <= 1024 && block_ro <= 1 &&
+		      (!vsock_cid || (vsock_cid >= KLET_VSOCK_CID_MIN_GUEST &&
+				      vsock_cid != KLET_VSOCK_CID_ANY)),
+	      "validate devices");
 	fclose(config);
-	create.memory_initial = create.memory_max = (__u64)memory_mib << 20;
+	create.memory_initial = (__u64)initial_mib << 20;
+	create.memory_max = (__u64)memory_mib << 20;
 	create.cmdline_len = strlen(command);
 
 	sandbox_who = "launch-asterinas";
@@ -197,6 +274,7 @@ int main(void)
 	create.kind = kind;
 	check(sandbox_create(&sb, system_fd, &create) >= 0,
 	      "create Asterinas sandbox");
+	attach_typedio_devices(block, block_ro, ramdisk_mib, vsock_cid);
 	check(sandbox_set_initramfs(&sb, "/native.cpio") == 0,
 	      "attach Asterinas initramfs");
 	if (!interactive) {
@@ -226,6 +304,13 @@ int main(void)
 		terminal_is_raw = 1;
 	}
 
+	if (kill_on_sigusr1) {
+		struct sigaction action = { .sa_handler = kill_handler };
+		sigemptyset(&action.sa_mask);
+		kill_fd = sb.fd;
+		check(!sigaction(SIGUSR1, &action, NULL),
+		      "install requested kill handler");
+	}
 	sandbox_opts_init(&opts);
 	start_carriers(&sb, &opts);
 	if (interactive) {
@@ -249,6 +334,10 @@ int main(void)
 		close(spool.serial_fd);
 		errno = spool.error;
 		check(!errno, "relay batch console");
+	}
+	if (kill_on_sigusr1 && ex.how == KLET_END_KILLED &&
+	    ex.reason == REQUESTED_KILL_REASON) {
+		return ASTER_EXIT_REQUESTED_KILL;
 	}
 	if (ex.how != KLET_END_EXITED) {
 		sandbox_say(

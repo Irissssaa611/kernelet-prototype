@@ -10,7 +10,8 @@ aster-rights.workspace = true
 aster-rights-proc.workspace = true
 bitvec.workspace = true
 inherit-methods-macro.workspace = true
-osdk-heap-allocator.workspace = true
+kernelet-allocators = { workspace = true, optional = true }
+osdk-heap-allocator = { workspace = true, optional = true }
 ostd = { workspace = true, optional = true }
 vostd = { workspace = true, optional = true }
 ostd-pod.workspace = true
@@ -19,8 +20,8 @@ zerocopy.workspace = true
 
 [features]
 default = ["native"]
-native = ["dep:ostd", "osdk-heap-allocator/native"]
-kernelet = ["dep:vostd", "osdk-heap-allocator/kernelet"]
+native = ["dep:ostd", "dep:osdk-heap-allocator"]
+kernelet = ["dep:vostd", "dep:kernelet-allocators"]
 
 [lints]
 workspace = true

@@ -1,25 +1,43 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Open the two nonblocking streams supplied by the private guest device transport.
+//! Connect to the proxy before unsharing namespaces or starting any workload code.
 
 use std::{
-    fs::{File, OpenOptions},
+    env,
+    fs::File,
     io,
-    os::unix::fs::OpenOptionsExt,
+    os::fd::{AsRawFd, FromRawFd},
 };
 
-fn open(path: &str) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-}
+use crate::{check, nonblock};
 
-pub(crate) fn open_control() -> io::Result<File> {
-    open("/dev/runkl-control")
-}
-
-pub(crate) fn open_io() -> io::Result<File> {
-    open("/dev/runkl-io")
+pub(crate) fn connect(name: &str) -> io::Result<File> {
+    let port = env::var(name)
+        .map_err(io::Error::other)?
+        .parse()
+        .map_err(io::Error::other)?;
+    let addr = libc::sockaddr_vm {
+        svm_family: libc::AF_VSOCK as _,
+        svm_reserved1: 0,
+        svm_cid: libc::VMADDR_CID_HOST,
+        svm_port: port,
+        svm_zero: [0; 4],
+    };
+    // SAFETY: socket returns a fresh descriptor and connect borrows a complete sockaddr_vm.
+    let file = unsafe {
+        let fd = check(libc::socket(
+            libc::AF_VSOCK,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+        ))?;
+        let file = File::from_raw_fd(fd);
+        check(libc::connect(
+            file.as_raw_fd(),
+            (&raw const addr).cast(),
+            size_of_val(&addr) as _,
+        ))?;
+        file
+    };
+    nonblock(&file)?;
+    Ok(file)
 }

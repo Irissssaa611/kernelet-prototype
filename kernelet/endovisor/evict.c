@@ -9,7 +9,7 @@
  * registers the interrupt saved. If they are kernel-mode registers whose
  * instruction pointer is inside the kernelet image's text, and the interrupted
  * task is a carrier of a dying kernelet that is not inside a host service, then
- * point the instruction pointer at an exit stub and change nothing else. The
+ * close any user access window and redirect to the exit stub. The
  * interrupt's own iret does the rest.
  *
  * One hrtimer per CPU, because CONFIG_PREEMPT means the carrier may be scheduled
@@ -64,6 +64,7 @@ static enum hrtimer_restart klet_sweep(struct hrtimer *timer)
 	if (c->depth != 0 || c->evicted || c->state != KLET_RUNNING)
 		goto again;
 
+	klet_slice_end(c, KLET_SLICE_EXIT);
 	c->evicted = true;
 	atomic_inc(&inst->n.evictions);
 	pr_info("kernelet: sandbox %d: evicting vcpu carrier (pid %d) on cpu %d: ip %#lx (+%#lx in the kernelet image, %pS), sweep %d\n",
@@ -71,8 +72,7 @@ static enum hrtimer_restart klet_sweep(struct hrtimer *timer)
 		regs->ip - inst->text_lo, (void *)regs->ip,
 		atomic_read(&klet_totals.sweeps));
 
-	/* The only register the endovisor touches. */
-	regs->ip = (unsigned long)klet_exit_stub;
+	klet_redirect_to_exit(regs);
 
 again:
 	hrtimer_forward_now(timer, ns_to_ktime(KLET_SWEEP_INTERVAL_NS));
@@ -122,8 +122,8 @@ int klet_evict_init(void)
 	{
 		struct hrtimer *timer = per_cpu_ptr(&klet_sweep_timer, cpu);
 
-		hrtimer_init(timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
-		timer->function = klet_sweep;
+		hrtimer_setup(timer, klet_sweep, CLOCK_MONOTONIC,
+			      HRTIMER_MODE_REL_HARD);
 	}
 	klet_sweep_ready = true;
 	return 0;

@@ -13,12 +13,12 @@ use alloc::vec;
 
 use ostd::arch::cpu::context::UserContext;
 use ostd::mm::{
-    CachePolicy, FallibleVmRead, FrameAllocOptions, PageFlags, PageProperty, Vaddr, VmIo, VmSpace,
-    VmWriter, PAGE_SIZE,
+    CachePolicy, FallibleVmRead, FrameAllocOptions, PAGE_SIZE, PageFlags, PageProperty, Vaddr,
+    VmIo, VmSpace, VmWriter,
 };
-use ostd::power::{poweroff, ExitCode};
+use ostd::power::{ExitCode, poweroff};
 use ostd::prelude::*;
-use ostd::task::{disable_preempt, Task, TaskOptions};
+use ostd::task::{Task, TaskOptions, disable_preempt};
 use ostd::user::{DummyUserHooks, ReturnReason, UserMode};
 
 /// The kernel's boot and initialization process is managed by OSTD.
@@ -70,22 +70,16 @@ fn create_user_task(vm_space: Arc<VmSpace>) -> Arc<Task> {
             let user_ctx = create_user_context();
             UserMode::new(user_ctx)
         };
-
-        loop {
-            // The execute method returns when system
-            // calls or CPU exceptions occur or some
-            // events specified by the kernel occur.
-            let return_reason = user_mode.execute(&DummyUserHooks);
-
+        user_mode.loop_with_until(&DummyUserHooks, |_hooks, return_reason, user_context| {
             // The CPU registers of the user space
             // can be accessed and manipulated via
             // the `UserContext` abstraction.
-            let user_context = user_mode.context_mut();
             if ReturnReason::UserSyscall == return_reason {
                 let vm_space = current.data().downcast_ref::<Arc<VmSpace>>().unwrap();
                 handle_syscall(user_context, vm_space);
             }
-        }
+            false
+        });
     }
 
     // Kernel tasks are managed by OSTD,

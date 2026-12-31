@@ -225,6 +225,41 @@ intrusive_adapter!(pub(super) BioCompletionAdapter = Box<SubmittedBioInner>: Sub
     completion_link: LinkedListLink
 });
 
+/// An allocation-free FIFO of submitted BIOs awaiting driver admission.
+///
+/// The queue reuses each BIO's completion node. Unique ownership prevents a
+/// queued BIO from entering the completion queue until it has been removed.
+#[cfg(feature = "kernelet")]
+pub struct SubmittedBioQueue(intrusive_collections::LinkedList<BioCompletionAdapter>);
+
+#[cfg(feature = "kernelet")]
+impl SubmittedBioQueue {
+    pub const fn new() -> Self {
+        Self(intrusive_collections::LinkedList::new(
+            BioCompletionAdapter::NEW,
+        ))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn push_back(&mut self, bio: SubmittedBio) {
+        self.0.push_back(bio.inner);
+    }
+
+    pub fn pop_front(&mut self) -> Option<SubmittedBio> {
+        self.0.pop_front().map(|inner| SubmittedBio { inner })
+    }
+}
+
+#[cfg(feature = "kernelet")]
+impl Default for SubmittedBioQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SubmittedBio {
     /// Returns the type.
     pub fn type_(&self) -> BioType {

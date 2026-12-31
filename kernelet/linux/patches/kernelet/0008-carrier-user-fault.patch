@@ -1,0 +1,35 @@
+kernelet: deliver tenant user faults before looking up a VMA
+
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -54,3 +54,6 @@
+ 	void (*on_resume)(struct pt_regs *regs);
+ 
++	// Only for user faults. Returning true defers the fault to on_resume.
++	bool (*on_user_fault)(unsigned long address, unsigned long error_code);
++
+ 	/* IRQs off, after hardirq exit. May redirect the saved IP.
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -7,2 +7,4 @@
+ #include <linux/sched.h>		/* test_thread_flag(), ...	*/
++#include <linux/kernelet.h>
++#include <linux/memcontrol.h>
+ #include <linux/sched/task_stack.h>	/* task_stack_*(), ...		*/
+@@ -1324,4 +1326,16 @@
+ 	if (!(flags & FAULT_FLAG_USER))
+ 		goto lock_mmap;
++#ifdef CONFIG_KERNELET
++	if (unlikely(current->carrier_hooks) &&
++	    current->carrier_hooks->on_user_fault &&
++	    current->carrier_hooks->on_user_fault(address, error_code)) {
++		// Like mm_account_fault() for a successful first minor fault.
++		count_vm_event(PGFAULT);
++		count_memcg_event_mm(mm, PGFAULT);
++		current->min_flt++;
++		perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS_MIN, 1, regs, address);
++		return;
++	}
++#endif
+ 
+ 	vma = lock_vma_under_rcu(mm, address);

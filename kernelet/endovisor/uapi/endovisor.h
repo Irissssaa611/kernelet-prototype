@@ -27,9 +27,12 @@
 
 #include <linux/ioctl.h>
 #include <linux/types.h>
+#include "typedio_abi_generated.h"
 
-// Returned by `KLET_GET_API_VERSION`; a runtime refuses any other value.
-#define KLET_API_VERSION 2
+// The endovisor UAPI and the kernelet image ABI share this version.
+// Keep it at `0` throughout prototyping, even for incompatible changes.
+// Matching development versions do not guarantee compatibility.
+#define KLET_VERSION 0
 
 // The ioctl type byte is used by the endovisor.
 // `0xEB` is unassigned in `Documentation/userspace-api/ioctl/ioctl-number.rst` at v6.12.
@@ -43,9 +46,10 @@
 // The system descriptor
 // ------------------------------------------------------------------
 
-// The ioctl for querying the endovisor UAPI version.
+// The ioctl for querying the shared Kernelet interface version.
 //
-// The ioctl takes no argument and returns `KLET_API_VERSION`.
+// The ioctl takes no argument and returns `KLET_VERSION`.
+// A runtime must refuse any other version.
 // This operation cannot fail.
 #define KLET_GET_API_VERSION _IO(KLET_IOC, 0x00)
 
@@ -125,8 +129,10 @@ struct klet_kind_list {
 // `kind` identifies the registered image (`ENOENT` for an unknown kind).
 // `nr_vcpus` must be in the inclusive range from one through
 // `min(image_max_vcpus, KLET_MAX_VCPUS)`.
-// `memory_initial` is what the kernelet is given before it boots;
-// `memory_max` is the ceiling for memory granted in response to the kernelet's own requests.
+// `memory_initial` sets the bytes backed by Linux at startup.
+// `memory_max` sets the reserved address range and bounds the backing.
+// The metadata array takes 1/64 of that range and stays mapped.
+// Free data pages may be reclaimed below the initial size.
 // Both are in bytes, rounded up to whole 2 MiB units.
 // `max_tasks` bounds the kernelet's own tasks,
 // each of which costs the host a kernelet stack.
@@ -135,7 +141,10 @@ struct klet_kind_list {
 // Currently, `flags` must be zero.
 //
 // The ioctl fails with `EINVAL` if `nr_vcpus` is out of range,
-// `memory_initial` exceeds `memory_max`, `cmdline_len` exceeds `KLET_CMDLINE_MAX`,
+// the rounded `memory_max` exceeds 4 GiB,
+// the rounded `memory_initial` exceeds the maximum
+// or leaves no data pages after reserving the metadata array,
+// either memory size overflows during rounding, `cmdline_len` exceeds `KLET_CMDLINE_MAX`,
 // or `flags` is nonzero.
 // It fails with `ENOSPC` if the endovisor's table of sandboxes is full.
 //
@@ -159,7 +168,7 @@ struct klet_kind_list {
 //
 // # Implementation limits
 //
-// The initial grant rounds up to a multiple of 2 MiB and must fit in
+// The maximum grant rounds up to a multiple of 2 MiB and must fit in
 // `KLET_GRANT_MAX` (`EINVAL` otherwise).
 #define KLET_GRANT_MAX (4ULL << 30)
 struct klet_create {
@@ -231,34 +240,66 @@ struct klet_create {
 // and with `ESRCH` if the sandbox has been killed.
 #define KLET_GET_VCPU_EXEC_FD _IOW(KLET_IOC, 0x10, __u32)
 
-// The ioctl for attaching a virtio device backed by an open file.
+// The ioctl for attaching a TypedIO device to the sandbox.
 //
-// `type` selects the device type, and `fd` is a file the caller opened.
-// The endovisor takes its own reference to the file;
-// the caller may close `fd` afterwards.
-// Attaching is legal until the sandbox starts (`EBUSY` after).
+// `type` selects the device type.
+// The meaning of `fd`, `flags`, and the type-specific union field depends on it:
 //
-// The ioctl returns the device's index,
-// which the kernelet sees as the order of devices on its command line.
+// - `KLET_DEVICE_BLOCK` is a disk backed by `fd`, a regular file or a block device.
+//   `reserved` must be 0.
+//   The endovisor takes its own reference to the file;
+//   the caller may close `fd` afterwards.
+//   The file must be readable, and writable unless `flags` has `KLET_DEVICE_READONLY`.
+//   A writable disk's file must not be open for appending.
+//   With `O_DIRECT`, aligned requests bypass the host page cache.
+//   Other requests use buffered I/O, including on an `O_DIRECT` file.
+//   Every request aligned to 512-byte sectors is supported.
+// - `KLET_DEVICE_RAMDISK` is a disk backed by host memory, charged to the sandbox's control group.
+//   `fd` must be -1, and `ramdisk_bytes` is the size in bytes:
+//   a nonzero multiple of 512 that is at most 1 GiB.
+//   `flags` may have `KLET_DEVICE_READONLY`.
+// - `KLET_DEVICE_VSOCK` gives the kernelet a Vsock context.
+//   Only one Vsock attachment is allowed per sandbox (`EBUSY` for a second).
+//   `fd` must be -1, `flags` must be 0, and `vsock_cid` is the context ID,
+//   which is at least 3 and less than `U32_MAX`.
+//   The context reaches the other sandboxes' contexts and the host's, which is 2.
+//   Host applications use `/dev/klet-vsock` (see `klet_vsock.h`).
+// - `KLET_DEVICE_NET` is reserved.
+//
+// Attaching is legal until the sandbox starts or teardown begins (`EBUSY` after).
+// A sandbox's devices never change once it has started.
+//
+// The ioctl returns the device's index among the sandbox's attachments,
+// which the kernelet discovers in this order.
+//
+// It fails with `EINVAL` for a field that breaks the rules above,
+// with `EBADF` or `EACCES` for a file that cannot back a disk,
+// with `EROFS` for a writable disk on a read-only block device,
+// with `EADDRINUSE` for a context ID that a live sandbox has,
+// with `ENOSPC` if the attachment or host-wide Vsock context limit is reached,
+// with `ENOMEM` if memory or the control group's limit is exhausted,
+// and with `EOPNOTSUPP` for a reserved or unknown type.
 //
 // # Security
 //
 // The calling task must be in the sandbox's control group (`EPERM` otherwise).
-// The device is backed by a file the caller opened under its own permissions.
-//
-// # Implementation limits
-//
-// The endovisor has no devices, so this ioctl fails with `EOPNOTSUPP`.
+// A disk is backed by a file the caller opened under its own permissions.
 enum klet_device_type {
-	KLET_DEVICE_BLOCK = 1, // `fd`: a regular file or a block device
-	KLET_DEVICE_NET = 2, // `fd`: a TAP interface
+	KLET_DEVICE_BLOCK = TIO_DEVICE_BLOCK,
+	KLET_DEVICE_NET = TIO_DEVICE_NET,
+	KLET_DEVICE_RAMDISK = TIO_DEVICE_RAMDISK,
+	KLET_DEVICE_VSOCK = TIO_DEVICE_VSOCK,
 };
-#define KLET_DEVICE_READONLY 0x1
+#define KLET_DEVICE_READONLY TIO_DEVICE_READONLY
 struct klet_device {
 	__u32 type; // `enum klet_device_type`
 	__s32 fd;
 	__u32 flags; // `KLET_DEVICE_*`
-	__u32 pad; // must be 0
+	union {
+		__u32 ramdisk_bytes; // `KLET_DEVICE_RAMDISK`: capacity in bytes
+		__u32 vsock_cid; // `KLET_DEVICE_VSOCK`: guest context ID
+		__u32 reserved; // `KLET_DEVICE_BLOCK`: must be zero
+	};
 };
 #define KLET_ATTACH_DEVICE _IOW(KLET_IOC, 0x11, struct klet_device)
 
@@ -370,7 +411,7 @@ enum klet_end {
 #define KLET_KILLED_FAULT 0x80000002u // a fault in kernelet code
 #define KLET_KILLED_STACK 0x80000003u // a kernelet stack nearly exhausted
 #define KLET_KILLED_HOST_COUNT \
-	0x80000004u // Linux's preemption count found wrong
+	0x80000004u // reserved for compatibility, never reported
 struct klet_exit {
 	__u32 how; // `enum klet_end`
 	__s32 code;
@@ -385,6 +426,7 @@ struct klet_exit {
 // The endovisor sets `nr_vcpus` to the sandbox's number of virtual CPUs
 // and fills in `min(capacity, nr_vcpus)` rows.
 // It also reports the sandbox's `slot`, `state`, counters, and `exit` record.
+// `memory_granted` counts currently backed bytes including the metadata array.
 // `exit` is zero until `state` is `KLET_STATE_EXITED`;
 // it then holds the same final record as `read`, without blocking.
 // The rows let a tool find the sandbox's carriers without walking its control group;
@@ -431,25 +473,21 @@ struct klet_instance_id {
 };
 struct klet_manage {
 	struct klet_instance_id id;
-	__s32 control_fd; // connected Unix stream socket for lifecycle and keepalive
-	__s32 io_fd; // distinct connected Unix stream socket for stdio and terminal changes
 	__s32 proxy_pidfd; // process pidfd for the runtime's host PID proxy
 	__u32 reserved; // must be zero
 };
 
 // Retains a sandbox under a persisted instance key before any vCPU exec descriptor is issued.
 //
-// The runtime provides two connected Unix stream sockets for the temporary guest transport.
-// After success, it may close both descriptors and its proxy pidfd.
+// The caller may close the proxy pidfd after success.
 // The endovisor monitors that process and stops the sandbox when it exits.
 // Call this before `KLET_GET_VCPU_EXEC_FD`.
 // The ioctl returns zero on success.
 // It returns `EBUSY` if a vCPU exec descriptor has been issued,
 // the sandbox is already managed, or shutdown has started.
 // It returns `EEXIST` for a key collision and `ESRCH` for an already terminated proxy.
-// A closed descriptor yields `EBADF` and a non-socket stream descriptor yields `ENOTSOCK`.
-// A zero key, nonzero `reserved`, invalid or thread-only pidfd, unsupported socket type or state,
-// or two descriptors referring to the same socket yields `EINVAL`.
+// A closed descriptor yields `EBADF`.
+// A zero key, nonzero `reserved`, or invalid or thread-only pidfd yields `EINVAL`.
 //
 // # Security
 //

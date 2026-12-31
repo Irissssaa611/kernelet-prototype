@@ -9,20 +9,37 @@ import json
 import math
 import os
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
 import sys
 import tomllib
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 
+
+
+linux_baseline = runpy.run_path(str(Path(__file__).with_name("run-asterinas-benchmarks.py")))["linux_baseline"]
 
 
 def write_json(path, value):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(value, indent=2) + "\n")
     tmp.replace(path)
+
+
+def kernelet_build(source, workload):
+    # Older --source checkouts have no ASTER_QEMU_CPU and use their own defaults.
+    return subprocess.check_output(
+        ["make", "-s", "--no-print-directory", "-C", source / "kernelet",
+         f"BENCHMARK={workload}",
+         "--eval=print-comparison-build: ; @printf '%s\\n' '$(abspath $(BZIMAGE))' "
+         "'$(IMAGE_PROFILE)' '$(KLET_QEMU_CPU)' '$(ASTER_QEMU_CPU)'",
+         "print-comparison-build"],
+        text=True,
+    ).splitlines()
 
 
 def capture_environment(source, revision, started, guest_sample):
@@ -42,16 +59,10 @@ def capture_environment(source, revision, started, guest_sample):
     args = shlex.split(qemu["args"])
     # The launcher's staged payloads are the exact images for this guest boot.
     stage = guest_sample / "stage"
-    bzimage = subprocess.check_output(
-        ["make", "-s", "--no-print-directory", "-C", source / "kernelet",
-         "--eval=print-comparison-bzimage: ; @echo $(abspath $(BZIMAGE))", "print-comparison-bzimage"],
-        text=True,
-    ).strip()
-    kernelet_cpu = subprocess.check_output(
-        ["make", "-s", "--no-print-directory", "-C", source / "kernelet", "print-qemu-cpu"],
-        text=True,
-    ).strip()
-    linux = Path("/opt/linux_binary_cache/vmlinuz")
+    # Older --source checkouts used a fixed 4 GiB VM and at least two vCPUs.
+    sample = json.loads((guest_sample / "result.json").read_text())
+    bzimage, profile, base_cpu, cpu = kernelet_build(source, sample["workload"])
+    linux = linux_baseline(source)
     return {
         "started_utc": started,
         "source_revision": revision,
@@ -64,13 +75,14 @@ def capture_environment(source, revision, started, guest_sample):
                                 if line.startswith("MemTotal:")),
         "qemu": subprocess.check_output([qemu["path"], "--version"], text=True).splitlines()[0],
         "kernelet": {
-            "profile": "release",
+            "profile": profile,
             "image_sha256": digest(stage / "asterinas.image"),
             "endovisor_module_sha256": digest(stage / "modules/endovisor.ko"),
             "enclosing_linux_bzimage_sha256": digest(Path(bzimage)),
-            "enclosing_vm_memory_mib": 4096,
-            "enclosing_vm_cpu": kernelet_cpu + ",+invtsc",
-            "enclosing_vm_vcpus": "2 for a single guest vCPU, otherwise the guest vCPU count",
+            "enclosing_vm_memory_mib": sample.get("outer_memory_mib", 4096),
+            "enclosing_vm_cpu": sample.get("outer_cpu", base_cpu + ",+invtsc"),
+            "enclosing_vm_machine": sample.get("outer_machine", "QEMU default"),
+            "enclosing_vm_vcpus": sample.get("outer_vcpus", "2 for a single guest vCPU, otherwise the guest vCPU count"),
         },
         "asterinas": {
             "profile": bundle["config"]["run"]["build"]["profile"],
@@ -81,10 +93,22 @@ def capture_environment(source, revision, started, guest_sample):
         "linux": {
             "kernel": subprocess.check_output(["file", "-b", linux], text=True).strip(),
             "sha256": digest(linux),
-            "cpu": "Icelake-Server,-pcid,+x2apic",
+            "cpu": cpu or "Icelake-Server,-pcid,+x2apic",
         },
         "workload_configuration": "pass-N/{kernelet,asterinas,linux}/<suite>/<job>/result.json records each guest's vcpus and memory_mib",
     }
+
+
+@cache
+def load_runner(source):
+    return runpy.run_path(str(benchmark_runner(source)))
+
+
+def disk_environment(source, workload):
+    runner = load_runner(source)
+    if "disk_kind" in runner and (kind := runner["disk_kind"](workload)):
+        return {"KERNELET_DISK_TEMPLATE": str(runner["disk_template"](kind))}
+    return {}
 
 
 def collect_baselines(source, output, workload, revision):
@@ -106,9 +130,25 @@ def collect_baselines(source, output, workload, revision):
         run = output / system / workload
         run.mkdir(parents=True, exist_ok=True)
         (run / "result.json").unlink(missing_ok=True)
+    if workload == "vsock/stream":
+        linux_baseline(source)
+        runner = load_runner(source)
+        for system in systems:
+            run = output / system / workload
+            result = runner["run_benchmark"](workload, bench / workload, run, system)
+            write_json(run / "result.json", dict(result, workload=workload, revision=revision))
+            if result["status"] != "passed":
+                shutil.copyfile(run / "serial.log", pair / f"{system}.log")
+                raise subprocess.CalledProcessError(result.get("exit_code", 1), system)
+        return
+    _, _, _, cpu = kernelet_build(source, workload)
+    runner = load_runner(source)
+    storage = disk_environment(source, workload)
     with combined.open("wb") as log:
         subprocess.run(
             ["timeout", "-k", "15", "1800", "bash", bench / "bench_linux_and_aster.sh", workload],
+            env={**os.environ, **storage, "BENCHMARK_QEMU_CPU": cpu,
+                 "BENCHMARK_LINUX_KERNEL": str(linux_baseline(source))},
             stdout=log,
             stderr=subprocess.STDOUT,
             cwd=source,
@@ -166,6 +206,8 @@ def collect_baselines(source, output, workload, revision):
             "revision": revision,
             "vcpus": int(config.get("smp", 1)),
             "memory_mib": int(memory[:-1]) * (1024 if memory.endswith("G") else 1),
+            **({"qemu_cpu": cpu} if cpu else {}),
+            **(runner["disk_settings"](system, runner["disk_kind"](workload)) if storage else {}),
             "metrics": metrics[system],
         })
 
@@ -204,7 +246,7 @@ def collect_workload(source, output, repetition, workload, revision):
     passed = True
     if not successful(guest_sample, revision):
         command = [sys.executable, guest_runner, batch / "kernelet", workload]
-        run = subprocess.run(command, cwd=source)
+        run = subprocess.run(command, cwd=source, env={**os.environ, **disk_environment(source, workload)})
         if run.returncode:
             archive_failure(output, guest_sample, f"{workload}: kernelet exit {run.returncode}")
             passed = False

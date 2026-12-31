@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -24,6 +26,14 @@ static void wait_status(pid_t child, int expected)
 	expect(WIFEXITED(status) && WEXITSTATUS(status) == expected,
 	       "child %d: expected exit %d, got wait status %#x", child,
 	       expected, status);
+}
+
+static void test_pku_disabled(void)
+{
+	unsigned int eax, ebx, ecx, edx;
+
+	if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx))
+		expect(!(ecx & bit_OSPKE), "user protection keys are enabled");
 }
 
 static volatile sig_atomic_t user_timer_fired;
@@ -59,12 +69,32 @@ static void test_console(void)
 
 static void test_fork(void)
 {
-	volatile unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
-					    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	const size_t page_size = 4096;
+	const int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+	const int rw = PROT_READ | PROT_WRITE;
 	pid_t child;
 
+	void *exec = mmap(NULL, page_size, PROT_EXEC, flags, -1, 0);
+	expect(exec == MAP_FAILED && errno == EINVAL,
+	       "execute-only mmap: expected EINVAL, got %p (errno %d)", exec,
+	       errno);
+
+	volatile unsigned char *page =
+		mmap(NULL, 2 * page_size, rw, flags, -1, 0);
 	require_sys(page != MAP_FAILED, "private mapping");
 	*page = 23;
+	void *second = (void *)(page + page_size);
+	page[page_size] = 31;
+	int ret = mprotect(second, page_size, PROT_EXEC);
+	expect(ret == -1 && errno == EINVAL,
+	       "execute-only mprotect: expected EINVAL, got %d (errno %d)", ret,
+	       errno);
+	expect(page[page_size] == 31, "failed mprotect changed the page");
+	page[page_size] = 37;
+
+	// Fork with one writable page and one populated `PROT_NONE` page.
+	require_sys(mprotect(second, page_size, PROT_NONE) == 0,
+		    "protect second page before fork");
 	child = fork();
 	require_sys(child >= 0, "fork COW child");
 	if (!child) {
@@ -73,11 +103,21 @@ static void test_fork(void)
 		*page = 49;
 		expect(*page == 49, "child wrote 49 to private page, read %u",
 		       *page);
+		require_sys(mprotect(second, page_size, rw) == 0,
+			    "restore child page after fork");
+		expect(page[page_size] == 37, "child lost protected page data");
+		page[page_size] = 53;
+		expect(page[page_size] == 53, "child lost private write");
 		_exit(0);
 	}
 	wait_status(child, 0);
 	expect(*page == 23, "parent COW byte: expected 23, got %u", *page);
-	require_sys(munmap((void *)page, 4096) == 0, "unmap private page");
+	require_sys(mprotect(second, page_size, PROT_READ) == 0,
+		    "restore parent page after fork");
+	expect(page[page_size] == 37,
+	       "parent protected page: expected 37, got %u", page[page_size]);
+	require_sys(munmap((void *)page, 2 * page_size) == 0,
+		    "unmap private pages");
 	execl("/missing", "missing", (char *)NULL);
 	int exec_errno = errno;
 	expect(exec_errno == ENOENT, "missing exec: expected ENOENT, got %s",
@@ -391,21 +431,27 @@ static void read_marker(char marker[32])
 static unsigned long grant_peak(void)
 {
 	char line[128];
-	unsigned long peak;
+	unsigned long peak = 0, total = 0, available = ULONG_MAX, slab = 0;
 	FILE *info;
 
 	require_sys(mount("proc", "/proc", "proc", 0, NULL) == 0, "mount proc");
 	info = fopen("/proc/meminfo", "r");
 	require_sys(info != NULL, "open meminfo");
-	while (fgets(line, sizeof(line), info))
-		if (sscanf(line, "KerneletGrantPeak: %lu kB", &peak) == 1) {
-			fclose(info);
-			return peak;
-		}
+	while (fgets(line, sizeof(line), info)) {
+		sscanf(line, "MemTotal: %lu kB", &total);
+		sscanf(line, "MemFree: %lu kB", &available);
+		sscanf(line, "Slab: %lu kB", &slab);
+		sscanf(line, "KerneletGrantPeak: %lu kB", &peak);
+	}
 	require_sys(!ferror(info), "read /proc/meminfo");
 	fclose(info);
-	expect(0, "/proc/meminfo lacks KerneletGrantPeak");
-	return 0;
+	// Each 4 KiB grant page has a 64-byte slot in the reserved prefix.
+	expect(total == GRANT_BYTES / 1024 * 63 / 64, "MemTotal %lu", total);
+	expect(available < total && slab > 0 && slab <= peak &&
+		       total - available <= peak && peak <= total,
+	       "MemFree %lu Slab %lu KerneletGrantPeak %lu", available, slab,
+	       peak);
+	return peak;
 }
 
 int main(void)
@@ -418,6 +464,7 @@ int main(void)
 	test_console();
 	test_user_ticks();
 	record(1, "PORT virtual timer passed\n");
+	test_pku_disabled();
 	test_fork();
 	record(1, "PORT fork COW and ENOENT passed\n");
 	test_local_services();

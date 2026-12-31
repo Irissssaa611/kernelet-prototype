@@ -42,13 +42,13 @@ intrusive-collections.workspace = true
 int-to-c-enum.workspace = true
 io-util.workspace = true
 jhash.workspace = true
+kernelet-allocators = { workspace = true, optional = true }
 keyable-arc.workspace = true
-lending-iterator.workspace = true
 logo-ascii-art.workspace = true
 lru.workspace = true
 miniz_oxide.workspace = true
 osdk-frame-allocator = { workspace = true, optional = true }
-osdk-heap-allocator.workspace = true
+osdk-heap-allocator = { workspace = true, optional = true }
 ostd = { workspace = true, optional = true }
 vostd = { workspace = true, optional = true }
 ostd-pod.workspace = true
@@ -61,6 +61,8 @@ sparse-id-alloc.workspace = true
 spin.workspace = true
 takeable.workspace = true
 time.workspace = true
+typed-io = { workspace = true, features = ["image"], optional = true }
+typed-io-protocols = { workspace = true, features = ["image"], optional = true }
 typeflags-util.workspace = true
 typeflags.workspace = true
 xarray.workspace = true
@@ -93,11 +95,12 @@ kernelet = [
     "aster-systree/kernelet",
     "aster-time/kernelet",
     "aster-util/kernelet",
-    "component/kernelet",
     "dep:crc32fast",
+    "dep:kernelet-allocators",
+    "dep:typed-io",
+    "dep:typed-io-protocols",
     "dep:vostd",
     "device-id/kernelet",
-    "osdk-heap-allocator/kernelet",
     "ring-buffer/kernelet",
     "vostd/require-stable-tsc",
     "xarray/kernelet",
@@ -120,9 +123,9 @@ native = [
     "dep:aster-nvme",
     "dep:aster-virtio",
     "dep:osdk-frame-allocator",
+    "dep:osdk-heap-allocator",
     "dep:ostd",
     "device-id/native",
-    "osdk-heap-allocator/native",
     "ring-buffer/native",
     "xarray/native",
 ]
