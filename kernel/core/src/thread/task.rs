@@ -166,7 +166,8 @@ pub(crate) fn create_new_user_task(
 impl UserModeHooks for Context<'_> {
     fn has_kernel_event(&self) -> bool {
         // A virtual user tick may have woken a signal worker. Let it run
-        // before testing for signals, while CpuSync protects the user state.
+        // before testing for signals. The next loop iteration can enter user
+        // mode without checking again.
         #[cfg(feature = "kernelet")]
         ostd::task::scheduler::might_preempt();
 
