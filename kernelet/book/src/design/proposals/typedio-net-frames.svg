@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="232" viewBox="0 0 760 232" role="img" aria-labelledby="title desc">
+  <title id="title">Ethernet frame layouts</title>
+  <desc id="desc">An ARP request follows the Ethernet header directly. In a TCP data frame, the Ethernet header is followed by the IPv4 header, TCP header and application data. Field widths are schematic.</desc>
+  <style>
+    text { font-family: Arial, sans-serif; font-size: 16px; fill: #19344c }
+    .label { font-weight: bold }
+    .field { text-anchor: middle }
+    .note { font-size: 14px; fill: #506377 }
+    .header { fill: white; font-weight: bold }
+  </style>
+  <rect width="760" height="232" rx="12" fill="#f7fafc"/>
+  <text class="label" x="24" y="31">Address resolution</text>
+  <text class="note" x="736" y="31" text-anchor="end">Field widths not to scale</text>
+  <rect x="24" y="44" width="174" height="58" rx="5" fill="#244969"/>
+  <rect x="201" y="44" width="535" height="58" rx="5" fill="#cef0e8"/>
+  <text class="field header" x="111" y="79">Ethernet header</text>
+  <text class="field" x="468" y="79">ARP request</text>
+  <text class="label" x="24" y="138">TCP data transfer</text>
+  <rect x="24" y="151" width="174" height="58" rx="5" fill="#244969"/>
+  <rect x="201" y="151" width="145" height="58" rx="5" fill="#cfe3f8"/>
+  <rect x="349" y="151" width="145" height="58" rx="5" fill="#e3ddf8"/>
+  <rect x="497" y="151" width="239" height="58" rx="5" fill="#cef0e8"/>
+  <text class="field header" x="111" y="186">Ethernet header</text>
+  <text class="field" x="273" y="186">IPv4 header</text>
+  <text class="field" x="421" y="186">TCP header</text>
+  <text class="field" x="616" y="186">Application data</text>
+</svg>

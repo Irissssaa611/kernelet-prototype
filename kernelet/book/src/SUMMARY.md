@@ -34,6 +34,7 @@
     - [2026-11-28 Physical memory management in Kernelet](design/proposals/2026-11-28-managing-physical-pages-on-linux.md)
     - [2026-12-18 TypedIO Vsock](design/proposals/2026-12-18-typed-io-vsock.md)
     - [2026-12-18 TypedIO Block](design/proposals/2026-12-18-typed-io-block.md)
+    - [2026-12-25 TypedIO Net](design/proposals/2026-12-25-typed-io-net.md)
     - [Proposed TypedIO API Reference](typedio-api/README.md)
         - [Shared protocols](typedio-api/protocols/common.md)
             - [Block protocol](typedio-api/protocols/block.md)
