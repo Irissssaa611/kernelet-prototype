@@ -145,10 +145,29 @@ fn do_sys_writev(
     let mut file_table = ctx.thread_local.borrow_file_table_mut();
     let file = get_file_fast!(&mut file_table, raw_fd.try_into()?);
 
+    let mut total_len = 0;
+
     let user_space = ctx.user_space();
     let mut reader_array = VmReaderArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;
-    let total_len = file.write_vectored(&mut reader_array)?;
+    for reader in reader_array.readers_mut() {
+        debug_assert!(reader.has_remain());
 
+        // TODO: According to the man page
+        // at <https://man7.org/linux/man-pages/man2/readv.2.html>,
+        // writev must be atomic,
+        // but the current implementation does not ensure atomicity.
+        // A suitable fix would be to add a `writev` method for the `FileLike` trait,
+        // allowing each subsystem to implement atomicity.
+        match file.write(reader) {
+            Ok(write_len) => total_len += write_len,
+            Err(_) if total_len > 0 => break,
+            Err(err) => return Err(err),
+        }
+        if reader.has_remain() {
+            // Partial write, maybe errors in the middle
+            break;
+        }
+    }
     if total_len > 0 {
         fs::vfs::notify::on_modify(&file);
     }

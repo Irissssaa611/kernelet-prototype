@@ -149,9 +149,29 @@ fn do_sys_readv(
         return Ok(0);
     }
 
+    let mut total_len = 0;
+
     let user_space = ctx.user_space();
     let mut writer_array = VmWriterArray::from_user_io_vecs(&user_space, io_vec_ptr, io_vec_count)?;
-    let total_len = file.read_vectored(&mut writer_array)?;
+    for writer in writer_array.writers_mut() {
+        debug_assert!(writer.has_avail());
+
+        // TODO: According to the man page
+        // at <https://man7.org/linux/man-pages/man2/readv.2.html>,
+        // readv must be atomic,
+        // but the current implementation does not ensure atomicity.
+        // A suitable fix would be to add a `readv` method for the `FileLike` trait,
+        // allowing each subsystem to implement atomicity.
+        match file.read(writer) {
+            Ok(read_len) => total_len += read_len,
+            Err(_) if total_len > 0 => break,
+            Err(err) => return Err(err),
+        }
+        if writer.has_avail() {
+            // End of file reached or no more data to read
+            break;
+        }
+    }
 
     if total_len > 0 {
         fs::vfs::notify::on_access(&file);

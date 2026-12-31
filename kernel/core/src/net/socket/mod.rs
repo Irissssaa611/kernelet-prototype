@@ -15,7 +15,7 @@ use crate::{
     },
     net::socket::util::ioctl::socket_ioctl,
     prelude::*,
-    util::{MultiRead, MultiWrite, VmReaderArray, VmWriterArray, ioctl::RawIoctl},
+    util::{MultiRead, MultiWrite, ioctl::RawIoctl},
 };
 
 pub(crate) mod ip;
@@ -168,25 +168,6 @@ impl<T: Socket + 'static> FileLike for T {
         // TODO: Set correct flags
         self.sendmsg(
             reader,
-            MessageHeader::new(None, Vec::new()),
-            SendFlags::empty(),
-        )
-    }
-
-    fn read_vectored(&self, writers: &mut VmWriterArray<'_>) -> Result<usize> {
-        if MultiWrite::is_empty(writers) {
-            return Ok(0);
-        }
-        self.recvmsg(writers, RecvFlags::empty())
-            .map(|(output, _)| output.len())
-    }
-
-    fn write_vectored(&self, readers: &mut VmReaderArray<'_>) -> Result<usize> {
-        if MultiRead::is_empty(readers) {
-            return Ok(0);
-        }
-        self.sendmsg(
-            readers,
             MessageHeader::new(None, Vec::new()),
             SendFlags::empty(),
         )
