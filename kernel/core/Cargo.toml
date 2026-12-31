@@ -95,7 +95,6 @@ kernelet = [
     "aster-systree/kernelet",
     "aster-time/kernelet",
     "aster-util/kernelet",
-    "component/kernelet",
     "dep:crc32fast",
     "dep:kernelet-allocators",
     "dep:typed-io",

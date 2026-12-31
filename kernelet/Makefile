@@ -109,8 +109,8 @@ KLET_RUSTFLAGS := -C relocation-model=pic -C code-model=small \
 ifeq ($(KLET_KERNEL),asterinas)
 # Match the x86_64 memory-copy optimization enabled by OSDK.
 KLET_RUSTFLAGS += -C target-feature=+ermsb
-# The guest component registry matches workspace-relative package directories.
-KLET_RUSTFLAGS += --remap-path-prefix=$(abspath ..)/kernel=kernel
+# Match file!() in component registrations to Cargo metadata's absolute paths.
+KLET_RUSTFLAGS += --remap-path-prefix=kernel=$(abspath ..)/kernel
 endif
 KLET_BUILD_STD := -Zbuild-std=core,alloc,compiler_builtins \
                   -Zbuild-std-features=compiler-builtins-mem
