@@ -404,6 +404,7 @@ check-sched-preempt:
 	    print "  ok      competitor rounds during guest contention:", last0-first0, last1-first1; \
 	  }' $(SERIAL) || rc=1; \
 	for pat in 'SCHED-IDLE bootstrap ok calls=0' 'SCHED-IDLE retry ok calls=1' \
+	           'SCHED-IRQ nested timer and repeated line OK' \
 	           'SCHED-KICK high priority ran first' 'SCHED-EVENT handled before user reentry' \
 	           '^kernelet: slices( [a-z_]+=0)+[[:space:]]*$$' \
 	           'SCHED-RESULT preempt' 'SCHED-DONE' 'kernelet: stopped, exit code 0' \

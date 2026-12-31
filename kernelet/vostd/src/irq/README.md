@@ -1,6 +1,9 @@
 # vOSTD irq
 
 The interrupt module provides the guest interrupt state and guards used by vOSTD.
+The L1 bottom half may drop its guard to accept nested virtual IRQs while
+guest preemption remains disabled. The L2 handler runs with IRQs masked.
+Both handlers are registered once per instance.
 
 `line.rs` allocates 256 instance-local TypedIO lines. Clones retain numbers while
 owning callbacks independently. Dispatch snapshots strong line owners while

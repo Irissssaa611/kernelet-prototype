@@ -517,8 +517,7 @@ impl UserContextApiInternal for UserContext {
                 } else {
                     crate::cpu::PrivilegeLevel::Kernel
                 };
-                crate::vcpu::deliver_no_switch(level);
-                drop(guard);
+                crate::vcpu::deliver_user_event(guard, level);
                 hooks
                     .has_kernel_event()
                     .then_some(ReturnReason::KernelEvent)

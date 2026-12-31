@@ -146,7 +146,7 @@ fn release_last_irq_guard(rec: &VcpuRec) {
         // An intervening upcall may have left a guard on this vCPU.
         // Check its depth while masked so new events stay pending.
         if irq::state(rec) & GUARD_COUNT_MASK == 0 {
-            vcpu::deliver_no_switch(crate::cpu::PrivilegeLevel::Kernel);
+            vcpu::deliver_no_switch();
         }
         irq::keep_bits(rec, GUARD_COUNT_MASK);
     }
@@ -202,7 +202,14 @@ pub(crate) fn dec_guard_count() {
     }
 }
 
-/// Masks this vCPU's interrupts. Called only when they were unmasked.
+/// Transfers a counted mask to the dispatcher, preserving other guards.
+/// The explicit bit prevents the drop from draining pending events.
+pub(crate) fn mask_for_dispatch(guard: crate::irq::DisabledLocalIrqGuard) {
+    irq_mask();
+    drop(guard);
+}
+
+/// Sets the explicit mask independently of any guards.
 #[inline(always)]
 pub(crate) fn irq_mask() {
     if let Some(rec) = vcpu::try_vrec() {

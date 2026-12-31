@@ -18,9 +18,9 @@ TICK and KICK stand in for hardware interrupts the kernel proper already handles
 
 Linux initiates memory reclaim through BALLOON. The endovisor asks vOSTD on vCPU 0 to select free pages and return them to Linux.
 
-LINES carries device interrupts. One bit cannot name a device, so the sandbox also has a record of four 64-bit words, one bit for each of 256 *device lines*, whose address is in the boot arguments. The host sets a line’s bit in that record and then raises LINES on the vCPU that last armed the line’s source. vOSTD’s handler takes the words and runs the callbacks registered on each pending line, as OSTD’s `IrqLine` does for a hardware line. [TypedIO interrupts](../typedio/interrupts.md) describes who owns a line and when the host raises it. After the callbacks, vOSTD runs the bottom half that it runs after a tick, which wakes the softirq thread if a callback raised a softirq. Unlike KICK, LINES does not set need-preempt: a callback that wakes a task goes through the scheduler, which sets the bit itself if the woken task should run. Setting it for every device interrupt would make a vCPU whose only runnable task was interrupted switch to its idle task, and the idle task sleeps until the next tick.
+LINES carries device interrupts. One bit cannot name a device, so the sandbox also has a record of four 64-bit words, one bit for each of 256 *device lines*, whose address is in the boot arguments. The host sets a line’s bit in that record and then raises LINES on the vCPU that last armed the line’s source. vOSTD’s handler takes the words and runs the callbacks registered on each pending line, as OSTD’s `IrqLine` does for a hardware line. [TypedIO interrupts](../typedio/interrupts.md) describes who owns a line and when the host raises it. After the callbacks, vOSTD invokes the same bottom half as for a tick. A block completion can therefore run before the next tick. Unlike KICK, LINES does not set need-preempt: a callback that wakes a task goes through the scheduler, which sets the bit itself if the woken task should run. Setting it for every device interrupt would make a vCPU whose only runnable task was interrupted switch to its idle task, and the idle task sleeps until the next tick.
 
-Several watch ticks can arrive while a vCPU has virtual interrupts masked. The endovisor increments `user_ticks` when the watch interrupts guest userspace and `kernel_ticks` for other samples on the carrier. vOSTD drains the two counters when it takes TICK. Asterinas charges each batch to the corresponding CPU clock. An idle wake without a watch sample checks pending deadlines and charges zero CPU time. The first-level handler also wakes the vCPU's softirq daemon when callbacks are pending. The daemon runs those callbacks with virtual interrupts unmasked.
+Several watch ticks can arrive while a vCPU has virtual interrupts masked. The endovisor increments `user_ticks` when the watch interrupts guest userspace and `kernel_ticks` for other samples on the carrier. vOSTD drains the two counters when it takes TICK. Asterinas charges each batch to the corresponding CPU clock. An idle wake without a watch sample checks pending deadlines and charges zero CPU time.
 
 vOSTD computes the kernelet's *jiffies*, its count of ticks since boot, from the cycle counter rather than by counting ticks, because a virtual CPU that Linux has not scheduled gets none.
 
@@ -72,7 +72,7 @@ It sets `dispatch` before the first upcall instruction. vOSTD clears it and retu
 
 At each task switch vOSTD publishes the lower bound of the new stack while virtual IRQs are masked. The endovisor checks that the interrupted stack pointer lies within the published stack and has room below it. A short stack leaves the event pending.
 
-On a task stack the threshold is Linux's `THREAD_SIZE` plus 1 KiB for the guest register save and the call into the stack switch. During bootstrap callbacks share the interrupted stack, so the allowance above `THREAD_SIZE` is 16 KiB. These are budgets for permitting an asynchronous upcall. Linux can interrupt the guest independently of this check. Although ordinary device handlers switch to a host IRQ stack, interrupt entry, return and possible host scheduling still use the interrupted stack.
+On a task stack the threshold is Linux's `THREAD_SIZE` plus 1 KiB for the guest register save and the call into the stack switch. During bootstrap and nested delivery, callbacks share the interrupted stack, so the allowance above `THREAD_SIZE` is 16 KiB. These are budgets for permitting an asynchronous upcall. Linux can interrupt the guest independently of this check. Although ordinary device handlers switch to a host IRQ stack, interrupt entry, return and possible host scheduling still use the interrupted stack.
 
 ## The upcall
 
@@ -131,22 +131,23 @@ extern "C" fn klet_virq_body(saved: &mut UpcallFrame) -> u64 {
 }
 
 extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
+    let nested = crate::irq::InterruptLevel::current().is_interrupt_context();
     loop {
         let pending = rec.pending.swap(0, Ordering::AcqRel);
         if pending == 0 {
-            if rec.dispatch.load(Ordering::Relaxed) != 0 {
+            if !nested && rec.dispatch.load(Ordering::Relaxed) != 0 {
                 end_dispatch(rec);
             }
             break;
         }
-        rec.dispatch.store(1, Ordering::Release);
+        if !nested { rec.dispatch.store(1, Ordering::Release); }
         if pending & VIRQ_TICK != 0 {
             let user = rec.user_ticks.swap(0, Ordering::AcqRel);
             let kernel = rec.kernel_ticks.swap(0, Ordering::AcqRel);
             // Each batch runs the timer callbacks in its interrupted mode.
             let deliver = |samples, mode| crate::irq::enter(|| {
                 crate::timer::call_timer_callback_functions(samples);
-                crate::irq::run_bottom_half();
+                crate::irq::run_bottom_half(crate::irq::TIMER_VECTOR);
             }, mode);
             if user != 0 { deliver(user, PrivilegeLevel::User); }
             if kernel != 0 { deliver(kernel, PrivilegeLevel::Kernel); }
@@ -155,10 +156,10 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
         if pending & VIRQ_BALLOON != 0 { crate::irq::enter(crate::mm::frame::allocator::inflate, interrupted); }
         if pending & VIRQ_CONSOLE != 0 { crate::irq::enter(crate::console::notify_input, interrupted); }
         if pending & VIRQ_LINES != 0 {
-            crate::irq::enter(|| { crate::irq::dispatch_lines(); crate::irq::run_bottom_half(); }, interrupted);
+            crate::irq::enter(|| { crate::irq::dispatch_lines(); crate::irq::run_bottom_half(crate::irq::DEVICE_LINE_VECTOR); }, interrupted);
         }
         if pending & VIRQ_KICK != 0 { cpu_local::set_need_preempt(); }
-        end_dispatch(rec);
+        if !nested { end_dispatch(rec); }
     }
 }
 ```
@@ -173,7 +174,17 @@ When delivering the fault, the carrier sets `vector` to 14. The stub copies the 
 
 Both the asynchronous stub and synchronous drains call `dispatch_irqs` with virtual IRQs masked. The stack switch checks whether the current stack pointer already lies on the vCPU stack. During bootstrap it does, so the handler continues below the live frames. After the first task switch, the bootstrap context never resumes. The switch saves the task stack pointer, loads `irq_stack_top`, calls `run_handlers` and restores the task stack pointer.
 
-The original RIP and registers stay on the interrupted stack. vOSTD restores that stack **before** unmasking. Another upcall can then arrive during the old stub's final instructions without overwriting any live callback frames. A host context switch preserves the carrier's current stack pointer. A guest handler may ask for a task switch, but it must return before vOSTD switches tasks.
+The original RIP and registers stay on the interrupted stack. vOSTD masks delivery during each stack switch. On exit the stub restores the interrupted stack before clearing the explicit mask. Another upcall can then arrive during the old stub's final instructions without overwriting any live callback frames. A host context switch preserves the carrier's current stack pointer. A guest handler may ask for a task switch, but it must return before vOSTD switches tasks.
+
+### Nested delivery
+
+The first-level (L1) bottom half runs with guest preemption disabled. vOSTD acquires an IRQ guard before clearing the dispatcher's explicit mask. Asterinas can then drop that guard to run softirq callbacks with virtual interrupts enabled. When the handler returns its guard, vOSTD sets the explicit mask again before dropping it.
+
+A host redirect or a synchronous drain in that interval runs below the live L1 frames. The host checks the interrupted stack before redirecting. A synchronous drain leaves the event pending if less than half the 64 KiB IRQ stack remains. The outer loop checks again after the callback returns.
+
+The second-level (L2) bottom half records IRQ statistics with interrupts masked. An event raised at L2 waits for the next pass through the dispatch loop. Only the outer dispatcher clears `dispatch` and returns any host slice granted to that batch. Each upcall copies the host's register snapshot before allowing another redirect to reuse the slot.
+
+Asterinas runs pending softirqs for up to five rounds at L1. If work remains after five rounds or the scheduler requests a yield, the per-CPU `softirqd` thread takes over. A nested device interrupt can mark more work pending without invoking a softirq callback recursively.
 
 ## Guest scheduling points
 
@@ -197,12 +208,12 @@ Two separate fields in the record stand for the two ways a kernel defers work. A
   Dropping the guard does not schedule.
 
 The endovisor sets the explicit bit on the carrier's own processor before redirecting it.
-A guard taken by the handler increments the count without disturbing that bit.
+Taking a guard increments the count without disturbing that bit. The L1 bottom half can explicitly transfer the mask to its guard.
 The matching return clears only the explicit bit.
 If two guards are released out of order, the remaining count still masks delivery.
 
 The `last_irq_mask` field records where a guard last changed `irq_off` from zero to nonzero.
-A guard acquired inside an upcall leaves that location unchanged because the explicit bit is already set.
+A guard acquired while the explicit bit is set leaves that location unchanged.
 If another guard would overflow the 31-bit count, vOSTD stops the sandbox directly.
 The default panic handler would try to take another IRQ guard.
 
@@ -215,21 +226,7 @@ For example, an ordinary spin lock keeps the current task on this vCPU, but its 
 
 ## Delivery when interrupts are unmasked
 
-When the last IRQ guard drops and no explicit mask was set, vOSTD replaces the count of one with the explicit bit.
-It checks for pending events and runs their handlers before clearing that bit, even if a preemption guard remains live.
-An event raised after the final check stays pending until the next delivery opportunity.
-A handler can acquire another IRQ guard during dispatch.
-Clearing only the explicit bit preserves that guard's count.
-
-*Simplified from `vostd/src/task/preempt/cpu_local.rs`, last release in `dec_irq_guard_count`.*
-
-```rust
-irq::replace(rec, IRQ_EXPLICIT);
-if rec.pending.load(Ordering::Relaxed) != 0 {
-    vcpu::deliver_no_switch(crate::cpu::PrivilegeLevel::Kernel);
-}
-irq::keep_bits(rec, GUARD_COUNT_MASK);
-```
+When the last IRQ guard drops without an explicit mask, vOSTD unmasks before polling for pending events. An asynchronous upcall that wins this race consumes the same pending bits. If work remains, vOSTD sets the explicit bit and checks the guard count again. An intervening upcall may have left a guard on this vCPU. Only a zero count permits a synchronous drain. Clearing the explicit bit afterward preserves any outstanding guards.
 
 A multi-instruction CPU-local copy uses a shorter path.
 If it masked interrupts, it restores the previous state with `unmask_without_delivery()`.
@@ -237,7 +234,7 @@ This leaves pending events for the next delivery opportunity so that a copy insi
 
 ## Delivery on the return from user mode
 
-When the watch interrupts guest userspace, the endovisor saves the tenant's registers and returns `KLET_RUN_USER_EVENT` from `user_run`. If it finds an event before the tenant enters userspace, it returns `KLET_RUN_KERNEL_EVENT`. In both cases vOSTD drains the pending events before releasing the guard that protects the saved user context.
+When the watch interrupts guest userspace, the endovisor saves the tenant's registers and returns `KLET_RUN_USER_EVENT` from `user_run`. If it finds an event before the tenant enters userspace, it returns `KLET_RUN_KERNEL_EVENT`. In both cases vOSTD transfers the user-entry guard to the explicit mask before draining pending events. This lets the L1 bottom half unmask interrupts without exposing the saved context during the transfer.
 
 With virtual interrupts unmasked, vOSTD calls `has_kernel_event`. Asterinas first lets the scheduler run a worker that may queue a timer signal. When the interrupted thread resumes, it checks for that signal before running another user instruction. A kernel that saves registers in its callback can report a pending event immediately and schedule after saving them.
 

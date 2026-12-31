@@ -97,27 +97,49 @@ pub(crate) fn enter(f: impl FnOnce(), privilege: crate::cpu::PrivilegeLevel) {
 }
 
 type BottomHalf = fn(DisabledLocalIrqGuard, u8) -> DisabledLocalIrqGuard;
-static BOTTOM_HALF: spin::Once<BottomHalf> = spin::Once::new();
+static BOTTOM_HALF_L1: spin::Once<BottomHalf> = spin::Once::new();
+static BOTTOM_HALF_L2: spin::Once<fn(u8)> = spin::Once::new();
 
 // The guest software interrupt dispatcher uses the x86 timer vector for ticks.
 pub(crate) const TIMER_VECTOR: u8 = 0x20;
 // A distinct synthetic vector accounts for device-line delivery.
 pub(crate) const DEVICE_LINE_VECTOR: u8 = 0x21;
 
-/// Installs the instance-wide interrupt bottom half for every vCPU.
-/// The first registration supplies the handler for the lifetime of the instance.
+/// Registers the first-level bottom half once for all vCPUs.
+///
+/// The handler can drop the guard to allow nested interrupts. It must
+/// return with interrupts disabled. Guest preemption stays disabled.
 pub fn register_bottom_half_handler_l1(handler_fn: BottomHalf) {
-    BOTTOM_HALF.call_once(|| handler_fn);
+    BOTTOM_HALF_L1.call_once(|| handler_fn);
 }
 
-/// Ignores the second-level bottom-half callback.
-/// The endovisor serializes virtual interrupts on each vCPU.
-pub fn register_bottom_half_handler_l2(_handler_fn: fn(u8)) {}
+/// Registers the nested bottom half once for all vCPUs.
+/// Interrupts remain masked throughout this handler.
+pub fn register_bottom_half_handler_l2(handler_fn: fn(u8)) {
+    BOTTOM_HALF_L2.call_once(|| handler_fn);
+}
 
-/// Runs the first-level bottom half, which wakes the softirq daemon if work is pending.
 pub(crate) fn run_bottom_half(irq_num: u8) {
-    if let Some(handler_fn) = BOTTOM_HALF.get() {
-        drop(handler_fn(disable_local(), irq_num));
+    match InterruptLevel::current() {
+        InterruptLevel::L1(_) => {
+            let Some(handler) = BOTTOM_HALF_L1.get() else {
+                return;
+            };
+
+            // Hand the dispatcher's explicit mask to the callback as a
+            // counted guard. Neither transfer may open an unmasked window.
+            let _preempt = crate::task::disable_preempt();
+            let guard = disable_local();
+            cpu_local::unmask_without_delivery();
+            let guard = handler(guard, irq_num);
+            cpu_local::mask_for_dispatch(guard);
+        }
+        InterruptLevel::L2 => {
+            if let Some(handler) = BOTTOM_HALF_L2.get() {
+                handler(irq_num);
+            }
+        }
+        InterruptLevel::L0 => unreachable!("bottom half outside interrupt context"),
     }
 }
 

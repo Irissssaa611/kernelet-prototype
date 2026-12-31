@@ -1128,6 +1128,87 @@ fn check_irq_stack() {
     assert!(core::hint::black_box(&canary).iter().all(|&b| b == 0x5a));
 }
 
+// Exercise both ways into L2 while the L1 callback owns the IRQ stack.
+fn check_nested_irqs() {
+    use ostd::{
+        cpu::PrivilegeLevel,
+        irq::{self, InterruptLevel, IrqLine},
+    };
+
+    static LINE: SpinLock<Option<IrqLine>> = SpinLock::new(None);
+    static FROM_USER: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    static NESTED: AtomicU32 = AtomicU32::new(0);
+    static DELIVERIES: AtomicU32 = AtomicU32::new(0);
+
+    let mut line = IrqLine::alloc().unwrap();
+    let again = line.clone();
+    line.on_active(move |_| {
+        assert_eq!(InterruptLevel::current(), InterruptLevel::L2);
+        if DELIVERIES.fetch_add(1, Ordering::Relaxed) == 0 {
+            // This event must wait for the current L2 handler to return.
+            again.raise();
+            assert_eq!(DELIVERIES.load(Ordering::Relaxed), 1);
+        }
+    });
+    *LINE.disable_irq().lock() = Some(line);
+
+    irq::register_bottom_half_handler_l2(|_| {
+        assert_eq!(InterruptLevel::current(), InterruptLevel::L2);
+        assert!(ostd::klet::on_irq_stack());
+        NESTED.fetch_add(1, Ordering::Relaxed);
+    });
+    irq::register_bottom_half_handler_l1(|guard, _| {
+        let level = InterruptLevel::current();
+        let from_user = level == InterruptLevel::L1(PrivilegeLevel::User);
+        if OWNER.load() != 0
+            || DONE.load(Ordering::Relaxed)
+            || from_user != FROM_USER.load(Ordering::Relaxed)
+        {
+            return guard;
+        }
+        assert!(matches!(level, InterruptLevel::L1(_)));
+        let mut canary = [0x5au8; 4096];
+        core::hint::black_box(&mut canary);
+        drop(guard);
+
+        // No guards or service calls in this loop. Only a redirect can
+        // interrupt it and run the nested timer bottom half.
+        let before = NESTED.load(Ordering::Relaxed);
+        while NESTED.load(Ordering::Relaxed) == before {
+            assert!(!past_deadline(), "no nested timer interrupt");
+            core::hint::spin_loop();
+        }
+        let mask = irq::disable_local();
+        let before = NESTED.load(Ordering::Relaxed);
+        LINE.disable_irq().lock().as_ref().unwrap().raise();
+        assert_eq!(DELIVERIES.load(Ordering::Relaxed), 0);
+        drop(mask);
+        assert_eq!(DELIVERIES.load(Ordering::Relaxed), 2);
+        assert!(NESTED.load(Ordering::Relaxed) >= before + 2);
+        assert_eq!(InterruptLevel::current(), level);
+        assert!(core::hint::black_box(&canary).iter().all(|&b| b == 0x5a));
+        DONE.store(true, Ordering::Relaxed);
+        irq::disable_local()
+    });
+
+    while !DONE.load(Ordering::Relaxed) {
+        assert!(!past_deadline(), "no first-level timer interrupt");
+        core::hint::spin_loop();
+    }
+    // Repeat on the synchronous return from user_run. Its entry guard
+    // must not keep IRQs masked after L1 drops the callback guard.
+    FROM_USER.store(true, Ordering::Relaxed);
+    DELIVERIES.store(0, Ordering::Relaxed);
+    DONE.store(false, Ordering::Relaxed);
+    scheduling_tests::check_user_interrupt();
+    assert!(DONE.load(Ordering::Relaxed));
+    assert!(InterruptLevel::current().is_task_context());
+    assert!(!ostd::klet::on_irq_stack());
+    LINE.disable_irq().lock().take();
+    println!("SCHED-IRQ nested timer and repeated line OK");
+}
+
 fn scenario_preempt() {
     static TICKS: AtomicU64 = AtomicU64::new(0);
     static TEST_HANDLER: AtomicBool = AtomicBool::new(false);
@@ -1196,7 +1277,7 @@ fn scenario_preempt() {
         assert!(!PEER_RAN.load(Ordering::Relaxed));
         ostd::task::scheduler::might_preempt();
         assert!(PEER_RAN.load(Ordering::Relaxed));
-        scheduling_tests::check_user_interrupt();
+        check_nested_irqs();
         println!(
             "SCHED-RESULT preempt masked_stolen_ns={} lock_stolen_ns={} handler_stolen_ns={} ticks={}",
             masked_stolen_ns, lock_stolen_ns, handler_stolen_ns, ticks

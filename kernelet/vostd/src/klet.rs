@@ -27,12 +27,7 @@ pub fn on_irq_stack() -> bool {
     let Some(rec) = crate::vcpu::try_vrec() else {
         return false;
     };
-    let sp: usize;
-    // SAFETY: only reads the stack pointer at this instruction.
-    unsafe {
-        core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
-    }
-    rec.irq_stack_top.wrapping_sub(sp) <= rec.irq_stack_size
+    crate::vcpu::irq_stack_used(rec) <= rec.irq_stack_size
 }
 
 /// A snapshot of the host's counters of the memory paths (the endovisor's

@@ -269,18 +269,18 @@ fn end_dispatch(rec: &VcpuRec) {
 }
 
 /// Runs both synchronous and asynchronous callbacks on this vCPU's stack.
-/// The caller keeps virtual IRQs masked until the original RSP is restored.
-/// Thus a new upcall can reuse the stack even during the old stub's epilogue.
+/// Only the L1 bottom half may unmask IRQs. A nested entry grows the
+/// active stack downward and returns masked before restoring RSP.
 fn dispatch_irqs(rec: &VcpuRec, interrupted: PrivilegeLevel) {
     debug_assert!(crate::task::preempt::cpu_local::irq_is_off());
-    // SAFETY: Both callers hold the local IRQ mask and pass the current
+    // SAFETY: Callers hold the local IRQ mask and pass the current
     // carrier's record. No handler may switch guest tasks or unwind out.
     unsafe { call_on_irq_stack(rec, interrupted) }
 }
 
 /// # Safety
 ///
-/// The local vCPU must own `rec` and keep virtual interrupts masked.
+/// The local vCPU must own `rec` and mask interrupts across both stack switches.
 /// Its bootstrap stack must be either current or permanently abandoned.
 #[unsafe(naked)]
 unsafe extern "C" fn call_on_irq_stack(rec: &VcpuRec, interrupted: PrivilegeLevel) {
@@ -311,17 +311,22 @@ unsafe extern "C" fn call_on_irq_stack(rec: &VcpuRec, interrupted: PrivilegeLeve
 
 /// Takes every pending virtual interrupt of `rec` and runs what it means.
 extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
+    // Linux marks dispatch active even for a nested redirect. Only the
+    // outer batch owns that flag and its host time slice.
+    let nested = crate::irq::InterruptLevel::current().is_interrupt_context();
     loop {
         let pending = rec.pending.swap(0, Ordering::AcqRel);
         if pending == 0 {
             // An upcall starts at redirection, even if there is no work left.
-            if rec.dispatch.load(Ordering::Relaxed) != 0 {
+            if !nested && rec.dispatch.load(Ordering::Relaxed) != 0 {
                 end_dispatch(rec);
             }
             break;
         }
         // Synchronous delivery and subsequent batches start here.
-        rec.dispatch.store(1, Ordering::Release);
+        if !nested {
+            rec.dispatch.store(1, Ordering::Release);
+        }
         if pending & abi::VIRQ_TICK != 0 {
             let user = rec.user_ticks.swap(0, Ordering::AcqRel);
             let kernel = rec.kernel_ticks.swap(0, Ordering::AcqRel);
@@ -374,24 +379,59 @@ extern "C" fn run_handlers(rec: &VcpuRec, interrupted: PrivilegeLevel) {
             // yield to its idle task and sleep until the next tick.
             crate::task::preempt::cpu_local::set_need_preempt();
         }
-        end_dispatch(rec);
+        if !nested {
+            end_dispatch(rec);
+        }
     }
 }
 
-/// Drains pending interrupts without changing the caller's IRQ mask or
-/// switching tasks. Callers include the scheduler and the user return path.
-pub(crate) fn deliver_no_switch(privilege: PrivilegeLevel) {
+/// Drains an event reported by `user_run` before checking for signals.
+/// Transfer the user-entry guard so L1 can unmask during callbacks.
+#[cold]
+pub(crate) fn deliver_user_event(guard: crate::irq::DisabledLocalIrqGuard, level: PrivilegeLevel) {
+    use crate::task::preempt::cpu_local;
+
+    cpu_local::mask_for_dispatch(guard);
+    dispatch_irqs(vrec(), level);
+    cpu_local::unmask_without_delivery();
+}
+
+/// Returns the distance from the IRQ stack top, or a value larger than
+/// the stack size when running on a task stack.
+#[inline]
+pub(crate) fn irq_stack_used(rec: &VcpuRec) -> usize {
+    let sp: usize;
+    // SAFETY: Only reads the current stack pointer.
+    unsafe {
+        asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+    }
+    rec.irq_stack_top.wrapping_sub(sp)
+}
+
+/// Drains pending interrupts without changing the caller's IRQ mask or switching tasks.
+pub(crate) fn deliver_no_switch() {
     if !is_up() {
         return;
     }
-    crate::task::preempt::cpu_local::with_irqs_masked(|| dispatch_irqs(vrec(), privilege));
+    crate::task::preempt::cpu_local::with_irqs_masked(|| {
+        let rec = vrec();
+        // Linux checks headroom on redirects. Synchronous delivery on
+        // guard release must also leave half the 64 KiB IRQ stack for
+        // nested handlers and Linux entry. The outer loop will retry.
+        if crate::irq::InterruptLevel::current().is_interrupt_context()
+            && irq_stack_used(rec) > rec.irq_stack_size / 2
+        {
+            return;
+        }
+        dispatch_irqs(rec, PrivilegeLevel::Kernel);
+    });
 }
 
 /// Delivers pending virtual interrupts in guest kernel context.
 #[inline]
 pub(crate) fn deliver_pending_no_switch() {
     if has_pending() {
-        deliver_no_switch(PrivilegeLevel::Kernel);
+        deliver_no_switch();
     }
 }
 
