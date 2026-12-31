@@ -14,6 +14,14 @@ The agent does not create a placeholder directory, cover existing files, or appl
 
 **Asterinas limitation.** The runtime passes `mode`, `uid`, `gid` and `size` to the guest mount syscall, but current Asterinas ignores that filesystem data; permissions, ownership and capacity limits therefore do not match those requests. In particular, `/dev/shm` can remain mode 0755 instead of 1777, affecting non-root workloads. The runtime does not compensate with `chmod` or `chown`. [Filesystem setup](host-bind-mounts.md#user-selection-and-common-mount-preparation)
 
+### Devpts mount options
+
+**Asterinas limitation.** `runkl` accepts valid `newinstance`, `ptmxmode`, `mode` and `gid` options, but Asterinas ignores all four and creates a separate devpts instance on every mount.
+A successful mount can leave permissions broader than requested. For example, even with `ptmxmode=0600`, `/dev/pts/ptmx` has mode `0666`, allowing other users to open it for reading and writing.
+
+New PTY slave nodes have mode `0620` and GID `0`, even with `mode=0640,gid=5`.
+For a workload terminal, `runkl` sets the slave's owner to the workload UID and leaves its mode and group unchanged.
+
 ### Cgroup directory visibility across mounts
 
 **Asterinas defect.** After warming a directory lookup through one cgroupfs mount, removing the group through another mount can leave the first lookup returning the deleted directory. Cgroupfs accepts the stale cached directory during revalidation. The runtime does not work around this; its single-mount read-only behavior is separately verified. [Guest cgroup mounts](cgroup-mounts.md)

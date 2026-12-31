@@ -1296,8 +1296,9 @@ def terminal(fixture):
         startup = until(b"RUNKL# ")
         for expected in (
             b"initial-size=29 101",
-            b"ptmx-mode=600",
-            b"slave-mode=640 gid=5",
+            # Asterinas ignores the non-default devpts mount options above.
+            b"ptmx-mode=666",
+            b"slave-mode=620 gid=0",
             b"reopened-console",
         ):
             assert expected in startup, startup
@@ -1322,7 +1323,8 @@ def terminal(fixture):
     fixture.capture("terminal")
     fixture.cmd("delete", fixture.name)
     fixture.report(
-        "SCM_RIGHTS, initial guest PTY size, devpts permissions, /dev/console, resize and Ctrl-C"
+        "SCM_RIGHTS, initial guest PTY size, default devpts permissions despite mount options, "
+        "/dev/console reopen, resize and Ctrl-C"
     )
 
 

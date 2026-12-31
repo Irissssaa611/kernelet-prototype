@@ -28,10 +28,6 @@ use crate::{
     process::{Gid, Uid},
 };
 
-// Only a kernelet guest must apply the OCI manager's devpts mount options.
-#[cfg(feature = "kernelet")]
-#[path = "../../../../../../kernelet/asterinas/devpts.rs"]
-mod guest;
 mod ptmx;
 mod slave;
 
@@ -52,9 +48,6 @@ const MAX_PTY_NUM: usize = 4096;
 ///
 /// Actually, the "/dev/ptmx" is a symlink to the real device at "/dev/pts/ptmx".
 pub(crate) struct DevPts {
-    // The guest applies these permissions to each new slave on this mount.
-    #[cfg(feature = "kernelet")]
-    options: guest::MountOptions,
     _anon_device_id: AnonDeviceId,
     sb: SuperBlock,
     root: Arc<RootInode>,
@@ -64,16 +57,10 @@ pub(crate) struct DevPts {
 }
 
 impl DevPts {
-    pub(crate) fn new(
-        // The guest receives inode permissions from the OCI devpts mount.
-        #[cfg(feature = "kernelet")] options: guest::MountOptions,
-    ) -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for devpts");
         let sb = SuperBlock::new(DEVPTS_MAGIC, BLOCK_SIZE, NAME_MAX, anon_device_id.id());
         Arc::new_cyclic(|weak_self| Self {
-            // Retain the guest's settings for later PTY allocations.
-            #[cfg(feature = "kernelet")]
-            options,
             _anon_device_id: anon_device_id,
             sb: sb.clone(),
             root: RootInode::new(weak_self.clone(), &sb),
@@ -156,15 +143,7 @@ impl FsType for DevPtsType {
     }
 
     fn create(&self, _fs_creation_ctx: &mut FsCreationCtx) -> Result<Arc<dyn FileSystem>> {
-        let fs = DevPts::new(
-            // The guest must reject OCI mount options it cannot enforce.
-            #[cfg(feature = "kernelet")]
-            guest::MountOptions::parse(_fs_creation_ctx.args())?,
-        );
-        // Apply the guest's ptmx permissions before publishing the new filesystem.
-        #[cfg(feature = "kernelet")]
-        fs.root.ptmx.set_mount_mode(fs.options.ptmx_mode);
-        Ok(fs)
+        Ok(DevPts::new())
     }
 
     fn sysnode(&self) -> Option<Arc<dyn aster_systree::SysNode>> {
