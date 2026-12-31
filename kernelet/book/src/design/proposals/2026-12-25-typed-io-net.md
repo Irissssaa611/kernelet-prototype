@@ -1,14 +1,22 @@
 # 2026-12-25 TypedIO Net
 
-## Overview
+- Status: Draft
+- Author(s): Irissssaa611
+- Discussion: Transmit completion, receive buffer reuse and link state notifications.
+- Affected chapters: [TypedIO](2026-11-08-typed-io.md), [vOSTD](../what-vostd-adds-on-top.md) and [stopping a kernelet](../stopping-a-kernelet.md)
+- Implementation or experiments: We reviewed the Asterinas network stack and VirtIO-net driver. Kernel tests and performance measurements are still pending.
+
+## Summary
 
 We propose TypedIO-net, a virtual Ethernet device for Asterinas running inside a kernelet. Once the network is configured, clients on the Linux host can use ordinary TCP sockets to access services in the kernelet. Applications continue to use IP addresses and ports as before. Each endpoint's network stack manages its side of the connection.
 
 The device has two components. A frontend driver in the kernelet exchanges Ethernet frames with Asterinas. A backend service in Linux exchanges those frames through a virtual network interface on the host. TypedIO is the common framework through which kernelet drivers access Linux services. It carries requests and replies and manages access to buffers.
 
-## Background and motivation
+The frontend posts receive requests in advance and watches for link changes asynchronously. The frame delivery and transmit completion rules below are still open for discussion.
 
-### The kernelet currently has only a loopback interface
+## Problem and motivation
+
+### Loopback in kernelets
 
 Suppose a web service in a kernelet listens on port 8080 on all local IPv4 addresses. A client in the same kernelet can reach it at `127.0.0.1:8080`. Using the same address on the Linux host connects to port 8080 on the host itself.
 
@@ -20,7 +28,7 @@ Suppose a web service in a kernelet listens on port 8080 on all local IPv4 addre
 
 To give the host access to the service, suppose we assign `192.168.10.1` to the host and `192.168.10.2` to the kernelet on the same link. The host can then connect to `192.168.10.2:8080`. The kernelet currently has only a loopback interface and lacks the network device it needs to join this link.
 
-### How native Asterinas brings up a network device
+### Network drivers in Asterinas
 
 VirtIO-net is one of the virtual Ethernet devices that native Asterinas supports. Once the system discovers the device, the driver registers it with the kernel. The network stack reads the device's Ethernet address, creates an Ethernet interface, and registers receive and transmit callbacks. The driver transfers frames. The network stack selects routes, parses protocols, and maintains connections.
 
@@ -34,9 +42,43 @@ A kernelet runs in an isolated environment provided by the Linux host. To reuse 
 
 The TypedIO-vsock proposal serves applications that use `AF_VSOCK`. The web service and client in this example use `AF_INET`. To keep the existing applications and TCP/IP stack, we need to connect to Linux below the network stack.
 
+## System architecture
+
+### Frontend and backend
+
+The Linux host runs both the kernelet and the backend service for its network device. The diagram groups the components by where they run.
+
+![TypedIO-net frontend and backend on a Linux host|628](typedio-net-architecture.svg)
+
+<div class="background">
+
+**Linux: TAP interfaces.** A TAP interface appears to the Linux network stack as a virtual Ethernet device. The backend attached to TAP can read the frames the stack sends through that device. In the other direction, when the backend writes a frame to TAP, Linux passes it to the network stack as an incoming frame.
+
+</div>
+
+We propose using TAP on the host because both TAP and the Asterinas network device interface operate on complete Ethernet frames. The backend must disable TAP's packet information header and virtual network header so that the frontend starts reading each frame at the destination MAC address.
+
+### Device startup and queues
+
+The frontend follows the TypedIO-vsock startup sequence. It discovers the device, reads the configuration, opens the queues, and sets up completion notifications. The host connects the network backend to the designated TAP interface. Once the frontend has confirmed that it can send and receive the largest frame the configuration permits, it registers the device with Asterinas.
+
+The frontend submits transmit requests to the TX queue. It uses the RX queue for both frame reception and link watches, represented by separate variants of `NetRequest`. The backend can complete requests as they become ready, so a request waiting for a frame cannot delay a link notification.
+
+| Queue | Frontend submission | Backend action | Frontend action on completion |
+| --- | --- | --- | --- |
+| TX | Submit one frame from the network stack | Write the frame to TAP. If TAP is temporarily unwritable, wait and retry | Confirm that backend access has ended and reclaim transmit resources |
+| RX | Post receive requests in advance, one per frame | Read one frame from TAP and complete one request | Deliver the complete frame to the stack and replenish the receive queue |
+| RX | Submit a `WatchLink` request without a frame buffer | Return `LinkStatus` on the first watch or when the state changes | Update the link state and submit another watch |
+
+### Access rights and device removal
+
+The host framework checks which instance issued each request and which device that instance may access. If the request references a buffer, the framework also validates the memory range and access direction. For example, receiving a frame requires granting the backend write access only to the receive range for that request. The grant excludes the rest of the page containing the buffer.
+
+On device removal, the framework stops accepting new requests. The network backend clears pending operations and ends its access to buffers in flight. The framework can release the memory references held by a request only after it has confirmed that the last access has ended. Even if the kernelet exits unexpectedly, the host framework and network backend must be able to finish cleanup without waiting for the frontend to run.
+
 ## Device model
 
-### One network device serves one Ethernet interface
+### Ethernet interfaces
 
 In the proposed model, each TypedIO-net device provides one endpoint for sending and receiving Ethernet frames. The network stack can send data from many connections through the same device. It can also use the device to send control frames that belong to no connection.
 
@@ -108,13 +150,14 @@ pub struct NetConfig {
 
 **Reconfiguration.** Before changing the address or MTU, the host stops admitting requests on the old attachment and waits for outstanding accesses to end. If an external change to TAP invalidates the current agreement, the backend should stop delivering frames under the old configuration and trigger removal. Once the host reattaches the device, the frontend must rediscover it and prepare its resources again.
 
-### Operations visible to the network stack
+### Network driver operations
 
 The frontend will implement the existing Asterinas `AnyNetworkDevice` interface. It defines the operations a network driver must provide to the stack, including sending and receiving frames and retrieving the MAC address. The directions below are from the kernelet's perspective.
 
 | Operation | Behavior visible to the network stack |
 | --- | --- |
 | Receive (RX) | `receive()` returns an `RxPacket<LinkLayer>` starting at the Ethernet header. If no frame is ready, it immediately returns `NotReady`, ending this receive pass |
+| Allocate a transmit buffer | `alloc_tx_buffer()` returns a `FreshTxPacket` in which the stack can build a frame |
 | Transmit (TX) | `send()` sends a `TxPacket<LinkLayer>`. It may return `Busy` if transmit resources are scarce |
 | Resume transmission | The network stack calls `can_send()` to check whether it can resume sending |
 
@@ -122,66 +165,29 @@ A successful return from `send()` means only that the driver has accepted the fr
 
 On receive, the driver hands a complete frame to the network stack. If the stack reads directly from the receive buffer, the driver must wait for the stack to release it before using it for the next frame.
 
-## System architecture
-
-### The frontend, the backend, and the host
-
-The Linux host runs both the kernelet and the backend service for its network device. The diagram groups the components by where they run.
-
-![TypedIO-net frontend and backend on a Linux host|628](typedio-net-architecture.svg)
-
-<div class="background">
-
-**Linux: TAP interfaces.** A TAP interface appears to the Linux network stack as a virtual Ethernet device. The backend attached to TAP can read the frames the stack sends through that device. In the other direction, when the backend writes a frame to TAP, Linux passes it to the network stack as an incoming frame.
-
-</div>
-
-We propose using TAP on the host because both TAP and the Asterinas network device interface operate on complete Ethernet frames. The backend must disable TAP's packet information header and virtual network header so that the frontend starts reading each frame at the destination MAC address.
-
-### Device startup and data transfer
-
-The frontend follows the TypedIO-vsock startup sequence. It discovers the device, reads the configuration, opens the queues, and sets up completion notifications. The host connects the network backend to the designated TAP interface. Once the frontend has confirmed that it can send and receive the largest frame the configuration permits, it registers the device with Asterinas.
-
-The following example uses one transmit queue (TX) and one receive queue (RX). **The frontend submits requests to both queues. The difference is which side supplies the frame.**
-
-| Queue | Frontend submission | Backend action | Frontend action on completion |
-| --- | --- | --- | --- |
-| TX | Submit one frame from the network stack | Write the frame to TAP. If TAP is temporarily unwritable, wait and retry | Confirm that backend access has ended and reclaim transmit resources |
-| RX | Post receive requests in advance, one per frame | Read one frame from TAP and complete one request | Deliver the complete frame to the stack and replenish the receive queue |
-
-### Access rights and device removal
-
-The host framework checks which instance issued each request and which device that instance may access. If the request references a buffer, the framework also validates the memory range and access direction. For example, receiving a frame requires granting the backend write access only to the receive range for that request. The grant excludes the rest of the page containing the buffer.
-
-On device removal, the framework stops accepting new requests. The network backend clears pending operations and ends its access to buffers in flight. The framework can release the memory references held by a request only after it has confirmed that the last access has ended. Even if the kernelet exits unexpectedly, the host framework and network backend must be able to finish cleanup without waiting for the frontend to run.
-
 ## Detailed design
 
-### Transmit buffers and completion timing
+### Frame transmission
 
 Suppose the web service in the kernelet is returning a web page to the host. Asterinas encapsulates part of the response in an Ethernet frame and calls `device.send()` to hand it to the frontend. The frame is still in the kernelet's memory. To write it to TAP, the host backend first needs read access to that memory.
 
-#### Preparing and reusing transmit buffers
+#### Transmit buffer reuse
 
-The network stack can build frames in ordinary memory. The host backend can read only memory that the framework authorizes it to access. The frontend therefore allocates and registers a pool of transmit buffers at device startup and copies each outgoing frame into one of them.
+**The frontend follows the VirtIO-net pool allocation model so the stack can build frames directly in preregistered buffers.** In the web server example, the Asterinas stack calls `alloc_tx_buffer()` to obtain a buffer T, writes the TCP payload and prepends each protocol header in turn. By the time the frontend receives the complete frame, the data is already in T. The frontend can submit it without copying the frame.
 
-<div class="background">
+The current Ethernet path also uses this allocator for UDP packets, ICMP errors and ARP replies. If the stack needs to resolve the destination MAC address before sending an IP packet, it resets the packet and reuses its buffer for the ARP request.
 
-**Memory registration and DMA synchronization.** Registration identifies memory that the framework can make accessible to the host. Each request submission grants the backend read access to a specific range. After writing each new frame, the frontend must call `sync_to_device()` to make the new data visible to the backend.
+VirtIO-net calls `FreshTxPacket::alloc_from_pool()` to obtain a buffer from a `DmaPool`. When the pool runs dry, it allocates and maps another page. TypedIO also requires the frontend to register the memory with the host. These operations may sleep, so the frontend cannot perform them in softirq context. It maps and registers the pool's pages before enabling the device and allocates only from registered pages at runtime. If the pool runs dry, `alloc_tx_buffer()` returns an allocation error.
 
-</div>
+Given the segment held by a packet, the pool must expose the registered DMA stream and the segment’s offset within the page. Registration identifies the memory to the framework. Each submission grants the backend read access to that frame. The frontend sends the frame in T in three steps.
 
-Asterinas may call `send()` in softirq context, where the driver cannot sleep. The frontend has already registered the memory at device startup. Both DMA synchronization and queue submission are non-sleeping, so the frontend can submit the request directly from `send()`.
+1. **Prepare.** `send()` uses the start offset and length of the frame in T to locate its range in the registered page. It calls `sync_to_device()` to make the latest writes visible to the backend. The submitted range starts at the destination MAC address and excludes unused space before and after the frame.
+2. **Submit.** The frontend records the packet that owns T under the request tag before calling `try_submit()` on the TX queue. Another vCPU may retrieve the completion before that call returns. Once the queue accepts the request, `send()` returns success. If submission fails, the frontend removes the entry and releases the packet. It returns `Busy` if the queue is temporarily full.
+3. **Reclaim.** Keeping the registered page alive does not prevent the pool from assigning T to another packet. The frontend retains the `DmaSegment` for T until it retrieves the final completion. It then uses the tag to find and release the packet, returning T to the pool. The pool must stay alive until the last segment returns, even after device removal.
 
-Consider how the frontend sends one frame using transmit buffer T.
+`AnyNetworkDevice::send()` also accepts packets allocated elsewhere. If the frontend cannot grant the backend direct access to the original packet, it copies the frame into a free registered buffer, releases the original packet and follows the steps above. If no buffer is available for the copy, `send()` returns `Busy`.
 
-1. **Preparation.** `send()` takes T from the free pool, copies the entire frame into it, and synchronizes the range it wrote. It can release the original packet once the copy finishes. If no buffer is free, it returns `Busy`.
-2. **Submission.** Another vCPU may retrieve the completion before submission returns. The frontend therefore records T under the request tag before calling `try_submit()` on the TX queue. Once the queue accepts the request, `send()` returns success. If submission fails, the frontend removes the entry and returns T to the pool. If the queue is temporarily full, the driver returns `Busy`.
-3. **Reclamation.** While the request is in flight, the framework keeps the underlying memory alive. The frontend marks T as busy so that another frame cannot overwrite it. Once the frontend retrieves the final completion, it uses the tag to find T and return it to the free pool.
-
-The frontend can skip the copy if the original packet's memory is already registered and the frontend can guarantee that the frame contents remain unchanged until completion. In that case, the frontend must retain the original packet until it retrieves the final completion.
-
-#### TX completion and TAP write retries
+#### TX completion and retries
 
 TypedIO-net adopts the transmit completion semantics of VirtIO-net. **Once the frontend retrieves the TX completion, it can reuse the transmit buffer.** The frontend does not need to know whether TAP accepted the frame.
 
@@ -191,31 +197,33 @@ If TAP is temporarily unwritable, the backend keeps the current request pending 
 
 The backend must continue processing RX requests while it waits for TAP to become writable. If cancellation takes effect or the device is removed, the backend should stop retrying and end its access to T. The framework then completes the request through the cancellation or removal path without waiting for TAP to become writable again.
 
-### Receive frame delivery and buffer reuse
+### Frame reception
 
-The frontend can reuse a transmit buffer immediately after transmit completion. At receive completion, the Asterinas network stack is just about to read the frame. **If the stack uses the receive buffer directly, the frontend must wait for the stack to release it before receiving another frame into it.**
+Like the Asterinas VirtIO-net driver, the frontend converts the `RxBuffer` holding a received frame into an `RxPacket` and hands it to the stack without copying the frame. The difference is **how the frontend delivers a frame and replenishes the queue when the pool has no free buffers**.
 
-The native VirtIO-net driver uses this delivery model. It supplies the device with free buffers in advance. When the stack calls `receive()`, the driver retrieves the buffer containing the frame, adds another free buffer to the receive queue, and hands the frame to the stack.
+#### RX queue replenishment
 
-<div class="background">
+The Asterinas VirtIO-net driver allocates a replacement buffer in `receive()` before retrieving a completed packet. Its pool can grow on demand. TypedIO mapping and registration may sleep, so the proposed frontend cannot grow its pool in softirq context. It uses only buffers registered before device startup.
 
-**Asterinas: from receive buffer to packet.** The driver holds a receive buffer in an `RxBuffer`. Once a frame arrives, the driver marks the range containing valid data and converts the `RxBuffer` into an `RxPacket` for the network stack. Ownership of the same memory passes from one object to the other without copying the frame data.
+Suppose the RX queue has 64 slots. The frontend reserves one for a link watch and posts all 63 buffers in the receive pool to the remaining slots. The first frame arrives in buffer R. If the frontend had to allocate a replacement before retrieving R, it could never deliver that first frame. The stack would have no packet to release and hence no buffer to return.
 
-</div>
+**The frontend therefore delivers a received frame without waiting for a replacement buffer.** Retrieving the completion frees a queue slot. The stack takes ownership of R with the packet. If another buffer is free, the frontend posts it immediately. Otherwise, when the stack releases a packet, the frontend posts the returned buffer as long as it has a receive credit.
+
+The backend should try to read from TAP as soon as it receives a new request. Returning a single buffer can then deliver a frame already waiting in TAP, even if no further frames arrive.
 
 #### From TAP to the network stack
-
-TypedIO-net adopts this delivery model. The frontend submits a registered, writable buffer with each receive request. The backend writes the frame into the buffer and needs to return only the frame length on success. This reuses the memory authorization mechanism for TypedIO-block reads and lets the stack read the incoming frame directly.
 
 Suppose the MTU is 1500 bytes and the frontend posts a 4096-byte receive buffer R for a 42-byte ARP request from the host. **The maximum frame length is 1514 bytes. The backend must discard a 2000-byte frame even though it would fit in R.**
 
 ![Receiving an ARP request in buffer R|760](typedio-net-rx.svg)
 
-1. **The frontend posts a receive request.** The frontend records R under the request tag before calling `try_submit()` on the RX queue. Submission should reject a request whose receive range is smaller than the maximum frame length. If submission fails, the frontend removes the entry and reclaims R.
-2. **The backend checks frame length and completeness.** The backend reads a frame from TAP into temporary host-private memory. It calls `HostBuffer::copy_to_guest()` to write into R only if the frame is complete and its length falls between the Ethernet header length and the maximum frame length, inclusive (14 to 1514 bytes here). Otherwise, the backend discards the frame and continues waiting for the next one.
-3. **The framework checks write access and bounds.** Before copying, `copy_to_guest()` checks that the request still permits writes and that all the data fits within the authorized range (4096 bytes here) starting at the specified offset. If the copy would exceed that range, the framework returns `InvalidArgs` without writing any bytes. If a memory access fault occurs during the copy, the backend must fail the request even if it has already written some of the data. Once the copy succeeds and the backend ends its access, the framework publishes a completion reporting a frame length of 42 bytes in this example.
-4. **The frontend validates the completion.** The frontend finds R by tag. If the request failed, the frontend reclaims R without delivering any data. On success, it checks that the reported length falls within the agreed frame length limits and does not exceed the length submitted for R. If the length is invalid, the frontend reclaims R to avoid constructing a packet with an incorrect length. Once the checks pass, the frontend calls `sync_from_device()` to synchronize all 4096 bytes. Its `receive()` method then returns an `RxPacket<LinkLayer>` to the Asterinas network stack with only the first 42 bytes readable.
-5. **The buffer returns to the pool.** Once the Asterinas network stack releases the packet, R returns to the free pool and the frontend can post it again. If the request is canceled, the frontend must still retrieve the final completion and confirm that backend access has ended before reclaiming R.
+The frontend records R under the request tag before submitting the writable range. The range must accommodate the maximum frame length. If submission fails, the frontend removes the entry and reclaims R.
+
+The backend first reads the frame into private host memory. It calls `HostBuffer::copy_to_guest()` only for complete frames between 14 and 1514 bytes inclusive. Otherwise it discards the frame and keeps the request pending. The framework checks write permission and bounds before copying. An out-of-bounds copy returns `InvalidArgs` without writing any bytes. A memory fault during the copy must fail the request even if some bytes have already been written.
+
+The frontend uses the tag in the final completion to retrieve R. It reclaims R without delivering data if the request failed or was cancelled, or if the reported frame length falls outside the agreed limits or exceeds the submitted length. Even after cancellation, the frontend must wait for the final completion before reusing R.
+
+Asterinas currently synchronizes only the valid data in `RxBuffer::finish_dma()`. TypedIO requires the frontend to track **the submitted length and the actual frame length** separately. Here the frontend calls `sync_from_device()` on all 4096 submitted bytes, but the packet it hands to the stack exposes only the first 42 bytes.
 
 <div class="background">
 
@@ -225,29 +233,19 @@ Suppose the MTU is 1500 bytes and the frontend posts a 4096-byte receive buffer 
 
 This approach saves the frontend a copy from R into a separate packet. On the host, `HostBuffer` still limits the range the backend can write. Letting TAP write directly into R would also require guarantees that Linux writes only within the authorized range and ends all access to R before the request completes.
 
-#### Replenishing the receive queue
-
-**Retrieving the completion frees a queue slot even though the network stack may still hold R.** The frontend can fill that slot with another free buffer. If none is available, the frontend should deliver the frame it has already received without waiting for a replacement.
-
-Suppose the receive pool contains just 64 buffers and the frontend has posted all of them. If the frontend follows the native VirtIO-net driver and allocates a replacement before retrieving a completed packet, the lack of a replacement will prevent it from delivering even the first frame. The native buffer pool can grow. A fixed pool of registered buffers must wait for an existing buffer to return.
-
-While the device is running, the frontend should post a new receive request whenever a buffer returns. If a frame is already waiting in TAP, the backend should try to read it as soon as it receives the new request. Reception can then resume even if no more frames arrive.
-
-#### Requirements for reusing the Asterinas receive buffer pool
+#### Receive buffer ownership
 
 The Asterinas `DmaPool` can divide a page into several independently allocated segments. A `DmaSegment` holds each allocation. Once released, the segment can be assigned to another packet. Retaining a reference to the entire page keeps the page alive, but the pool can still reuse individual segments within it.
 
 Direct delivery requires retaining the segment allocation and associating it with a memory range registered with TypedIO. The `RxBuffer` holds the segment while the request is in flight. The `RxPacket` takes ownership on delivery. The pool must remain alive until the last segment returns, even if the device has already been removed.
 
-The range synchronized by `RxBuffer::finish_dma()` also needs to change. It currently synchronizes only the valid data, just 42 bytes in this example. For TypedIO, the driver must track the submitted length and the frame length separately. The submitted length determines the range to synchronize. The frame length limits the range the network stack can read.
-
 **Validation pending.** At the same queue depth and memory budget, compare direct delivery with copying the frame and immediately returning R. Measure CPU cost per packet, tail latency, and the drop rate under bursty traffic. In particular, check whether returning a single buffer after the receive pool runs dry allows a waiting frame to reach the stack.
 
-### Determining and reporting link state
+### Link state
 
 Suppose the host administrator temporarily disables `tap0`. The frontend needs to pause transmission and resume when the administrator re-enables the interface. The frontend must learn that the link has recovered even if no frames pass through it in the meantime.
 
-#### How the backend determines link state
+#### Link availability
 
 The TypedIO-net link connects the kernelet's virtual Ethernet device to the host's TAP interface. **An `Up` link can carry frames in both directions.** The host and kernelet may still be able to communicate over TAP even if the host's external physical network adapter loses its connection.
 
@@ -265,13 +263,15 @@ While the device is attached, the backend reports `Up` when all three conditions
 
 The backend subscribes to state changes before reading the initial state to avoid missing changes during initialization. It rechecks all three conditions whenever the interface, carrier, or queue state changes.
 
-#### Watching for link changes in the frontend
+#### Link change notifications
 
-A VirtIO-net driver can reread the link state when it receives a configuration change notification. In TypedIO, `Device::config()` returns a fixed snapshot taken at attachment time. To track the state at runtime, **the frontend watches for link changes through TypedIO's request and completion mechanism.**
+A VirtIO-net driver can reread the link state after a configuration change notification. TypedIO's `Device::config()` returns only the snapshot taken at attachment time, so **the frontend submits `WatchLink` requests to track link changes**.
 
 Each time the frontend submits `WatchLink`, it includes the last state it observed. On the first watch, or if the state differs, the backend immediately returns the current state in `LinkStatus`. If the states match, the backend holds the request until the state changes and then completes it.
 
-Suppose the link is initially up and the host administrator disables and then re-enables `tap0`.
+The frontend pauses transmission until it first receives `Up`. It updates `LOWER_UP` as the link changes and preserves the administrator's `UP` setting. Both flags must be set for the frontend to transmit.
+
+Suppose the kernelet's Ethernet interface stays enabled throughout. The link is initially up, and the host administrator disables and then re-enables `tap0`.
 
 | Event | How the backend handles the watch | What the frontend does on completion |
 | --- | --- | --- |
@@ -308,14 +308,14 @@ pub struct LinkStatus {
 }
 ```
 
-The frontend keeps transmission paused until it first receives `Up`. Asterinas uses `LOWER_UP` to indicate that the underlying link is available. It currently sets this flag unconditionally when initializing the Ethernet interface. To integrate TypedIO-net, the interface layer must set or clear `LOWER_UP` as the link state changes while preserving the administrator's setting for the interface. The frontend permits transmission only when the interface is enabled and the link is up.
-
 #### Full queues and device removal
 
-**The frontend must be able to keep watching even when the transmit and receive queues are full.** For example, if RX requests waiting for frames occupy every queue slot, the frontend cannot submit a watch. No frames may arrive while the link is down. The queue design must keep one slot available for the watch. We can reserve a slot in a shared queue or use a separate queue with a depth of 1. The layout remains open.
+**The frontend reserves one RX submission credit for `WatchLink`.** After retrieving a `Down` reply, the frontend must submit another watch. If new frame requests take every available slot first, the frontend may have to wait for a frame before it can submit the watch. Without incoming traffic, it could miss the recovery indefinitely.
 
-The backend holds the same lock while comparing states and registering a pending watch so that it cannot miss a link recovery between the two steps. After registering the watch, it rechecks the cancellation and removal flags under the lock. On a state change, cancellation, or removal, the backend takes the request under the lock and completes it outside the lock, ensuring that each request completes exactly once.
+The frontend reads the granted depth `D` from [`Queue::depth()`](../../typedio/vostd/device-and-queue.md). If `D` is less than 2, the frontend leaves the device disabled because the queue cannot accept a frame request and a watch at the same time. Otherwise, it reserves one entry in its pending request table for the watch and uses the remaining `D - 1` entries for frame requests. All vCPUs claim free entries under the same lock before calling `try_submit()`. The frontend releases the entry if submission fails or when it retrieves the completion. If a watch submission returns `WouldBlock`, the frontend retries on `CAPACITY_AVAILABLE`.
 
-When the administrator unregisters `tap0`, the framework sends `REMOVED` to tell the frontend that the attachment has ended. The backend unsubscribes from events and clears pending requests. The frontend stops watching and ignores late `Up` replies from the old attachment. Even if the host later creates an interface with the same name, it requires a new attachment.
+When the next watch arrives, the backend checks whether the link is still `Down` before registering the watch. If the link recovers between those steps, the recovery handler could find no pending request, leaving the new watch waiting indefinitely. The backend therefore uses the same lock for state updates, comparisons and watch registration. After registering a watch, it rechecks cancellation and device removal under the lock. A state change, cancellation and removal may race. Only the handler that removes the request under the lock may complete it. It releases the lock before doing so. Each request therefore completes exactly once.
 
-**Validation.** Exhaust transmit and receive capacity, stop injecting traffic, and disable and re-enable `tap0`. Check that the frontend detects recovery without any new frames arriving. Then unregister the interface while a watch is pending. Check that the request completes exactly once and the old interface remains disabled.
+The frontend keeps watching while the administrator temporarily disables `tap0`. If the administrator unregisters it, the framework signals `REMOVED` to end the attachment. The backend unsubscribes from events and clears pending requests. The frontend stops watching and ignores late `Up` replies from the old attachment. A new interface with the same name requires a new attachment.
+
+**Validation.** Set the RX queue depth to 2, submit one frame request and one watch, and stop injecting traffic. Disable `tap0`. After the frontend retrieves `Down`, try posting a second frame request and verify that it cannot consume the watch credit. Re-enable `tap0` and check that the frontend receives `Up` without any new frames. Finally, unregister the interface while a watch is pending. Verify that the request completes exactly once and the old interface stays disabled.
